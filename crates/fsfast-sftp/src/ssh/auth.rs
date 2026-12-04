@@ -176,7 +176,13 @@ impl<H: Handler> Session<'_, H> {
     }
 
     async fn try_agent(&mut self, socket: &PathBuf, only: &[PublicKey]) -> Result<Step> {
-        let mut agent = match AgentClient::connect_uds(socket).await {
+        // The agent listens on a Unix-domain socket, or on Windows on a
+        // named pipe (OpenSSH for Windows: `\\.\pipe\openssh-ssh-agent`).
+        #[cfg(unix)]
+        let connected = AgentClient::connect_uds(socket).await;
+        #[cfg(windows)]
+        let connected = AgentClient::connect_named_pipe(socket).await;
+        let mut agent = match connected {
             Ok(a) => a,
             Err(e) => {
                 self.attempts.note(format!(

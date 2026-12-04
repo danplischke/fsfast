@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import io
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -224,6 +225,7 @@ def _run_isolated(code: str, timeout: float = 30) -> str:
     return out.stdout
 
 
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs SIGALRM/setitimer (POSIX)")
 @pytest.mark.parametrize("call", ["tell", "close", "seek", "read"])
 def test_signal_handler_reentering_a_blocked_read_raises(slow_server, call):
     out = _run_isolated(
@@ -259,6 +261,7 @@ def test_signal_handler_reentering_a_blocked_read_raises(slow_server, call):
     assert "data 10" in out, out
 
 
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs SIGALRM/setitimer (POSIX)")
 def test_signal_handler_reentering_a_blocked_write_raises(slow_server):
     out = _run_isolated(
         f"""

@@ -347,9 +347,53 @@ where
 const SPIN: Duration = Duration::from_micros(30);
 
 /// Wakes the thread driving a sync call.
+///
+/// The thread sleeps on a mutex and condition variable that belong to this
+/// one call, not with `std::thread::park`: that is not fork-safe on Apple
+/// platforms. There std parks a thread on a libdispatch semaphore, which is
+/// backed by a Mach semaphore once a park has had to sleep. A forked child
+/// keeps the forking thread's `Thread` (and its semaphore) but not the
+/// parent's Mach ports, so the child's first park that sleeps, or an unpark
+/// of a sleeping thread, gets `KERN_INVALID_NAME` and libdispatch kills the
+/// process with a trap (`SIGTRAP`, "Use-after-free of
+/// dispatch_semaphore_t"). A call never spans a fork, so the objects here
+/// were always created by the process that waits on them. (Linux parks on
+/// a futex, which has no such state; this costs the same there.)
 struct ThreadWaker {
     woken: AtomicBool,
-    thread: std::thread::Thread,
+    /// Set while the driving thread sleeps (or is about to) on `cvar`, so a
+    /// wake-up while it is spinning costs no lock and no system call.
+    sleeping: AtomicBool,
+    lock: std::sync::Mutex<()>,
+    cvar: std::sync::Condvar,
+}
+
+impl ThreadWaker {
+    fn new() -> Self {
+        ThreadWaker {
+            woken: AtomicBool::new(false),
+            sleeping: AtomicBool::new(false),
+            lock: std::sync::Mutex::new(()),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Sleep until woken or for at most `timeout` (spurious returns are
+    /// allowed: the caller re-checks `woken`).
+    fn park_timeout(&self, timeout: Duration) {
+        let guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SeqCst pairs with `wake_by_ref`: either the waker sees `sleeping`
+        // (and notifies under the lock, so not before the wait starts) or
+        // this thread sees `woken` and does not wait.
+        self.sleeping.store(true, Ordering::SeqCst);
+        if !self.woken.load(Ordering::SeqCst) {
+            drop(self.cvar.wait_timeout(guard, timeout));
+        }
+        self.sleeping.store(false, Ordering::Relaxed);
+    }
 }
 
 impl Wake for ThreadWaker {
@@ -358,9 +402,14 @@ impl Wake for ThreadWaker {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        // `swap` so concurrent wakes unpark at most once.
-        if !self.woken.swap(true, Ordering::Release) {
-            self.thread.unpark();
+        // `swap` so concurrent wakes notify at most once.
+        if !self.woken.swap(true, Ordering::SeqCst) && self.sleeping.load(Ordering::SeqCst) {
+            drop(
+                self.lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            self.cvar.notify_one();
         }
     }
 }
@@ -400,10 +449,7 @@ fn run_with_signal_checks<F: Future>(
     mut check_signals: impl FnMut() -> PyResult<()>,
 ) -> PyResult<F::Output> {
     let _ctx = slot.rt.enter();
-    let waker_state = Arc::new(ThreadWaker {
-        woken: AtomicBool::new(false),
-        thread: std::thread::current(),
-    });
+    let waker_state = Arc::new(ThreadWaker::new());
     let waker = Waker::from(waker_state.clone());
     let mut cx = Context::from_waker(&waker);
     let mut fut = pin!(fut);
@@ -440,7 +486,7 @@ fn run_with_signal_checks<F: Future>(
                 // signal check runs at the top of the loop.
                 break;
             }
-            std::thread::park_timeout(deadline - now);
+            waker_state.park_timeout(deadline - now);
         }
     }
 }
@@ -1092,9 +1138,6 @@ struct Notifier;
 
 #[cfg(not(unix))]
 impl Notifier {
-    fn raw_read_fd(&self) -> i32 {
-        -1
-    }
     fn signal(&self) {}
     fn drain(&self) {}
 }
@@ -1252,6 +1295,37 @@ mod tests {
             "the fork was not counted in the child (status {status})"
         );
         assert_eq!(fork_generation(), before, "the parent's generation changed");
+    }
+
+    /// The sync executor's own parker (not `std::thread::park`, see
+    /// [`ThreadWaker`]): a wake-up before the park, one while parked and a
+    /// timeout all return.
+    #[test]
+    fn thread_waker_parks_and_wakes() {
+        let w = Arc::new(ThreadWaker::new());
+        let waker = Waker::from(w.clone());
+        waker.wake_by_ref();
+        let t = Instant::now();
+        w.park_timeout(Duration::from_secs(30));
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "a pending wake-up is not lost"
+        );
+        assert!(w.woken.swap(false, Ordering::Acquire));
+
+        let t = Instant::now();
+        w.park_timeout(Duration::from_millis(20));
+        assert!(t.elapsed() >= Duration::from_millis(15), "times out");
+
+        for _ in 0..200 {
+            let w2 = waker.clone();
+            let h = std::thread::spawn(move || w2.wake());
+            while !w.woken.swap(false, Ordering::Acquire) {
+                w.park_timeout(Duration::from_secs(30));
+            }
+            h.join().unwrap();
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "no wake-up was lost");
     }
 
     #[test]

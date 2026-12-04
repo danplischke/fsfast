@@ -24,6 +24,25 @@ pub fn out_err(e: std::io::Error) -> Error {
     }
 }
 
+/// `e` for a message, with its whole source chain. `Error`'s `Display` shows
+/// only the first source, and transport errors often hide the actual cause
+/// further down: reqwest's "error sending request" wraps hyper's "client
+/// error (Connect)", which wraps "tcp connect error", which wraps "Connection
+/// refused". Sources whose text the message already contains are skipped.
+pub fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(s) = cur {
+        let text = s.to_string();
+        if !text.is_empty() && !out.contains(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        cur = s.source();
+    }
+    out
+}
+
 /// Whether `e` came from writing to a closed pipe.
 pub fn is_broken_pipe(e: &Error) -> bool {
     e.kind() == ErrorKind::Cancelled && e.message() == BROKEN_PIPE
@@ -385,6 +404,45 @@ mod tests {
     use crate::options::OptionSet;
     use bytes::Bytes;
     use fsfast_core::WriteOptions;
+
+    #[test]
+    fn error_chain_shows_the_root_cause() {
+        // reqwest-style nesting: each layer's Display hides its source.
+        #[derive(Debug)]
+        struct Layer(&'static str, Option<Box<Layer>>);
+        impl std::fmt::Display for Layer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Layer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.1.as_deref().map(|l| l as _)
+            }
+        }
+        let inner = Layer(
+            "error sending request",
+            Some(Box::new(Layer(
+                "client error (Connect)",
+                Some(Box::new(Layer("Connection refused (os error 111)", None))),
+            ))),
+        );
+        let e = Error::new(ErrorKind::ConnectionFailed, "connection failed")
+            .with_path("bucket")
+            .with_source(inner);
+        assert_eq!(
+            e.to_string(),
+            "connection failed: 'bucket': error sending request"
+        );
+        assert_eq!(
+            error_chain(&e),
+            "connection failed: 'bucket': error sending request: client error (Connect): \
+             Connection refused (os error 111)"
+        );
+        // Nothing to add when there is no source.
+        let plain = Error::not_found("x");
+        assert_eq!(error_chain(&plain), plain.to_string());
+    }
 
     async fn put(s: &Session, url: &str, data: &'static [u8]) {
         let r = one(s, url).unwrap();

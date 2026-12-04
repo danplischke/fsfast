@@ -44,7 +44,10 @@ pub mod errno {
     pub const EMSGSIZE: i32 = 90;
     #[cfg(target_os = "macos")]
     pub const EMSGSIZE: i32 = 40;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    /// Python's `errno.EMSGSIZE` on Windows is Winsock's `WSAEMSGSIZE`.
+    #[cfg(windows)]
+    pub const EMSGSIZE: i32 = 10040;
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub const EMSGSIZE: i32 = EINVAL;
     #[cfg(target_os = "linux")]
     pub const EREMOTEIO: i32 = 121;

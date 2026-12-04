@@ -6,6 +6,11 @@
 //!
 //! Every scenario runs in one test, sequentially, because keys accepted by
 //! `auto_add` are remembered process-wide.
+//!
+//! Each rejected key is a connection that closes before authenticating;
+//! OpenSSH >= 9.8 penalises a source address for those (`PerSourcePenalties`)
+//! and then drops its connections, so the server must have penalties off
+//! (`scripts/test-services.sh` does that).
 
 mod common;
 
@@ -160,10 +165,8 @@ async fn host_key_policies() {
         ("known_hosts", Value::Bool(false)),
         ("host_key_policy", "reject".into()),
     ]);
-    assert_eq!(
-        code(&fs.info("/").await.unwrap_err()).as_deref(),
-        Some("HostKeyUnknown")
-    );
+    let e = fs.info("/").await.unwrap_err();
+    assert_eq!(code(&e).as_deref(), Some("HostKeyUnknown"), "{e}");
 
     // HostKeyAlias from ssh_config: the key is looked up under the alias,
     // verbatim (OpenSSH adds no `[alias]:port`, whatever the port).
@@ -198,10 +201,8 @@ async fn host_key_policies() {
         ("ssh_config", Value::Str(cfg.display().to_string())),
         ("host_key_policy", "auto_add".into()),
     ]);
-    assert_eq!(
-        code(&fs.info(&env.home).await.unwrap_err()).as_deref(),
-        Some("HostKeyMismatch")
-    );
+    let e = fs.info(&env.home).await.unwrap_err();
+    assert_eq!(code(&e).as_deref(), Some("HostKeyMismatch"), "{e}");
     forget_learned_keys();
     // StrictHostKeyChecking=yes in ssh_config means reject when the option
     // is not given.
@@ -215,9 +216,7 @@ async fn host_key_policies() {
     .unwrap();
     write(String::new());
     let fs = env.fs(&[("ssh_config", Value::Str(cfg.display().to_string()))]);
-    assert_eq!(
-        code(&fs.info("/").await.unwrap_err()).as_deref(),
-        Some("HostKeyUnknown")
-    );
+    let e = fs.info("/").await.unwrap_err();
+    assert_eq!(code(&e).as_deref(), Some("HostKeyUnknown"), "{e}");
     fs.close().await.unwrap();
 }

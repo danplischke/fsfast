@@ -130,6 +130,51 @@ fn bench_memory_all_workloads() {
     assert_eq!(out.status.code(), Some(1));
 }
 
+/// `--info-count` limits W5's info part (0 drops it), leaving ls/find of the
+/// whole tree.
+#[test]
+fn bench_w5_info_count() {
+    let run = |n: &str| -> Value {
+        let url = format!("memory://{}", unique("w5"));
+        let out = ok(&[
+            "bench",
+            &url,
+            "-w",
+            "W5",
+            "--count",
+            "24",
+            "--dirs",
+            "2",
+            "--file-size",
+            "10",
+            "--info-count",
+            n,
+            "-n",
+            "1",
+            "--warmup",
+            "0",
+            "--json",
+            "-q",
+            "--create",
+        ]);
+        serde_json::from_slice(&out.stdout).expect("JSON report")
+    };
+    let v = run("0");
+    let names: Vec<&str> = v["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["metadata-ls", "metadata-find"], "{v}");
+    assert_eq!(v["results"][0]["items_per_iter"], 24);
+    assert_eq!(v["config"]["info_count"], 0);
+    let v = run("5");
+    assert_eq!(v["results"][0]["name"], "metadata-info");
+    assert_eq!(v["results"][0]["ops_per_iter"], 5);
+    assert_eq!(v["results"][1]["items_per_iter"], 24);
+}
+
 #[test]
 fn bench_local_cleans_up_and_copies_across_backends() {
     let tmp = tempfile::tempdir().unwrap();

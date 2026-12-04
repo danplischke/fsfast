@@ -20,12 +20,14 @@ def test_os_error_attributes(tmp):
     e = ei.value
     assert e.errno == errno.ENOENT
     assert e.filename == missing
-    assert e.strerror == os.strerror(errno.ENOENT)
-    # str() reads exactly like an OS error raised by Python itself
-    try:
+    # strerror and str() read exactly like an OS error raised by Python
+    # itself (on Windows: the system message and "[WinError 2] ...").
+    with pytest.raises(FileNotFoundError) as native:
         os.stat(missing)
-    except FileNotFoundError as native:
-        assert str(e) == str(native)
+    assert e.strerror == native.value.strerror
+    assert str(e) == str(native.value)
+    if os.name != "nt":
+        assert e.strerror == os.strerror(errno.ENOENT)
     for attr in ("http_status", "ntstatus", "sftp_status", "code"):
         assert getattr(e, attr) is None
 

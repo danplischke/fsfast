@@ -1001,7 +1001,6 @@ dependencies = [
  "bytes",
  "futures",
  "tokio",
- "tracing",
 ]
 
 [[package]]

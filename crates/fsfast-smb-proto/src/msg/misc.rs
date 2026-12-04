@@ -144,24 +144,39 @@ impl Message for FlushRequest {
 
 empty_message!(
     /// SMB2 FLUSH response.
-    FlushResponse, Command::FLUSH, true, "FLUSH response"
+    FlushResponse,
+    Command::FLUSH,
+    true,
+    "FLUSH response"
 );
 empty_message!(
     /// SMB2 ECHO request.
-    EchoRequest, Command::ECHO, false, "ECHO request"
+    EchoRequest,
+    Command::ECHO,
+    false,
+    "ECHO request"
 );
 empty_message!(
     /// SMB2 ECHO response.
-    EchoResponse, Command::ECHO, true, "ECHO response"
+    EchoResponse,
+    Command::ECHO,
+    true,
+    "ECHO response"
 );
 empty_message!(
     /// SMB2 CANCEL request (no response). Send it with the MessageId (sync)
     /// or AsyncId (async) of the request to cancel and no credit charge.
-    CancelRequest, Command::CANCEL, false, "CANCEL request"
+    CancelRequest,
+    Command::CANCEL,
+    false,
+    "CANCEL request"
 );
 empty_message!(
     /// SMB2 LOCK response.
-    LockResponse, Command::LOCK, true, "LOCK response"
+    LockResponse,
+    Command::LOCK,
+    true,
+    "LOCK response"
 );
 
 bitflags! {
@@ -286,15 +301,21 @@ macro_rules! oplock_break {
 
 oplock_break!(
     /// Oplock break notification (server to client, MessageId `u64::MAX`).
-    OplockBreakNotification, true, "oplock break notification"
+    OplockBreakNotification,
+    true,
+    "oplock break notification"
 );
 oplock_break!(
     /// Oplock break acknowledgment (client to server).
-    OplockBreakAck, false, "oplock break acknowledgment"
+    OplockBreakAck,
+    false,
+    "oplock break acknowledgment"
 );
 oplock_break!(
     /// Oplock break response (server's answer to the acknowledgment).
-    OplockBreakResponse, true, "oplock break response"
+    OplockBreakResponse,
+    true,
+    "oplock break response"
 );
 
 bitflags! {
@@ -418,11 +439,15 @@ macro_rules! lease_break_ack {
 
 lease_break_ack!(
     /// Lease break acknowledgment (client to server, [MS-SMB2] §2.2.24.2).
-    LeaseBreakAck, false, "lease break acknowledgment"
+    LeaseBreakAck,
+    false,
+    "lease break acknowledgment"
 );
 lease_break_ack!(
     /// Lease break response (server to client, [MS-SMB2] §2.2.25.2).
-    LeaseBreakResponse, true, "lease break response"
+    LeaseBreakResponse,
+    true,
+    "lease break response"
 );
 
 /// A server-to-client OPLOCK_BREAK message, classified.

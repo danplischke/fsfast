@@ -385,3 +385,72 @@ async fn read_timeout_detects_silent_and_stalled_servers() {
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Timeout, "{e:?}");
 }
+
+/// A keep-alive server that answers the first request on every connection
+/// and then, like a server closing an idle connection just as the client
+/// reuses it, reads the next request on that connection and closes the
+/// socket without answering.
+async fn closing_keepalive_server() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let counter = conns.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                read_head(&mut sock).await;
+                let d = body();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    d.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&d).await;
+                let _ = sock.flush().await;
+                // The pooled connection's next request: read it, then drop
+                // the connection (an RST/FIN instead of a response).
+                read_head(&mut sock).await;
+                drop(sock);
+            });
+        }
+    });
+    (addr, conns)
+}
+
+/// A retry-safe request that lands on a pooled connection the server has
+/// just closed fails with "connection closed before message completed" (or
+/// a reset); it is retried on a fresh connection. A non-idempotent request
+/// is not (the server may have acted on it) and reports a connection
+/// failure.
+#[tokio::test]
+async fn requests_on_a_connection_the_server_closed_are_retried() {
+    let (addr, conns) = closing_keepalive_server().await;
+    let c = client();
+    let url = format!("http://{addr}/f");
+    for i in 0..4 {
+        let got = c
+            .send_with(Request::get(&url).unwrap(), |resp| async move {
+                resp.bytes().await
+            })
+            .await
+            .unwrap_or_else(|e| panic!("GET {i}: {e}"));
+        assert_eq!(&got[..], &body()[..]);
+    }
+    // Every GET after the first reused the pooled connection, lost it, and
+    // succeeded on a new one.
+    assert_eq!(conns.load(Ordering::SeqCst), 4);
+    assert_eq!(c.stats().snapshot().retries, 3);
+
+    let e = c
+        .send_with(Request::post(&url).unwrap(), |resp| async move {
+            resp.bytes().await
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ConnectionFailed, "{e:?}");
+    assert_eq!(c.stats().snapshot().retries, 3);
+}

@@ -69,7 +69,7 @@ impl Peek {
         let nonce = &frame[NONCE_OFFSET..NONCE_OFFSET + 12];
         let ct = &frame[TRANSFORM_LEN..TRANSFORM_LEN + N];
         let mut out = [0u8; N];
-        for (i, chunk) in out.chunks_exact_mut(16).enumerate() {
+        for (i, chunk) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             let mut ctr = [0u8; 16];
             ctr[..12].copy_from_slice(nonce);
             ctr[12..].copy_from_slice(&(i as u32 + 2).to_be_bytes());

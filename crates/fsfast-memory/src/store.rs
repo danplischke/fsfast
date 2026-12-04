@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
-use fsfast_core::{Detail, Error, ErrorKind, FileInfo, FindOptions, Result, Value, WriteMode};
+use fsfast_core::{Error, ErrorKind, FileInfo, FindOptions, Result, Value, WriteMode};
 
 use crate::paths::{parent, strip_protocol};
 
@@ -149,10 +149,11 @@ fn subtree_end(dir: &str) -> String {
     s
 }
 
+/// No OS errno is attached (`Detail::Errno` means a native OS code, and
+/// ENOTEMPTY differs between platforms: 39 on Linux, 66 on macOS): the
+/// Python layer maps `DirectoryNotEmpty` to the platform's `ENOTEMPTY`.
 fn not_empty(path: &str) -> Error {
-    Error::new(ErrorKind::DirectoryNotEmpty, "Directory not empty")
-        .with_path(path)
-        .with_detail(Detail::Errno(39))
+    Error::new(ErrorKind::DirectoryNotEmpty, "Directory not empty").with_path(path)
 }
 
 impl Inner {
@@ -587,6 +588,7 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fsfast_core::Detail;
     use proptest::prelude::*;
 
     fn names(v: &[FileInfo]) -> Vec<&str> {
@@ -697,7 +699,7 @@ mod tests {
         put(&mut s, "/a/f", b"x");
         let e = s.rmdir("/a").unwrap_err();
         assert_eq!(e.kind(), ErrorKind::DirectoryNotEmpty);
-        assert!(e.details().contains(&Detail::Errno(39)));
+        assert!(!e.details().iter().any(|d| matches!(d, Detail::Errno(_))));
         put(&mut s, "/b/c", b"x");
         assert_eq!(s.rmdir("/b").unwrap_err().kind(), ErrorKind::NotFound); // implied
         assert_eq!(s.rmdir("/b/c").unwrap_err().kind(), ErrorKind::NotFound); // a file

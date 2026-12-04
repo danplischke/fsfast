@@ -1,0 +1,10 @@
+# The Rust toolchain for fsfast, used by local builds (rustup reads this file)
+# and by every CI job (.github/workflows/*.yml pin the same version in
+# RUST_TOOLCHAIN; the fmt job checks that the two agree).
+#
+# Pinned so a new stable release cannot silently break CI with new lints or
+# rustfmt changes. To bump it, see docs/dev/ci.md ("Rust toolchain").
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

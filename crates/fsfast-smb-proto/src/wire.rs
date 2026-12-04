@@ -230,7 +230,7 @@ pub fn decode_utf16le(b: &[u8], what: &'static str) -> Result<String> {
     if !b.len().is_multiple_of(2) {
         return Err(ProtoError::InvalidUtf16 { what });
     }
-    char::decode_utf16(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])))
+    char::decode_utf16(b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)))
         .collect::<std::result::Result<String, _>>()
         .map_err(|_| ProtoError::InvalidUtf16 { what })
 }
@@ -238,7 +238,7 @@ pub fn decode_utf16le(b: &[u8], what: &'static str) -> Result<String> {
 /// Decode UTF-16LE, replacing invalid sequences with U+FFFD. A trailing odd
 /// byte is ignored.
 pub fn decode_utf16le_lossy(b: &[u8]) -> String {
-    char::decode_utf16(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])))
+    char::decode_utf16(b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)))
         .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
         .collect()
 }

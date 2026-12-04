@@ -433,6 +433,26 @@ pub fn map_ssh_error(e: russh::Error, what: &str) -> Error {
     }
 }
 
+/// A handshake that failed before the key exchange completed, without a
+/// host key verdict: the server dropped the connection. A bare "Disconnected"
+/// does not tell why, and the common cause is the server refusing this
+/// client address: OpenSSH accepts and immediately closes connections it
+/// throttles (`MaxStartups`) or penalises (`PerSourcePenalties`, on by
+/// default since OpenSSH 9.8, e.g. after repeated connections that
+/// disconnect without authenticating or fail authentication). Only for
+/// retryable `ConnectionFailed` errors (a dropped connection, not an
+/// algorithm mismatch); keeps the kind.
+fn closed_before_kex(e: Error) -> Error {
+    let msg = format!(
+        "{} (the server closed the connection before the key exchange completed; an OpenSSH \
+         server does this when it refuses this client address, e.g. MaxStartups or \
+         PerSourcePenalties after repeated failed or unauthenticated connections: see the \
+         server's log)",
+        e.message()
+    );
+    Error::new(e.kind(), msg)
+}
+
 async fn within<T>(
     d: Option<Duration>,
     what: &str,
@@ -556,6 +576,12 @@ impl SshConnection {
                 // report the verifier's reason instead.
                 if let Some(v) = verdict.lock().take() {
                     return Err(v);
+                }
+                if e.kind() == ErrorKind::ConnectionFailed
+                    && e.is_retryable()
+                    && negotiated.lock().kex.is_empty()
+                {
+                    return Err(closed_before_kex(e));
                 }
                 return Err(e);
             }
@@ -693,6 +719,37 @@ mod tests {
         assert_eq!(
             known_hosts::lookup_name(&t.key_host, t.key_port),
             "[example.test]:2222"
+        );
+    }
+
+    /// A server that accepts and immediately closes the connection (what a
+    /// penalising or throttling OpenSSH does) is reported with the likely
+    /// cause, not a bare "Disconnected", and stays retryable.
+    #[tokio::test]
+    async fn connection_closed_before_kex_explains_why() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    return;
+                };
+                drop(sock);
+            }
+        });
+        let mut cfg = SftpConfig::new("127.0.0.1").with_port(port);
+        cfg.username = Some("u".into());
+        cfg.ssh_config = SshConfigSource::Disabled;
+        cfg.known_hosts = Some(vec![]);
+        let t = Target::resolve(&cfg).unwrap();
+        let e = SshConnection::connect(&t).await.unwrap_err();
+        server.abort();
+        assert_eq!(e.kind(), ErrorKind::ConnectionFailed, "{e}");
+        assert!(e.is_retryable(), "{e}");
+        let msg = e.to_string();
+        assert!(
+            msg.contains("before the key exchange completed") && msg.contains("PerSourcePenalties"),
+            "{msg}"
         );
     }
 }

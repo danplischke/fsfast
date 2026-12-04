@@ -100,8 +100,33 @@ def test_fsf_groups_cover_the_workloads() -> None:
     info = next(args for gid, args, _ in groups if gid == "info")
     assert info[info.index("-c") + 1] == "1"  # sequential like the Python loop
     assert info[info.index("--count") + 1] == str(TINY.info_count)
+    # The ls group keeps only ls/find, so it skips the per-file info.
+    ls = next(args for gid, args, _ in groups if gid == "ls")
+    assert ls[ls.index("--info-count") + 1] == "0"
     only = run.fsf_groups(TINY, ["W3"])
     assert [g[0] for g in only] == ["small"] and only[0][1][:2] == ["-w", "W3"]
+
+
+def test_service_problem(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+
+    with socket.socket() as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen()
+        port = srv.getsockname()[1]
+        monkeypatch.setenv("FSFAST_TEST_SFTP_HOST", "127.0.0.1")
+        monkeypatch.setenv("FSFAST_TEST_SFTP_PORT", str(port))
+        assert run.service_addr("sftp") == ("127.0.0.1", port)
+        assert run.service_problem("sftp") is None
+    # Closed: reported as the service, not as a client failure. The docker
+    # state is appended for the container-backed services.
+    why = run.service_problem("sftp", timeout=1)
+    assert why and f"127.0.0.1:{port} is not answering" in why, why
+    monkeypatch.setenv("FSFAST_TEST_GCS_ENDPOINT", f"http://127.0.0.1:{port}")
+    assert run.service_addr("gcs") == ("127.0.0.1", port)
+    why = run.service_problem("gcs", timeout=1)
+    assert why and "container fsfast-gcs" in why, why
+    assert run.service_addr("local") is None and run.service_problem("memory") is None
 
 
 def result(

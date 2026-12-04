@@ -159,12 +159,12 @@ def test_local_rm_semantics(tmp):
     os.makedirs(f"{tmp}/tree/a/b")
     with open(f"{tmp}/tree/a/b/f", "w") as f:
         f.write("x")
-    os.symlink(f"{tmp}/tree/a", f"{tmp}/tree/link")
+    os.symlink(f"{tmp}/tree/a", f"{tmp}/tree/link", target_is_directory=True)
     outside = f"{tmp}/outside"
     os.makedirs(outside)
     with open(f"{outside}/keep", "w") as f:
         f.write("k")
-    os.symlink(outside, f"{tmp}/tree/a/escape")
+    os.symlink(outside, f"{tmp}/tree/a/escape", target_is_directory=True)
     with pytest.raises(ValueError, match="recursive=True"):
         fs.rm(f"{tmp}/tree")
     fs.rm(f"{tmp}/tree", recursive=True)

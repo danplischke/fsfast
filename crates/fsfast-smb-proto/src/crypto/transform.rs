@@ -235,12 +235,12 @@ impl SmbCipher {
 
     /// The next unique nonce (zero-padded to 16 bytes).
     pub fn next_nonce(&self) -> Result<[u8; 16]> {
-        // `fetch_update` with `checked_add` never wraps: once the counter
+        // `try_update` with `checked_add` never wraps: once the counter
         // reaches u64::MAX every later call fails, instead of `fetch_add`
         // silently restarting at 0 and reusing nonces.
         let c = self
             .counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_add(1))
             .map_err(|_| ProtoError::InvalidInput("nonce space exhausted; re-key the session"))?;
         let mut n = [0u8; 16];
         match self.cipher.nonce_len() {

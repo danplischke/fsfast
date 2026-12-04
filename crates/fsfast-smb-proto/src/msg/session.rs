@@ -162,9 +162,15 @@ pub(crate) use empty_message;
 
 empty_message!(
     /// SMB2 LOGOFF request.
-    LogoffRequest, Command::LOGOFF, false, "LOGOFF request"
+    LogoffRequest,
+    Command::LOGOFF,
+    false,
+    "LOGOFF request"
 );
 empty_message!(
     /// SMB2 LOGOFF response.
-    LogoffResponse, Command::LOGOFF, true, "LOGOFF response"
+    LogoffResponse,
+    Command::LOGOFF,
+    true,
+    "LOGOFF response"
 );

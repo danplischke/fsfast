@@ -175,9 +175,15 @@ impl Message for TreeConnectResponse {
 
 empty_message!(
     /// SMB2 TREE_DISCONNECT request.
-    TreeDisconnectRequest, Command::TREE_DISCONNECT, false, "TREE_DISCONNECT request"
+    TreeDisconnectRequest,
+    Command::TREE_DISCONNECT,
+    false,
+    "TREE_DISCONNECT request"
 );
 empty_message!(
     /// SMB2 TREE_DISCONNECT response.
-    TreeDisconnectResponse, Command::TREE_DISCONNECT, true, "TREE_DISCONNECT response"
+    TreeDisconnectResponse,
+    Command::TREE_DISCONNECT,
+    true,
+    "TREE_DISCONNECT response"
 );

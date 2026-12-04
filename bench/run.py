@@ -52,6 +52,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -601,6 +602,11 @@ def fsf_groups(
                     "1",
                     "--file-size",
                     "100",
+                    # Only ls/find are kept from this group: an info on
+                    # each of the ls_entries files would be thrown away
+                    # (and is two requests per file on GCS).
+                    "--info-count",
+                    "0",
                     "-c",
                     c,
                     *common,
@@ -1126,6 +1132,63 @@ class Native:
 
 
 # ---------------------------------------------------------------------------
+# service health
+
+#: Containers behind the docker-based targets (scripts/test-services.sh).
+CONTAINERS = {"s3": "fsfast-s3", "gcs": "fsfast-gcs", "azure": "fsfast-azure"}
+
+
+def service_addr(name: str) -> tuple[str, int] | None:
+    """(host, port) of a target's service, None for local/memory/http."""
+    e = os.environ
+    url = {
+        "s3": e.get("FSFAST_TEST_S3_ENDPOINT"),
+        "gcs": e.get("FSFAST_TEST_GCS_ENDPOINT"),
+        "azure": e.get("FSFAST_TEST_AZURE_ENDPOINT"),
+    }.get(name)
+    if url:
+        u = urlsplit(url)
+        return u.hostname or "127.0.0.1", u.port or (443 if u.scheme == "https" else 80)
+    if name in ("smb", "smb-enc") and e.get("FSFAST_TEST_SMB_HOST"):
+        return e["FSFAST_TEST_SMB_HOST"], int(e.get("FSFAST_TEST_SMB_PORT") or 445)
+    if name == "sftp" and e.get("FSFAST_TEST_SFTP_HOST"):
+        return e["FSFAST_TEST_SFTP_HOST"], int(e.get("FSFAST_TEST_SFTP_PORT") or 22)
+    return None
+
+
+def service_problem(name: str, timeout: float = 5.0) -> str | None:
+    """None if the target's service accepts TCP connections, else what is
+    wrong, with the container's state (exited, exit code, OOM-killed) for
+    the docker-based services, so a dead service is reported as such
+    instead of as a client "connection failed"."""
+    addr = service_addr(name)
+    if addr is None:
+        return None
+    try:
+        with socket.create_connection(addr, timeout=timeout):
+            return None
+    except OSError as e:
+        why = f"{name} service at {addr[0]}:{addr[1]} is not answering ({e})"
+    container = CONTAINERS.get(name)
+    if container:
+        state = out_of(
+            [
+                "docker",
+                "inspect",
+                "-f",
+                (
+                    "status={{.State.Status}} exit_code={{.State.ExitCode}} "
+                    "oom_killed={{.State.OOMKilled}} error={{.State.Error}} "
+                    "finished_at={{.State.FinishedAt}}"
+                ),
+                container,
+            ]
+        )
+        why += f"; container {container}: {state or 'unknown (docker inspect failed)'}"
+    return why
+
+
+# ---------------------------------------------------------------------------
 # leftovers
 
 
@@ -1511,6 +1574,14 @@ def main(argv: list[str] | None = None) -> int:
                 doc["runs"].append({"target": name, "skipped": why})
                 continue
             target = Target(name, unique, local_dir, nginx)
+            problem = service_problem(name)
+            if problem:
+                # Not a skip: the services are supposed to be up.
+                log(f"{name}: ERROR {problem}")
+                doc["runs"].append({"target": name, "error": problem})
+                failed = True
+                continue
+            ran: list[str] = []
             for impl in impls:
                 if impl in ("fsfast", "reference", "sshfs"):
                     if impl not in PY_IMPLS[name]:
@@ -1551,6 +1622,18 @@ def main(argv: list[str] | None = None) -> int:
                     failed |= bool(run.get("errors"))
                 else:
                     run = Native(target, p, scratch, fsf).run(workloads)
+                ran.append(impl)
+                if (
+                    run.get("error")
+                    or run.get("errors")
+                    or any(r.get("error") for r in run.get("results", []))
+                ):
+                    # Tell a dead service from a client bug right away.
+                    problem = service_problem(name)
+                    if problem:
+                        log(f"{name}: ERROR {problem}")
+                        run["service_problem"] = problem
+                        failed = True
                 run.update(
                     target=name,
                     impl=impl,
@@ -1562,7 +1645,16 @@ def main(argv: list[str] | None = None) -> int:
                 doc["runs"].append(run)
                 # Long runs: keep what is done so far on disk.
                 partial.write_text(json.dumps(doc, indent=1) + "\n")
-            left = sweep(fsf, target, impls)
+                if run.get("service_problem"):
+                    # The remaining implementations of this target would
+                    # only time out against the dead service.
+                    break
+            if any(
+                r.get("service_problem") for r in doc["runs"] if r.get("target") == name
+            ):
+                # So would the sweep.
+                continue
+            left = sweep(fsf, target, ran)
             if left:
                 doc["runs"][-1].setdefault("swept", left)
     finally:

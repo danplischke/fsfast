@@ -61,6 +61,20 @@ fn start(dir: &Path, port: u16, key: &Path) -> Option<Sshd> {
         ),
     )
     .ok()?;
+    // As in scripts/test-services.sh: OpenSSH >= 9.8 would penalise
+    // 127.0.0.1 for the rejected connections; older sshd rejects the keyword.
+    let penalties_known = Command::new("/usr/sbin/sshd")
+        .args(["-t", "-o", "PerSourcePenalties=no", "-f"])
+        .arg(&cfg)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if penalties_known {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&cfg).ok()?;
+        writeln!(f, "PerSourcePenalties no").ok()?;
+    }
     let child = Command::new("/usr/sbin/sshd")
         .args(["-D", "-e", "-f"])
         .arg(&cfg)

@@ -23,6 +23,9 @@ env:
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
   RUST_BACKTRACE: "1"
   PYTHON_VERSION: "3.13"
+  # The pinned Rust toolchain. Must equal `channel` in rust-toolchain.toml
+  # (the fmt job checks it); see docs/dev/ci.md for how to bump it.
+  RUST_TOOLCHAIN: "1.100.0"
 
 jobs:
   fmt:
@@ -31,8 +34,20 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: rust-toolchain.toml and RUST_TOOLCHAIN agree
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)
+          if [ "$channel" != "$RUST_TOOLCHAIN" ]; then
+            echo "::error file=rust-toolchain.toml::channel is '$channel' but the workflows pin RUST_TOOLCHAIN=$RUST_TOOLCHAIN"
+            exit 1
+          fi
+          if ! grep -q "RUST_TOOLCHAIN: \"$channel\"" .github/workflows/bench.yml; then
+            echo "::error file=.github/workflows/bench.yml::RUST_TOOLCHAIN differs from rust-toolchain.toml ($channel)"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt
       - run: cargo fmt --all --check
 
@@ -46,8 +61,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -55,6 +71,41 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: clippy (fsf with only the in-process backends)
+        run: cargo clippy -p fsfast-cli --no-default-features --features local,memory --all-targets --locked -- -D warnings
+
+  # Early warning for the next toolchain bump: fmt and clippy on the latest
+  # stable Rust instead of the pinned one. Non-blocking (a failure shows on
+  # the job but does not fail the workflow); see docs/dev/ci.md.
+  latest-stable:
+    name: fmt + clippy on latest stable (non-blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    env:
+      # Overrides rust-toolchain.toml for every cargo/rustup call in this job.
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: rustc --version && cargo --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: latest-stable
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: cargo fmt (latest stable)
+        run: cargo fmt --all --check
+      # --keep-going reports every crate's warnings, not just the first
+      # crate that fails; runs even when fmt failed.
+      - name: cargo clippy (latest stable)
+        if: success() || failure()
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+      - name: clippy (fsf with only the in-process backends, latest stable)
+        if: success() || failure()
         run: cargo clippy -p fsfast-cli --no-default-features --features local,memory --all-targets --locked -- -D warnings
 
   test:
@@ -70,7 +121,9 @@ jobs:
         run: |
           echo "PYO3_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=${pythonLocation}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test
@@ -101,7 +154,9 @@ jobs:
             # S3 tests against moto_server from the venv.
             echo "FSFAST_TEST_MOTO=1"
           } >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: services
@@ -156,12 +211,9 @@ jobs:
           if-no-files-found: ignore
       - name: Service logs
         if: failure()
-        run: |
-          scripts/test-services.sh status || true
-          for c in fsfast-s3 fsfast-gcs fsfast-azure; do
-            echo "::group::docker logs $c"; sudo docker logs --tail 200 "$c" 2>&1 || true; echo "::endgroup::"
-          done
-          echo "::group::samba logs"; sudo sh -c 'tail -n 100 /tmp/fsfast-test/smb/log/*' || true; echo "::endgroup::"
+        # Container states (exit code, OOM kill), service logs (docker,
+        # sshd, Samba) and kernel OOM messages.
+        run: sudo env FSFAST_TEST_STATE=/tmp/fsfast-test GITHUB_ACTIONS=true scripts/test-services.sh diagnose
 
   wheels:
     name: wheel ${{ matrix.name }}
@@ -206,6 +258,8 @@ jobs:
         with:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
+          # The pinned toolchain, also inside the manylinux container.
+          rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
           args: --release --locked --out dist
       - name: Install the wheel
         shell: bash

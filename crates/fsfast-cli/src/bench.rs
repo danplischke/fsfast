@@ -27,6 +27,7 @@ use fsfast_core::{
 use fsfast_engine::Stats;
 use futures::{StreamExt, TryStreamExt, stream};
 
+use crate::commands;
 use crate::ops::{self, CopyMethod, Counters};
 use crate::target::{Resolved, Session, child_path};
 use crate::units::{format_bytes, format_duration, rfc3339};
@@ -167,6 +168,11 @@ pub struct BenchConfig {
     pub ranges: usize,
     /// Directories of the W5 tree; `None` means one per 64 files.
     pub dirs: Option<usize>,
+    /// W5: `info` on only the first this many files (`None`: all of them;
+    /// 0 skips the info part and its result). A run that only wants
+    /// `ls`/`find` of a large directory does not need an `info` per entry,
+    /// which on object stores is a request (or two) each.
+    pub info_count: Option<usize>,
     /// Measured iterations.
     pub iterations: usize,
     /// Untimed warm-up iterations.
@@ -195,6 +201,7 @@ impl Default for BenchConfig {
             range_size: 256 << 10,
             ranges: 256,
             dirs: None,
+            info_count: None,
             iterations: 3,
             warmup: 1,
             seed: 0x5eed,
@@ -248,6 +255,7 @@ impl BenchConfig {
             "range_size": self.range_size,
             "ranges": self.ranges,
             "dirs": self.dirs,
+            "info_count": self.info_count,
             "iterations": self.iterations,
             "warmup": self.warmup,
             "seed": self.seed,
@@ -1016,37 +1024,40 @@ impl Ctx<'_> {
         self.write_small_set(&files).await?;
         let fs = &self.fs.clone();
         let conc = self.cfg.concurrency;
+        let info_files = &files[..self.cfg.info_count.unwrap_or(count).min(count)];
 
         let mut info_rec = self.recorder();
         let mut ls_rec = self.recorder();
         let mut find_rec = self.recorder();
         for it in 0..self.rounds() {
             let measured = !not_measured(it, self.cfg.warmup);
-            // info on every file
-            let b = info_rec.begin();
-            let (lat, _) = timed_ops(files.len(), conc, |i| {
-                let p = &files[i];
-                async move {
-                    let info = fs.info(p).await?;
-                    if info.is_dir() {
-                        return Err(Error::protocol(format!("{p}: expected a file")));
+            // info on every file (or the first --info-count)
+            if !info_files.is_empty() {
+                let b = info_rec.begin();
+                let (lat, _) = timed_ops(info_files.len(), conc, |i| {
+                    let p = &info_files[i];
+                    async move {
+                        let info = fs.info(p).await?;
+                        if info.is_dir() {
+                            return Err(Error::protocol(format!("{p}: expected a file")));
+                        }
+                        Ok(0)
                     }
-                    Ok(0)
-                }
-            })
-            .await?;
-            let n = files.len() as u64;
-            info_rec.end(
-                b,
-                measured,
-                Sample {
-                    secs: 0.0,
-                    ops: n,
-                    bytes: 0,
-                    items: 0,
-                },
-                lat,
-            );
+                })
+                .await?;
+                let n = info_files.len() as u64;
+                info_rec.end(
+                    b,
+                    measured,
+                    Sample {
+                        secs: 0.0,
+                        ops: n,
+                        bytes: 0,
+                        items: 0,
+                    },
+                    lat,
+                );
+            }
 
             // ls of every directory
             let b = ls_rec.begin();
@@ -1090,13 +1101,18 @@ impl Ctx<'_> {
         let params = serde_json::json!({
             "count": count, "dirs": ndirs, "file_size": self.cfg.file_size, "concurrency": conc,
         });
-        Ok(vec![
-            info_rec.finish(
+        let mut out = Vec::with_capacity(3);
+        if !info_files.is_empty() {
+            let mut info_params = params.clone();
+            info_params["info_count"] = info_files.len().into();
+            out.push(info_rec.finish(
                 Workload::W5,
                 "metadata-info".into(),
-                params.clone(),
+                info_params,
                 LatencyKind::Op,
-            ),
+            ));
+        }
+        out.extend([
             ls_rec.finish(
                 Workload::W5,
                 "metadata-ls".into(),
@@ -1109,7 +1125,8 @@ impl Ctx<'_> {
                 params,
                 LatencyKind::Op,
             ),
-        ])
+        ]);
+        Ok(out)
     }
 
     async fn w6(&mut self) -> Result<Vec<WorkloadResult>> {
@@ -1312,6 +1329,12 @@ async fn remove_settled(fs: &dyn FileSystem, path: &str) -> Result<ops::Removed>
                 total.dirs += r.dirs;
                 last_err = None;
             }
+            // Settling is for listings that lag behind deletes. These do
+            // not settle: the transport has already retried a connection
+            // failure or timeout, and against a dead server eight more
+            // rounds took minutes per cleanup path, delaying (and burying)
+            // the benchmark's real error.
+            Err(e) if !settles(e.kind()) => return Err(e),
             Err(e) => last_err = Some(e),
         }
         if last_err.is_none() && !fs.exists(path).await? {
@@ -1325,6 +1348,19 @@ async fn remove_settled(fs: &dyn FileSystem, path: &str) -> Result<ops::Removed>
             format!("{path} keeps reappearing after removal"),
         )),
     }
+}
+
+/// Whether a failed removal is worth repeating in [`remove_settled`].
+fn settles(kind: ErrorKind) -> bool {
+    !matches!(
+        kind,
+        ErrorKind::ConnectionFailed
+            | ErrorKind::Timeout
+            | ErrorKind::PermissionDenied
+            | ErrorKind::Unsupported
+            | ErrorKind::InvalidInput
+            | ErrorKind::Cancelled
+    )
 }
 
 /// The topmost missing path among `path` and its ancestors (`path` itself
@@ -1490,7 +1526,9 @@ pub async fn run_bench(
                     cleanup.files += r.files;
                     cleanup.dirs += r.dirs;
                 }
-                Err(e) => cleanup.errors.push(format!("{p}: {e}")),
+                Err(e) => cleanup
+                    .errors
+                    .push(format!("{p}: {}", commands::error_chain(&e))),
             }
         }
         if let Some(top) = &created_root {
@@ -1499,7 +1537,9 @@ pub async fn run_bench(
                     cleanup.files += r.files;
                     cleanup.dirs += r.dirs;
                 }
-                Err(e) => cleanup.errors.push(format!("{top}: {e}")),
+                Err(e) => cleanup
+                    .errors
+                    .push(format!("{top}: {}", commands::error_chain(&e))),
             }
         }
     }
@@ -1512,7 +1552,7 @@ pub async fn run_bench(
         results,
         cleanup,
         interrupted,
-        error: outcome.err().map(|e| e.to_string()),
+        error: outcome.err().map(|e| commands::error_chain(&e)),
     })
 }
 
@@ -1550,6 +1590,18 @@ mod tests {
         assert_eq!(median(&[1.0, 2.0, 3.0, 10.0]), 2.5);
         assert!(median(&[]).is_nan());
         assert!(summarize(&[]).is_none());
+    }
+
+    #[test]
+    fn cleanup_does_not_repeat_unsettleable_failures() {
+        // Listing lag and races can settle; a dead server cannot (the
+        // transport already retried it).
+        assert!(settles(ErrorKind::DirectoryNotEmpty));
+        assert!(settles(ErrorKind::NotFound));
+        assert!(settles(ErrorKind::Io));
+        assert!(!settles(ErrorKind::ConnectionFailed));
+        assert!(!settles(ErrorKind::Timeout));
+        assert!(!settles(ErrorKind::PermissionDenied));
     }
 
     #[test]

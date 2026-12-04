@@ -317,7 +317,7 @@ impl Inner {
         let us = latency.as_secs_f64() * 1e6;
         let n = self
             .samples
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .map_or(u32::MAX, |n| n + 1);
         let long = ewma(&self.lat_long, us, ALPHA_LONG);
         let short = ewma(&self.lat_short, us, ALPHA_SHORT);

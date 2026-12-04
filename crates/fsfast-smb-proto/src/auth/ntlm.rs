@@ -456,9 +456,9 @@ impl ChallengeMessage {
         let name = utf16le_vec(&self.target_name);
         let mut b = PayloadBuilder::new(56);
         b.add(&name)?;
-        let name_field: Vec<u8> = b.fields.drain(..).collect();
+        let name_field: Vec<u8> = std::mem::take(&mut b.fields);
         b.add(&info)?;
-        let info_field: Vec<u8> = b.fields.drain(..).collect();
+        let info_field: Vec<u8> = std::mem::take(&mut b.fields);
         let mut out = Vec::with_capacity(56 + b.payload.len());
         out.extend_from_slice(NTLMSSP_SIGNATURE);
         out.extend_from_slice(&MSG_CHALLENGE.to_le_bytes());

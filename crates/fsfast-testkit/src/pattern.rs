@@ -50,13 +50,13 @@ pub fn fill(seed: u64, offset: u64, buf: &mut [u8]) {
         pos += 1;
     }
     // Aligned body, one 64-bit word at a time.
-    let mut chunks = buf[i..].chunks_exact_mut(8);
-    for c in &mut chunks {
-        c.copy_from_slice(&word(seed, pos / 8).to_le_bytes());
+    let (words, tail) = buf[i..].as_chunks_mut::<8>();
+    for c in words {
+        *c = word(seed, pos / 8).to_le_bytes();
         pos += 8;
     }
     // Tail.
-    for b in chunks.into_remainder() {
+    for b in tail {
         *b = byte_at(seed, pos);
         pos += 1;
     }

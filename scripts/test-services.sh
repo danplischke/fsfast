@@ -10,6 +10,8 @@
 #   Azure  Azurite blob service container on 127.0.0.1:10000
 #          (account devstoreaccount1 with Azurite's well-known key; no ADLS Gen2/DFS)
 #   status prints which services are listening
+#   diagnose prints status, container states (exit code, OOM kill) and the
+#            tail of every service's log (read-only; for CI failure steps)
 set -euo pipefail
 STATE="${FSFAST_TEST_STATE:-/tmp/fsfast-test}"
 cmd="${1:-start}"
@@ -105,6 +107,17 @@ UsePAM yes
 PidFile $STATE/sftp/sshd.pid
 Subsystem sftp internal-sftp
 CONF
+  # OpenSSH >= 9.8 penalises source addresses (PerSourcePenalties, on by
+  # default): every connection that disconnects without authenticating
+  # (noauth, 1 s) or after a failed login (authfail, 5 s) adds to a penalty,
+  # and past 15 s sshd refuses 127.0.0.1 outright. The host key tests
+  # (host_key_policy=reject) and the auth tests do exactly that dozens of
+  # times, so on a newer sshd (e.g. the ubuntu-26.04 runners) later tests got
+  # a dropped connection instead of their expected error. Older sshd rejects
+  # the keyword, hence the probe.
+  if /usr/sbin/sshd -t -f "$STATE/sftp/sshd_config" -o PerSourcePenalties=no >/dev/null 2>&1; then
+    echo "PerSourcePenalties no" >>"$STATE/sftp/sshd_config"
+  fi
   [ -f "$STATE/sftp/sshd.pid" ] && kill "$(cat "$STATE/sftp/sshd.pid")" 2>/dev/null || true
   /usr/sbin/sshd -f "$STATE/sftp/sshd_config"
 }
@@ -142,5 +155,42 @@ ENV
     for svc in s3:9000 smb:445 sftp:2222 gcs:4443 azure:10000; do
       if is_up "${svc#*:}"; then echo "${svc%%:*} up"; else echo "${svc%%:*} DOWN"; fi
     done
+    ;;
+  diagnose)
+    # Read-only. Every command may fail (no docker, no journal, not root):
+    # print what is available.
+    set +e
+    "$0" status
+    group() { if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::group::$1"; else echo "== $1"; fi; }
+    endgroup() { if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::endgroup::"; fi; }
+    group "containers"
+    docker ps -a --filter name=fsfast- --format '{{.Names}}\t{{.Image}}\t{{.Status}}'
+    for c in fsfast-s3 fsfast-gcs fsfast-azure; do
+      docker inspect -f "$c: status={{.State.Status}} exit_code={{.State.ExitCode}} oom_killed={{.State.OOMKilled}} restarts={{.RestartCount}} started={{.State.StartedAt}} finished={{.State.FinishedAt}} error={{.State.Error}}" "$c" 2>&1
+    done
+    docker stats --no-stream --format '{{.Name}}\tcpu={{.CPUPerc}}\tmem={{.MemUsage}}\tpids={{.PIDs}}' 2>&1
+    endgroup
+    for c in fsfast-s3 fsfast-gcs fsfast-azure; do
+      group "docker logs $c (tail)"
+      docker logs --tail 200 "$c" 2>&1
+      endgroup
+    done
+    group "kernel: OOM kills and resource errors"
+    dmesg 2>/dev/null | grep -iE 'out of memory|oom|killed process|nf_conntrack|too many' | tail -50
+    endgroup
+    group "sshd log (tail)"
+    journalctl --no-pager -n 200 -t sshd -t sshd-session 2>/dev/null || tail -n 200 /var/log/auth.log 2>/dev/null
+    endgroup
+    group "samba logs (tail)"
+    tail -n 100 "$STATE"/smb/log/* 2>/dev/null
+    endgroup
+    group "sockets"
+    (ss -s || netstat -s | head -40) 2>/dev/null
+    endgroup
+    exit 0
+    ;;
+  *)
+    echo "usage: $0 start|stop|env|status|diagnose" >&2
+    exit 2
     ;;
 esac

@@ -25,6 +25,10 @@
 //! exactly like an OS error raised by Python (`[Errno 2] No such file or
 //! directory: '/x'`). Backend details are attached as the attributes
 //! `http_status`, `ntstatus`, `sftp_status` and `code` (`None` when absent).
+//!
+//! On Windows an OS error code is a Win32 error (`GetLastError`), not an
+//! errno: it is passed as `OSError`'s `winerror` argument, from which Python
+//! derives the errno exactly as for its own OS errors (`[WinError 2] ...`).
 
 use std::sync::OnceLock;
 
@@ -146,6 +150,11 @@ fn strip_os_error(s: &str) -> String {
         let after = &rest[i + MARK.len()..];
         match after.find(')') {
             Some(j) if after[..j].bytes().all(|b| b.is_ascii_digit() || b == b'-') => {
+                // Windows system messages end with a period, which Python
+                // strips from its own `strerror`.
+                #[cfg(windows)]
+                out.push_str(rest[..i].trim_end_matches(|c: char| c == '.' || c.is_whitespace()));
+                #[cfg(not(windows))]
                 out.push_str(&rest[..i]);
                 rest = &after[j + 1..];
             }
@@ -191,6 +200,15 @@ fn native_errno(err: &Error) -> Option<i32> {
     })
 }
 
+/// The Win32 error code of the `std::io::Error` that `err` was built from
+/// (its [`Detail::Errno`] is that code, not an errno).
+#[cfg(windows)]
+fn native_winerror(err: &Error) -> Option<i32> {
+    let code = native_errno(err)?;
+    let io = std::error::Error::source(err)?.downcast_ref::<std::io::Error>()?;
+    (io.raw_os_error() == Some(code)).then_some(code)
+}
+
 /// Build the exception instance for `err`.
 fn build<'py>(py: Python<'py>, err: &Error) -> PyResult<Bound<'py, PyAny>> {
     let exc = match err.kind() {
@@ -204,14 +222,28 @@ fn build<'py>(py: Python<'py>, err: &Error) -> PyResult<Bound<'py, PyAny>> {
             .into_any(),
         kind => {
             let (ty, kind_errno) = os_class(py, kind);
-            let errno = native_errno(err).unwrap_or(kind_errno);
             let msg = strerror(err);
+            #[cfg(windows)]
+            if let Some(winerror) = native_winerror(err) {
+                // Python derives the errno (and `str()`) from `winerror`.
+                return finish(py, err, ty.call1((kind_errno, msg, err.path(), winerror))?);
+            }
+            let errno = native_errno(err).unwrap_or(kind_errno);
             match err.path() {
                 Some(p) => ty.call1((errno, msg, p))?,
                 None => ty.call1((errno, msg))?,
             }
         }
     };
+    finish(py, err, exc)
+}
+
+/// Attach the backend detail attributes to the exception `exc`.
+fn finish<'py>(
+    py: Python<'py>,
+    err: &Error,
+    exc: Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
     let mut http = None;
     let mut ntstatus = None;
     let mut sftp = None;

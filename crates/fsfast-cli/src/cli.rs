@@ -152,6 +152,7 @@ pub fn command() -> Command {
         .arg(value("range-size", "Length of each W6 random read [default: 256KiB]").value_name("SIZE"))
         .arg(value("ranges", "Random reads per W6 iteration [default: 256]"))
         .arg(value("dirs", "Directories of the W5 tree [default: count/64]"))
+        .arg(value("info-count", "W5: info on only the first N files, 0 for none [default: all]"))
         .arg(value("iterations", "Measured iterations per workload [default: 3]").short('n'))
         .arg(value("warmup", "Untimed warm-up iterations [default: 1]"))
         .arg(value("seed", "Seed for random offsets and payload"))
@@ -282,6 +283,7 @@ fn bench_config(m: &ArgMatches) -> Result<BenchConfig> {
         range_size: get_size(m, "range-size")?.unwrap_or(d.range_size),
         ranges: get_num(m, "ranges")?.unwrap_or(d.ranges),
         dirs: get_num(m, "dirs")?,
+        info_count: get_num(m, "info-count")?,
         iterations: get_num(m, "iterations")?.unwrap_or(d.iterations),
         warmup: get_num(m, "warmup")?.unwrap_or(d.warmup),
         seed: get_num(m, "seed")?.unwrap_or(d.seed),
@@ -513,11 +515,19 @@ async fn run_bench(
             writeln!(out, "kept {}", report.prefix).map_err(commands::out_err)?;
         }
     }
-    for e in &report.cleanup.errors {
-        eprintln!("fsf: cleanup failed: {e}");
-    }
+    // The benchmark's own error first: cleanup after a failure usually
+    // fails the same way (a dead server) and must not bury the cause.
     if let Some(e) = &report.error {
         eprintln!("fsf: error: {e}");
+    }
+    for e in &report.cleanup.errors {
+        if report.error.is_some() {
+            eprintln!("fsf: cleanup after the error above also failed: {e}");
+        } else {
+            eprintln!("fsf: cleanup failed: {e}");
+        }
+    }
+    if report.error.is_some() {
         // 128 + SIGINT, as shells report an interrupted command.
         return Ok(if report.interrupted { 130 } else { 1 });
     }
@@ -563,7 +573,7 @@ where
         Ok(code) => code,
         Err(e) if commands::is_broken_pipe(&e) => 0,
         Err(e) => {
-            eprintln!("fsf: error: {e}");
+            eprintln!("fsf: error: {}", commands::error_chain(&e));
             1
         }
     };

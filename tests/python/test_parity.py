@@ -48,7 +48,7 @@ def build_tree(root: str, broken_link: bool = True) -> None:
         with open(f"{root}/{rel}", "wb") as f:
             f.write(data)
     os.symlink(f"{root}/a.txt", f"{root}/link")
-    os.symlink(f"{root}/dir", f"{root}/dirlink")
+    os.symlink(f"{root}/dir", f"{root}/dirlink", target_is_directory=True)
     if broken_link:
         os.symlink(f"{root}/nowhere", f"{root}/broken")
 

@@ -11,12 +11,57 @@ Helper files:
 * `.github/requirements-test.txt` pins the Python test dependencies.
 * `bench/` holds the benchmark harness (see `bench/README.md`).
 
+## Rust toolchain
+
+The Rust toolchain is pinned, so a new stable release (with new clippy lints,
+deprecations or rustfmt changes) cannot silently break CI, and so CI and local
+builds use the same compiler:
+
+* `rust-toolchain.toml` at the repository root sets `channel = "1.100.0"` with
+  the `rustfmt` and `clippy` components. rustup reads it for every `cargo`
+  call in the tree, so local builds, `maturin develop` and the CI jobs all use
+  that version (rustup installs it on first use).
+* The workflows pin the same version in a workflow-level `RUST_TOOLCHAIN`
+  variable (`ci.yml` and `bench.yml`). Every `dtolnay/rust-toolchain@master`
+  step installs `toolchain: ${{ env.RUST_TOOLCHAIN }}`, and the wheel builds
+  pass it to `PyO3/maturin-action` as `rust-toolchain` (the manylinux
+  containers also see `rust-toolchain.toml` through the mounted checkout).
+* The `fmt` job first checks that `rust-toolchain.toml` and both
+  `RUST_TOOLCHAIN` values agree, and fails with an annotation otherwise.
+* The workspace MSRV (`rust-version` in the root `Cargo.toml`
+  `[workspace.package]`) is 1.95 (`AtomicU32::try_update`, which clippy
+  requires instead of the deprecated `fetch_update`). clippy's
+  `incompatible_msrv` lint reports any API newer than it. Keep it at or
+  below the pinned toolchain (docs/PLAN.md: stable minus 2).
+
+The non-blocking `latest-stable` job runs `cargo fmt --check` and the two
+clippy commands on the latest stable release (`RUSTUP_TOOLCHAIN=stable`
+overrides the file). It has `continue-on-error: true`, so a new lint shows up
+as a failed job without failing the workflow: that is the signal to bump.
+
+### Bumping the toolchain
+
+1. Change `channel` in `rust-toolchain.toml` and `RUST_TOOLCHAIN` in
+   `.github/workflows/ci.yml` and `.github/workflows/bench.yml` to the new
+   version (an exact `1.x.y`, never `stable`).
+2. Locally (rustup picks up the new version from the file):
+   `cargo fmt --all`,
+   `cargo clippy -j 2 --workspace --all-targets --locked --keep-going -- -D warnings`,
+   `cargo clippy -j 2 -p fsfast-cli --no-default-features --features local,memory --all-targets --locked -- -D warnings`
+   and `cargo test -j 2 --workspace --locked`. Fix the warnings properly
+   (prefer the replacement clippy suggests over `#[allow]`).
+3. If a fix needs an API newer than the MSRV, raise `rust-version` in the root
+   `Cargo.toml` and say so in the change.
+4. Check the `latest-stable` job of the last run first: it shows what the bump
+   will need.
+
 ## ci.yml jobs
 
 | job | runner | what it runs |
 |---|---|---|
-| `fmt` | ubuntu-latest | `cargo fmt --all --check` |
+| `fmt` | ubuntu-latest | checks that `rust-toolchain.toml` and the workflows' `RUST_TOOLCHAIN` agree, then `cargo fmt --all --check` |
 | `clippy` | ubuntu-latest | `cargo clippy --workspace --all-targets --locked -- -D warnings`, then `fsf` with only `local,memory` (feature-gating check) |
+| `latest-stable` | ubuntu-latest | **non-blocking** (`continue-on-error`): `cargo fmt --all --check` and both clippy commands on the latest stable Rust instead of the pinned toolchain, as an early warning for the next bump |
 | `test` | ubuntu-latest | `cargo test --workspace --locked` with no `FSFAST_TEST_*` set: every service-backed test must print a skip message and pass |
 | `services` | ubuntu-latest | starts all test services in the runner, then runs `cargo test --workspace` again with the services, runs the SFTP public-key auth tests as root, builds the extension (`maturin develop --release`), runs `pytest tests/python`, the harness tests (`bench/test_bench.py`, `tests/compliance/test_runner.py`) and the abstract compliance suite (`tests/compliance/run.sh abstract`), and runs a tiny `fsf bench` on every service (the bench JSON and the compliance reports are uploaded as artifacts) |
 | `wheels` | see the next table | builds the abi3 wheel with `PyO3/maturin-action`, installs it in a clean environment, runs `pytest tests/python` against it, and uploads it |
@@ -35,7 +80,10 @@ Why Windows is best effort:
 
 * `aws-lc-sys` (rustls and russh go through aws-lc-rs) needs CMake and NASM there. The `prebuilt-nasm` feature, enabled through fsfast-gcs, covers NASM.
 * Only fsfast-local has Windows path handling with tests. SMB, SFTP and the object stores are platform-neutral Rust, but nothing has run them on Windows.
-* Parts of `tests/python` assume POSIX (fork gate, signals).
+* Parts of `tests/python` assume POSIX (fork, FIFOs, `SIGALRM`); those tests are skipped where the feature does not exist (`hasattr(os, "fork")`, `hasattr(signal, "setitimer")`, ...). The async completion queue needs `loop.add_reader`, which the Proactor loop lacks: async calls fall back to `pyo3-async-runtimes` there.
+* Unix-only Rust code is behind `cfg(unix)` with a Windows counterpart (local positional reads, `touch`, ssh-agent over the OpenSSH named pipe, Win32 error codes passed to Python as `OSError`'s `winerror`). Check it without a Windows machine with `cargo clippy -p fsfast-py --features extension-module --target x86_64-pc-windows-msvc -- -D warnings` (rustup target `x86_64-pc-windows-msvc`). The aws-lc C build cannot cross-compile from Linux; for a `check`/`clippy`, point `CC_x86_64_pc_windows_msvc` and `AR_x86_64_pc_windows_msvc` at stub scripts that just create their output files.
+
+The macOS wheel job is the only place where forked children run on macOS. Note for code on the sync-call path: Rust's `std::thread::park` is not fork-safe there (it sleeps on a libdispatch semaphore whose Mach port does not survive `fork()`, and the child dies with `SIGTRAP`), which is why the sync executor in `crates/fsfast-py/src/runtime.rs` parks on its own mutex and condition variable.
 
 When a backend is known not to build on Windows, give that matrix entry `args: --release --locked --out dist --no-default-features --features extension-module,local,memory,...`. No such case is known yet.
 
