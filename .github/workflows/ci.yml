@@ -168,7 +168,7 @@ jobs:
       - name: Start test services (RustFS, Samba, OpenSSH, fake-gcs-server, Azurite)
         run: .github/scripts/ci-services.sh
       - name: Rust tests with live services
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
       # The SFTP public-key tests write the test user's authorized_keys,
       # which test-services.sh (run as root) leaves writable by root and the
       # test user only: as the runner user they print a skip message and

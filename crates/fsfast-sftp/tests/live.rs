@@ -843,7 +843,21 @@ async fn non_utf8_names_are_not_aliased() {
     }
     put(&fs, &s.p("bad\u{fffd}"), &b"replacement"[..]).await;
     let bad = local.join(std::ffi::OsStr::from_bytes(b"bad\xff"));
-    std::fs::write(&bad, b"ff").unwrap();
+    match std::fs::write(&bad, b"ff") {
+        Ok(()) => {}
+        // The directory belongs to the SFTP user; a test process that is
+        // neither that user nor root (e.g. a CI runner) cannot plant the
+        // file there.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!(
+                "skipping non-UTF-8 name test: cannot write into {}: {e}",
+                s.dir
+            );
+            s.cleanup().await;
+            return;
+        }
+        Err(e) => panic!("creating {}: {e}", bad.display()),
+    }
     let e = fs.ls(&s.dir).await.unwrap_err();
     assert!(e.to_string().contains("not valid UTF-8"), "{e}");
     std::fs::remove_file(&bad).unwrap();
