@@ -199,7 +199,7 @@ def test_text_and_compression(fs_and_path):
     assert gzip.decompress(fs.cat_file(target)).decode() == "héllo\nwörld\n".replace("\n", os.linesep)
     with fs.open(target, "rt", compression="infer", encoding="utf-8") as f:
         assert f.read() == "héllo\nwörld\n"
-    assert fs.read_text(target, compression="gzip") == "héllo\nwörld\n"
+    assert fs.read_text(target, compression="gzip", encoding="utf-8") == "héllo\nwörld\n"
     fs.write_text(path + ".t", "plain")
     assert fs.read_text(path + ".t") == "plain"
 
