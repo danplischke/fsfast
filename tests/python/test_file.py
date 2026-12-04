@@ -194,7 +194,9 @@ def test_text_and_compression(fs_and_path):
     target = path + ".txt.gz"
     with fs.open(target, "wt", compression="gzip", encoding="utf-8") as f:
         f.write("héllo\nwörld\n")
-    assert gzip.decompress(fs.cat_file(target)).decode() == "héllo\nwörld\n"
+    # fsspec's text mode is io.TextIOWrapper with newline=None: "\n" is
+    # written as os.linesep ("\r\n" on Windows) and read back as "\n".
+    assert gzip.decompress(fs.cat_file(target)).decode() == "héllo\nwörld\n".replace("\n", os.linesep)
     with fs.open(target, "rt", compression="infer", encoding="utf-8") as f:
         assert f.read() == "héllo\nwörld\n"
     assert fs.read_text(target, compression="gzip") == "héllo\nwörld\n"

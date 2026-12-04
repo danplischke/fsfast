@@ -11,6 +11,9 @@
 //!   come from `lstat`, a symlink's type is `"other"`, its size is the
 //!   target's (0 if broken).
 //!
+//! On Windows the two flavours differ in `ino` and `nlink` as well: a
+//! `DirEntry`'s stat has neither (0), `os.stat` reads both from the file.
+//!
 //! `created` is `st_birthtime` where Python exposes it (macOS, BSD, Windows)
 //! and `st_ctime` otherwise (Linux), as floats with the same arithmetic as
 //! CPython (`sec + nsec * 1e-9`).
@@ -55,7 +58,9 @@ pub(crate) struct Stat {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
-    pub ino: u64,
+    /// `st_ino`: 128 bits wide because CPython reports the full 128-bit
+    /// file id on Windows (ReFS ids use the high half).
+    pub ino: u128,
     pub nlink: u64,
     pub mtime: SystemTime,
     pub mtime_secs: f64,
@@ -115,7 +120,7 @@ pub(crate) fn stat_of(meta: &Metadata) -> Stat {
         mode: meta.mode(),
         uid: meta.uid(),
         gid: meta.gid(),
-        ino: meta.ino(),
+        ino: u128::from(meta.ino()),
         nlink: meta.nlink(),
         mtime: system_time(msec, mnsec),
         mtime_secs: float_secs(msec, mnsec),
@@ -125,42 +130,135 @@ pub(crate) fn stat_of(meta: &Metadata) -> Stat {
     }
 }
 
+/// `os.stat_result` from metadata alone, as CPython builds it on Windows
+/// for a `DirEntry` (`find_data_to_file_info`): the find data carries no
+/// file index and no link count, so `st_ino` and `st_nlink` are 0. Results
+/// of `os.stat(path)` fill both in with [`with_file_ids`].
 #[cfg(windows)]
 pub(crate) fn stat_of(meta: &Metadata) -> Stat {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    // CPython's attributes_to_mode().
+    // CPython's attributes_to_mode(): directories get the execute bits...
     let attrs = meta.file_attributes();
-    let mut mode: u32 =
-        if meta.file_type().is_symlink() && attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            0o120000
-        } else if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            0o040000 | 0o111
-        } else {
-            0o100000
-        };
+    let mut mode: u32 = if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        0o040000 | 0o111
+    } else {
+        0o100000
+    };
     mode |= if attrs & FILE_ATTRIBUTE_READONLY != 0 {
         0o444
     } else {
         0o666
     };
+    // ...and _Py_attribute_data_to_stat() then only swaps the file type
+    // bits of a symlink, so a directory symlink is 0o120777.
+    if meta.file_type().is_symlink() && attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        mode = (mode & !0o170000) | 0o120000;
+    }
     let (msec, mnsec) = split_time(meta.modified().unwrap_or(UNIX_EPOCH));
     let (csec, cnsec) = split_time(meta.created().unwrap_or(UNIX_EPOCH));
     Stat {
         mode,
         uid: 0,
         gid: 0,
-        // Stable Rust exposes neither the file index nor the link count
-        // without opening the file; reported as 0 / 1.
         ino: 0,
-        nlink: 1,
+        nlink: 0,
         mtime: system_time(msec, mnsec),
         mtime_secs: float_secs(msec, mnsec),
         mtime_ns: i128::from(msec) * 1_000_000_000 + i128::from(mnsec),
         created: system_time(csec, cnsec),
         created_secs: float_secs(csec, cnsec),
+    }
+}
+
+/// `st_ino` and `st_nlink` of an open file, as CPython's `os.stat` /
+/// `os.fstat` report them on Windows (`_Py_attribute_data_to_stat`): the
+/// full 128-bit file id (`FileIdInfo`, `st_ino | st_ino_high << 64`),
+/// falling back to the 64-bit file index when the id is zero, and
+/// `nNumberOfLinks`. `None` if the handle cannot be queried.
+#[cfg(windows)]
+fn file_ids(file: &File) -> Option<(u128, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let handle = file.as_raw_handle();
+    // SAFETY: `handle` is a valid open handle owned by `file` for the
+    // duration of the call; the out-structure is zero-initialised plain data
+    // of the size passed.
+    let by_handle = unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        (GetFileInformationByHandle(handle, &mut info) != 0).then_some(info)
+    }?;
+    // SAFETY: as above, with the buffer size of FILE_ID_INFO.
+    let id = unsafe {
+        let mut info: FILE_ID_INFO = std::mem::zeroed();
+        let ok = GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        );
+        (ok != 0).then_some(info)
+    };
+    let mut ino = id.map_or(0, |i| u128::from_le_bytes(i.FileId.Identifier));
+    if ino == 0 {
+        ino = (u128::from(by_handle.nFileIndexHigh) << 32) | u128::from(by_handle.nFileIndexLow);
+    }
+    Some((ino, u64::from(by_handle.nNumberOfLinks)))
+}
+
+/// Fill in `st_ino`/`st_nlink` for `os.stat(path)` (following symlinks).
+/// Opening with no access rights and backup semantics works for files and
+/// directories alike and is not blocked by other processes' share modes,
+/// like CPython's own `os.stat`. If the path cannot be opened CPython falls
+/// back to the directory entry, whose ids are 0 (left as they are).
+#[cfg(windows)]
+fn with_file_ids(mut st: Stat, path: &Path) -> Stat {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let opened = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path);
+    if let Some((ino, nlink)) = opened.ok().as_ref().and_then(file_ids) {
+        st.ino = ino;
+        st.nlink = nlink;
+    }
+    st
+}
+
+/// The stat fields of `os.stat(path)` for metadata `meta` of `path`.
+fn stat_path(meta: &Metadata, path: &Path) -> Stat {
+    #[cfg(windows)]
+    {
+        with_file_ids(stat_of(meta), path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        stat_of(meta)
+    }
+}
+
+/// The stat fields of `os.fstat(file)` for metadata `meta` of `file`.
+fn stat_file(meta: &Metadata, file: &File) -> Stat {
+    #[cfg(windows)]
+    {
+        let mut st = stat_of(meta);
+        if let Some((ino, nlink)) = file_ids(file) {
+            st.ino = ino;
+            st.nlink = nlink;
+        }
+        st
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        stat_of(meta)
     }
 }
 
@@ -197,7 +295,13 @@ fn build(
     info.set("uid", st.uid);
     info.set("gid", st.gid);
     info.set("mtime", Value::Float(st.mtime_secs));
-    info.set("ino", st.ino);
+    // `Value::Int` is an i64: a wider id (a Windows ReFS file id, or a unix
+    // inode above i64::MAX) travels as its decimal string and the Python
+    // layer turns it back into an int (fsfast-py `info_to_py`).
+    info.set(
+        "ino",
+        i64::try_from(st.ino).map_or_else(|_| Value::Str(st.ino.to_string()), Value::Int),
+    );
     info.set("nlink", st.nlink);
     if let Some(d) = destination {
         info.set("destination", d);
@@ -207,8 +311,33 @@ fn build(
 
 fn read_link(path: &str) -> Result<String> {
     fs::read_link(path)
-        .map(|t| t.to_string_lossy().into_owned())
+        .map(|t| python_link_target(&t))
         .map_err(|e| io_err(e, path))
+}
+
+/// A symlink target as Python's `os.readlink` returns it.
+///
+/// On Windows CPython returns the reparse point's substitute name with the
+/// NT prefix `\??\` turned into `\\?\` (`\\?\C:\dir`), while Rust's
+/// `read_link` goes on to convert that verbatim path to a plain one
+/// (`C:\dir`, `\\server\share`). Such a plain absolute result can only come
+/// from that conversion (relative targets are returned as stored), so the
+/// verbatim prefix is put back.
+fn python_link_target(target: &Path) -> String {
+    let s = target.to_string_lossy();
+    #[cfg(windows)]
+    {
+        let b = s.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return format!(r"\\?\{s}");
+        }
+        if let Some(unc) = s.strip_prefix(r"\\")
+            && !unc.starts_with(['?', '.'])
+        {
+            return format!(r"\\?\UNC\{unc}");
+        }
+    }
+    s.into_owned()
 }
 
 /// fsspec `info(path)` for a stripped path.
@@ -223,7 +352,7 @@ pub(crate) fn info_path(name: &str) -> Result<FileInfo> {
     let destination = if link { Some(read_link(name)?) } else { None };
     Ok(build(
         name.to_owned(),
-        &stat_of(&meta),
+        &stat_path(&meta, Path::new(name)),
         type_of(&meta),
         meta.len(),
         link,
@@ -249,7 +378,7 @@ pub(crate) fn info_entry(name: String, entry: &DirEntry) -> Result<FileInfo> {
         let os_path = entry.path();
         let size = fs::metadata(&os_path).map(|m| m.len()).unwrap_or(0);
         let destination = fs::read_link(&os_path)
-            .map(|t| t.to_string_lossy().into_owned())
+            .map(|t| python_link_target(&t))
             .map_err(|e| io_err(e, &name))?;
         (size, Some(destination))
     } else {
@@ -278,7 +407,7 @@ pub(crate) fn info_open(name: &str, file: &File) -> Result<FileInfo> {
     let destination = if link { read_link(name).ok() } else { None };
     Ok(build(
         name.to_owned(),
-        &stat_of(&meta),
+        &stat_file(&meta, file),
         type_of(&meta),
         meta.len(),
         link,
@@ -357,5 +486,26 @@ mod tests {
         assert_eq!(f, 1_795_515_897f64 + 894_360_800f64 * 1e-9);
         assert_eq!(system_time(1, 5), UNIX_EPOCH + Duration::new(1, 5));
         assert_eq!(system_time(-2, 0), UNIX_EPOCH - Duration::from_secs(2));
+    }
+
+    #[test]
+    fn wide_inode_numbers_are_not_truncated() {
+        let meta = fs::metadata(".").unwrap();
+        let mut st = stat_of(&meta);
+        st.ino = 42;
+        let i = build("x".into(), &st, FileType::File, 0, false, None);
+        assert_eq!(i.extra["ino"], Value::Int(42));
+        // A ReFS file id (high half set) as CPython reports it on Windows.
+        st.ino = (7u128 << 64) | 5;
+        let i = build("x".into(), &st, FileType::File, 0, false, None);
+        assert_eq!(
+            i.extra["ino"],
+            Value::Str("129127208515966861317".into()),
+            "full 128-bit id as a decimal string"
+        );
+        assert!(i.version.unwrap().starts_with("70000000000000005-"));
+        st.ino = u128::from(u64::MAX);
+        let i = build("x".into(), &st, FileType::File, 0, false, None);
+        assert_eq!(i.extra["ino"], Value::Str(u64::MAX.to_string()));
     }
 }

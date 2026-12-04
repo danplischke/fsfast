@@ -222,6 +222,19 @@ fn type_str(py: Python<'_>, t: FileType) -> &Bound<'_, PyString> {
     }
 }
 
+/// An `extra` value of an info dict. The one special case is a local
+/// `ino` wider than `Value::Int` (CPython's 128-bit Windows file ids, unix
+/// inodes above `i64::MAX`), which the backend sends as a decimal string
+/// and which Python reports as an int.
+fn extra_to_py<'py>(py: Python<'py>, name: &str, v: &Value) -> PyResult<Bound<'py, PyAny>> {
+    if let ("ino", Value::Str(s)) = (name, v)
+        && let Ok(n) = s.parse::<u128>()
+    {
+        return Ok(n.into_pyobject(py)?.into_any());
+    }
+    value_to_py(py, v)
+}
+
 /// [`FileInfo`] → the fsspec info dict, keys in the reference
 /// implementation's order (see [`Backend::layouts`]): `name`, `size` and
 /// `type` first unless the layout places them, then the layout's keys, then
@@ -261,7 +274,7 @@ pub(crate) fn info_to_py<'py>(
             "name" | "size" | "type" => core(&d, name)?,
             _ => {
                 if let Some(v) = info.extra.get(*name) {
-                    d.set_item(key.bind(py), value_to_py(py, v)?)?;
+                    d.set_item(key.bind(py), extra_to_py(py, name, v)?)?;
                     done += 1;
                 }
             }
@@ -272,7 +285,7 @@ pub(crate) fn info_to_py<'py>(
     if done + overrides < info.extra.len() {
         for (k, v) in &info.extra {
             if !is_core(k) && !layout.contains(&k.as_str()) {
-                d.set_item(k, value_to_py(py, v)?)?;
+                d.set_item(k, extra_to_py(py, k, v)?)?;
             }
         }
     }
@@ -432,7 +445,11 @@ pub(crate) fn bytes_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Bytes> {
             "a bytes-like object is required, not 'str'",
         ));
     }
-    let src = ReadSource::new(obj)?;
+    let src = match ReadSource::new(obj)? {
+        // Already an owned copy (no buffer API): hand it over as is.
+        ReadSource::Copy(v) => return Ok(Bytes::from(v)),
+        view => view,
+    };
     let data = src.as_slice();
     if data.len() >= DETACHED_COPY_MIN {
         return Ok(obj.py().detach(|| Bytes::copy_from_slice(data)));
@@ -495,6 +512,28 @@ mod tests {
                 assert!(dt.eq(&expected).unwrap(), "{ns}: {dt} != {expected}");
                 assert!(!dt.getattr("tzinfo").unwrap().is_none());
             }
+        });
+    }
+
+    #[test]
+    fn wide_ino_becomes_a_python_int() {
+        Python::attach(|py| {
+            let big = (7u128 << 64) | 5;
+            let v = Value::Str(big.to_string());
+            let o = extra_to_py(py, "ino", &v).unwrap();
+            assert_eq!(o.extract::<u128>().unwrap(), big);
+            // Other keys, and non-numeric strings, stay strings.
+            assert!(
+                extra_to_py(py, "other", &v)
+                    .unwrap()
+                    .is_instance_of::<PyString>()
+            );
+            let s = Value::Str("abc".into());
+            assert!(
+                extra_to_py(py, "ino", &s)
+                    .unwrap()
+                    .is_instance_of::<PyString>()
+            );
         });
     }
 

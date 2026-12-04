@@ -21,6 +21,11 @@ tracing.workspace = true
 # File::set_times (explicit times, owner only) cannot express.
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 
+[target.'cfg(windows)'.dependencies]
+# GetFileInformationByHandle(Ex): `st_ino`/`st_nlink` as os.stat reports
+# them (std exposes neither on stable).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 fsfast-testkit.workspace = true
 proptest = "1.5"

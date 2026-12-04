@@ -465,14 +465,20 @@ async fn cat_file_and_parallel_reads() {
     assert_eq!(&h.read_at(0, data.len()).await.unwrap()[..], &data[..]);
 
     // Errors.
+    // Python's open() of a directory: EISDIR on POSIX, EACCES on Windows.
+    let dir_kind = if cfg!(windows) {
+        ErrorKind::PermissionDenied
+    } else {
+        ErrorKind::IsADirectory
+    };
     let e = fs_.cat_file(&root, ByteRange::Full).await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::IsADirectory);
+    assert_eq!(e.kind(), dir_kind);
     assert_eq!(e.path(), Some(root.as_str()));
     let e = fs_
         .open_read(&root, &ReadOptions::default())
         .await
         .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::IsADirectory);
+    assert_eq!(e.kind(), dir_kind);
     let missing = format!("{root}/missing");
     let e = fs_.cat_file(&missing, ByteRange::Full).await.unwrap_err();
     assert_eq!(

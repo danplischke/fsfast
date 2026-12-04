@@ -696,7 +696,11 @@ def test_strip_protocol_parity_memory():
 def test_names_with_odd_characters(tmp_path):
     ours = fsfast.LocalFileSystem()
     root = str(tmp_path)
-    for name in ["sp ace", "uni-ćöde", "per%cent", "hash#x", "q?mark", string.punctuation.replace("/", "")[:10]]:
+    names = ["sp ace", "uni-ćöde", "per%cent", "hash#x", "q?mark", string.punctuation.replace("/", "")[:10]]
+    if os.name == "nt":
+        # NTFS cannot store these characters in a name at all.
+        names = [n for n in names if not set(n) & set('<>:"\\|?*')]
+    for name in names:
         p = f"{root}/{name}"
         ours.pipe_file(p, name.encode())
         assert REF_LOCAL.info(p) == ours.info(p)

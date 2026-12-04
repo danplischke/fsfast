@@ -273,20 +273,33 @@ fn read_stream(file: std::fs::File, range: ByteRange) -> std::io::Result<Bytes> 
     Ok(Bytes::from(buf))
 }
 
-/// Open `os` for reading and return the file with its metadata, mapping a
-/// directory to `IsADirectory` on every platform.
+/// The error for a failed `open` of `os` (fsspec path `name`), as Python's
+/// `open()` reports it. Windows refuses to open a directory as a file with
+/// "access denied"; Python's `open()` (the C runtime's `_wopen`) turns that
+/// into `PermissionError: [Errno 13] Permission denied` without a
+/// `winerror`, which is what fsspec's local filesystem raises there.
+fn open_err(e: std::io::Error, os: &Path, name: &str) -> Error {
+    #[cfg(windows)]
+    if e.kind() == std::io::ErrorKind::PermissionDenied
+        && std::fs::metadata(os).is_ok_and(|m| m.is_dir())
+    {
+        return Error::new(
+            fsfast_core::ErrorKind::PermissionDenied,
+            "Permission denied",
+        )
+        .with_path(name);
+    }
+    #[cfg(not(windows))]
+    let _ = os;
+    io_err(e, name)
+}
+
+/// Open `os` for reading and return the file with its metadata. A directory
+/// fails as Python's `open()` fails on it, which is what fsspec's local
+/// filesystem raises: `IsADirectory` (`EISDIR`) on POSIX, `PermissionError`
+/// on Windows (see [`open_err`]).
 fn open_file(os: &Path, name: &str) -> Result<(std::fs::File, std::fs::Metadata)> {
-    let file = match std::fs::File::open(os) {
-        Ok(f) => f,
-        // Windows refuses to open a directory as a file with "access denied".
-        Err(e)
-            if e.kind() == std::io::ErrorKind::PermissionDenied
-                && std::fs::metadata(os).is_ok_and(|m| m.is_dir()) =>
-        {
-            return Err(Error::is_a_directory(name));
-        }
-        Err(e) => return Err(io_err(e, name)),
-    };
+    let file = std::fs::File::open(os).map_err(|e| open_err(e, os, name))?;
     let meta = file.metadata().map_err(|e| io_err(e, name))?;
     if meta.is_dir() {
         return Err(Error::is_a_directory(name));
@@ -459,7 +472,7 @@ impl FileSystem for LocalFileSystem {
             if auto_mkdir {
                 ops::ensure_parent(&oo).map_err(|e| io_err(e, &pp))?;
             }
-            let file = ops::open_for_write(&oo, mode).map_err(|e| io_err(e, &pp))?;
+            let file = ops::open_for_write(&oo, mode).map_err(|e| open_err(e, &oo, &pp))?;
             let original_len = if mode == WriteMode::Append {
                 file.metadata().map_err(|e| io_err(e, &pp))?.len()
             } else {
@@ -479,7 +492,7 @@ impl FileSystem for LocalFileSystem {
 
     /// One blocking task opens, stats and (for up to `2 × request_size`
     /// bytes) reads; larger ranges are read in parallel into one buffer.
-    /// A directory is `IsADirectory`.
+    /// A directory fails as in Python's `open()` (see [`open_file`]).
     async fn cat_file(&self, path: &str, range: ByteRange) -> Result<Bytes> {
         let (p, os) = Self::os_path(path);
         let hints = self.hints;
@@ -546,7 +559,7 @@ impl FileSystem for LocalFileSystem {
             if auto_mkdir {
                 ops::ensure_parent(&os).map_err(|e| io_err(e, &p))?;
             }
-            let mut file = ops::open_for_write(&os, mode).map_err(|e| io_err(e, &p))?;
+            let mut file = ops::open_for_write(&os, mode).map_err(|e| open_err(e, &os, &p))?;
             let original_len = if mode == WriteMode::Append {
                 file.metadata().map_err(|e| io_err(e, &p))?.len()
             } else {
@@ -572,10 +585,10 @@ impl FileSystem for LocalFileSystem {
     }
 
     /// `os.remove`: a directory is an error (`IsADirectory` on Linux), a
-    /// symlink is removed itself.
+    /// symlink is removed itself (on Windows also one to a directory).
     async fn rm_file(&self, path: &str) -> Result<()> {
         let (p, os) = Self::os_path(path);
-        blocking(move || std::fs::remove_file(&os).map_err(|e| io_err(e, &p))).await
+        blocking(move || ops::remove_file(&os).map_err(|e| io_err(e, &p))).await
     }
 
     /// Deletes in batches of 64 paths per blocking task, several batches
@@ -593,7 +606,7 @@ impl FileSystem for LocalFileSystem {
                 let work = move || {
                     Ok(batch
                         .into_iter()
-                        .map(|(p, os)| std::fs::remove_file(&os).map_err(|e| io_err(e, &p)))
+                        .map(|(p, os)| ops::remove_file(&os).map_err(|e| io_err(e, &p)))
                         .collect())
                 };
                 async move {

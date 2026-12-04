@@ -9,6 +9,8 @@ import pickle
 
 import pytest
 
+from fsspec.implementations.local import LocalFileSystem as RefLocal
+
 import fsfast
 
 
@@ -19,11 +21,16 @@ def test_os_error_attributes(tmp):
         fs.info(missing)
     e = ei.value
     assert e.errno == errno.ENOENT
-    assert e.filename == missing
+    # The filename is the stripped path, as fsspec's own ``info`` reports it
+    # (the same string on POSIX; "C:/..." with forward slashes on Windows).
+    with pytest.raises(FileNotFoundError) as ref:
+        RefLocal().info(missing)
+    assert e.filename == ref.value.filename == fs._strip_protocol(missing)
+    assert str(e) == str(ref.value)
     # strerror and str() read exactly like an OS error raised by Python
     # itself (on Windows: the system message and "[WinError 2] ...").
     with pytest.raises(FileNotFoundError) as native:
-        os.stat(missing)
+        os.stat(fs._strip_protocol(missing))
     assert e.strerror == native.value.strerror
     assert str(e) == str(native.value)
     if os.name != "nt":
@@ -37,14 +44,29 @@ def test_error_classes(tmp, memory_fs):
     os.makedirs(f"{tmp}/d/sub")
     with open(f"{tmp}/f", "wb") as f:
         f.write(b"x")
+    # What Python's own calls raise, and so fsspec's local filesystem:
+    # Windows opens a directory as a file with "access denied" and reports a
+    # path under a regular file as "path not found".
+    if os.name == "nt":
+        open_dir = (PermissionError, errno.EACCES)
+        under_file = (FileNotFoundError, errno.ENOENT)
+    else:
+        open_dir = (IsADirectoryError, errno.EISDIR)
+        under_file = (NotADirectoryError, errno.ENOTDIR)
+    ref = RefLocal()
+    for fn in (lambda: ref.cat_file(f"{tmp}/d"), lambda: ref.open(f"{tmp}/d", "wb")):
+        with pytest.raises(open_dir[0]):
+            fn()
+    with pytest.raises(under_file[0]):
+        ref.ls(f"{tmp}/f/x")
     cases = [
-        (lambda: fs.cat_file(f"{tmp}/d"), IsADirectoryError, errno.EISDIR),
-        (lambda: fs.ls(f"{tmp}/f/x"), NotADirectoryError, errno.ENOTDIR),
+        (lambda: fs.cat_file(f"{tmp}/d"), *open_dir),
+        (lambda: fs.ls(f"{tmp}/f/x"), *under_file),
         (lambda: fs.mkdir(f"{tmp}/d"), FileExistsError, errno.EEXIST),
         (lambda: fs.pipe_file(f"{tmp}/f", b"y", mode="create"), FileExistsError, errno.EEXIST),
         (lambda: fs.rmdir(f"{tmp}/d"), OSError, errno.ENOTEMPTY),
         (lambda: fs.rm_file(f"{tmp}/nope"), FileNotFoundError, errno.ENOENT),
-        (lambda: fs.open(f"{tmp}/d", "wb"), IsADirectoryError, errno.EISDIR),
+        (lambda: fs.open(f"{tmp}/d", "wb"), *open_dir),
         (lambda: memory_fs.rmdir("/"), None, None),
     ]
     for fn, cls, code in cases:
@@ -109,7 +131,8 @@ def test_batch_errors_return_or_raise(tmp):
     out = fs.rust.cat_many([f"{tmp}/a", f"{tmp}/b"], on_error="return")
     assert out[0] == b"aa"
     assert isinstance(out[1], FileNotFoundError)
-    assert out[1].filename == f"{tmp}/b"
+    # the path as fsspec's local filesystem names it ("C:/..." on Windows)
+    assert out[1].filename == fs._strip_protocol(f"{tmp}/b")
     with pytest.raises(FileNotFoundError):
         fs.rust.cat_many([f"{tmp}/a", f"{tmp}/b"], on_error="raise")
     res = fs.rust.rm_files([f"{tmp}/zz", f"{tmp}/a"], on_error="return")

@@ -46,6 +46,21 @@ pub(crate) fn makedirs(path: &Path, exist_ok: bool) -> io::Result<()> {
     }
 }
 
+/// `os.remove(path)`. On Windows CPython removes a symlink or junction that
+/// points to a directory with `RemoveDirectoryW` (`DeleteFileW` refuses it
+/// with "access denied"); everything else is `DeleteFileW`, as on POSIX
+/// `unlink`.
+pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink_dir()) {
+            return fs::remove_dir(path);
+        }
+    }
+    fs::remove_file(path)
+}
+
 /// Whether two metadata records describe the same file (`os.path.samestat`).
 #[cfg(unix)]
 fn same_file(a: &Metadata, b: &Metadata, _pa: &Path, _pb: &Path) -> bool {
@@ -330,10 +345,13 @@ pub(crate) fn move_across_devices(src: &Path, dst: &Path) -> io::Result<()> {
         copy2(src, &tmp)
     };
     if let Err(e) = copied.and_then(|()| fs::rename(&tmp, dst)) {
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_file(&tmp);
         return Err(e);
     }
-    fs::remove_file(src)
+    // `os.unlink(src)`: a directory symlink or junction (which takes this
+    // non-directory branch, `src_meta` being the link's own metadata) needs
+    // `RemoveDirectoryW` on Windows.
+    remove_file(src)
 }
 
 /// The error for moving a directory onto an existing non-directory.

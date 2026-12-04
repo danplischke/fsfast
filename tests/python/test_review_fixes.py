@@ -518,7 +518,8 @@ def test_transaction_writes_are_invisible_until_commit(which, tmp, isolated_memo
         assert fs.ls(base, detail=False) == []
         assert fs.find(base) == []
     assert fs.cat(f"{base}/a") == b"data"
-    assert fs.ls(base, detail=False) == [f"{base}/a"]
+    # listed under the stripped name ("C:/..." on Windows)
+    assert fs.ls(base, detail=False) == [f"{fs._strip_protocol(base)}/a"]
 
     # A discarded transaction leaves nothing behind.
     class Boom(Exception):
@@ -528,7 +529,7 @@ def test_transaction_writes_are_invisible_until_commit(which, tmp, isolated_memo
         with fs.open(f"{base}/b", "wb") as f:
             f.write(b"x")
         raise Boom
-    assert fs.ls(base, detail=False) == [f"{base}/a"]
+    assert fs.ls(base, detail=False) == [f"{fs._strip_protocol(base)}/a"]
 
 
 def test_local_transaction_temp_files_are_cleaned_up(tmp):

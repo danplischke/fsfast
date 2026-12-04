@@ -265,7 +265,18 @@ pub(crate) async fn open_read_errors(ctx: &Ctx) -> CheckResult {
 
     // A directory cannot be read as a file. Hierarchical backends report
     // IsADirectory (or NotFound, as fsspec's memory filesystem does for
-    // implied directories); object stores have no such key: NotFound.
+    // implied directories); object stores have no such key: NotFound. On
+    // Windows a local directory opened as a file is PermissionDenied, as
+    // Python's open() (and so fsspec's local filesystem) reports it there.
+    let dir_kinds: &[ErrorKind] = if cfg!(windows) {
+        &[
+            ErrorKind::IsADirectory,
+            ErrorKind::NotFound,
+            ErrorKind::PermissionDenied,
+        ]
+    } else {
+        &[ErrorKind::IsADirectory, ErrorKind::NotFound]
+    };
     let dir = ctx.path("a_dir");
     ctx.ensure_dir(&dir).await?;
     ctx.put(&path::join(&dir, "child"), Bytes::from_static(b"c"))
@@ -273,12 +284,12 @@ pub(crate) async fn open_read_errors(ctx: &Ctx) -> CheckResult {
     expect_err(
         format!("open_read({dir:?}) of a directory"),
         ctx.fs.open_read(&dir, &ReadOptions::default()).await,
-        &[ErrorKind::IsADirectory, ErrorKind::NotFound],
+        dir_kinds,
     )?;
     expect_err(
         format!("cat_file({dir:?}) of a directory"),
         ctx.fs.cat_file(&dir, ByteRange::Full).await,
-        &[ErrorKind::IsADirectory, ErrorKind::NotFound],
+        dir_kinds,
     )
 }
 

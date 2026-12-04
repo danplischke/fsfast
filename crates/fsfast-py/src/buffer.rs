@@ -5,11 +5,15 @@
 //! limited API only gained the buffer protocol in 3.11, so PyO3's `PyBuffer`
 //! is unavailable. `PyObject_GetBuffer`/`PyBuffer_Release` and the
 //! `Py_buffer` layout have nevertheless been exported and unchanged since
-//! CPython 3.3 (the layout is frozen in the 3.11 stable ABI), and on Unix an
-//! extension resolves them from the running interpreter at load time, so this
-//! module declares them itself. On Windows an abi3 module links against
-//! `python3.dll`, which only exports them from 3.11, so there a slower path
-//! through Python (`memoryview`) with one extra copy is used instead.
+//! CPython 3.3 (the layout is frozen in the 3.11 stable ABI):
+//!
+//! * on Unix an extension resolves them from the running interpreter at
+//!   load time, so this module declares them itself;
+//! * on Windows an abi3 module links against `python3.dll`, which only
+//!   exports them from 3.11, so they are looked up at run time in the
+//!   interpreter's own DLL (`sys.dllhandle`, `python3XY.dll`), which exports
+//!   them in every version. Only if that fails is a slower path through
+//!   Python (`memoryview`) with extra copies, made with the GIL held, used.
 //!
 //! Buffers are requested with `PyBUF_SIMPLE` (plus `PyBUF_WRITABLE` for
 //! targets): contiguous raw bytes regardless of the item format, which is
@@ -18,7 +22,6 @@
 
 use pyo3::prelude::*;
 
-#[cfg(not(windows))]
 mod imp {
     use std::ffi::{c_char, c_int, c_void};
 
@@ -27,7 +30,7 @@ mod imp {
 
     /// `Py_buffer` (Include/pybuffer.h; unchanged since CPython 3.3).
     #[repr(C)]
-    struct RawBuffer {
+    pub(super) struct RawBuffer {
         buf: *mut c_void,
         obj: *mut ffi::PyObject,
         len: ffi::Py_ssize_t,
@@ -41,10 +44,78 @@ mod imp {
         internal: *mut c_void,
     }
 
+    type GetBufferFn = unsafe extern "C" fn(*mut ffi::PyObject, *mut RawBuffer, c_int) -> c_int;
+    type ReleaseFn = unsafe extern "C" fn(*mut RawBuffer);
+
+    /// The two buffer-protocol entry points of the running interpreter.
+    #[derive(Clone, Copy)]
+    struct Api {
+        get: GetBufferFn,
+        release: ReleaseFn,
+    }
+
+    #[cfg(not(windows))]
     unsafe extern "C" {
         fn PyObject_GetBuffer(obj: *mut ffi::PyObject, view: *mut RawBuffer, flags: c_int)
         -> c_int;
         fn PyBuffer_Release(view: *mut RawBuffer);
+    }
+
+    #[cfg(not(windows))]
+    fn api(_py: Python<'_>) -> Option<Api> {
+        Some(Api {
+            get: PyObject_GetBuffer,
+            release: PyBuffer_Release,
+        })
+    }
+
+    #[cfg(windows)]
+    fn api(py: Python<'_>) -> Option<Api> {
+        static API: std::sync::OnceLock<Option<Api>> = std::sync::OnceLock::new();
+        *API.get_or_init(|| {
+            let api = resolve(py);
+            if api.is_none() {
+                tracing::debug!("PyObject_GetBuffer not found: buffers are copied via memoryview");
+            }
+            api
+        })
+    }
+
+    /// Look the entry points up in the interpreter's DLL.
+    #[cfg(windows)]
+    fn resolve(py: Python<'_>) -> Option<Api> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+        }
+        let module: usize = py
+            .import("sys")
+            .ok()?
+            .getattr("dllhandle")
+            .ok()?
+            .extract()
+            .ok()?;
+        // SAFETY: `sys.dllhandle` is the module handle of the loaded Python
+        // DLL, which stays loaded for the life of the process; the names are
+        // NUL-terminated.
+        let (get, release) = unsafe {
+            (
+                GetProcAddress(module as *mut c_void, c"PyObject_GetBuffer".as_ptr()),
+                GetProcAddress(module as *mut c_void, c"PyBuffer_Release".as_ptr()),
+            )
+        };
+        if get.is_null() || release.is_null() {
+            return None;
+        }
+        // SAFETY: both symbols are the C API functions of these names, whose
+        // signatures (and the `Py_buffer` layout) are fixed since 3.3; on
+        // x86-64/ARM64 Windows "C" and "system" are the same convention.
+        unsafe {
+            Some(Api {
+                get: std::mem::transmute::<*mut c_void, GetBufferFn>(get),
+                release: std::mem::transmute::<*mut c_void, ReleaseFn>(release),
+            })
+        }
     }
 
     const PYBUF_SIMPLE: c_int = 0;
@@ -54,6 +125,7 @@ mod imp {
     pub(crate) struct BufferView {
         // Boxed: the exporter may keep a pointer to the struct until release.
         raw: Box<RawBuffer>,
+        release: ReleaseFn,
     }
 
     // SAFETY: the view only holds raw pointers into memory whose lifetime is
@@ -63,7 +135,11 @@ mod imp {
     unsafe impl Send for BufferView {}
 
     impl BufferView {
-        fn get(obj: &Bound<'_, PyAny>, flags: c_int) -> PyResult<Self> {
+        /// `Ok(None)` when the interpreter's buffer API is unavailable.
+        fn get(obj: &Bound<'_, PyAny>, flags: c_int) -> PyResult<Option<Self>> {
+            let Some(api) = api(obj.py()) else {
+                return Ok(None);
+            };
             let mut raw = Box::new(RawBuffer {
                 buf: std::ptr::null_mut(),
                 obj: std::ptr::null_mut(),
@@ -79,20 +155,23 @@ mod imp {
             });
             // SAFETY: `obj` is a valid object (we hold a reference and are
             // attached); `raw` points to writable storage for a Py_buffer.
-            let rc = unsafe { PyObject_GetBuffer(obj.as_ptr(), &mut *raw, flags) };
+            let rc = unsafe { (api.get)(obj.as_ptr(), &mut *raw, flags) };
             if rc != 0 {
                 return Err(PyErr::fetch(obj.py()));
             }
-            Ok(BufferView { raw })
+            Ok(Some(BufferView {
+                raw,
+                release: api.release,
+            }))
         }
 
         /// Export `obj` for reading.
-        pub(crate) fn readable(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        pub(crate) fn readable(obj: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
             Self::get(obj, PYBUF_SIMPLE)
         }
 
         /// Export `obj` for writing (fails with `BufferError` if read-only).
-        pub(crate) fn writable(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        pub(crate) fn writable(obj: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
             Self::get(obj, PYBUF_WRITABLE)
         }
 
@@ -131,131 +210,107 @@ mod imp {
 
     impl Drop for BufferView {
         fn drop(&mut self) {
+            let release = self.release;
             // SAFETY: the view was filled by a successful PyObject_GetBuffer
             // and is released exactly once, with the interpreter attached.
-            Python::attach(|_| unsafe { PyBuffer_Release(&mut *self.raw) });
+            Python::attach(|_| unsafe { release(&mut *self.raw) });
         }
     }
 }
 
-#[cfg(not(windows))]
 pub(crate) use imp::BufferView;
 
 /// A readable byte source borrowed from a Python object.
-pub(crate) struct ReadSource {
-    #[cfg(not(windows))]
-    view: BufferView,
-    #[cfg(windows)]
-    copy: Vec<u8>,
+pub(crate) enum ReadSource {
+    /// The exporter's own memory.
+    View(BufferView),
+    /// A copy, where the buffer API could not be resolved (Windows only).
+    Copy(Vec<u8>),
 }
 
 impl ReadSource {
     /// Borrow the bytes of any buffer-protocol object.
     pub(crate) fn new(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
-        #[cfg(not(windows))]
-        {
-            Ok(ReadSource {
-                view: BufferView::readable(obj)?,
-            })
+        if let Some(view) = BufferView::readable(obj)? {
+            return Ok(ReadSource::View(view));
         }
-        #[cfg(windows)]
-        {
-            let py = obj.py();
-            let mv = py
-                .import("builtins")?
-                .getattr("memoryview")?
-                .call1((obj,))?
-                .call_method1("cast", ("B",))?;
-            let b = mv.call_method0("tobytes")?;
-            let bytes: &[u8] = b.cast::<pyo3::types::PyBytes>()?.as_bytes();
-            Ok(ReadSource {
-                copy: bytes.to_vec(),
-            })
-        }
+        let py = obj.py();
+        let mv = py
+            .import("builtins")?
+            .getattr("memoryview")?
+            .call1((obj,))?
+            .call_method1("cast", ("B",))?;
+        let b = mv.call_method0("tobytes")?;
+        let bytes: &[u8] = b.cast::<pyo3::types::PyBytes>()?.as_bytes();
+        Ok(ReadSource::Copy(bytes.to_vec()))
     }
 
     /// The borrowed bytes.
     pub(crate) fn as_slice(&self) -> &[u8] {
-        #[cfg(not(windows))]
-        {
-            self.view.as_slice()
-        }
-        #[cfg(windows)]
-        {
-            &self.copy
+        match self {
+            ReadSource::View(v) => v.as_slice(),
+            ReadSource::Copy(c) => c,
         }
     }
 }
 
 /// A writable byte target borrowed from a Python object (`readinto`).
-pub(crate) struct WriteTarget {
-    #[cfg(not(windows))]
-    view: BufferView,
-    #[cfg(windows)]
-    obj: Py<PyAny>,
-    #[cfg(windows)]
-    scratch: Vec<u8>,
+pub(crate) enum WriteTarget {
+    /// The exporter's own memory, written in place.
+    View(BufferView),
+    /// Scratch memory copied into the object by [`WriteTarget::finish`],
+    /// where the buffer API could not be resolved (Windows only).
+    Scratch { obj: Py<PyAny>, scratch: Vec<u8> },
 }
 
 impl WriteTarget {
     /// Borrow the memory of a writable buffer-protocol object.
     pub(crate) fn new(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
-        #[cfg(not(windows))]
-        {
-            Ok(WriteTarget {
-                view: BufferView::writable(obj)?,
-            })
+        if let Some(view) = BufferView::writable(obj)? {
+            return Ok(WriteTarget::View(view));
         }
-        #[cfg(windows)]
-        {
-            let py = obj.py();
-            let mv = py
-                .import("builtins")?
-                .getattr("memoryview")?
-                .call1((obj,))?;
-            if mv.getattr("readonly")?.is_truthy()? {
-                return Err(pyo3::exceptions::PyBufferError::new_err(
-                    "the buffer is read-only",
-                ));
-            }
-            let n: usize = mv.getattr("nbytes")?.extract()?;
-            Ok(WriteTarget {
-                obj: mv.unbind(),
-                scratch: vec![0; n],
-            })
+        let py = obj.py();
+        let mv = py
+            .import("builtins")?
+            .getattr("memoryview")?
+            .call1((obj,))?;
+        if mv.getattr("readonly")?.is_truthy()? {
+            return Err(pyo3::exceptions::PyBufferError::new_err(
+                "the buffer is read-only",
+            ));
         }
+        let n: usize = mv.getattr("nbytes")?.extract()?;
+        Ok(WriteTarget::Scratch {
+            obj: mv.unbind(),
+            scratch: vec![0; n],
+        })
     }
 
     /// The memory to fill.
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
-        #[cfg(not(windows))]
-        {
-            self.view.as_mut_slice()
-        }
-        #[cfg(windows)]
-        {
-            &mut self.scratch
+        match self {
+            WriteTarget::View(v) => v.as_mut_slice(),
+            WriteTarget::Scratch { scratch, .. } => scratch,
         }
     }
 
     /// Publish the first `n` bytes written (a no-op where the memory was
     /// written in place).
     pub(crate) fn finish(self, py: Python<'_>, n: usize) -> PyResult<()> {
-        #[cfg(not(windows))]
-        {
-            let _ = (py, n);
-            drop(self.view);
-            Ok(())
-        }
-        #[cfg(windows)]
-        {
-            if n > 0 {
-                let mv = self.obj.bind(py).call_method1("cast", ("B",))?;
-                let data = pyo3::types::PyBytes::new(py, &self.scratch[..n]);
-                let slice = pyo3::types::PySlice::new(py, 0, n as isize, 1);
-                mv.set_item(slice, data)?;
+        match self {
+            WriteTarget::View(v) => {
+                drop(v);
+                Ok(())
             }
-            Ok(())
+            WriteTarget::Scratch { obj, scratch } => {
+                if n > 0 {
+                    let mv = obj.bind(py).call_method1("cast", ("B",))?;
+                    let data = pyo3::types::PyBytes::new(py, &scratch[..n]);
+                    let slice = pyo3::types::PySlice::new(py, 0, n as isize, 1);
+                    mv.set_item(slice, data)?;
+                }
+                Ok(())
+            }
         }
     }
 }
