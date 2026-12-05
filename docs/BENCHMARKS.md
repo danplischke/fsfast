@@ -194,14 +194,48 @@ What changed, by finding:
   stream (it returned `b""`, its stat size). Note: fsspec's own
   `LocalFileSystem.cat_file` (2026.9.0) raises `io.UnsupportedOperation`
   on a FIFO (it seeks to the end); fsfast deliberately returns the content.
-* **New finding: HTTP ranged reads that start mid-page stall ~44 ms.**
-  Against nginx (sendfile), a ranged GET such as `bytes=1234-66769` takes
-  44 ms with fsfast's HTTP client and 0.3 ms with urllib; ranges starting
-  on a 4 KiB boundary never stalled in the probes. It looks like a delayed
-  ACK interaction in fsfast-http-transport (reqwest/hyper); it affects any
-  small unaligned `cat_file`/`read_at` over HTTP, not only `cat_ranges`.
-  The guarded `cat_ranges` path aligns its requests, which avoids it there;
-  the transport itself was not changed (another engineer's crate).
+* **HTTP ranged reads that start mid-page stalled ~44 ms (fixed 2026-12-05).**
+  Against nginx (sendfile, tcp_nopush), a ranged GET such as
+  `bytes=1234-66769` took 44 ms with fsfast's HTTP client and 0.3 ms with
+  urllib; page-aligned starts never stalled. Root cause: not the client's
+  socket options (`TCP_NODELAY` was already set); nginx leaves Nagle on for
+  the response's short tail segment on a kept-alive connection, and the
+  client's delayed ACK (40 ms) releases it. Python's `http.client` on a
+  kept-alive socket shows the same 44 ms; urllib only escaped because it
+  opens a new connection per request (quick-ACK mode). `TCP_QUICKACK` after
+  each request write fixes it in a probe but reqwest has no socket hook, so
+  fsfast-http now starts ranged GETs of 16 KiB or more on a 4 KiB boundary
+  and drops the leading bytes. `python bench/http_midpage.py`
+  (nginx 1.24, 64 KiB reads, loopback, 90 reads per case):
+
+  | case | before (median / p90 ms) | after (median / p90 ms) |
+  |---|---|---|
+  | fsfast `cat_file`, aligned start | 0.21 / 0.31 | 0.15 / 0.20 |
+  | fsfast `cat_file`, unaligned start | **43.99 / 44.15** | **0.14 / 0.18** |
+  | `http.client` keep-alive, unaligned (control, unchanged) | 44.01 / 47.98 | 44.00 / 47.95 |
+
+  The W1/W3/W6 HTTP rows cannot show a difference at this noise level.
+  The before/after runs above moved 20-40% in both directions
+  (W1 1,552 then 1,229; W1 open 2,465 then 3,625; W3 29,889 then 24,322;
+  W6 588 then 653). To measure the noise itself, the same binary was run
+  four times in a row (`bench/run.py --targets http --impls fsfast,reference
+  -w W1,W3,W6`, 2026-12-05, results in `bench/results/*-rep{1,2,3}.*` and
+  `*-t.*`); fsfast medians (MB/s, ops/s for W3):
+
+  | workload | run 1 | run 2 | run 3 | run 4 | spread |
+  |---|---|---|---|---|---|
+  | W1 seq-read | 589 | 566 | 402 | 595 | 1.5x |
+  | W1 seq-read-open | 638 | 1,036 | 762 | 863 | 1.6x |
+  | W3 small-read | 20,700 | 26,813 | 21,295 | 29,521 | 1.4x |
+  | W6 random-read | 188 | 316 | 208 | 304 | 1.7x |
+
+  The reference implementation spreads as much (W1 486-861). So the
+  before/after W1/W3/W6 figures are not evidence of a regression or a gain;
+  the alignment adds one mask and a slice to each ranged read, and the
+  stall measurement above (`bench/http_midpage.py`) is the result that
+  carries the claim. A tighter A/B of W1 would need many alternating runs
+  of old and new binaries, which was not done.
+  `cat_ranges` stays because it also bounds read amplification.
 
 ## Method
 

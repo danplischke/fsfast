@@ -1284,3 +1284,129 @@ async fn size_is_only_refreshed_at_the_end_of_file() {
     assert!(r.read(None).await.unwrap().is_empty());
     assert_eq!(r.refresh_size().await.unwrap(), 1_000);
 }
+
+/// A file that shrank since the last size check: `read(n)` and `readinto`
+/// inside the old size return the data that is left instead of failing with
+/// a short-read error, in every cache mode.
+#[tokio::test]
+async fn short_read_on_a_shrunk_unpinned_file_returns_what_is_left() {
+    for mode in ALL_MODES {
+        let h = GrowingHandle::new(&pattern(5_000));
+        let dynh: Arc<dyn ReadHandle> = h.clone();
+        let mut r = FileReader::new(
+            dynh,
+            ReaderConfig {
+                cache: mode,
+                request_size: Some(1000),
+                concurrency: Some(4),
+                min_readahead: 100,
+                max_readahead: Some(8000),
+                budget: Some(MemoryBudget::new(1 << 20)),
+            },
+        );
+        let small = pattern(5_000);
+        assert_eq!(r.read(Some(100)).await.unwrap(), small.slice(..100));
+        if matches!(mode, CacheMode::Whole) {
+            // The whole-file cache serves what it holds (fsspec's "all"
+            // cache is equally stale after the file changes): the old data,
+            // not an error.
+            h.set(&pattern(150));
+            assert_eq!(r.read(Some(1_000)).await.unwrap(), small.slice(100..1_100));
+            continue;
+        }
+        let shrunk = pattern(150);
+        h.set(&shrunk);
+        // Inside the old size, past the new end.
+        assert_eq!(
+            r.read(Some(1_000)).await.unwrap(),
+            shrunk.slice(100..),
+            "{mode:?}"
+        );
+        assert_eq!(r.size(), 150, "{mode:?}");
+        assert!(r.read(Some(10)).await.unwrap().is_empty(), "{mode:?}");
+        // The same through readinto, and for a read larger than a request.
+        h.set(&pattern(10_000));
+        r.seek(SeekFrom::Start(0)).unwrap();
+        assert_eq!(r.read(Some(10)).await.unwrap().len(), 10);
+        h.set(&pattern(2_500));
+        r.seek(SeekFrom::Start(500)).unwrap();
+        let mut buf = vec![0u8; 9_000];
+        assert_eq!(r.read_into(&mut buf).await.unwrap(), 2_000, "{mode:?}");
+        assert_eq!(&buf[..2_000], &pattern(2_500)[500..], "{mode:?}");
+    }
+}
+
+/// A handle whose reported size is wrong for good (`/sys` files report 4096
+/// bytes and hold 30): the server's EOF ends the file.
+#[tokio::test]
+async fn short_read_with_an_unchanged_reported_size_ends_the_file() {
+    #[derive(Debug)]
+    struct Liar(GrowingHandle);
+    #[fsfast_core::async_trait]
+    impl ReadHandle for Liar {
+        fn info(&self) -> &fsfast_core::FileInfo {
+            &self.0.info
+        }
+        async fn read_at(&self, offset: u64, len: usize) -> fsfast_core::Result<Bytes> {
+            self.0.read_at(offset, len).await
+        }
+        async fn current_size(&self) -> fsfast_core::Result<Option<u64>> {
+            Ok(Some(4_096))
+        }
+    }
+    for mode in ALL_MODES {
+        let mut g = GrowingHandle::new(&pattern(30));
+        Arc::get_mut(&mut g).unwrap().info.size = 4_096;
+        let g = Arc::try_unwrap(g).unwrap();
+        let dynh: Arc<dyn ReadHandle> = Arc::new(Liar(g));
+        let mut r = FileReader::new(dynh, ReaderConfig::with_cache(mode));
+        assert_eq!(r.read(None).await.unwrap(), pattern(30), "{mode:?}");
+        assert_eq!(r.size(), 30, "{mode:?}");
+        r.seek(SeekFrom::Start(0)).unwrap();
+        assert_eq!(r.read(Some(100)).await.unwrap(), pattern(30), "{mode:?}");
+    }
+}
+
+/// Finding the server's EOF behind an overstated size reads in bounded
+/// chunks, never the whole remaining range in one buffer.
+#[tokio::test]
+async fn short_read_probe_is_bounded() {
+    #[derive(Debug)]
+    struct Big {
+        info: fsfast_core::FileInfo,
+        actual: u64,
+        max_len: std::sync::atomic::AtomicUsize,
+    }
+    #[fsfast_core::async_trait]
+    impl ReadHandle for Big {
+        fn info(&self) -> &fsfast_core::FileInfo {
+            &self.info
+        }
+        fn io_hints(&self) -> IoHints {
+            IoHints {
+                request_size: 1 << 20,
+                max_concurrency: 4,
+                ..IoHints::default()
+            }
+        }
+        async fn read_at(&self, offset: u64, len: usize) -> fsfast_core::Result<Bytes> {
+            self.max_len
+                .fetch_max(len, std::sync::atomic::Ordering::Relaxed);
+            let e = (offset + len as u64).min(self.actual);
+            Ok(Bytes::from(vec![7u8; e.saturating_sub(offset) as usize]))
+        }
+        async fn current_size(&self) -> fsfast_core::Result<Option<u64>> {
+            Ok(Some(self.info.size))
+        }
+    }
+    let h = Arc::new(Big {
+        info: fsfast_core::FileInfo::file("/big", 64 << 20),
+        actual: 9 << 20,
+        max_len: Default::default(),
+    });
+    let dynh: Arc<dyn ReadHandle> = h.clone();
+    let mut r = FileReader::new(dynh, ReaderConfig::with_cache(CacheMode::None));
+    let mut buf = vec![0u8; 32 << 20];
+    assert_eq!(r.read_into(&mut buf).await.unwrap(), 9 << 20);
+    assert!(h.max_len.load(std::sync::atomic::Ordering::Relaxed) <= 4 << 20);
+}

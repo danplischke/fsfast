@@ -456,8 +456,18 @@ pub async fn read_ranges_coalesced<H: ReadHandle + ?Sized>(
     h: &H,
     ranges: &[Range<u64>],
 ) -> Result<Vec<Bytes>> {
+    read_ranges_coalesced_within(h, ranges, h.size()).await
+}
+
+/// [`read_ranges_coalesced`] with ranges clamped to `size` instead of the
+/// size at open: for handles whose size is not pinned
+/// ([`ReadHandle::current_size`]) and whose caller knows the current size.
+pub async fn read_ranges_coalesced_within<H: ReadHandle + ?Sized>(
+    h: &H,
+    ranges: &[Range<u64>],
+    size: u64,
+) -> Result<Vec<Bytes>> {
     let hints = h.io_hints();
-    let size = h.size();
     let clamped: Vec<Range<u64>> = ranges
         .iter()
         .map(|r| {

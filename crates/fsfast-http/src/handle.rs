@@ -27,6 +27,48 @@ use tokio::sync::OnceCell;
 enum Got {
     Part(Bytes),
     Whole(Bytes),
+    /// A page-aligned request came back without the wanted bytes: ask again
+    /// for exactly the wanted range.
+    Retry,
+}
+
+/// Smallest ranged read whose start is moved down to a page boundary, see
+/// [`wire_start`].
+const ALIGN_MIN_LEN: u64 = 16 << 10;
+const PAGE: u64 = 4096;
+
+/// Where on the wire a ranged GET for `start..end` should start.
+///
+/// nginx (`sendfile on; tcp_nopush on`, the stock static-file setup) answers
+/// a range that starts mid-page and spans a little more than one TCP segment
+/// by writing the response as full segments plus a short tail, with Nagle's
+/// algorithm still active on the keep-alive connection (nginx does not set
+/// `TCP_NODELAY` before the response is complete). The tail waits for the
+/// ACK of the segment before it and the client's kernel delays that ACK by
+/// 40 ms, so every such request costs ~44 ms instead of ~0.3 ms. It is a
+/// server/kernel interaction (a plain `http.client` on a kept-alive socket
+/// shows it; `TCP_NODELAY` on the client is already set and is irrelevant to
+/// the receive direction) and reqwest offers no hook to `TCP_QUICKACK` the
+/// socket, so the client avoids it: a request whose start is page-aligned
+/// never stalled. The few leading bytes are fetched and dropped. Short reads
+/// are left alone (they fit in one segment and never stalled); the
+/// amplification is below one page, bounded to 25% by `ALIGN_MIN_LEN`.
+pub(crate) fn wire_start(start: u64, end: u64) -> u64 {
+    if end.saturating_sub(start) >= ALIGN_MIN_LEN {
+        start & !(PAGE - 1)
+    } else {
+        start
+    }
+}
+
+/// `data`, a part that begins at `wire`, without the first `start - wire`
+/// bytes. `None` if nothing is left.
+pub(crate) fn trim_lead(data: Bytes, wire: u64, start: u64) -> Option<Bytes> {
+    let skip = (start - wire) as usize;
+    if skip == 0 {
+        return Some(data).filter(|d| !d.is_empty());
+    }
+    (data.len() > skip).then(|| data.slice(skip..))
 }
 
 /// An open HTTP(S) file.
@@ -189,8 +231,14 @@ impl HttpReadHandle {
     async fn read_range(&self, start: u64, end: u64) -> Result<Bytes> {
         let mut parts: Vec<Bytes> = Vec::new();
         let mut pos = start;
+        let mut align = true;
         while pos < end {
-            let r = ByteRange::Bounded { start: pos, end };
+            let wire = if align && pos == start {
+                wire_start(pos, end)
+            } else {
+                pos
+            };
+            let r = ByteRange::Bounded { start: wire, end };
             let req = self.request()?.range(r);
             let got = self
                 .client
@@ -209,7 +257,11 @@ impl HttpReadHandle {
                                 return Err(self
                                     .changed(format_args!("size {} is now {t}", self.info.size)));
                             }
-                            Ok(Got::Part(body.data))
+                            match trim_lead(body.data, wire, pos) {
+                                Some(d) => Ok(Got::Part(d)),
+                                None if wire < pos => Ok(Got::Retry),
+                                None => Ok(Got::Part(Bytes::new())),
+                            }
                         }
                         _ => Ok(Got::Whole(self.adopt_whole(resp).await?)),
                     }
@@ -217,6 +269,7 @@ impl HttpReadHandle {
                 .await?;
             match got {
                 Got::Whole(all) => return Ok(all.slice(start as usize..end as usize)),
+                Got::Retry => align = false,
                 Got::Part(data) if data.is_empty() => {
                     return Err(Error::protocol(format!(
                         "server returned no data for bytes {pos}-{}",

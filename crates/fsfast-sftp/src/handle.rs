@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::{Bytes, BytesMut};
@@ -282,7 +282,16 @@ pub struct SftpReadHandle {
     max_inflight: usize,
     closed: AtomicBool,
     stats: Arc<Stats>,
+    /// The size last observed (at open, then by [`ReadHandle::current_size`]);
+    /// where `read_at` expects the data to end, so reads inside the file
+    /// are fully pipelined and only reads past it probe for more.
+    known_size: AtomicU64,
 }
+
+/// How far `current_size` reads to find the length of a file that reports
+/// size 0 (`/proc`, `/sys`); bounds the probe on endless files such as
+/// `/dev/zero`, which also report 0.
+const PROBE_LIMIT: u64 = 8 << 20;
 
 impl std::fmt::Debug for SftpReadHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -305,6 +314,7 @@ impl SftpReadHandle {
         SftpReadHandle {
             lease,
             handle,
+            known_size: AtomicU64::new(info.size),
             info,
             window: AtomicUsize::new(INITIAL_WINDOW.min(max_inflight)),
             max_inflight,
@@ -341,6 +351,15 @@ impl SftpReadHandle {
         .until_eof(self.info.size.min(end))
     }
 
+    fn check_open(&self) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(
+                Error::invalid_input("read on a closed SFTP handle").with_path(&self.info.name)
+            );
+        }
+        Ok(())
+    }
+
     /// A pipeline over `[start, end)` (clamped to the size at open time).
     pub fn pipeline(&self, start: u64, end: u64) -> ReadPipeline<'_> {
         let end = end.min(self.info.size);
@@ -374,25 +393,70 @@ impl ReadHandle for SftpReadHandle {
         }
     }
 
+    /// Reads go to the file's *current* end, like paramiko's `SFTPFile`
+    /// (which fsspec's `SFTPFileSystem.open` returns): the pipeline reads
+    /// until the server reports EOF rather than stopping at the size seen
+    /// at open, so files that report size 0 (`/proc`), grew or shrank return
+    /// what is there (fewer than `len` bytes only at EOF). Inside the known
+    /// size this costs nothing extra; past it, one probe READ at a time.
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(
-                Error::invalid_input("read on a closed SFTP handle").with_path(&self.info.name)
-            );
-        }
-        let size = self.info.size;
-        if len == 0 || offset >= size {
+        self.check_open()?;
+        if len == 0 {
             return Ok(Bytes::new());
         }
-        let end = offset.saturating_add(len as u64).min(size);
+        // File offsets are signed 64-bit on the wire (OpenSSH answers
+        // "bad message" past `i64::MAX`): nothing lives there.
+        let end = offset.saturating_add(len as u64).min(i64::MAX as u64);
+        if offset >= end {
+            return Ok(Bytes::new());
+        }
+        let known = self.known_size.load(Ordering::Relaxed);
         let t = std::time::Instant::now();
-        let r = self.pipeline(offset, end).collect().await;
+        let r = ReadPipeline::new(
+            &self.lease,
+            &self.handle,
+            &self.info.name,
+            offset,
+            end,
+            &self.window,
+            self.max_inflight,
+        )
+        .until_eof(known.min(end))
+        .collect()
+        .await;
         self.stats
             .record_request(fsfast_engine::stats::OpKind::Read, t.elapsed(), r.is_ok());
         if let Ok(b) = &r {
             self.stats.add_bytes_read(b.len() as u64);
         }
         r
+    }
+
+    /// `fstat` on the open handle: files can grow or shrink while open.
+    /// Files that report size 0 (`/proc`, `/sys`) are measured by reading
+    /// them to EOF (at most [`PROBE_LIMIT`] bytes), since the server cannot
+    /// say how long they are.
+    async fn current_size(&self) -> Result<Option<u64>> {
+        self.check_open()?;
+        let attrs = self.lease.fstat(&self.handle, &self.info.name).await?;
+        let mut size = attrs.size.unwrap_or(0);
+        if size == 0 {
+            let mut p = self.pipeline_to_eof(0, Some(PROBE_LIMIT));
+            while let Some(c) = p.next_chunk().await? {
+                size += c.len() as u64;
+            }
+        }
+        self.known_size.store(size, Ordering::Relaxed);
+        Ok(Some(size))
+    }
+
+    async fn read_ranges(&self, ranges: &[std::ops::Range<u64>]) -> Result<Vec<Bytes>> {
+        // Ranges past the size known so far may hold data added since.
+        let mut size = self.known_size.load(Ordering::Relaxed);
+        if ranges.iter().any(|r| r.end > size) {
+            size = self.current_size().await?.unwrap_or(size);
+        }
+        fsfast_core::read_ranges_coalesced_within(self, ranges, size).await
     }
 
     async fn close(&self) -> Result<()> {
@@ -1077,14 +1141,19 @@ mod tests {
         if !allow_empty {
             assert_eq!(got.len(), lim, "seed {seed}");
         }
-        // Ranged reads in the middle agree with the content too.
+        // Ranged reads in the middle agree with the content too; they are
+        // not bounded by the size at open (reads go to the server's EOF).
         let mid = h.read_at(1500, 3000).await.unwrap();
         assert_eq!(
             &mid[..],
-            &expect[1500.min(lim)..(1500 + mid.len()).min(lim)]
+            &expect[1500.min(real)..(1500 + mid.len()).min(real)]
         );
         if !allow_empty {
-            assert_eq!(mid.len(), 3000.min(lim.saturating_sub(1500)), "seed {seed}");
+            assert_eq!(
+                mid.len(),
+                3000.min(real.saturating_sub(1500)),
+                "seed {seed}"
+            );
         }
         // Reading to EOF ignores the size seen at open time: the whole real
         // content (it grew, shrank or reports size 0), as paramiko reads.

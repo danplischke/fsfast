@@ -48,7 +48,7 @@ use futures::future::{BoxFuture, Shared};
 
 use crate::budget::{BudgetGuard, MemoryBudget};
 use crate::concurrency::{AbortOnDrop, join_error};
-use crate::parallel::{check_len, read_parallel_into_within, read_parallel_within};
+use crate::parallel::{check_len, is_short_read, read_parallel_into_within, read_parallel_within};
 
 use blocks::Blocks;
 use readahead::Readahead;
@@ -442,6 +442,11 @@ pub struct FileReader {
     /// Whether the handle may report a size other than the one at open
     /// ([`ReadHandle::current_size`]); cleared the first time it says no.
     size_may_change: bool,
+    /// `(reported, actual)`: the handle kept reporting `reported` bytes but
+    /// the server's EOF came at `actual` (a `/sys` file that stats as 4096
+    /// bytes and holds 30); while it reports the same size again, the size
+    /// is `actual`.
+    clipped: Option<(u64, u64)>,
 }
 
 impl std::fmt::Debug for FileReader {
@@ -492,6 +497,7 @@ impl FileReader {
             state,
             closed: false,
             size_may_change: true,
+            clipped: None,
         }
     }
 
@@ -521,11 +527,16 @@ impl FileReader {
         if self.size_may_change {
             match self.ctx.handle.current_size().await? {
                 None => self.size_may_change = false,
-                Some(size) if size != self.ctx.size => {
-                    self.clear_cache();
-                    self.ctx.size = size;
+                Some(size) => {
+                    let size = match self.clipped {
+                        Some((reported, actual)) if size == reported => actual,
+                        _ => size,
+                    };
+                    if size != self.ctx.size {
+                        self.clear_cache();
+                        self.ctx.size = size;
+                    }
                 }
-                Some(_) => {}
             }
         }
         Ok(self.ctx.size)
@@ -604,6 +615,60 @@ impl FileReader {
     /// reaches the known end first refreshes the size of an unpinned handle
     /// ([`FileReader::refresh_size`]).
     pub async fn read(&mut self, n: Option<usize>) -> Result<Bytes> {
+        let mut retries = 0;
+        loop {
+            match self.read_once(n).await {
+                Err(e) if is_short_read(&e) && self.recover_short_read(&mut retries).await? => {}
+                r => return r,
+            }
+        }
+    }
+
+    /// A read came back short of the range the reader believed was in the
+    /// file. For a handle whose size is not pinned, that means the file
+    /// shrank (or reported a size larger than its data): find the new end
+    /// and let the caller retry within it, so the read returns the data
+    /// there is, as a Python file object does, instead of an error.
+    /// Returns whether to retry; `false` leaves the original error to the
+    /// caller (pinned handle, or the size did not change).
+    async fn recover_short_read(&mut self, retries: &mut u32) -> Result<bool> {
+        *retries += 1;
+        if *retries > 4 || !self.size_may_change {
+            return Ok(false);
+        }
+        let old = self.ctx.size;
+        self.clear_cache();
+        let Some(reported) = self.ctx.handle.current_size().await? else {
+            self.size_may_change = false;
+            return Ok(false);
+        };
+        if reported != old {
+            self.ctx.size = reported;
+            return Ok(true);
+        }
+        // The size is unchanged yet the data ended early (a file whose
+        // reported size is larger than its content): the server's EOF is
+        // the end of the file.
+        // Probe forward in bounded chunks (each is dropped at once), so a
+        // multi-GB range never sits in memory outside the budget.
+        const PROBE_CHUNK: usize = 4 << 20;
+        let mut at = self.pos;
+        while at < old {
+            let want = usize::try_from(old - at)
+                .unwrap_or(usize::MAX)
+                .min(PROBE_CHUNK);
+            let got = self.ctx.handle.read_at(at, want).await?.len();
+            at += got as u64;
+            if got < want {
+                self.ctx.size = at;
+                self.clipped = Some((reported, at));
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn read_once(&mut self, n: Option<usize>) -> Result<Bytes> {
         self.check_open()?;
         self.refresh_at_eof(n).await?;
         let avail = self.ctx.size.saturating_sub(self.pos);
@@ -633,6 +698,16 @@ impl FileReader {
     /// `min(buf.len(), size - pos)` and advances the position (refreshing the
     /// size at the end of file like [`FileReader::read`]).
     pub async fn read_into(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let mut retries = 0;
+        loop {
+            match self.read_into_once(buf).await {
+                Err(e) if is_short_read(&e) && self.recover_short_read(&mut retries).await? => {}
+                r => return r,
+            }
+        }
+    }
+
+    async fn read_into_once(&mut self, buf: &mut [u8]) -> Result<usize> {
         self.check_open()?;
         self.refresh_at_eof(Some(buf.len())).await?;
         let avail = self.ctx.size.saturating_sub(self.pos);

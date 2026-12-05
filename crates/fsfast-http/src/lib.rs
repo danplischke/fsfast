@@ -111,6 +111,8 @@ struct Inner {
 enum First {
     /// The whole answer (the server ignored the range, or it is complete).
     Done(Bytes),
+    /// The aligned request did not reach `start`; request the exact range.
+    Retry,
     /// The first part of a ranged answer.
     Part {
         data: Bytes,
@@ -392,8 +394,10 @@ impl HttpFileSystem {
             ByteRange::Bounded { start, end } => (start, Some(end)),
         };
         let first_end = start.saturating_add(part).min(want_end.unwrap_or(u64::MAX));
+        // Page-aligned on the wire, see `handle::wire_start`.
+        let wire = handle::wire_start(start, first_end);
         let first = ByteRange::Bounded {
-            start,
+            start: wire,
             end: first_end,
         };
         let got = self
@@ -406,9 +410,16 @@ impl HttpFileSystem {
                 }
                 let etag = resp.etag().map(str::to_owned);
                 let b = resp.range_bytes(first).await?;
+                let (data, offset) = match handle::trim_lead(b.data, wire, start) {
+                    Some(d) => (d, start),
+                    // Nothing at `start` (short answer, or `start` is past
+                    // the end): let an exact request decide.
+                    None if wire < start => return Ok(First::Retry),
+                    None => (Bytes::new(), b.offset),
+                };
                 Ok(First::Part {
-                    data: b.data,
-                    offset: b.offset,
+                    data,
+                    offset,
                     total: b.total,
                     etag,
                 })
@@ -416,6 +427,7 @@ impl HttpFileSystem {
             .await?;
         let (data, offset, total, etag) = match got {
             First::Done(d) => return Ok(d),
+            First::Retry => return self.fetch_single(url, range).await,
             First::Part {
                 data,
                 offset,

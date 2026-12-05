@@ -70,10 +70,10 @@ Evidence keys:
 |---|---|---|---|---|---|---|---|---|---|
 | local | fsfast-local | `LocalFileSystem` (subclass of fsspec's) | yes | `fsspec_differential.rs` | `test_parity.py` (incl. hypothesis stateful) | 137/137 | fsspec `implementations/tests` (local part of 533 passed) | yes | **done** |
 | memory | fsfast-memory | `MemoryFileSystem` | yes, plus `testkit_detects_faults.rs` | `fsspec_differential.rs` | `test_parity.py` (incl. hypothesis stateful) | 137/137 | fsspec (memory part) | yes | **done** |
-| HTTP(S) | fsfast-http, fsfast-http-transport | `HTTPFileSystem` | yes (read-only) | `fsspec_differential.rs` | `test_net_http.py` | not run (the suite needs `makedirs`/`rm`, which fsspec's HTTP lacks) | fsspec http tests (part of 533; 20 xfails documented) | yes | **done**, with an open 44 ms stall on unaligned ranged reads (see "Open issues") |
+| HTTP(S) | fsfast-http, fsfast-http-transport | `HTTPFileSystem` | yes (read-only) | `fsspec_differential.rs` | `test_net_http.py` | not run (the suite needs `makedirs`/`rm`, which fsspec's HTTP lacks) | fsspec http tests (part of 533; 20 xfails documented) | yes | **done**; the 44 ms nginx mid-page stall is avoided (see "Fixed: HTTP mid-page stall") |
 | S3 | fsfast-s3 | `S3FileSystem` | `rustfs.rs`, `moto.rs` | `s3fs_differential.rs` | `test_net_s3.py` | 137/137 | s3fs: 307 passed, 48 skipped, 27 xfailed | yes | **done** for the s3fs surface; S3 Express, SigV4a and SSO not done |
 | SMB 2/3 | fsfast-smb, fsfast-smb-proto | `SMBFileSystem` | yes (both shares) | `fsspec_differential.rs` | `test_net_smb.py` (both shares) | 137/137 per share | fsspec `test_smb.py` (part of 23) | yes | **done** for SMB-1 and most of SMB-2; SMB-3/4 not done |
-| SFTP | fsfast-sftp | `SFTPFileSystem` | yes | `fsspec_differential.rs` | `test_net_sftp.py` | 137/137 | fsspec `test_sftp.py` (part of 23) | yes | **done**, with one partly open read issue |
+| SFTP | fsfast-sftp | `SFTPFileSystem` | yes | `fsspec_differential.rs` | `test_net_sftp.py` | 137/137 | fsspec `test_sftp.py` (part of 23) | yes | **done** (reads follow size changes under an open handle; see "Fixed: SFTP reads bounded by the size at open") |
 | GCS | fsfast-gcs | `GCSFileSystem` | yes | `gcsfs_differential.rs` | `test_net_gcs.py` | 137/137 | gcsfs: 272 passed, 118 skipped, 3 xfailed | yes | **done** on the emulator; zonal/HNS buckets not done |
 | Azure Blob | fsfast-azure | `AzureBlobFileSystem` | yes | `adlfs_differential.rs` | `test_net_azure.py` | 137/137 | adlfs: 131 passed, 55 skipped, 6 xfailed | yes | **done** for Blob; ADLS Gen2 **partial** |
 
@@ -159,7 +159,7 @@ review findings. Status: **done**.
 | fsspec-compatible link scraping | done | `fsspec_differential.rs`, `test_net_http.py` |
 | redirects with same-origin auth, Content-Encoding, HTTP/2, cookies, proxies | done | fsfast-http-transport (`tests/env_proxy.rs`, `tls.rs`, `faults.rs`), [adr/0002-http-client.md](adr/0002-http-client.md) |
 | per-call request options (`headers=`, `auth=`, `params=`) | done | python review fix `http-per-call-request-kwargs-dropped` (`python/fsfast/_http.py`, `tests/python/test_review_fixes.py`) |
-| 44 ms stall on ranged GETs that start mid-page | **open** | found by the performance work; it is in fsfast-http-transport. `cat_ranges` aligns to 4 KiB to avoid it ([BENCHMARKS.md](BENCHMARKS.md)) |
+| 44 ms stall on ranged GETs that start mid-page | **fixed** (2026-12-05) | an nginx/kernel interaction, avoided in fsfast-http by starting ranged GETs on a page boundary; `crates/fsfast-http/tests/midpage.rs`, [BENCHMARKS.md](BENCHMARKS.md) |
 
 ### S3 (§6.3)
 
@@ -252,7 +252,7 @@ ksmbd, Azure Files, macOS, NAS appliances, Kerberos-only, DFS and netem.
 | ProxyJump/ProxyCommand | not done | the connection fails with Unsupported instead of connecting directly |
 | strict known_hosts checking (hashed entries) | done | `ssh/known_hosts.rs`, `tests/host_keys.rs` |
 | non-UTF-8 file names | done (review fix) | names are no longer decoded lossily |
-| reads to EOF | partial | see "Open issues" |
+| reads to EOF | done | reads go to the server's EOF; `open_files_follow_size_changes`, `test_sftp_size_changes.py` |
 
 ## Roadmap phases (§9)
 
@@ -368,22 +368,46 @@ S3 `tests/requests.rs`, `tests/rustfs.rs`, `tests/moto.rs`, `tests/credentials.r
 The Python suite passed in full (745 passed). I did not re-run every Rust
 crate's tests for this page.
 
-**Not fixed: SFTP reads bounded by the size at open (partly fixed).**
-`cat_file` and `get_file` now read to EOF, which covers files that report
-size 0 (such as `/proc`), files that grow and files that shrink. Through the
-Python file object, two cases still fail:
+**Fixed: SFTP reads bounded by the size at open.** fsspec's SFTP `open()`
+returns a paramiko `SFTPFile`, which reads until the server reports EOF and
+ignores the size from STAT. `cat_file` and `get_file` already did that;
+`open().read()` did not: `open('/proc/version').read()` returned 0 bytes
+(`cat_file` returned 124) and a file that shrank after open raised
+`OSError(EPROTO, 'short read at offset 0: expected 1000 bytes, got 10')`.
 
-- `open('/proc/version').read()` returns 0 bytes (re-checked on 2026-11-26:
-  `cat_file` returns 124 bytes, `open().read()` returns 0);
-- a file that shrank after open raises `OSError(EPROTO, 'short read ...')`.
+Root cause: the core contract has `read_at` return exactly
+`min(len, size - offset)` with `size` fixed at open, and the SFTP handle
+and the engine's file reader both relied on it. The local backend already
+had an opt-out (`ReadHandle::current_size`); SFTP now uses it too:
 
-Both follow from the core `ReadHandle` contract: `read_at` returns exactly
-`min(len, size - offset)`, and `size()` is the size at open. The engine's
-readahead and `read_parallel_into` depend on that contract. A fix needs a
-decision in fsfast-core, the engine and fsfast-py, for example a "size
-unknown, read to EOF" handle flag, or treating a short read as EOF in the
-file reader. fsspec's `AbstractBufferedFile` bounds reads of files that grow
-after open in the same way.
+- `SftpReadHandle::read_at` reads to the server's EOF (pipelined inside the
+  size last seen, one probe READ at a time past it);
+- `SftpReadHandle::current_size` is an `fstat` on the open handle, and for a
+  file that reports size 0 (`/proc`, `/sys`) a read to EOF (capped at 8 MiB
+  so `/dev/zero` terminates; the cap bounds the cost of every read that
+  reaches the end of an endless size-0 file, and an ordinary empty file pays
+  one extra READ round trip there);
+- `SftpReadHandle::read_ranges` clamps to the current size
+  (new core helper `read_ranges_coalesced_within`, backwards compatible);
+- `FileReader::read`/`read_into`: a short read from a handle whose size is
+  not pinned means the file shrank (or STAT overstates it, as `/sys` files
+  do). The reader drops its caches, takes the new size (or the server's EOF
+  when STAT keeps saying the same thing) and returns the data there is,
+  instead of `EPROTO`. Pinned handles still get the error.
+
+Tests: `crates/fsfast-engine/src/reader/tests.rs`
+(`short_read_*`), `crates/fsfast-sftp/tests/live.rs`
+(`open_files_follow_size_changes`) and `tests/python/test_sftp_size_changes.py`
+(differential against fsspec's paramiko `SFTPFileSystem`: `/proc`, growth,
+shrinkage before and after reading to EOF, `read(n)`, `read()`, `readline`,
+iteration, `readinto`, `seek(whence=2)`, `read_ranges`, every cache type).
+
+Known limits: the whole-file cache (`cache_type="all"`) and cached blocks keep
+serving what they fetched until a read reaches the end of the known size (as
+fsspec's own caches do). `open().read()` on SFTP now costs one extra `fstat`
+round trip, because a read to the end first refreshes the size. A `/sys`-style
+file that stats as non-zero and later grows without its STAT size changing is
+not noticed. Other backends: not changed or tested for size changes under an open handle. S3, GCS, Azure and HTTP read objects whose content can be replaced during a read (they use the size at open); SMB's handle treats a short read as EOF.
 
 ## Performance fixes (2026-11-26)
 
@@ -410,7 +434,6 @@ unchanged compliance counts. This page's run gave 745 passed / 2 skipped,
 which includes the review-fix tests added since.
 
 Open after the performance work:
-- the HTTP mid-page ranged read stall (fsfast-http-transport);
 - async `_cat_file` still copies;
 - large `cat_file` on S3/GCS/Azure/HTTP reads the first 16 MiB twice plus a
   HEAD, to stay on one object version (a cleaner fix needs a core API);
@@ -422,11 +445,30 @@ Open after the performance work:
 - some regressions are attributed to noise without proof (SFTP W1, smb-enc
   W6, memory W7).
 
+## Fixed: HTTP mid-page stall (2026-12-05)
+
+A ranged GET against nginx (`sendfile on; tcp_nopush on`) that started
+mid-page and was a little over one TCP segment long took ~44 ms instead of
+0.3 ms. It was not a fsfast-http-transport bug: `TCP_NODELAY` was already
+set on every connector, and a plain Python `http.client` keep-alive
+connection shows the same 44 ms (a fresh connection per request, as urllib
+does, does not, because a new connection starts in quick-ACK mode). nginx
+does not set `TCP_NODELAY` on the connection before it finishes a sendfile
+response, so Nagle holds the short tail segment until the client's kernel
+sends the delayed ACK (40 ms). `TCP_QUICKACK` would cure it from the client,
+but it must be set after every request is written and reqwest exposes no
+socket hook. fsfast-http therefore starts every ranged GET of 16 KiB or more on a 4 KiB
+boundary and drops the leading bytes (`handle::wire_start`/`trim_lead`; no
+stall was ever seen for page-aligned starts); the amplification is below
+one page. This applies to `cat_file` and to handle reads, so `cat_ranges`'s
+own alignment is only there to bound read amplification. Tests:
+`crates/fsfast-http/tests/midpage.rs` (wire alignment and a stalling model server, always run; latency
+against a real nginx, run when `FSFAST_TEST_NGINX` or `nginx` on `PATH`
+exists). S3, GCS and Azure use the shared transport but not this read
+path; their servers are not nginx-sendfile and no stall was observed
+there. Before/after: [BENCHMARKS.md](BENCHMARKS.md), `bench/http_midpage.py`.
+
 ## Open issues (user-visible)
 
-- **SFTP:** reads through `open()` are bounded by the size at open (see
-  above).
-- **HTTP:** a ranged GET that starts mid-page stalls about 44 ms against
-  nginx. Small unaligned `cat_file`/`read` calls are affected.
 - **Azure:** metadata keys are lowercased.
 - **All network backends:** never run against the real services.

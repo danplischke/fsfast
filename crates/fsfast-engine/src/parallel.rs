@@ -202,6 +202,13 @@ pub(crate) fn check_len(offset: u64, expected: usize, got: usize) -> Result<()> 
     )))
 }
 
+/// Whether `e` is the "short read" error of [`check_len`]: a backend
+/// returned less than the clamped range, which for a handle whose size is
+/// not pinned means the file shrank.
+pub(crate) fn is_short_read(e: &Error) -> bool {
+    e.kind() == fsfast_core::ErrorKind::Protocol && e.message().starts_with("short read at offset ")
+}
+
 /// Split `range` into parts and run `start(offset, len)` for each as a
 /// spawned task, at most `concurrency` at a time and within `budget`, in
 /// offset order. `place(offset_in_range, len, output)` is called on the

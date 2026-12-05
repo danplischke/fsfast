@@ -30,6 +30,7 @@ pub use error::{Detail, Error, ErrorKind, Result};
 pub use fs::{
     Capabilities, FileSystem, FindOptions, IoHints, ReadHandle, ReadOptions, WriteHandle,
     WriteMode, WriteOptions, copy_via_stream, find_bfs, read_ranges_coalesced,
+    read_ranges_coalesced_within,
 };
 pub use info::{FileInfo, FileType};
 pub use options::{OptionReader, Options};

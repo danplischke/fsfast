@@ -72,3 +72,8 @@ removes them; a sweep with `fsf rm -r` removes what a crashed worker left.
 `fsf bench` can also be run by hand (`fsf --test-services bench s3://bucket
 --create -w W1,W6 --size 1GiB`); arguments after `--` on the `run.py`
 command line are passed to it.
+
+`python bench/http_midpage.py [--nginx PATH]` is a microbenchmark of 64 KiB
+HTTP ranged reads at aligned and unaligned offsets against a private nginx
+(sendfile, tcp_nopush); it showed the 44 ms mid-page stall that fsfast-http
+now avoids (see docs/BENCHMARKS.md).

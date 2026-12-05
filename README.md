@@ -317,14 +317,6 @@ every backend and every definition-of-done item, with the evidence. In short:
   - Spec traceability matrices, fuzzing, interop matrices, chaos and soak
     tests (PLAN §6.8 items 4 and §7).
 - **Known open issues:**
-  - **SFTP:** `open(...).read()` stops at the size seen at open. A file that
-    reports size 0 (such as `/proc/version`) reads as empty, and a file that
-    shrinks after open raises `OSError(EPROTO)`. `cat_file` and `get_file`
-    read to EOF. Fixing this needs a change to the core `ReadHandle`
-    contract (see docs/STATUS.md).
-  - **HTTP:** a ranged GET that starts in the middle of a 4 KiB page stalls
-    about 44 ms against nginx. `cat_ranges` avoids this by aligning its
-    requests, but small unaligned `cat_file` and `read` calls still hit it.
   - **Large reads on object stores and HTTP:** a large `cat_file` reads its
     first 16 MiB twice so the result comes from a single object version. The
     async `_cat_file` still copies the result once more.

@@ -830,10 +830,11 @@ async fn read_ranges_guarded(
             let h = &h;
             async move {
                 // Requests start and end on 4 KiB boundaries (at most 8 KiB
-                // more per request): servers read whole pages anyway, and
-                // nginx's sendfile responses for ranges starting mid-page
-                // were seen to stall ~40 ms each (delayed ACK) with the HTTP
-                // client, which aligned ranges never did.
+                // more per request): servers read whole pages anyway, which
+                // makes the amplification cheap to bound. (The nginx ~44 ms
+                // mid-page stall is now avoided inside fsfast-http for every
+                // read, see `fsfast_http::handle::wire_start`; this alignment
+                // is no longer needed for it.)
                 let start = g.start & !(PAGE - 1);
                 let end = g.end.div_ceil(PAGE).saturating_mul(PAGE);
                 let data = h.read_at(start, (end - start) as usize).await?;

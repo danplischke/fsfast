@@ -826,6 +826,120 @@ async fn reads_go_to_eof_not_to_the_stat_size() {
     s.cleanup().await;
 }
 
+/// Files whose size changes under an open handle, read through the engine's
+/// `FileReader` in every cache mode: size 0 at open (`/proc`), growth and
+/// shrinkage. paramiko's `SFTPFile` (what fsspec's sftp `open` returns)
+/// reads to the server's EOF; so must we.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_files_follow_size_changes() {
+    use fsfast_engine::{BlockCacheConfig, CacheMode, FileReader, MemoryBudget, ReaderConfig};
+    use std::io::SeekFrom;
+
+    let Some(env) = common::env() else { return };
+    let fs = env.fs(&[]);
+    let modes = [
+        CacheMode::None,
+        CacheMode::Readahead,
+        CacheMode::Whole,
+        CacheMode::Blocks(BlockCacheConfig {
+            block_size: Some(4096),
+            max_blocks: 4,
+            prefetch: true,
+        }),
+    ];
+    let cfg = |mode| ReaderConfig {
+        cache: mode,
+        request_size: Some(4096),
+        concurrency: Some(4),
+        min_readahead: 1024,
+        max_readahead: Some(64 << 10),
+        budget: Some(MemoryBudget::new(64 << 20)),
+    };
+    let s = Scratch::new(&env, &fs, "resize").await;
+
+    // Size 0 at open, real data behind it.
+    let local = std::fs::read("/proc/version").unwrap_or_default();
+    if fs.info("/proc/version").await.is_ok_and(|i| i.size == 0) && !local.is_empty() {
+        for mode in modes {
+            let h: Arc<dyn ReadHandle> = fs
+                .open_read("/proc/version", &ReadOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.size(), 0);
+            let mut r = FileReader::new(h.clone(), cfg(mode));
+            assert_eq!(r.read(None).await.unwrap(), local, "read() {mode:?}");
+            assert_eq!(r.size(), local.len() as u64);
+            r.seek(SeekFrom::Start(0)).unwrap();
+            assert_eq!(
+                r.read(Some(10)).await.unwrap(),
+                &local[..10],
+                "read(10) {mode:?}"
+            );
+            let mut buf = vec![0u8; 1000];
+            assert_eq!(r.read_into(&mut buf).await.unwrap(), local.len() - 10);
+            assert_eq!(&buf[..local.len() - 10], &local[10..]);
+            assert_eq!(
+                h.read_ranges(&[3..8, 100..10_000]).await.unwrap(),
+                vec![
+                    Bytes::copy_from_slice(&local[3..8]),
+                    Bytes::copy_from_slice(&local[100..])
+                ],
+            );
+            r.close().await.unwrap();
+        }
+    } else {
+        eprintln!("skipping /proc check");
+    }
+
+    // Growth and shrinkage of an ordinary file.
+    for mode in modes {
+        let p = s.p("f");
+        let first = pattern(1, 20_000);
+        put(&fs, &p, first.clone()).await;
+        let h: Arc<dyn ReadHandle> = fs.open_read(&p, &ReadOptions::default()).await.unwrap();
+        let mut r = FileReader::new(h.clone(), cfg(mode));
+        assert_eq!(r.read(None).await.unwrap(), first, "{mode:?}");
+        let more = pattern(2, 70_000);
+        put(&fs, &p, more.clone()).await;
+        assert_eq!(
+            r.read(None).await.unwrap(),
+            more.slice(20_000..),
+            "{mode:?}"
+        );
+        r.seek(SeekFrom::Start(0)).unwrap();
+        assert_eq!(r.read(None).await.unwrap(), more, "{mode:?}");
+        let ranges = h.read_ranges(&[60_000..80_000, 0..10]).await.unwrap();
+        assert_eq!(ranges[0], more.slice(60_000..), "{mode:?}");
+        assert_eq!(ranges[1], more.slice(..10), "{mode:?}");
+        // Shrunk: reads inside the old size return what is left.
+        let small = pattern(3, 5_000);
+        put(&fs, &p, small.clone()).await;
+        if matches!(mode, CacheMode::Whole) {
+            // The whole-file cache keeps serving what it fetched (as
+            // fsspec's "all" cache does) until it is dropped.
+            r.clear_cache();
+        } else {
+            r.seek(SeekFrom::Start(4_000)).unwrap();
+            assert_eq!(
+                r.read(Some(30_000)).await.unwrap(),
+                small.slice(4_000..),
+                "{mode:?}"
+            );
+        }
+        r.seek(SeekFrom::Start(0)).unwrap();
+        let mut buf = vec![0u8; 50_000];
+        let n = r.read_into(&mut buf).await.unwrap();
+        assert_eq!(n, small.len(), "{mode:?}");
+        assert!(buf[..n] == small[..], "{mode:?}");
+        assert_eq!(
+            h.read_at(1_000, 60_000).await.unwrap(),
+            small.slice(1_000..)
+        );
+        r.close().await.unwrap();
+    }
+    s.cleanup().await;
+}
+
 /// A non-UTF-8 file name must not be listed under a lossy name that
 /// belongs to (or aliases) another file: listing fails, as with paramiko.
 /// Needs the server's home directory to be visible locally.
