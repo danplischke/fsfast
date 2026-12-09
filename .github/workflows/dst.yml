@@ -1,0 +1,100 @@
+# Deterministic simulation testing (docs/dst/simulator.md). Warn-only for
+# now: every job continues on error, so a red result shows up as a warning
+# annotation and never blocks a merge. Failing seeds print a replay line and
+# upload their case files.
+name: DST
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      time_budget:
+        description: "Seconds of seeded runs per world"
+        default: "600"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: "1"
+  # Must equal `channel` in rust-toolchain.toml.
+  RUST_TOOLCHAIN: "1.100.0"
+  # Per-PR budget of seeded runs per world, in seconds.
+  PR_TIME_BUDGET: "120"
+
+jobs:
+  dst:
+    name: dst (warn-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    continue-on-error: true
+    env:
+      # Seeded tokio scheduler and task hooks need tokio's unstable API.
+      # A separate target dir keeps these flags from invalidating the
+      # regular build cache.
+      RUSTFLAGS: "--cfg tokio_unstable"
+      CARGO_TARGET_DIR: target/sim
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dst-tokio-unstable
+          cache-directories: target/sim
+      - name: Build dst
+        run: cargo build -p fsfast-sim --release --bin dst
+      - name: Canaries (each must be detected)
+        id: canaries
+        continue-on-error: true
+        run: target/sim/release/dst canaries
+      - name: Determinism self-check
+        id: selfcheck
+        continue-on-error: true
+        run: target/sim/release/dst selfcheck --seeds 4
+      - name: Seeded runs
+        id: runs
+        continue-on-error: true
+        run: |
+          budget="${{ github.event.inputs.time_budget }}"
+          [ -n "$budget" ] || budget="$PR_TIME_BUDGET"
+          # A fresh seed base per run (printed), so CI explores new seeds.
+          base="${GITHUB_SHA:0:12}-${GITHUB_RUN_ATTEMPT}"
+          for w in memory net; do
+            target/sim/release/dst run --world "$w" --time-budget "${budget}s" \
+              --seed-base "$base" --jobs 2
+          done
+      - name: Upload failing cases
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dst-cases
+          path: target/dst/cases/
+          if-no-files-found: ignore
+      - name: Warn on failure
+        if: steps.canaries.outcome == 'failure' || steps.selfcheck.outcome == 'failure' || steps.runs.outcome == 'failure'
+        run: |
+          echo "::warning title=DST::canaries=${{ steps.canaries.outcome }} selfcheck=${{ steps.selfcheck.outcome }} runs=${{ steps.runs.outcome }}; see the log for replay lines"
+
+  lib-tests:
+    name: fsfast-sim tests (warn-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p fsfast-sim

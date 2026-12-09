@@ -974,6 +974,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "fsfast-chaos"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "fsfast-azure",
+ "fsfast-core",
+ "fsfast-gcs",
+ "fsfast-http",
+ "fsfast-http-transport",
+ "fsfast-s3",
+ "fsfast-sftp",
+ "fsfast-smb",
+ "futures",
+ "parking_lot",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "fsfast-cli"
 version = "0.1.0"
 dependencies = [

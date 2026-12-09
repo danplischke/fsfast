@@ -1,0 +1,29 @@
+[package]
+name = "fsfast-chaos"
+description = "Fault-proxy tier of fsfast's simulation testing: seeded workloads through toxiproxy against the real emulators, checked by an ambiguity-aware oracle (test-only)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+fsfast-core.workspace = true
+fsfast-http-transport.workspace = true
+fsfast-s3.workspace = true
+fsfast-gcs.workspace = true
+fsfast-azure.workspace = true
+fsfast-http.workspace = true
+fsfast-smb.workspace = true
+fsfast-sftp.workspace = true
+bytes.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+# Toxiproxy's control API speaks JSON.
+serde_json = "1"
+# The in-process HTTP origin behind the proxy for the HTTP backend (the
+# version the backend crates' tests already use).
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

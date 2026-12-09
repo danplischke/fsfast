@@ -18,6 +18,8 @@ members = [
     "crates/fsfast-cli",
     # Deterministic simulation testing (docs/dst/simulator.md); test-only.
     "crates/fsfast-sim",
+    # Fault-proxy tier (docs/dst/fault-proxy.md); test-only.
+    "crates/fsfast-chaos",
     # Fuzz targets (stable corpus replay); the cargo-fuzz package in fuzz/ is a
     # separate workspace, see docs/dst/fuzzing.md.
     "fuzz/targets",
@@ -45,7 +47,6 @@ fsfast-smb = { path = "crates/fsfast-smb" }
 fsfast-sftp = { path = "crates/fsfast-sftp" }
 fsfast-gcs = { path = "crates/fsfast-gcs" }
 fsfast-azure = { path = "crates/fsfast-azure" }
-fsfast-sim = { path = "crates/fsfast-sim" }
 
 async-trait = "0.1"
 bytes = "1"

@@ -167,7 +167,6 @@ pub struct Shared {
     pub trace: Trace,
     /// The world's in-memory local disk (the `localio` hook).
     pub localio: MemLocalIo,
-    entropy: Arc<SeededEntropy>,
     perturb: Mutex<PerturbConfig>,
     stats: Mutex<Stats>,
     failures: Mutex<Vec<String>>,
@@ -269,6 +268,12 @@ impl Sim {
     /// Virtual time since the world started.
     pub fn elapsed(&self) -> Duration {
         self.shared.elapsed()
+    }
+
+    /// Publish the current virtual time to the interposer now (it is
+    /// otherwise published before every gated poll).
+    pub fn tick(&self) {
+        self.shared.tick();
     }
 
     /// Update the run statistics.
@@ -489,7 +494,6 @@ fn run_on_this_thread(spec: &WorldSpec, cfg: RunConfig) -> RunReport {
         streams: Streams::new(seed),
         trace: trace.clone(),
         localio: localio.clone(),
-        entropy: entropy.clone(),
         perturb: Mutex::new(PerturbConfig::default()),
         stats: Mutex::new(Stats::default()),
         failures: Mutex::new(Vec::new()),

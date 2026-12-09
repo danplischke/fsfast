@@ -1,0 +1,129 @@
+# Nightly fault-proxy tier (DST plan section 9; docs/dst/fault-proxy.md):
+# seeded workloads through the real fsfast backends against the real
+# emulators (RustFS, fake-gcs-server, Azurite, Samba, OpenSSH, an in-process
+# HTTP origin), with toxiproxy toggling latency, bandwidth, slow close,
+# stalls, resets, truncation and slicing in between. Each backend gets a time
+# slice of new seeds; every seed's log is uploaded, failing seeds fail the
+# job. The lost-response tests against the in-crate mocks run on every pull
+# request as part of `cargo test --workspace` (no services needed).
+name: Chaos
+
+on:
+  schedule:
+    - cron: "43 3 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Minutes of new seeds per backend"
+        default: "12"
+      seed:
+        description: "First seed (empty: derived from the run number)"
+        default: ""
+      backends:
+        description: "Space-separated backends (s3 gcs azure http smb sftp; empty: all)"
+        default: ""
+      toxics:
+        description: "Comma-separated toxic kinds (empty: all)"
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  RUST_BACKTRACE: "1"
+  # Must equal `channel` in rust-toolchain.toml.
+  RUST_TOOLCHAIN: "1.100.0"
+
+jobs:
+  chaos:
+    name: fault proxy (${{ matrix.backend }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [s3, gcs, azure, http, smb, sftp]
+    steps:
+      - name: Selected?
+        id: sel
+        env:
+          ONLY: ${{ github.event.inputs.backends }}
+        run: |
+          if [ -z "$ONLY" ] || [[ " $ONLY " == *" ${{ matrix.backend }} "* ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.sel.outputs.run == 'true'
+      - uses: dtolnay/rust-toolchain@master
+        if: steps.sel.outputs.run == 'true'
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        if: steps.sel.outputs.run == 'true'
+        with:
+          shared-key: chaos
+      # Build before starting the services so the containers do not compete
+      # with the compiler.
+      - name: Build
+        if: steps.sel.outputs.run == 'true'
+        run: cargo test -p fsfast-chaos --locked --no-run
+      - name: Start test services and the proxy
+        if: steps.sel.outputs.run == 'true'
+        run: |
+          .github/scripts/ci-services.sh
+          sudo docker pull -q ghcr.io/shopify/toxiproxy:2.12.0 >/dev/null
+          sudo env FSFAST_TEST_STATE=/tmp/fsfast-test scripts/test-services.sh start proxy >/dev/null
+          scripts/test-services.sh status
+          bash -c 'eval "$(scripts/test-services.sh env proxy)"; env' |
+            grep -E '^FSFAST_TEST_(TOXIPROXY|PROXY_[A-Z0-9_]+)=' >> "$GITHUB_ENV"
+      # As root: the SMB/SFTP leak check reads the server processes' open
+      # descriptors in /proc (without root it is skipped and says so).
+      - name: Chaos (${{ matrix.backend }})
+        if: steps.sel.outputs.run == 'true'
+        env:
+          FSFAST_CHAOS_MINUTES: ${{ github.event.inputs.minutes || '12' }}
+          FSFAST_CHAOS_SEED_INPUT: ${{ github.event.inputs.seed }}
+          FSFAST_CHAOS_TOXICS: ${{ github.event.inputs.toxics }}
+          FSFAST_CHAOS_OUT: ${{ github.workspace }}/chaos-logs
+        run: |
+          # A new seed range every night (the run number), so nights explore
+          # new ground; failing seeds are named in the log and the summary.
+          export FSFAST_CHAOS_SEED="${FSFAST_CHAOS_SEED_INPUT:-$(( GITHUB_RUN_NUMBER * 1000003 ))}"
+          bin=$(cargo test -p fsfast-chaos --test chaos --locked --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "chaos" and .executable != null) | .executable')
+          test -x "$bin"
+          sudo -E "$bin" "chaos_${{ matrix.backend }}" --exact --nocapture 2>&1 | tee chaos.log
+          status=${PIPESTATUS[0]}
+          {
+            echo "### chaos ${{ matrix.backend }}"
+            echo '```'
+            grep -E '^(chaos |  \[)' chaos.log | head -200
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if grep -q "skipping chaos test" chaos.log; then
+            echo "::error::the chaos test was skipped"
+            exit 1
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.sel.outputs.run == 'true'
+        with:
+          name: chaos-logs-${{ matrix.backend }}
+          path: |
+            chaos-logs/
+            chaos.log
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Service logs
+        if: failure() && steps.sel.outputs.run == 'true'
+        run: sudo env FSFAST_TEST_STATE=/tmp/fsfast-test GITHUB_ACTIONS=true scripts/test-services.sh diagnose

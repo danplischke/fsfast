@@ -46,8 +46,8 @@ pub struct Ctx {
     /// be negative).
     pub wall_skew_nanos: i64,
     rng_state: u64,
-    rng_draws: u64,
-    clock_reads: u64,
+    random_calls: u64,
+    clock_calls: u64,
 }
 
 thread_local! {
@@ -76,8 +76,8 @@ pub fn enter(seed: u64, clock: bool, random: bool) {
             virt_nanos: 0,
             wall_skew_nanos: 0,
             rng_state: mix64(seed ^ 0xd1ce_5eed),
-            rng_draws: 0,
-            clock_reads: 0,
+            random_calls: 0,
+            clock_calls: 0,
         }))
     });
 }
@@ -111,10 +111,11 @@ pub fn set_wall_skew_nanos(n: i64) {
     update(|c| c.wall_skew_nanos = n);
 }
 
-/// `(random draws, clock reads)` served on this thread so far; folded into
-/// the trace hash.
+/// `(random calls, clock calls)` that reached the interposer on this
+/// thread, served or passed through (so the counts do not depend on the
+/// on/off switches); folded into the trace hash.
 pub fn counters() -> (u64, u64) {
-    current().map_or((0, 0), |c| (c.rng_draws, c.clock_reads))
+    current().map_or((0, 0), |c| (c.random_calls, c.clock_calls))
 }
 
 /// Which clock a `clock_gettime` call asked for.
@@ -131,10 +132,10 @@ pub enum ClockKind {
 pub fn clock_value(kind: ClockKind) -> Option<(u64, u32)> {
     let mut out = None;
     update(|c| {
+        c.clock_calls += 1;
         if !c.clock {
             return;
         }
-        c.clock_reads += 1;
         let nanos = match kind {
             ClockKind::Realtime => {
                 let base = i128::from(WALL_EPOCH_SECS) * 1_000_000_000
@@ -156,12 +157,12 @@ pub fn clock_value(kind: ClockKind) -> Option<(u64, u32)> {
 pub fn fill_random(buf: &mut [u8]) -> bool {
     let mut served = false;
     update(|c| {
+        c.random_calls += 1;
         if !c.random {
             return;
         }
         for chunk in buf.chunks_mut(8) {
             c.rng_state = c.rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            c.rng_draws += 1;
             let v = mix64(c.rng_state).to_le_bytes();
             chunk.copy_from_slice(&v[..chunk.len()]);
         }
@@ -191,7 +192,7 @@ mod tests {
             clock_value(ClockKind::Monotonic),
             Some((MONO_EPOCH_SECS + 1, 500_000_000))
         );
-        assert_eq!(counters(), (2, 2));
+        assert_eq!(counters(), (1, 2));
         let other = std::thread::spawn(current).join().unwrap();
         assert!(other.is_none());
         leave();
