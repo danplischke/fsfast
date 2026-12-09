@@ -217,10 +217,11 @@ pub fn cli_args(data: &[u8]) {
                     .map_or(a.len(), |j| auth_start + j);
                 let authority = &a[auth_start..auth_end];
                 if let Some(at) = authority.rfind('@')
-                    && let Some((_, pw)) = authority[..at].split_once(':')
+                    && let Some((user, pw)) = authority[..at].split_once(':')
                     && pw.len() >= 4
                     // `***` is the redaction marker itself.
                     && !pw.contains('*')
+                    && !user.contains(pw)
                     && !a[..auth_start].contains(pw)
                     && !authority[at..].contains(pw)
                     && !a[auth_end..].contains(pw)
