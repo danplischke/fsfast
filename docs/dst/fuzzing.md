@@ -15,7 +15,7 @@ regressions, so a crasher found once is checked on every pull request.
 | `fuzz/targets/tests/replay.rs` | Stable replay test: one `#[test]` per target over `fuzz/corpus/<target>/` and `fuzz/regressions/<target>/`. Runs in `cargo test --workspace`. |
 | `fuzz/Cargo.toml`, `fuzz/fuzz_targets/*.rs` | The cargo-fuzz package (libFuzzer). Excluded from the main workspace (`exclude = ["fuzz"]` in the root `Cargo.toml`); built only with nightly. Each binary is one line calling the shared target. |
 | `fuzz/corpus/<target>/` | Committed seed corpus: valid encodings, the smbprotocol/pyspnego reference vectors of `fsfast-smb-proto`, sample service responses and configuration files (`seed-*`, written by `gen-seeds`), plus a minimised corpus from local runs. |
-| `fuzz/regressions/<target>/` | Minimised crashers. Each one is a finding in `docs/dst/findings.md` (`F-fuzz-NNN`). |
+| `fuzz/regressions/<target>/` | Minimised crashers. `F-fuzz-NNN-*` files are findings in `docs/dst/findings.md`. `oracle-*` files are past oracle false positives and must pass. |
 | `fuzz/regressions/known-failures.txt` | Open findings: `<target>/<file> <finding id>`. The replay test requires these inputs to still fail (so a fix is noticed) and every other input to pass. |
 | `fuzz/run.sh` | Build and run targets for a bounded time each (local and CI). |
 | `.github/workflows/fuzz.yml` | Nightly job: four groups in parallel, a fixed time per target, corpus kept in the Actions cache, crashers uploaded as artifacts. |
@@ -114,10 +114,24 @@ the fuzz build uses the same dependency versions as the workspace
    (The replay test fails if a known failure starts passing, so a fix
    cannot forget this step.)
 
-A crasher that aborts the process (allocation failure, stack overflow)
-cannot be caught by the replay test's `catch_unwind`; such inputs are kept
-out of `regressions/` until fixed and stored next to their finding
-(see `known-failures.txt` for the convention used).
+Before filing, check that the failure is the code's and not the oracle's:
+an oracle that is too strict (a round trip through an encoder that
+normalises on purpose, a "password leaked" check that matches the same text
+in the host name) is fixed in `fuzz/targets/src/`, with a comment saying
+why, and the target is rerun. The first campaign had eight such false positives (see
+Results).
+
+To keep fuzzing a target past an open finding, run it in fork mode so
+known crashers are recorded but do not stop the run:
+`FUZZ_EXTRA_ARGS="-fork=1 -ignore_crashes=1" fuzz/run.sh -t 240 <target>`.
+
+A crasher that aborts the process (stack overflow, or a single allocation
+above the oracle's 256 MiB refusal limit) cannot be caught by the replay
+test's `catch_unwind`. Do not put such an input in `regressions/` until it
+is fixed: store it under `fuzz/regressions/aborting/<target>/`, which the
+replay test does not read, and name that path in the finding. None has
+been found so far; the bounded-allocation oracle panics (catchable) rather
+than aborting for anything under 256 MiB.
 
 ## CI
 
@@ -131,3 +145,58 @@ out of `regressions/` until fixed and stored next to their finding
   turn the job red. A manual run can choose the time per target and a
   subset of targets. The nightly job keeps failing while a known finding
   is rediscovered; that is intended (the finding is open).
+
+## Results (first campaign, 2026-12-09)
+
+All 22 targets, built with cargo-fuzz 0.13.2 on nightly rustc 1.102 with
+`-O` (libFuzzer, no sanitizer). Run on 4 cores, 3 targets at a time:
+
+- Round 1: the 13 SMB/SFTP/XML/JSON/HTML targets for 300 s each, the rest
+  for 180 s each.
+- Later rounds: targets that stopped early on a crash were rerun after
+  triage, in fork mode where the crash was a real open finding.
+
+Coverage is libFuzzer's `cov:` (edges).
+
+| Target | Execs (round 1) | cov | Outcome |
+|---|---|---|---|
+| `smb_frame` | 1.17 M | 3442 | clean |
+| `smb_message` | 1.06 M | 4717 | clean |
+| `smb_fscc` | 1.29 M | 3149 | clean |
+| `smb_auth` | 1.0 M (round 6) | 2223 | clean after four oracle fixes (see below) |
+| `smb_transform` | fork mode, 240 s | 1306 | F-fuzz-004 (209 crashers, all one bug) |
+| `smb_roundtrip` | 483 k | 4467 | clean |
+| `sftp_packet` | 1.28 M | 1353 | clean |
+| `sftp_frames` | 988 k | 474 | clean |
+| `sftp_roundtrip` | 303 k | 1387 | clean |
+| `s3_xml` | 737 k | 1984 | clean (F-fuzz-001 reachable; found by probe) |
+| `azure_xml` | 1.15 M | 2777 | clean |
+| `gcs_json` | 951 k + fork 240 s | 3696 | clean in timed runs; F-fuzz-002/003 found by probe |
+| `http_links` | 921 k | 5706 | clean |
+| `http_headers` | fork 240 s | 3713 | F-fuzz-001 (rediscovered by the fuzzer in round 2) |
+| `ssh_config` | fork 240 s | 1548 | F-fuzz-005 (17 crashers, all one bug) |
+| `known_hosts` | 565 k | 1238 | clean |
+| `sftp_url` | 814 k | 355 | clean |
+| `azure_connstr` | 654 k | 938 | clean |
+| `aws_config` | 496 k | 1253 | clean |
+| `s3_paths` | 204 k | 6468 | clean |
+| `paths` | 637 k | 1088 | clean |
+| `cli_args` | 220 k (round 3) | 5396 | clean after two oracle fixes |
+
+Findings F-fuzz-001 to F-fuzz-005 are recorded in `docs/dst/findings.md`,
+and their inputs are in `fuzz/regressions/`.
+
+Oracle false positives fixed during triage (not bugs):
+
+- NTLM NEGOTIATE: the encoder derives `OEM_*_SUPPLIED` from the fields.
+- NTLM AUTHENTICATE and CHALLENGE: the encoders write the VERSION field
+  even when an old-layout message decoded without it, and they write
+  Unicode only. The client refuses non-Unicode servers, so this is never
+  reached.
+- `redact_url`: the password text also appeared in the host name, in the
+  user name, or overlapped the `***` marker.
+
+The grown corpora (about 27 k inputs, 110 MB) were not committed. CI
+keeps its own in the Actions cache. `fuzz/corpus/` holds the seeds
+generated from the test vectors.
+

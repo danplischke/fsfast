@@ -1234,6 +1234,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fsfast-sim"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "fsfast-core",
+ "fsfast-memory",
+ "futures",
+ "libc",
+ "tokio",
+]
+
+[[package]]
 name = "fsfast-smb"
 version = "0.1.0"
 dependencies = [

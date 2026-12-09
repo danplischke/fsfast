@@ -74,11 +74,41 @@ struct Store {
 /// Injected faults: (operation, how many times, status, error code).
 type Fault = (&'static str, usize, u16, &'static str);
 
+/// How the response to a request the fake *applied in full* is lost (the
+/// "error after effect" fault class of DST_PLAN section 7): the client
+/// cannot tell these apart from a request that never arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// The connection is dropped before any byte of the response.
+    BeforeResponse,
+    /// The status line and headers arrive, then the connection drops
+    /// halfway through the body.
+    MidBody,
+    /// A 500 InternalError answer although the request was applied.
+    ServerError,
+}
+
+/// Lost-response faults: (operation, how many times, how).
+type LostFault = (&'static str, usize, Lost);
+
 struct Fake {
     base: String,
     seen: Arc<Mutex<Vec<Seen>>>,
     store: Arc<Mutex<Store>>,
     faults: Arc<Mutex<Vec<Fault>>>,
+    lost: Arc<Mutex<Vec<LostFault>>>,
+}
+
+/// Every injected lost-response fault must have fired, or the test proved
+/// nothing.
+impl Drop for Fake {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let left: Vec<_> = self.lost.lock().iter().filter(|f| f.1 > 0).cloned().collect();
+        assert!(left.is_empty(), "lost-response faults that never fired: {left:?}");
+    }
 }
 
 impl Fake {
@@ -129,6 +159,14 @@ fn handle(store: &Mutex<Store>, s: &Seen) -> (u16, Vec<(String, String)>, Vec<u8
             404u16,
             vec![("content-type".to_owned(), "application/xml".to_owned())],
             b"<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>"
+                .to_vec(),
+        )
+    };
+    let no_such_upload = || {
+        (
+            404u16,
+            vec![("content-type".to_owned(), "application/xml".to_owned())],
+            b"<Error><Code>NoSuchUpload</Code><Message>The specified upload does not exist.</Message></Error>"
                 .to_vec(),
         )
     };
@@ -253,7 +291,10 @@ fn handle(store: &Mutex<Store>, s: &Seen) -> (u16, Vec<(String, String)>, Vec<u8
             let id = &s.query["uploadId"];
             let n: u32 = s.query["partNumber"].parse().unwrap();
             let etag = etag_of(&s.body);
-            st.uploads.get_mut(id).unwrap().insert(n, s.body.clone());
+            let Some(upload) = st.uploads.get_mut(id) else {
+                return no_such_upload();
+            };
+            upload.insert(n, s.body.clone());
             (200, vec![("etag".into(), etag)], vec![])
         }
         "UploadPartCopy" | "CopyObject" => {
@@ -286,7 +327,10 @@ fn handle(store: &Mutex<Store>, s: &Seen) -> (u16, Vec<(String, String)>, Vec<u8
             } else {
                 let id = &s.query["uploadId"];
                 let n: u32 = s.query["partNumber"].parse().unwrap();
-                st.uploads.get_mut(id).unwrap().insert(n, data);
+                let Some(upload) = st.uploads.get_mut(id) else {
+                    return no_such_upload();
+                };
+                upload.insert(n, data);
                 if let Some((k, d)) = st.overwrite_after_part_copy.take() {
                     st.objects.insert(k, (d, HeaderMap::new()));
                 }
@@ -304,7 +348,10 @@ fn handle(store: &Mutex<Store>, s: &Seen) -> (u16, Vec<(String, String)>, Vec<u8
                 );
             }
             let id = s.query["uploadId"].clone();
-            let parts = st.uploads.remove(&id).unwrap();
+            // As S3: an upload that was completed (or aborted) is gone.
+            let Some(parts) = st.uploads.remove(&id) else {
+                return no_such_upload();
+            };
             let body = String::from_utf8_lossy(&s.body).into_owned();
             let mut data = Vec::new();
             for n in xml_tag_values(&body, "PartNumber") {
@@ -351,9 +398,10 @@ async fn fake() -> Fake {
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
     let store: Arc<Mutex<Store>> = Arc::default();
     let faults: Arc<Mutex<Vec<Fault>>> = Arc::default();
-    let (log, st, fl) = (seen.clone(), store.clone(), faults.clone());
+    let lost: Arc<Mutex<Vec<LostFault>>> = Arc::default();
+    let (log, st, fl, ls) = (seen.clone(), store.clone(), faults.clone(), lost.clone());
     let app = Router::new().fallback(move |req: Request| {
-        let (log, st, fl) = (log.clone(), st.clone(), fl.clone());
+        let (log, st, fl, ls) = (log.clone(), st.clone(), fl.clone(), ls.clone());
         async move {
             let (parts, body) = req.into_parts();
             let body = axum::body::to_bytes(body, 64 << 20).await.unwrap().to_vec();
@@ -395,12 +443,22 @@ async fn fake() -> Fake {
                 ),
                 None => handle(&st, &s),
             };
+            let lost = if injected.is_none() {
+                let mut l = ls.lock();
+                let op = s.op();
+                match l.iter_mut().find(|(o, left, _)| *o == op && *left > 0) {
+                    Some(fault) => {
+                        fault.1 -= 1;
+                        Some(fault.2)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let is_head = s.method == "HEAD";
             log.lock().push(s);
-            let mut r = Response::builder().status(StatusCode::from_u16(status).unwrap());
-            for (k, v) in headers {
-                r = r.header(k, v);
-            }
-            r.body(Body::from(out)).unwrap()
+            lose_response(lost, is_head, status, headers, out)
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -413,6 +471,58 @@ async fn fake() -> Fake {
         seen,
         store,
         faults,
+        lost,
+    }
+}
+
+/// Drop the connection without a response: unwinding out of the handler
+/// ends hyper's connection task, which closes the socket. `resume_unwind`
+/// skips the panic hook, so nothing is printed.
+fn lose_connection() -> Response {
+    std::panic::resume_unwind(Box::new("injected: response lost"))
+}
+
+/// Build the response to an applied request, losing it as `lost` says.
+fn lose_response(
+    lost: Option<Lost>,
+    is_head: bool,
+    status: u16,
+    headers: Vec<(String, String)>,
+    out: Vec<u8>,
+) -> Response {
+    let respond = |status: u16, headers: Vec<(String, String)>, body: Body| {
+        let mut r = Response::builder().status(StatusCode::from_u16(status).unwrap());
+        for (k, v) in headers {
+            r = r.header(k, v);
+        }
+        r.body(body).unwrap()
+    };
+    match lost {
+        None => respond(status, headers, Body::from(out)),
+        Some(Lost::ServerError) => respond(
+            500,
+            vec![],
+            Body::from(&b"<Error><Code>InternalError</Code><Message>injected after commit</Message></Error>"[..]),
+        ),
+        // A HEAD response has no body to cut: lose it entirely.
+        Some(Lost::BeforeResponse) => lose_connection(),
+        Some(Lost::MidBody) if is_head => lose_connection(),
+        Some(Lost::MidBody) => {
+            // Advertise the whole body, send half of it, then fail the body
+            // stream: hyper closes the connection mid-body.
+            let full = out.len().max(1);
+            let half = Bytes::from(out[..out.len() / 2].to_vec());
+            let mut headers: Vec<_> = headers
+                .into_iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("content-length"))
+                .collect();
+            headers.push(("content-length".into(), full.to_string()));
+            let chunks: Vec<std::io::Result<Bytes>> = vec![
+                Ok(half),
+                Err(std::io::Error::other("injected: connection lost mid-body")),
+            ];
+            respond(status, headers, Body::from_stream(futures::stream::iter(chunks)))
+        }
     }
 }
 
@@ -1310,4 +1420,231 @@ async fn object_data_carries_content_md5() {
         Env::from_map([("AWS_EC2_METADATA_DISABLED", "true")]),
     );
     assert_eq!(bad.unwrap_err().kind(), ErrorKind::InvalidInput);
+}
+
+// ---- Lost responses ----------------------------------------------------
+//
+// "Error after effect" (DST_PLAN sections 4.5 and 7): the fake applies the
+// request in full, then the response is lost (connection dropped before or
+// in the middle of the response, or a 500 although the request committed).
+// The fake has ground truth, so these tests check the exactly-once oracle:
+// no duplicated side effect, no leaked multipart upload, and the outcome the
+// client reports agrees with what the server really did. Where the outcome
+// is ambiguous by nature (create-only writes, decision 3 of DST_PLAN
+// section 14) the test accepts either answer but still checks the state.
+
+const LOST: [Lost; 3] = [Lost::BeforeResponse, Lost::MidBody, Lost::ServerError];
+
+fn multipart_data() -> Bytes {
+    Bytes::from((0..(11u32 << 20)).map(|i| (i % 251) as u8).collect::<Vec<_>>())
+}
+
+#[tokio::test]
+async fn lost_put_object_response_is_retried_without_side_effects() {
+    for how in LOST {
+        let f = fake().await;
+        let fs = s3(&f, &[]);
+        f.lost.lock().push(("PutObject", 1, how));
+        fs.pipe_file(
+            "b/k",
+            Bytes::from_static(b"payload"),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{how:?}: {e}"));
+        let puts = f.requests("PutObject").len();
+        assert!((1..=2).contains(&puts), "{how:?}: {puts} PutObject");
+        let st = f.store.lock();
+        assert_eq!(st.objects["b/k"].0, b"payload", "{how:?}");
+        assert_eq!(st.objects.len(), 1, "{how:?}");
+    }
+}
+
+/// A create-only `PutObject` whose response was lost is retried; the retry
+/// meets the object the first attempt created and is refused with 412. The
+/// caller may see `AlreadyExists` for its own write (documented ambiguity,
+/// DST_PLAN section 14 decision 3), but the object must hold exactly the
+/// caller's bytes either way.
+#[tokio::test]
+async fn lost_create_only_put_is_ambiguous_but_applied_once() {
+    for how in LOST {
+        let f = fake().await;
+        let fs = s3(&f, &[("probe_conditional_writes", false.into())]);
+        let cn = WriteOptions::default().with_mode(WriteMode::CreateNew);
+        f.lost.lock().push(("PutObject", 1, how));
+        match fs.pipe_file("b/c", Bytes::from_static(b"mine"), &cn).await {
+            Ok(()) => {}
+            Err(e) => assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{how:?}: {e}"),
+        }
+        assert_eq!(f.store.lock().objects["b/c"].0, b"mine", "{how:?}");
+    }
+}
+
+#[tokio::test]
+async fn lost_upload_part_response_is_retried_without_side_effects() {
+    for how in LOST {
+        let f = fake().await;
+        let fs = s3(&f, &[("part_size", Value::Int(5 << 20))]);
+        let data = multipart_data();
+        f.lost.lock().push(("UploadPart", 1, how));
+        fs.pipe_file("b/big", data.clone(), &WriteOptions::default())
+            .await
+            .unwrap_or_else(|e| panic!("{how:?}: {e}"));
+        let st = f.store.lock();
+        assert_eq!(st.objects["b/big"].0, data, "{how:?}");
+        assert!(st.uploads.is_empty(), "{how:?}: leaked uploads");
+    }
+}
+
+/// `CreateMultipartUpload` is a POST that creates server state. If its
+/// response is lost and the request is retried, the first upload exists on
+/// the server but the client never learns its id: nothing aborts it.
+#[tokio::test]
+#[ignore = "F-mock-002 (docs/dst/findings.md): a retried CreateMultipartUpload orphans the first upload"]
+async fn lost_create_multipart_response_leaks_no_upload() {
+    let mut failures = Vec::new();
+    for how in LOST {
+        let f = fake().await;
+        let fs = s3(&f, &[("part_size", Value::Int(5 << 20))]);
+        let data = multipart_data();
+        f.lost.lock().push(("CreateMultipartUpload", 1, how));
+        let r = fs
+            .pipe_file("b/big", data.clone(), &WriteOptions::default())
+            .await;
+        let st = f.store.lock();
+        if r.is_ok() {
+            assert_eq!(st.objects["b/big"].0, data, "{how:?}");
+        }
+        if !st.uploads.is_empty() {
+            failures.push(format!(
+                "{how:?}: {} multipart upload(s) left behind (result {r:?}, {} CreateMultipartUpload sent)",
+                st.uploads.len(),
+                f.requests("CreateMultipartUpload").len()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// S3 completed the upload but the answer was lost: the object exists with
+/// the caller's bytes. The retry of `CompleteMultipartUpload` then gets
+/// `NoSuchUpload` (the upload is gone because it was completed). The client
+/// must not report the committed write as failed.
+#[tokio::test]
+#[ignore = "F-mock-001 (docs/dst/findings.md): close() reports NotFound for a committed multipart upload"]
+async fn lost_complete_multipart_response_keeps_the_committed_write() {
+    let mut failures = Vec::new();
+    for how in LOST {
+        let f = fake().await;
+        let fs = s3(&f, &[("part_size", Value::Int(5 << 20))]);
+        let data = multipart_data();
+        f.lost.lock().push(("CompleteMultipartUpload", 1, how));
+        let r = fs
+            .pipe_file("b/big", data.clone(), &WriteOptions::default())
+            .await;
+        let stored = f.store.lock().objects.get("b/big").map(|o| o.0.clone());
+        assert_eq!(
+            stored.as_deref(),
+            Some(&data[..]),
+            "{how:?}: the object was committed"
+        );
+        if let Err(e) = r {
+            failures.push(format!(
+                "{how:?}: committed write reported as {:?}: {e} (ops {:?})",
+                e.kind(),
+                f.ops()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn lost_delete_responses_are_retried_and_succeed() {
+    for how in LOST {
+        for strict in [true, false] {
+            let f = fake().await;
+            let fs = s3(&f, &[("strict_delete", strict.into())]);
+            let w = WriteOptions::default();
+            fs.pipe_file("b/d", Bytes::from_static(b"x"), &w)
+                .await
+                .unwrap();
+            f.lost.lock().push(("DeleteObject", 1, how));
+            fs.rm_file("b/d")
+                .await
+                .unwrap_or_else(|e| panic!("{how:?} strict={strict}: {e}"));
+            assert!(f.store.lock().objects.is_empty());
+            // Batched deletes.
+            for i in 0..3 {
+                fs.pipe_file(&format!("b/m{i}"), Bytes::from_static(b"x"), &w)
+                    .await
+                    .unwrap();
+            }
+            f.lost.lock().push(("DeleteObjects", 1, how));
+            let paths: Vec<String> = (0..3).map(|i| format!("b/m{i}")).collect();
+            for (p, r) in paths.iter().zip(fs.rm_files(&paths).await) {
+                r.unwrap_or_else(|e| panic!("{how:?} strict={strict} {p}: {e}"));
+            }
+            assert!(f.store.lock().objects.is_empty(), "{how:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn lost_copy_responses_are_retried_and_mv_completes() {
+    for how in LOST {
+        let f = fake().await;
+        let fs = s3(&f, &[]);
+        fs.pipe_file("b/src", Bytes::from_static(b"data"), &WriteOptions::default())
+            .await
+            .unwrap();
+        f.lost.lock().push(("CopyObject", 1, how));
+        fs.cp_file("b/src", "b/dst")
+            .await
+            .unwrap_or_else(|e| panic!("{how:?}: {e}"));
+        f.lost.lock().push(("CopyObject", 1, how));
+        f.lost.lock().push(("DeleteObject", 1, how));
+        fs.mv_file("b/src", "b/moved")
+            .await
+            .unwrap_or_else(|e| panic!("{how:?}: {e}"));
+        let st = f.store.lock();
+        let keys: Vec<_> = st.objects.keys().cloned().collect();
+        assert_eq!(keys, ["b/dst", "b/moved"], "{how:?}");
+        assert!(st.objects.values().all(|o| o.0 == b"data"));
+    }
+}
+
+/// Reads cut mid-body are retried and return exactly the stored bytes,
+/// never a short buffer as success.
+#[tokio::test]
+async fn reads_cut_mid_body_return_exact_bytes() {
+    let f = fake().await;
+    let fs = s3(&f, &[("request_size", Value::Int(1 << 20))]);
+    let w = WriteOptions::default();
+    let big = Bytes::from((0..(3u32 << 20) + 5).map(|i| i as u8).collect::<Vec<_>>());
+    fs.pipe_file("b/small", Bytes::from_static(b"0123456789"), &w)
+        .await
+        .unwrap();
+    fs.pipe_file("b/big", big.clone(), &w).await.unwrap();
+    for how in [Lost::BeforeResponse, Lost::MidBody] {
+        f.lost.lock().push(("GetObject", 1, how));
+        assert_eq!(
+            &fs.cat_file("b/small", ByteRange::Full).await.unwrap()[..],
+            b"0123456789",
+            "{how:?}"
+        );
+        f.lost.lock().push(("GetObject", 2, how));
+        assert_eq!(
+            fs.cat_file("b/big", ByteRange::Full).await.unwrap(),
+            big,
+            "{how:?}"
+        );
+        f.lost.lock().push(("GetObject", 1, how));
+        let h = fs
+            .open_read("b/big", &fsfast_core::ReadOptions::default())
+            .await
+            .unwrap();
+        let got = h.read_at(1 << 20, 100_000).await.unwrap();
+        assert_eq!(got, big.slice((1 << 20)..(1 << 20) + 100_000), "{how:?}");
+    }
 }

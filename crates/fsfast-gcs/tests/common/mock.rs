@@ -43,12 +43,26 @@ impl Seen {
     }
 }
 
+/// How the reply to a request the handler *applied* is lost (the "error
+/// after effect" fault class of DST_PLAN section 7). The client cannot tell
+/// a lost reply from a request that never arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// The connection is dropped before any byte of the reply.
+    BeforeResponse,
+    /// The status line and headers arrive, then the connection drops halfway
+    /// through the body (a HEAD reply is lost entirely).
+    MidBody,
+}
+
 /// A reply.
 #[derive(Debug, Clone)]
 pub struct Reply {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
+    /// Lose this reply instead of sending it.
+    pub lost: Option<Lost>,
     /// Wait this long before answering.
     pub delay: Option<std::time::Duration>,
 }
@@ -59,6 +73,7 @@ impl Reply {
             status,
             headers: Vec::new(),
             body: Bytes::new(),
+            lost: None,
             delay: None,
         }
     }
@@ -76,6 +91,12 @@ impl Reply {
 
     pub fn delay(mut self, d: std::time::Duration) -> Self {
         self.delay = Some(d);
+        self
+    }
+
+    /// Lose this reply (see [`Lost`]).
+    pub fn lost(mut self, how: Lost) -> Self {
+        self.lost = Some(how);
         self
     }
 
@@ -130,16 +151,47 @@ impl Mock {
                     body,
                 };
                 let reply = handler(&seen);
+                let is_head = seen.method == "HEAD";
                 log.lock().push(seen);
                 if let Some(d) = reply.delay {
                     tokio::time::sleep(d).await;
                 }
                 let mut resp =
                     Response::builder().status(StatusCode::from_u16(reply.status).unwrap());
-                for (k, v) in &reply.headers {
-                    resp = resp.header(k.as_str(), v.as_str());
+                match reply.lost {
+                    None => {
+                        for (k, v) in &reply.headers {
+                            resp = resp.header(k.as_str(), v.as_str());
+                        }
+                        resp.body(Body::from(reply.body)).unwrap()
+                    }
+                    // Unwinding out of the handler ends hyper's connection
+                    // task, which closes the socket without a reply.
+                    // `resume_unwind` skips the panic hook: nothing printed.
+                    Some(Lost::BeforeResponse) => {
+                        std::panic::resume_unwind(Box::new("injected: reply lost"))
+                    }
+                    Some(Lost::MidBody) if is_head => {
+                        std::panic::resume_unwind(Box::new("injected: reply lost"))
+                    }
+                    Some(Lost::MidBody) => {
+                        // Advertise the whole body, send half, then fail the
+                        // body stream: hyper closes the connection mid-body.
+                        for (k, v) in &reply.headers {
+                            if !k.eq_ignore_ascii_case("content-length") {
+                                resp = resp.header(k.as_str(), v.as_str());
+                            }
+                        }
+                        let full = reply.body.len().max(1);
+                        resp = resp.header("content-length", full.to_string());
+                        let chunks: Vec<std::io::Result<Bytes>> = vec![
+                            Ok(reply.body.slice(..reply.body.len() / 2)),
+                            Err(std::io::Error::other("injected: connection lost mid-body")),
+                        ];
+                        resp.body(Body::from_stream(futures::stream::iter(chunks)))
+                            .unwrap()
+                    }
                 }
-                resp.body(Body::from(reply.body)).unwrap()
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

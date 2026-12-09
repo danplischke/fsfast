@@ -437,16 +437,26 @@ pub fn smb_auth(data: &[u8]) {
                 "NTLM NEGOTIATE re-encode"
             );
         }
-        if let Ok(v) = ChallengeMessage::decode(data)
+        // As for AUTHENTICATE below: the encoder writes Unicode only.
+        if let Ok(mut v) = ChallengeMessage::decode(data)
+            && v.flags.contains(NegotiateFlags::UNICODE)
             && let Ok(enc) = v.encode()
         {
+            // A short (pre-VERSION) message decodes without a version; the
+            // encoder always writes the VERSION field.
+            if v.version.is_none() && v.flags.contains(NegotiateFlags::VERSION) {
+                v.version = Some(NtlmVersion::from_bytes([0; 8]));
+            }
             assert_eq!(
                 ChallengeMessage::decode(&enc).unwrap(),
                 v,
                 "NTLM CHALLENGE re-encode"
             );
         }
+        // The encoder writes Unicode only (the client refuses non-Unicode
+        // servers), so only Unicode messages round-trip.
         if let Ok(mut v) = AuthenticateMessage::decode(data)
+            && v.flags.contains(NegotiateFlags::UNICODE)
             && let Ok(enc) = v.encode()
         {
             // An old-layout message (payload before offset 88) decodes

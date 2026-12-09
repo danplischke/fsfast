@@ -91,6 +91,22 @@ pub struct Shared {
     pub root: Mutex<Option<std::path::PathBuf>>,
     /// Pages served verbatim.
     pub pages: Mutex<HashMap<String, Page>>,
+    /// Lost-response faults per request path, consumed one per request:
+    /// the request is applied, then its response is lost.
+    pub lose: Mutex<HashMap<String, Vec<Lose>>>,
+}
+
+/// How the response to a request the server *applied* is lost (the "error
+/// after effect" fault class of DST_PLAN section 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lose {
+    /// The connection is dropped before any byte of the response.
+    BeforeResponse,
+    /// Status and headers arrive, then the connection drops halfway through
+    /// the body.
+    MidBody,
+    /// A 500 although the request was applied.
+    ServerError,
 }
 
 impl Shared {
@@ -272,6 +288,41 @@ fn site(path: &str, port: u64) -> Option<Response> {
 }
 
 async fn handler(State(st): State<Arc<Shared>>, req: Request) -> Response {
+    let path = req.uri().path().to_owned();
+    let is_head = req.method() == Method::HEAD;
+    let resp = serve(st.clone(), req).await;
+    let lose = {
+        let mut l = st.lose.lock();
+        match l.get_mut(&path) {
+            Some(v) if !v.is_empty() => Some(v.remove(0)),
+            _ => None,
+        }
+    };
+    match lose {
+        None => resp,
+        Some(Lose::ServerError) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        // Unwinding out of the handler ends hyper's connection task, which
+        // closes the socket without a response; `resume_unwind` skips the
+        // panic hook, so nothing is printed.
+        Some(Lose::BeforeResponse) => std::panic::resume_unwind(Box::new("injected: lost")),
+        Some(Lose::MidBody) if is_head => std::panic::resume_unwind(Box::new("injected: lost")),
+        Some(Lose::MidBody) => {
+            let (mut parts, body) = resp.into_parts();
+            let data = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            parts.headers.insert(
+                header::CONTENT_LENGTH,
+                data.len().max(1).to_string().parse().unwrap(),
+            );
+            let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+                Ok(data.slice(..data.len() / 2)),
+                Err(std::io::Error::other("injected: connection lost mid-body")),
+            ];
+            Response::from_parts(parts, Body::from_stream(futures::stream::iter(chunks)))
+        }
+    }
+}
+
+async fn serve(st: Arc<Shared>, req: Request) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let h = req.headers().clone();

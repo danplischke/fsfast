@@ -1,0 +1,31 @@
+[package]
+name = "fsfast-sim"
+description = "Deterministic simulation testing for fsfast (test-only; never part of a wheel or release binary)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "dst"
+path = "src/bin/dst/main.rs"
+
+[dependencies]
+# The simulator installs its hooks through the seams of fsfast-core.
+fsfast-core = { workspace = true, features = ["sim"] }
+fsfast-memory.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+# `test-util` provides the paused clock (`Builder::start_paused`).
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The libc interposer of the `dst` binary (src/bin/dst/interpose.rs).
+libc = "0.2"
+
+[lints.rust]
+# Simulation jobs build with RUSTFLAGS="--cfg tokio_unstable" (docs/dst/simulator.md).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
