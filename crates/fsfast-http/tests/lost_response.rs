@@ -19,7 +19,6 @@ const LOSE: [Lose; 3] = [Lose::BeforeResponse, Lose::MidBody, Lose::ServerError]
 fn fs() -> HttpFileSystem {
     let mut o = Options::new();
     o.insert("max_retries".into(), Value::Int(3));
-    o.insert("retry_base_delay".into(), Value::Float(0.01));
     HttpFileSystem::from_options(o).unwrap()
 }
 

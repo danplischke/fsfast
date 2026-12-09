@@ -9,12 +9,23 @@
 #   GCS    fake-gcs-server container on 127.0.0.1:4443 (http, no auth)
 #   Azure  Azurite blob service container on 127.0.0.1:10000
 #          (account devstoreaccount1 with Azurite's well-known key; no ADLS Gen2/DFS)
+#   Proxy  (optional, not started by a bare `start`) toxiproxy container
+#          (ghcr.io/shopify/toxiproxy, host network) with its control API on
+#          127.0.0.1:8474 and one named proxy in front of every service:
+#          fsfast-s3 :19000, fsfast-smb :10445, fsfast-sftp :12222,
+#          fsfast-gcs :14443, fsfast-azure :20000 (fault-proxy tier,
+#          docs/dst/fault-proxy.md; the services themselves are untouched).
+#            start proxy   start it (idempotent)     env proxy   its settings
 #   status prints which services are listening
 #   diagnose prints status, container states (exit code, OOM kill) and the
 #            tail of every service's log (read-only; for CI failure steps)
 set -euo pipefail
 STATE="${FSFAST_TEST_STATE:-/tmp/fsfast-test}"
 cmd="${1:-start}"
+TOXIPROXY_IMAGE="${FSFAST_TOXIPROXY_IMAGE:-ghcr.io/shopify/toxiproxy:2.12.0}"
+TOXIPROXY_PORT=8474
+# name:listen-port:upstream-port of the named proxies `start proxy` creates.
+PROXIES="s3:19000:9000 smb:10445:445 sftp:12222:2222 gcs:14443:4443 azure:20000:10000"
 
 start_s3() {
   ensure_docker
@@ -122,9 +133,34 @@ CONF
   /usr/sbin/sshd -f "$STATE/sftp/sshd_config"
 }
 
+start_proxy() {
+  ensure_docker
+  if ! is_up "$TOXIPROXY_PORT"; then
+    docker rm -f fsfast-toxiproxy >/dev/null 2>&1 || true
+    # Host network: the proxy reaches Samba and sshd, which listen on the
+    # host's loopback only, and its listeners are on the host's loopback.
+    docker run -d --name fsfast-toxiproxy --network host "$TOXIPROXY_IMAGE" \
+      -host 127.0.0.1 -port "$TOXIPROXY_PORT" >/dev/null
+    for _ in $(seq 30); do is_up "$TOXIPROXY_PORT" && break; sleep 1; done
+  fi
+  # Named proxies for manual use (toxiproxy-cli, curl). The chaos driver
+  # creates its own private proxies on ephemeral ports instead, so runs do
+  # not disturb each other. Creating an existing proxy answers 409: fine.
+  for p in $PROXIES; do
+    IFS=: read -r name listen upstream <<<"$p"
+    curl -s -o /dev/null --noproxy '*' -X POST "http://127.0.0.1:$TOXIPROXY_PORT/proxies" \
+      -d "{\"name\":\"fsfast-$name\",\"listen\":\"127.0.0.1:$listen\",\"upstream\":\"127.0.0.1:$upstream\",\"enabled\":true}" || true
+  done
+}
+
 case "$cmd" in
   start)
     mkdir -p "$STATE"
+    if [ "${2:-}" = "proxy" ]; then
+      start_proxy || { echo "WARN: proxy failed to start" >&2; exit 1; }
+      "$0" env proxy
+      exit 0
+    fi
     # Idempotent: a service that is already listening is left alone, so
     # running `start` never disrupts other engineers' tests.
     for svc in s3:9000 smb:445 sftp:2222 gcs:4443 azure:10000; do
@@ -135,11 +171,22 @@ case "$cmd" in
     "$0" env
     ;;
   stop)
-    docker rm -f fsfast-s3 fsfast-gcs fsfast-azure >/dev/null 2>&1 || true
+    docker rm -f fsfast-s3 fsfast-gcs fsfast-azure fsfast-toxiproxy >/dev/null 2>&1 || true
     pkill -f "smbd.*$STATE/smb/smb.conf" || true
     [ -f "$STATE/sftp/sshd.pid" ] && kill "$(cat "$STATE/sftp/sshd.pid")" || true
     ;;
   env)
+    if [ "${2:-}" = "proxy" ]; then
+      # Only on request: the chaos tests are gated on FSFAST_TEST_TOXIPROXY
+      # and take minutes, so a plain `env` must not switch them on.
+      cat <<ENV
+export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
+export FSFAST_TEST_TOXIPROXY=http://127.0.0.1:$TOXIPROXY_PORT
+export FSFAST_TEST_PROXY_S3_ENDPOINT=http://127.0.0.1:19000 FSFAST_TEST_PROXY_SMB_PORT=10445 FSFAST_TEST_PROXY_SFTP_PORT=12222
+export FSFAST_TEST_PROXY_GCS_ENDPOINT=http://127.0.0.1:14443 FSFAST_TEST_PROXY_AZURE_ENDPOINT=http://127.0.0.1:20000/devstoreaccount1
+ENV
+      exit 0
+    fi
     cat <<ENV
 export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
 export FSFAST_TEST_S3_ENDPOINT=http://127.0.0.1:9000 FSFAST_TEST_S3_KEY=testkey FSFAST_TEST_S3_SECRET=testsecret
@@ -155,6 +202,8 @@ ENV
     for svc in s3:9000 smb:445 sftp:2222 gcs:4443 azure:10000; do
       if is_up "${svc#*:}"; then echo "${svc%%:*} up"; else echo "${svc%%:*} DOWN"; fi
     done
+    # Optional: not started by a bare `start`, so never reported as DOWN.
+    if is_up "$TOXIPROXY_PORT"; then echo "proxy up"; else echo "proxy off (optional: start proxy)"; fi
     ;;
   diagnose)
     # Read-only. Every command may fail (no docker, no journal, not root):
@@ -165,12 +214,12 @@ ENV
     endgroup() { if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::endgroup::"; fi; }
     group "containers"
     docker ps -a --filter name=fsfast- --format '{{.Names}}\t{{.Image}}\t{{.Status}}'
-    for c in fsfast-s3 fsfast-gcs fsfast-azure; do
+    for c in fsfast-s3 fsfast-gcs fsfast-azure fsfast-toxiproxy; do
       docker inspect -f "$c: status={{.State.Status}} exit_code={{.State.ExitCode}} oom_killed={{.State.OOMKilled}} restarts={{.RestartCount}} started={{.State.StartedAt}} finished={{.State.FinishedAt}} error={{.State.Error}}" "$c" 2>&1
     done
     docker stats --no-stream --format '{{.Name}}\tcpu={{.CPUPerc}}\tmem={{.MemUsage}}\tpids={{.PIDs}}' 2>&1
     endgroup
-    for c in fsfast-s3 fsfast-gcs fsfast-azure; do
+    for c in fsfast-s3 fsfast-gcs fsfast-azure fsfast-toxiproxy; do
       group "docker logs $c (tail)"
       docker logs --tail 200 "$c" 2>&1
       endgroup
@@ -190,7 +239,7 @@ ENV
     exit 0
     ;;
   *)
-    echo "usage: $0 start|stop|env|status|diagnose" >&2
+    echo "usage: $0 start [proxy]|stop|env [proxy]|status|diagnose" >&2
     exit 2
     ;;
 esac
