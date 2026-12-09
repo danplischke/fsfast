@@ -1,0 +1,106 @@
+# Nightly coverage-guided fuzzing of every parser and codec (DST plan,
+# section 4.8; docs/dst/fuzzing.md). Each target runs for a fixed time; the
+# corpus grown overnight is cached for the next night; crashers are uploaded
+# as artifacts and fail the job. The stable replay of the committed corpora
+# and regressions runs on every pull request as part of
+# `cargo test --workspace` (fuzz/targets/tests/replay.rs).
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds per target"
+        default: "180"
+      targets:
+        description: "Space-separated targets (empty: all)"
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fuzz:
+    name: cargo fuzz (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: smb
+            targets: smb_frame smb_message smb_fscc smb_auth smb_transform smb_roundtrip
+          - group: sftp-ssh
+            targets: sftp_packet sftp_frames sftp_roundtrip ssh_config known_hosts sftp_url
+          - group: objstore-http
+            targets: s3_xml azure_xml gcs_json http_links http_headers
+          - group: config-cli
+            targets: azure_connstr aws_config s3_paths paths cli_args
+    steps:
+      - uses: actions/checkout@v4
+      # The fuzz package is outside the main workspace and needs nightly
+      # (-Zsanitizer); the pinned stable toolchain is untouched.
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> ../target/fuzz"
+          key: fuzz-${{ matrix.group }}
+      - name: Restore the grown corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: target/fuzz/work
+          key: fuzz-corpus-${{ matrix.group }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.group }}-
+      - name: Build
+        run: |
+          cp Cargo.lock fuzz/Cargo.lock
+          cargo +nightly fuzz build --fuzz-dir fuzz --target-dir target/fuzz -O
+      - name: Fuzz
+        env:
+          SECONDS_PER_TARGET: ${{ github.event.inputs.seconds || '180' }}
+          ONLY: ${{ github.event.inputs.targets }}
+        run: |
+          targets="${{ matrix.targets }}"
+          if [ -n "$ONLY" ]; then
+            keep=""
+            for t in $targets; do
+              case " $ONLY " in *" $t "*) keep="$keep $t" ;; esac
+            done
+            targets="$keep"
+          fi
+          if [ -z "$targets" ]; then
+            echo "no target of this group selected"
+            exit 0
+          fi
+          # Two targets at a time on the 4-core runner (cargo-fuzz binaries
+          # are single-threaded).
+          FUZZ_NO_BUILD=1 fuzz/run.sh -t "$SECONDS_PER_TARGET" -p 2 $targets
+      - name: Save the grown corpus
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: target/fuzz/work
+          key: fuzz-corpus-${{ matrix.group }}-${{ github.run_id }}
+      - name: Upload crashers and logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashers-${{ matrix.group }}
+          path: |
+            target/fuzz/artifacts/
+            target/fuzz/*.log
+          if-no-files-found: ignore
+          retention-days: 30

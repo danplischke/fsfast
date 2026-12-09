@@ -1,0 +1,175 @@
+# cargo-fuzz package (libFuzzer, nightly toolchain only). Not a member of the
+# main workspace (the root Cargo.toml excludes fuzz/), so stable builds never
+# see it.
+# The target bodies live in fuzz/targets (fsfast-fuzz-targets), which the
+# main workspace builds on stable to replay the corpora. See
+# docs/dst/fuzzing.md.
+[package]
+name = "fsfast-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+fsfast-fuzz-targets = { path = "targets" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "smb_frame"
+path = "fuzz_targets/smb_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smb_message"
+path = "fuzz_targets/smb_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smb_fscc"
+path = "fuzz_targets/smb_fscc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smb_auth"
+path = "fuzz_targets/smb_auth.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smb_transform"
+path = "fuzz_targets/smb_transform.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smb_roundtrip"
+path = "fuzz_targets/smb_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sftp_packet"
+path = "fuzz_targets/sftp_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sftp_frames"
+path = "fuzz_targets/sftp_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sftp_roundtrip"
+path = "fuzz_targets/sftp_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "s3_xml"
+path = "fuzz_targets/s3_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "azure_xml"
+path = "fuzz_targets/azure_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gcs_json"
+path = "fuzz_targets/gcs_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_links"
+path = "fuzz_targets/http_links.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_headers"
+path = "fuzz_targets/http_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_config"
+path = "fuzz_targets/ssh_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "known_hosts"
+path = "fuzz_targets/known_hosts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sftp_url"
+path = "fuzz_targets/sftp_url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "azure_connstr"
+path = "fuzz_targets/azure_connstr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aws_config"
+path = "fuzz_targets/aws_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "s3_paths"
+path = "fuzz_targets/s3_paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "paths"
+path = "fuzz_targets/paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cli_args"
+path = "fuzz_targets/cli_args.rs"
+test = false
+doc = false
+bench = false

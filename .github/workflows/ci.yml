@@ -72,6 +72,13 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: clippy (fsf with only the in-process backends)
         run: cargo clippy -p fsfast-cli --no-default-features --features local,memory --all-targets --locked -- -D warnings
+      # Determinism contract for the simulation tests (docs/dst/contract.md):
+      # grep lint, shared-state site list, clippy with scripts/dst/clippy.toml.
+      # Warn-only until crates are listed in scripts/dst/deny-crates.txt.
+      - name: dst-lint (warn-only)
+        if: success() || failure()
+        continue-on-error: true
+        run: scripts/dst/lint.sh --clippy --locked
 
   # Early warning for the next toolchain bump: fmt and clippy on the latest
   # stable Rust instead of the pinned one. Non-blocking (a failure shows on
@@ -131,6 +138,11 @@ jobs:
       # No FSFAST_TEST_* variables are set: every service-backed test must
       # print a skip message and pass.
       - run: cargo test --workspace --locked
+      # The determinism seams with their simulation hooks compiled in
+      # (feature `sim`, test-only; the plain run above covers the production
+      # defaults).
+      - name: cargo test (determinism seams, feature sim)
+        run: cargo test -p fsfast-core -p fsfast-engine --features fsfast-core/sim,fsfast-engine/sim --locked --lib
 
   services:
     name: integration tests (live services) + Python tests

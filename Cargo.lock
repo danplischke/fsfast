@@ -85,6 +85,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 
 [[package]]
+name = "arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+
+[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -999,7 +1005,10 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "fastrand",
  "futures",
+ "getrandom 0.4.3",
+ "pin-project-lite",
  "tokio",
 ]
 
@@ -1018,6 +1027,26 @@ dependencies = [
  "proptest",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "fsfast-fuzz-targets"
+version = "0.1.0"
+dependencies = [
+ "arbitrary",
+ "bytes",
+ "fsfast-azure",
+ "fsfast-cli",
+ "fsfast-core",
+ "fsfast-gcs",
+ "fsfast-http",
+ "fsfast-http-transport",
+ "fsfast-s3",
+ "fsfast-sftp",
+ "fsfast-smb",
+ "fsfast-smb-proto",
+ "russh",
+ "serde_json",
 ]
 
 [[package]]

@@ -26,6 +26,16 @@
 //! runtime worker, and the future it polls must be one operation whose
 //! sub-futures are not meant to run concurrently (a batch of operations
 //! polled together would serialise their blocking steps).
+//!
+//! This module is also the determinism seam for threads (docs/dst/
+//! contract.md): production code does not call `tokio::task::spawn_blocking`
+//! or `std::thread::spawn` directly but [`blocking`], [`spawn_blocking`] or
+//! [`spawn_thread`]. With the `sim` feature a simulator can install a
+//! [`BlockingHook`] on its world thread that receives every closure that
+//! would have gone to the blocking pool or a new thread, and runs it as a
+//! schedulable step (docs/DST_PLAN.md sections 4.1 and 8.6). Without the
+//! feature nothing changes; with it but no hook installed, the cost is one
+//! thread-local read per pool dispatch (never on the inline path).
 
 use std::cell::Cell;
 
@@ -146,6 +156,11 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
+    #[cfg(feature = "sim")]
+    if let Some(h) = slot::current() {
+        return sim_impl::run_on_hook(&*h, BlockingKind::Pool, f).await;
+    }
+    #[allow(clippy::disallowed_methods)] // this is the seam
     match tokio::task::spawn_blocking(f).await {
         Ok(r) => r,
         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
@@ -153,6 +168,98 @@ where
             ErrorKind::Cancelled,
             format!("blocking task cancelled: {e}"),
         )),
+    }
+}
+
+/// Run `f` on a new, detached OS thread (`std::thread::spawn` with the
+/// handle dropped), for work that must not depend on a runtime, such as
+/// finishing a write after the runtime that started it is gone.
+///
+/// Under simulation with a [`BlockingHook`] installed the closure goes to
+/// the hook instead ([`BlockingKind::Thread`]).
+pub fn spawn_thread<F>(f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    #[cfg(feature = "sim")]
+    if let Some(h) = slot::current() {
+        h.spawn(BlockingKind::Thread, Box::new(f));
+        return;
+    }
+    #[allow(clippy::disallowed_methods)] // this is the seam
+    drop(std::thread::spawn(f));
+}
+
+#[cfg(feature = "sim")]
+pub use sim_impl::{BlockingHook, BlockingJob, BlockingKind, install_hook};
+
+#[cfg(feature = "sim")]
+mod slot {
+    crate::sim::hook_slot!(super::BlockingHook);
+}
+
+#[cfg(feature = "sim")]
+mod sim_impl {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::sync::Arc;
+
+    use crate::sim::HookGuard;
+    use crate::{Error, ErrorKind, Result};
+
+    /// A closure handed to a [`BlockingHook`]. It never panics (panics are
+    /// caught and delivered to the awaiting future) and must be run at most
+    /// once; dropping it unrun makes the awaiting future fail with
+    /// [`ErrorKind::Cancelled`], as when tokio's blocking pool shuts down.
+    pub type BlockingJob = Box<dyn FnOnce() + Send + 'static>;
+
+    /// Where production would have run a [`BlockingJob`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum BlockingKind {
+        /// tokio's blocking pool ([`super::spawn_blocking`], and
+        /// [`super::blocking`] when not inline).
+        Pool,
+        /// A dedicated thread ([`super::spawn_thread`]).
+        Thread,
+    }
+
+    /// The simulator's executor for blocking closures (feature `sim`).
+    pub trait BlockingHook: Send + Sync + 'static {
+        /// Take `job` and run it (on any thread, inline or later) or drop
+        /// it. Called on the thread that polls the dispatching future.
+        fn spawn(&self, kind: BlockingKind, job: BlockingJob);
+    }
+
+    /// Send blocking work on this thread to `hook` until the guard is
+    /// dropped.
+    pub fn install_hook(hook: Arc<dyn BlockingHook>) -> HookGuard {
+        super::slot::install_slot(Some(hook))
+    }
+
+    pub(super) async fn run_on_hook<T, F>(
+        hook: &dyn BlockingHook,
+        kind: BlockingKind,
+        f: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T> + Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        hook.spawn(
+            kind,
+            Box::new(move || {
+                let _ = tx.send(catch_unwind(AssertUnwindSafe(f)));
+            }),
+        );
+        match rx.await {
+            Ok(Ok(r)) => r,
+            Ok(Err(panic)) => resume_unwind(panic),
+            Err(_) => Err(Error::new(
+                ErrorKind::Cancelled,
+                "blocking task cancelled: the simulator dropped it",
+            )),
+        }
     }
 }
 
@@ -327,5 +434,74 @@ mod tests {
         }));
         assert!(r.is_err());
         assert!(!inline_allowed());
+    }
+
+    #[test]
+    fn spawn_thread_runs_on_another_thread() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let me = std::thread::current().id();
+        spawn_thread(move || tx.send(std::thread::current().id()).unwrap());
+        assert_ne!(rx.recv().unwrap(), me);
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn installed_hook_runs_blocking_work() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Runs jobs inline on the calling thread, or drops them.
+        #[derive(Default)]
+        struct Inline {
+            pool: AtomicUsize,
+            threads: AtomicUsize,
+            drop_jobs: std::sync::atomic::AtomicBool,
+        }
+        impl BlockingHook for Inline {
+            fn spawn(&self, kind: BlockingKind, job: BlockingJob) {
+                match kind {
+                    BlockingKind::Pool => self.pool.fetch_add(1, Ordering::SeqCst),
+                    BlockingKind::Thread => self.threads.fetch_add(1, Ordering::SeqCst),
+                };
+                if !self.drop_jobs.load(Ordering::SeqCst) {
+                    job();
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let me = std::thread::current().id();
+        let hook = Arc::new(Inline::default());
+        let g = install_hook(hook.clone());
+        // Both pool paths go to the hook, which here runs them on this thread.
+        assert_eq!(rt.block_on(blocking(thread_of())).unwrap(), me);
+        assert_eq!(rt.block_on(spawn_blocking(thread_of())).unwrap(), me);
+        let step = |_inline: bool| Attempt::Done(Ok(std::thread::current().id()));
+        assert_eq!(rt.block_on(blocking_deferrable(step)).unwrap(), me);
+        // Inline blocking does not consult the hook.
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(blocking(thread_of()));
+        assert!(allow_inline(true, || fut.as_mut().poll(&mut cx)).is_ready());
+        assert_eq!(hook.pool.load(Ordering::SeqCst), 3);
+        // Threads too.
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_thread(move || tx.send(std::thread::current().id()).unwrap());
+        assert_eq!(rx.try_recv().unwrap(), me);
+        assert_eq!(hook.threads.load(Ordering::SeqCst), 1);
+        // Panics propagate.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.block_on(spawn_blocking(|| -> Result<()> { panic!("hooked") }))
+        }));
+        assert!(r.is_err());
+        // A dropped job is a cancellation, like a pool shutting down.
+        hook.drop_jobs.store(true, Ordering::SeqCst);
+        let e = rt.block_on(spawn_blocking(thread_of())).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Cancelled);
+        drop(g);
+        // Uninstalled: the real pool again.
+        assert_ne!(rt.block_on(spawn_blocking(thread_of())).unwrap(), me);
     }
 }

@@ -248,7 +248,7 @@ where
             };
             let off = next;
             let fut = start(off, len);
-            set.spawn(async move { (off, len, fut.await, guard) });
+            fsfast_core::task::spawn_into(&mut set, async move { (off, len, fut.await, guard) });
             next += len as u64;
         }
         let Some(joined) = set.join_next().await else {

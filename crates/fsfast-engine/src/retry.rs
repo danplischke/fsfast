@@ -99,7 +99,9 @@ impl RetryPolicy {
     /// `[0, backoff_cap(retry)]`.
     pub fn delay_for(&self, retry: u32) -> Duration {
         let cap = u64::try_from(self.backoff_cap(retry).as_nanos()).unwrap_or(u64::MAX);
-        Duration::from_nanos(fastrand::u64(0..=cap))
+        // Through the entropy seam: fastrand's thread-local generator in
+        // production (as before), the world's seeded stream under simulation.
+        Duration::from_nanos(fsfast_core::entropy::u64_in(0..=cap))
     }
 }
 
@@ -352,6 +354,26 @@ mod tests {
         // Huge base delays saturate at max_delay instead of overflowing.
         let big = RetryPolicy::default().with_base_delay(Duration::MAX);
         assert_eq!(big.backoff_cap(5), big.max_delay);
+    }
+
+    /// The jitter goes through the entropy seam: a seeded source installed
+    /// by a simulator makes the backoff schedule reproducible.
+    #[cfg(feature = "sim")]
+    #[test]
+    fn jitter_uses_the_installed_entropy_source() {
+        use fsfast_core::entropy::{SeededEntropy, install_source};
+        let p = RetryPolicy::default()
+            .with_base_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_secs(10));
+        let schedule = |seed| {
+            let src = std::sync::Arc::new(SeededEntropy::new(seed));
+            let _g = install_source(src.clone());
+            let v: Vec<_> = (0..8).map(|k| p.delay_for(k)).collect();
+            assert_eq!(src.draws(), 8);
+            v
+        };
+        assert_eq!(schedule(1), schedule(1));
+        assert_ne!(schedule(1), schedule(2));
     }
 
     #[tokio::test(start_paused = true)]

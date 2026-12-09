@@ -1,0 +1,22 @@
+# File-level allowances for scripts/dst/lint.py: `<path glob> <rule|*>`.
+# Keep this list short: it is for the seam modules and the existing
+# environment seams, not for code that has not been converted yet (that
+# code shows up as warnings until its crate is converted, see
+# docs/dst/contract.md).
+
+# The five determinism seams in fsfast-core are where the banned calls live.
+crates/fsfast-core/src/clock.rs *
+crates/fsfast-core/src/entropy.rs *
+crates/fsfast-core/src/task.rs *
+crates/fsfast-core/src/blocking.rs *
+crates/fsfast-core/src/localio.rs *
+crates/fsfast-core/src/localio/* *
+crates/fsfast-core/src/sim.rs *
+
+# Existing environment seams (EnvFn, GcsEnv): the one place each backend
+# reads the real process environment.
+crates/fsfast-azure/src/options.rs environment
+crates/fsfast-gcs/src/env.rs environment
+
+# The simulator itself is test infrastructure, not production code.
+crates/fsfast-sim/* *

@@ -81,6 +81,15 @@ fn parse_page(bucket: &str, mut m: Map<String, Json>) -> Result<Page> {
     Ok(page)
 }
 
+/// Fuzzing entry point, not part of the API: parse one `objects.list`
+/// response body exactly as a listing request does and return the number
+/// of items, the number of prefixes and the next page token.
+#[doc(hidden)]
+pub fn fuzz_list_page(bucket: &str, body: &[u8]) -> Result<(usize, usize, Option<String>)> {
+    let page = parse_page(bucket, crate::client::parse_json_object(body)?)?;
+    Ok((page.items.len(), page.prefixes.len(), page.next))
+}
+
 impl GCSFileSystem {
     /// One `objects.list` request.
     pub(crate) async fn list_page(

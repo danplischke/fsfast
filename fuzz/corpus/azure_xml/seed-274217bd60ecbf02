@@ -1,0 +1,1 @@
+<!DOCTYPE x [<!ENTITY a "b">]><!-- c --><?pi x?><r a='1' b="2"><![CDATA[<raw>]]>&#x41;&#66;</r>

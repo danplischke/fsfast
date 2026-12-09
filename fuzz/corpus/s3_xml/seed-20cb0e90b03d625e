@@ -1,0 +1,1 @@
+<?xml version="1.0"?><Error><Code>NoSuchKey</Code><Message>The key &lt;x&gt; does not exist</Message><Region>eu-west-1</Region><Condition>If-Match</Condition><Endpoint>s3.eu-west-1.amazonaws.com</Endpoint></Error>

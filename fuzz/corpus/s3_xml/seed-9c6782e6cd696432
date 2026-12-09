@@ -1,0 +1,1 @@
+<ListAllMyBucketsResult><Buckets><Bucket><Name>b1</Name><CreationDate>2020-01-01T00:00:00.000Z</CreationDate><BucketRegion>us-east-1</BucketRegion></Bucket></Buckets><ContinuationToken>c</ContinuationToken></ListAllMyBucketsResult>

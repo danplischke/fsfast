@@ -7,10 +7,22 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Simulation hooks for deterministic simulation testing (docs/DST_PLAN.md).
+# Test-only: never enabled in wheels or release binaries. Every hook is inert
+# until a simulator installs it on a thread, so builds where Cargo's feature
+# unification switches this on behave like production builds.
+sim = []
+
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+# Production defaults of the entropy seam (`entropy`): fastrand for
+# non-cryptographic draws, getrandom for `fill_secure`.
+fastrand = "2"
 futures.workspace = true
+getrandom = "0.4"
+pin-project-lite = "0.2"
 tokio.workspace = true
 
 [dev-dependencies]

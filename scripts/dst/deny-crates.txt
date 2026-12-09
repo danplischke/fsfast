@@ -1,0 +1,4 @@
+# Crates whose determinism-contract findings fail CI (scripts/dst/lint.py and
+# the dst clippy run). A crate is added here in the same change that lands
+# its simulated world (docs/DST_PLAN.md section 4.2). Phase 0: none, the
+# lint is warn-only.

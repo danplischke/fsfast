@@ -1,0 +1,13 @@
+myhost
+Host *.example !bad.example myhost
+  HostName %h.real.example
+  Port 2222
+  User alice
+  IdentityFile ~/.ssh/id_%r@%h
+  IdentityAgent $SSH_AUTH_SOCK
+Match host foo* user alice
+  Compression yes
+Host *
+  ConnectTimeout 10
+  UserKnownHostsFile ~/.ssh/kh "/etc/ssh/k h"
+  StrictHostKeyChecking=accept-new

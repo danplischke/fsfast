@@ -16,7 +16,11 @@ members = [
     "crates/fsfast-azure",
     "crates/fsfast-py",
     "crates/fsfast-cli",
+    # Fuzz targets (stable corpus replay); the cargo-fuzz package in fuzz/ is a
+    # separate workspace, see docs/dst/fuzzing.md.
+    "fuzz/targets",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

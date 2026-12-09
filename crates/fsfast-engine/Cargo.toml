@@ -11,12 +11,14 @@ repository.workspace = true
 # Public in-memory mock `ReadHandle` / `PartSink` implementations for tests and
 # benchmarks (also usable from other crates' dev-dependencies).
 testing = []
+# Test-only: forwards to `fsfast-core/sim` (simulation hooks in the
+# determinism seams), so the engine's seam tests can run.
+sim = ["fsfast-core/sim"]
 
 [dependencies]
 fsfast-core.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
-fastrand = "2"
 futures.workspace = true
 parking_lot.workspace = true
 tokio.workspace = true
@@ -25,6 +27,7 @@ tracing.workspace = true
 [dev-dependencies]
 # Self dev-dependency: integration tests and benches get the `testing` mocks.
 fsfast-engine = { path = ".", features = ["testing"] }
+fastrand = "2"
 criterion = { version = "0.8", default-features = false, features = ["async_tokio", "cargo_bench_support"] }
 proptest = "1.5"
 tokio = { workspace = true, features = ["test-util"] }

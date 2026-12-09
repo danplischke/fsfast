@@ -8,18 +8,29 @@
 //! * [`ByteRange`], [`coalesce_ranges`]: range arithmetic.
 //! * [`blocking()`]: run blocking work inline (when the polling thread
 //!   allows it) or on tokio's blocking pool.
+//! * Determinism seams (docs/dst/contract.md): [`clock`] (wall clock),
+//!   [`entropy`] (randomness), [`task`] (spawning), [`blocking`] (blocking
+//!   pool and threads) and [`localio`] (local files). Each compiles to the
+//!   plain std/tokio call; with the `sim` feature a simulator can install
+//!   per-thread hooks through them (module [`sim`]).
 //!
 //! Backend crates expose a constructor with the signature
 //! `fn from_options(opts: fsfast_core::Options) -> fsfast_core::Result<Self>`
 //! so the Python bindings can build any backend from keyword arguments.
 
 pub mod blocking;
+pub mod clock;
+pub mod entropy;
 pub mod error;
 pub mod fs;
 pub mod info;
+pub mod localio;
 pub mod options;
 pub mod path;
 pub mod range;
+#[cfg(feature = "sim")]
+pub mod sim;
+pub mod task;
 pub mod value;
 
 pub use async_trait::async_trait;

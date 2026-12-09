@@ -48,7 +48,8 @@ where
 pub struct AbortOnDrop<T>(JoinHandle<T>);
 
 impl<T: Send + 'static> AbortOnDrop<T> {
-    /// Spawn `fut` on the current tokio runtime.
+    /// Spawn `fut` on the current tokio runtime (through the spawn seam,
+    /// [`fsfast_core::task::spawn`]).
     ///
     /// # Panics
     /// Outside a tokio runtime (like [`tokio::spawn`]).
@@ -56,7 +57,7 @@ impl<T: Send + 'static> AbortOnDrop<T> {
     where
         F: Future<Output = T> + Send + 'static,
     {
-        AbortOnDrop(tokio::spawn(fut))
+        AbortOnDrop(fsfast_core::task::spawn(fut))
     }
 }
 
@@ -191,6 +192,25 @@ mod tests {
         h.abort();
         let e = join_error(h.await.unwrap_err());
         assert_eq!(e.kind(), ErrorKind::Cancelled);
+    }
+
+    /// Background tasks go through the spawn seam, so a simulator sees them.
+    #[cfg(feature = "sim")]
+    #[tokio::test]
+    async fn abort_on_drop_spawns_through_the_seam() {
+        use fsfast_core::task::{PollGate, SpawnHook, SpawnInfo, install_spawn_hook};
+        #[derive(Default)]
+        struct Count(AtomicUsize);
+        impl SpawnHook for Count {
+            fn on_spawn(&self, _: SpawnInfo) -> Option<Box<dyn PollGate>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+        }
+        let hook = Arc::new(Count::default());
+        let _g = install_spawn_hook(hook.clone());
+        assert_eq!(AbortOnDrop::spawn(async { 7 }).await.unwrap(), 7);
+        assert_eq!(hook.0.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

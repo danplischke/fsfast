@@ -79,7 +79,7 @@ impl Drop for Gauge<'_> {
 fn delay(latency: Duration, jitter: Duration, bandwidth: Option<u64>, len: usize) -> Duration {
     let mut d = latency;
     if !jitter.is_zero() {
-        d += Duration::from_nanos(fastrand::u64(0..=jitter.as_nanos() as u64));
+        d += Duration::from_nanos(fsfast_core::entropy::u64_in(0..=jitter.as_nanos() as u64));
     }
     if let Some(bps) = bandwidth.filter(|b| *b > 0) {
         d += Duration::from_secs_f64(len as f64 / bps as f64);

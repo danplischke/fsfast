@@ -100,7 +100,11 @@ use fsfast_engine::budget::MemoryBudget;
 use fsfast_engine::stats::Stats;
 use fsfast_http_transport::HttpClient;
 
+#[doc(hidden)]
+pub use client::parse_json_object as fuzz_parse_json_object;
 pub use env::GcsEnv;
+#[doc(hidden)]
+pub use list::fuzz_list_page;
 pub use options::GcsOptions;
 pub use read::{GcsReadHandle, crc32c_b64, goog_hash_crc32c};
 pub use write::GcsWriteHandle;

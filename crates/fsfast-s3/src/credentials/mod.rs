@@ -601,7 +601,8 @@ pub fn default_chain(ctx: &ChainContext) -> ChainProvider {
 /// Credentials from a JSON document in the ECS/IMDS/credential_process
 /// shape (`AccessKeyId`, `SecretAccessKey`, `Token`/`SessionToken`,
 /// `Expiration`).
-pub(crate) fn credentials_from_json(v: &serde_json::Value, what: &str) -> Result<Credentials> {
+#[doc(hidden)]
+pub fn credentials_from_json(v: &serde_json::Value, what: &str) -> Result<Credentials> {
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).filter(|x| !x.is_empty());
     let bad = |m: &str| {
         Error::new(

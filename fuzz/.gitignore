@@ -1,0 +1,5 @@
+# cargo-fuzz outputs (crashers worth keeping are minimised into regressions/).
+/target
+/artifacts
+/coverage
+/Cargo.lock

@@ -1,0 +1,10 @@
+	http://example.com/data/
+<html><body><h1>Index of /data/</h1>
+<a href="../">../</a>
+<A HREF="sub/">sub/</A>
+<a class="x" href='file%201.txt'>file 1</a>
+<a
+ href="/abs/path.bin">abs</a>
+<a href="http://example.com/data/other.txt">other</a> https://example.com/data/bare?x=1&y=2
+<a href="https://elsewhere.org/x">x</a>
+</body></html>

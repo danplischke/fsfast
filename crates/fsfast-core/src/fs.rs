@@ -354,8 +354,11 @@ pub trait FileSystem: Send + Sync + fmt::Debug + 'static {
     }
 
     /// Upload a local file.
+    ///
+    /// The local side goes through [`crate::localio`] (the determinism seam
+    /// for local files: `tokio::fs` in production).
     async fn put_file(&self, local: &Path, remote: &str, opts: &WriteOptions) -> Result<()> {
-        let mut f = tokio::fs::File::open(local).await?;
+        let mut f = crate::localio::open(local).await?;
         let chunk = opts
             .block_size
             .unwrap_or(self.io_hints().request_size)
@@ -392,12 +395,15 @@ pub trait FileSystem: Send + Sync + fmt::Debug + 'static {
 
     /// Download to a local file, fetching chunks concurrently and writing them
     /// in order. A partially written local file is removed on failure.
+    ///
+    /// The local side goes through [`crate::localio`] (the determinism seam
+    /// for local files: `tokio::fs` in production).
     async fn get_file(&self, remote: &str, local: &Path) -> Result<()> {
         let h = self.open_read(remote, &ReadOptions::default()).await?;
         let hints = h.io_hints();
         let size = h.size();
         let res = async {
-            let mut f = tokio::fs::File::create(local).await?;
+            let mut f = crate::localio::create(local).await?;
             let chunks = split_range(0..size, hints.request_size.max(1) as u64);
             let mut s = stream::iter(chunks.into_iter().map(|r| {
                 let h = &h;
@@ -413,7 +419,7 @@ pub trait FileSystem: Send + Sync + fmt::Debug + 'static {
         .await;
         let _ = h.close().await;
         if res.is_err() {
-            let _ = tokio::fs::remove_file(local).await;
+            let _ = crate::localio::remove_file(local).await;
         }
         res
     }

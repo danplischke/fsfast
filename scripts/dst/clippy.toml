@@ -1,0 +1,111 @@
+# Determinism contract (docs/dst/contract.md, docs/DST_PLAN.md section 4.2):
+# APIs that a deterministic simulation cannot control.
+#
+# This file is deliberately NOT at the repository root: clippy would apply it
+# to the ordinary `cargo clippy -- -D warnings` run and fail every crate that
+# has not been converted yet. scripts/dst/lint.sh points clippy at it with
+# CLIPPY_CONF_DIR for the warn-only dst run. When the first crate becomes
+# deny-level, see "Promotion" in docs/dst/contract.md.
+#
+# The seam modules in fsfast-core carry `#[allow(clippy::disallowed_methods)]`
+# on the one call each that is the seam. `allow-invalid` keeps entries for
+# crates a given package does not depend on from producing config warnings.
+
+disallowed-methods = [
+    # Monotonic and wall-clock time.
+    { path = "std::time::Instant::now", reason = "use tokio::time::Instant (fsfast_core::clock::monotonic_now): std's clock ignores virtual time" },
+    { path = "std::time::SystemTime::now", reason = "use fsfast_core::clock::wall_now()" },
+
+    # Randomness.
+    { path = "fastrand::u8", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "fastrand::u16", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "fastrand::u32", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "fastrand::u64", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "fastrand::u128", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "fastrand::usize", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "fastrand::i32", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "fastrand::i64", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "fastrand::bool", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "fastrand::f32", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "fastrand::f64", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "fastrand::fill", reason = "use fsfast_core::entropy::fill", allow-invalid = true },
+    { path = "fastrand::shuffle", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "fastrand::alphanumeric", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "fastrand::Rng::new", reason = "seeded from the global generator; use Rng::with_seed(fsfast_core::entropy::u64())", allow-invalid = true },
+    { path = "getrandom::fill", reason = "use fsfast_core::entropy::fill_secure", allow-invalid = true },
+    { path = "getrandom::u32", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "getrandom::u64", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "getrandom::getrandom", reason = "use fsfast_core::entropy::fill_secure", allow-invalid = true },
+    { path = "aws_lc_rs::rand::fill", reason = "use fsfast_core::entropy::fill_secure (aws-lc cannot be seeded)", allow-invalid = true },
+    { path = "rand::rng", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "rand::thread_rng", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "rand::random", reason = "use fsfast_core::entropy", allow-invalid = true },
+    { path = "std::collections::hash_map::RandomState::new", reason = "not an entropy source; use fsfast_core::entropy" },
+
+    # Process identity.
+    { path = "std::process::id", reason = "inject through the options struct, or use the entropy seam for unique names" },
+    { path = "rustix::process::getuid", reason = "inject the user through the options struct", allow-invalid = true },
+
+    # Environment (allowed inside the existing Env/GcsEnv/EnvFn seams).
+    { path = "std::env::var", reason = "read the environment through the backend's environment seam" },
+    { path = "std::env::var_os", reason = "read the environment through the backend's environment seam" },
+    { path = "std::env::vars", reason = "read the environment through the backend's environment seam" },
+    { path = "std::env::vars_os", reason = "read the environment through the backend's environment seam" },
+
+    # Network.
+    { path = "tokio::net::TcpStream::connect", reason = "connect through the backend's connector seam" },
+    { path = "tokio::net::lookup_host", reason = "resolve through the backend's connector seam" },
+    { path = "std::net::TcpStream::connect", reason = "connect through the backend's connector seam" },
+
+    # Local files (outside fsfast-local's Sys and fsfast_core::localio).
+    { path = "std::fs::read", reason = "use fsfast_core::localio" },
+    { path = "std::fs::read_to_string", reason = "use fsfast_core::localio" },
+    { path = "std::fs::write", reason = "use fsfast_core::localio" },
+    { path = "std::fs::metadata", reason = "use fsfast_core::localio" },
+    { path = "std::fs::symlink_metadata", reason = "use fsfast_core::localio" },
+    { path = "std::fs::remove_file", reason = "use fsfast_core::localio" },
+    { path = "std::fs::rename", reason = "use fsfast_core::localio" },
+    { path = "std::fs::create_dir", reason = "use fsfast_core::localio" },
+    { path = "std::fs::create_dir_all", reason = "use fsfast_core::localio" },
+    { path = "std::fs::remove_dir", reason = "use fsfast_core::localio" },
+    { path = "std::fs::remove_dir_all", reason = "use fsfast_core::localio" },
+    { path = "std::fs::read_dir", reason = "use fsfast_core::localio" },
+    { path = "std::fs::copy", reason = "use fsfast_core::localio" },
+    { path = "std::fs::canonicalize", reason = "use fsfast_core::localio" },
+    { path = "std::fs::File::open", reason = "use fsfast_core::localio" },
+    { path = "std::fs::File::create", reason = "use fsfast_core::localio" },
+    { path = "std::fs::OpenOptions::open", reason = "use fsfast_core::localio::OpenOptions" },
+    { path = "tokio::fs::read", reason = "use fsfast_core::localio::read" },
+    { path = "tokio::fs::read_to_string", reason = "use fsfast_core::localio::read_to_string" },
+    { path = "tokio::fs::write", reason = "use fsfast_core::localio::write" },
+    { path = "tokio::fs::metadata", reason = "use fsfast_core::localio::metadata" },
+    { path = "tokio::fs::symlink_metadata", reason = "use fsfast_core::localio" },
+    { path = "tokio::fs::remove_file", reason = "use fsfast_core::localio::remove_file" },
+    { path = "tokio::fs::rename", reason = "use fsfast_core::localio::rename" },
+    { path = "tokio::fs::create_dir", reason = "use fsfast_core::localio" },
+    { path = "tokio::fs::create_dir_all", reason = "use fsfast_core::localio::create_dir_all" },
+    { path = "tokio::fs::remove_dir", reason = "use fsfast_core::localio" },
+    { path = "tokio::fs::remove_dir_all", reason = "use fsfast_core::localio" },
+    { path = "tokio::fs::read_dir", reason = "use fsfast_core::localio" },
+    { path = "tokio::fs::copy", reason = "use fsfast_core::localio" },
+    { path = "tokio::fs::canonicalize", reason = "use fsfast_core::localio" },
+    { path = "tokio::fs::File::open", reason = "use fsfast_core::localio::open" },
+    { path = "tokio::fs::File::create", reason = "use fsfast_core::localio::create" },
+    { path = "tokio::fs::OpenOptions::open", reason = "use fsfast_core::localio::OpenOptions" },
+
+    # Threads and blocking work.
+    { path = "std::thread::spawn", reason = "use fsfast_core::blocking::spawn_thread" },
+    { path = "std::thread::Builder::spawn", reason = "use fsfast_core::blocking::spawn_thread" },
+    { path = "tokio::task::spawn_blocking", reason = "use fsfast_core::blocking::{blocking, spawn_blocking}" },
+    { path = "tokio::runtime::Handle::spawn_blocking", reason = "use fsfast_core::blocking::spawn_blocking" },
+
+    # Task spawn.
+    { path = "tokio::task::spawn", reason = "use fsfast_core::task::spawn" },
+    { path = "tokio::runtime::Handle::spawn", reason = "use fsfast_core::task::spawn_on" },
+    { path = "tokio::task::JoinSet::spawn", reason = "use fsfast_core::task::spawn_into" },
+]
+
+disallowed-types = [
+    { path = "std::time::Instant", reason = "use tokio::time::Instant: std's clock ignores virtual time" },
+    { path = "std::collections::hash_map::RandomState", reason = "not an entropy source; for ordering use BTreeMap" },
+]

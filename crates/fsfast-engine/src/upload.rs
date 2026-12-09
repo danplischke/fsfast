@@ -490,7 +490,7 @@ impl<S: PartSink> PartUploader<S> {
         let guard = self.reserve(len).await?;
         let sink = self.sink.clone();
         let offset = self.next_offset;
-        self.in_flight.spawn(async move {
+        fsfast_core::task::spawn_into(&mut self.in_flight, async move {
             let _guard = guard;
             let res = sink.upload_part(n, part).await;
             (n, offset, len as u64, res)
