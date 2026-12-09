@@ -4,7 +4,7 @@
 > Python code without changes, has complete protocol support, and every
 > performance claim is backed by a benchmark.
 
-Status: draft v1 · 2026-11-24
+Status: draft v1 · 2026-11-24 · autotuner added 2026-12-09 (§4.9, §9.1)
 
 ---
 
@@ -43,6 +43,16 @@ Status: draft v1 · 2026-11-24
   exit criteria, compared both with fsspec and with the best native tool for
   that protocol (s5cmd/CRT, the kernel CIFS client, OpenSSH `sftp`, azcopy,
   and so on).
+- **The settings tune themselves (§4.9).** An autotuner adjusts part
+  sizes, stream counts, outstanding requests, coalescing gaps and readahead
+  from measured throughput, RTT and throttling. It classifies each file's
+  access pattern, remembers what it learned per endpoint for the next
+  process, and `fsf tune` emits a pinned `storage_options` profile from a
+  recorded trace. Explicit user options always win, and the objective
+  counts requests (cloud cost) by price class, not only speed. The owner
+  ranks it among the most important features. The parts outside the
+  directories DST Phase 0 is editing start now; the engine loops follow
+  DST Phase 1, and the object-store loops ship first (§9.1).
 
 ---
 
@@ -63,6 +73,10 @@ Status: draft v1 · 2026-11-24
    SMB dialect downgrade, no NTLMv1 and no SMB1.
 5. **Reproducible benchmarks**, published continuously, with regression gates
    in CI.
+6. **Self-tuning without surprises.** Online control loops and per-endpoint
+   learned profiles get close to the best static configuration without
+   user effort. They are never more than 5% worse than the defaults, never
+   override an explicit option, and count cloud cost (§4.9).
 
 ### Non-goals (for 1.0)
 - SMB1/CIFS, SMB Direct (RDMA) and ADLS Gen1 (`adl://`, retired Feb 2024).
@@ -112,7 +126,10 @@ tells us which of these matter most for each backend.
 just faster primitives; (2) a core built around file handles, which stateful
 protocols need; (3) one shared I/O engine (coalescing, prefetch, caching,
 adaptive concurrency) behind every backend; (4) compliance first, with a
-published interop matrix and continuous benchmarks.
+published interop matrix and continuous benchmarks; (5) an autotuner that
+adapts every size and concurrency knob to the measured endpoint, with cost
+in its objective and learned profiles that persist between processes
+(§4.9). CRT and s5cmd use static targets.
 
 ---
 
@@ -134,7 +151,7 @@ published interop matrix and continuous benchmarks.
  ├─────────────────────────────────────────────────────────────────┤
  │ fsfast-engine: range coalescing · adaptive readahead ·          │
  │ automatic ranged GET · multipart · memory budget · AIMD          │
- │ concurrency · retries/hedging · batch ops                        │
+ │ concurrency · retries/hedging · batch ops · autotuner (§4.9)     │
  │ fsfast-cache: memory block LRU · disk block cache · whole-file   │
  ├─────────────────────────────────────────────────────────────────┤
  │ fsfast-core: FileSystem / ReadHandle / WriteHandle traits,      │
@@ -150,7 +167,7 @@ published interop matrix and continuous benchmarks.
 ```
 crates/
   fsfast-core/            traits, FileInfo, Capabilities, Path/URL model, errors, config
-  fsfast-engine/          I/O scheduler (see 4.5)
+  fsfast-engine/          I/O scheduler (see 4.5), autotuner `tune` + endpoint registry (see 4.9)
   fsfast-cache/           memory + disk block caches, whole-file cache
   fsfast-http-transport/  hyper 1.x client, custom pool/connector, TLS, proxy, retry policy
   fsfast-local/  fsfast-memory/
@@ -161,7 +178,7 @@ crates/
   fsfast-ftp/  fsfast-archive/ (zip, tar)  fsfast-reference/  fsfast-hdfs/ (wraps hdfs-native)
   fsfast-testkit/         backend conformance suite, fault injection, golden FileInfo schemas
   fsfast-bench/           macro-benchmark runner (Rust side)
-  fsfast-cli/             `fsf` binary: ls/cat/cp/sync/bench
+  fsfast-cli/             `fsf` binary: ls/cat/cp/sync/bench/tune
   fsfast-py/              PyO3 module `fsfast._core`
 python/fsfast/            fsspec subclasses, registration, .pyi stubs
 bench/                    workloads, docker-compose emulators, netem scripts, baseline runners
@@ -253,6 +270,10 @@ Key decisions:
 
 ### 4.5 I/O engine (the shared performance layer)
 
+Today these features use settings fixed when the filesystem is built.
+The autotuner (§4.9) turns the gaps, request sizes, readahead and
+concurrency below into online control loops.
+
 | Feature | Behaviour |
 |---|---|
 | **Range coalescing** | Merges vectored reads whose gap is under a threshold (backend-tuned, e.g. 1 MiB for S3, ~0 for SMB/local) and splits merged ranges larger than the ideal request size. Used by `cat_ranges`, Parquet footers, and zarr/kerchunk chunk reads. |
@@ -304,6 +325,8 @@ Key decisions:
   - OpenTelemetry export is optional.
   - Request counts matter because they are cloud cost, and the benchmarks
     report them.
+  - Every autotuner decision appears in `stats()["tuner"]` and in the
+    `fsfast::tune` log target, with its reason (§4.9).
 - **Security:**
   - TLS: rustls with aws-lc-rs and the OS trust store (`rustls-platform-verifier`).
     certifi or a custom CA can be used instead.
@@ -330,6 +353,772 @@ Key decisions:
 | Python | pyo3, pyo3-async-runtimes, maturin | abi3 (3.10+) plus separate free-threaded wheels |
 | Allocator | mimalloc (feature flag) | |
 | Testing | proptest, cargo-fuzz, criterion, testcontainers; pytest, hypothesis | |
+
+### 4.9 Autotuner
+
+The owner calls this one of the most important features. It is numbered
+4.9 only so that the existing §4.6–4.8 references in code stay valid; it
+belongs with the engine (§4.5).
+
+**Starting point (2026-12-09).** fsfast has about 55 user-facing tuning
+options and about 60 hard-coded performance constants. Only three things
+adapt at runtime:
+- the per-host AIMD limiter in the HTTP transport
+  (`crates/fsfast-http-transport/src/client.rs:165-188, 272-301`). It
+  reacts to loss only: the latency signal exists (`latency_aimd`) but no
+  option turns it on, and the limit is not shown in `stats()`. Decreases
+  are de-duplicated by a decrease-generation counter (a CAS per decrease,
+  `crates/fsfast-engine/src/aimd.rs:277-284`), not by a time-based epoch.
+  Increases happen only when the limit is in use (`in_flight × 2 ≥ limit`,
+  `aimd.rs:219, 241-243`). The limiter map drops idle hosts, and with them
+  their learned limits, once it tracks `MAX_TRACKED_HOSTS` (1,024) hosts
+  (`client.rs:283-285`);
+- the Linux-style readahead window (`crates/fsfast-engine/src/reader/readahead.rs:60-120`),
+  which only knows "sequential" or "random": any non-sequential read
+  resets the window to 0 (`readahead.rs:115-118`), so it collapses instead
+  of shrinking;
+- the SFTP READ window (`crates/fsfast-sftp/src/handle.rs:220-240`), which
+  only grows and does not use RTT, unlike what §6.6 promises.
+
+Every size knob (part size, request size, chunk size, coalescing gap) is
+fixed when the filesystem is built. `IoHints` is a `Copy` struct cached in
+the instance and copied into each handle at open
+(`crates/fsfast-s3/src/read.rs:222, 304-316`). Nothing is shared per
+endpoint across instances. Only `MemoryBudget::global()` is process-wide.
+Two promises in §4.5 do not exist yet: concurrency derived from
+`target_throughput`, and AIMD per bucket prefix. The autotuner delivers
+them, together with a readahead window that shrinks gradually.
+
+The Python layer also hides today's real defaults. `S3FileSystem._open`
+passes `block_size or self.default_block_size` (50 MiB, s3fs's
+`default_block_size`) and `cache_type or self.default_cache_type`
+(`python/fsfast/_s3.py:620-622`); GCS does the same with 16 MiB
+(`_gcs.py:568`). `FsfastFile` forwards the block size as an explicit
+value, defaults `cache_type="readahead"` and forwards
+`cache_options["request_size"]`/`["concurrency"]` on every open
+(`python/fsfast/_file.py:67-111`), and `crates/fsfast-s3/src/read.rs:305-306`
+turns the block size into `hints.request_size`. So **every Python S3
+`open()` reads with 50 MiB requests today, not 8 MiB**, and its readahead
+maximum is clamp(8 × 50 MiB) = 128 MiB (`reader/mod.rs:473`). Phases A0a
+and A0b make this visible without changing it; changing it is a separately
+benchmarked step (§9.1, A0c).
+
+#### Goals and non-goals
+
+Goals:
+1. **Start tuned.** A second process that talks to the same endpoint
+   starts from what earlier processes learned, including short-lived ones
+   that never moved a knob (level 3 persists estimator state, not only
+   knob values).
+2. **Converge online.** On a stationary link, reach at least 90% of the
+   best static configuration for the workload within a bounded number of
+   epochs. Follow changes in RTT, bandwidth and throttling.
+3. **Never be meaningfully worse than the defaults.** For runs of at least
+   60 s or 1,000 requests, the lower 90% confidence bound of
+   tuned ÷ defaults on the selected objective is at least 0.95. The regret
+   guard below enforces this at runtime against the defaults themselves,
+   not against whatever the session started from. Shorter runs and the
+   STARTUP phase carry no such guarantee; they are bounded by the hard caps
+   and the request bound instead.
+4. **Count cost, not only speed.** Requests (by price class) and wasted or
+   billed bytes are terms in the objective, and a hard request bound per
+   objective holds whatever the throughput gain.
+5. **Explain every decision**, in `stats()`, in the logs and in
+   `fsf tune --explain`.
+6. **Be deterministic under simulation.** Time comes only from the clock
+   seam and randomness only from the entropy seam
+   (`crates/fsfast-core/src/clock.rs`, `entropy.rs`). Learned state lives in
+   an injected registry, not in process statics. Same seed, same decisions
+   ([DST_PLAN.md](DST_PLAN.md) §4.2).
+
+Non-goals:
+- **No semantic changes, ever.** The tuner never touches consistency,
+  checksums (`verify_crc32c`), version pinning, SSE, conditional writes,
+  composite or parallel-composite uploads, `fixed_upload_size`,
+  `strict_delete`, `speculative_info`, or the mechanism thresholds
+  (`copy_threshold`, `simple_upload_threshold`, Azure's single-shot
+  Put Blob threshold, which also decides whether Azure stores a
+  Content-MD5). It tunes parameters within a mechanism. It never switches
+  mechanisms (the gcloud composite-upload lesson: hidden billing and
+  checksum changes). **Multipart ETags stay reproducible:** the same file
+  uploaded twice with the same profile gets the same part layout, because
+  the upload part size is decided once per upload from deterministic inputs
+  (loop 4). Sync tools that compare ETags (rclone, `aws s3 sync`, user
+  checksum scripts) therefore do not re-upload.
+- No tuning of timeouts, retry counts, TLS, auth, SMB dialects, signing or
+  encryption, or the runtime thread counts (`FSFAST_WORKER_THREADS`).
+- No daemon and no coordination across hosts. Within one host, processes
+  that tune the same endpoint see each other only through small heartbeat
+  files in the profile directory (level 3), so N workers do not each claim
+  the whole endpoint.
+- No telemetry leaves the machine. No trained models are shipped.
+
+#### Knob inventory
+
+"Level" is the level of the tuner that owns the knob (see the next
+subsection). Defaults are today's values. Every resource has exactly one
+owning controller; other knobs that touch it are derived from that owner,
+never probed on their own.
+
+| Knob | Backends (option names) | Default today | Adaptive today? | What the tuner will do | Level |
+|---|---|---|---|---|---|
+| Concurrent requests per endpoint (**owner of total in-flight requests**) | S3/GCS/Azure/HTTP: `limit_per_host`, S3 `config_kwargs.max_pool_connections` (`crates/fsfast-http-transport/src/config.rs:390`, `crates/fsfast-s3/src/options.rs:325`) | AIMD starts at 16 (`config.rs:49`), capped at 64 (`:46`) | Yes: loss-based AIMD per host, per client | Move the limiter into the per-endpoint registry so instances share it; keep learned state when an idle entry is evicted. Add a utilization-gated latency-gradient decrease based on TTFB. Throttle governor in front of it | 1 |
+| Throttle recovery / adaptive retry | S3 `retries.mode` (accepted, **ignored**: `crates/fsfast-s3/src/options.rs:407`); GCS retry delays (`crates/fsfast-gcs/src/options.rs:150-156`) | Retry with full jitter, 100 ms–20 s (`crates/fsfast-engine/src/retry.rs:43-50`); `Retry-After` honoured | Partly: one AIMD cut per decrease generation | Token-bucket rate governor with CUBIC-style recovery and a time-based epoch. Makes `retries.mode="adaptive"` real | 1 |
+| HTTP connections per host (h2) | `http2` (`config.rs:213`, on by default); GCS and Azure negotiate h2 by ALPN | One h2 connection per host carries all streams | No | For h2 endpoints, the number of h2 connections is the knob that adds bandwidth (streams on one connection share one congestion window). Probed on the per-connection rate | 1 |
+| Ranged-GET part size | S3/GCS/Azure `request_size`; HTTP `block_size`; Python `open(block_size=…)` | 8 MiB in Rust and the CLI; **50 MiB for Python S3 `open()`** and 16 MiB for Python GCS `open()` (the class default is forwarded as explicit); HTTP 5 MiB (`crates/fsfast-http/src/lib.rs:67`) | No | Part size from the single-connection rate × TTFB plus a retransmit-cost term, within [4 MiB, 64 MiB] in 1 MiB steps (the bracket includes today's 50 MiB) | 1 |
+| Ranged-GET streams per read | `max_concurrency` (S3/GCS/Azure); HTTP fixed at 8 (`crates/fsfast-http/src/lib.rs:73`) | 16 | No (only the budget gates them: `crates/fsfast-engine/src/parallel.rs:43`) | **Derived, never probed:** min(endpoint limit ÷ active readers, ⌈2 × BDP ÷ part⌉), within the budget share | 1 |
+| Upload part size | S3 `part_size`; Azure upload block; PartSizer (`crates/fsfast-engine/src/upload.rs:157-255`) | S3 16 MiB, Azure 8 MiB; fixed doubling schedule | No (a fixed schedule) | Decided once at upload start from (expected size, profile or pinned value), deterministic for that input; per-backend limits from `UploadConfig` (`min_part_size`, `max_part_size`, `max_parts`); optional equal-parts mode. Never changed during an upload | 3/4 |
+| Upload concurrency | S3 `max_concurrency`; Azure `upload_concurrency` | 16 / 8 | No | Online, as a derived share of the endpoint limit, driven by PUT delivery rate | 1 |
+| GCS resumable chunk | `upload_chunk_size` (`crates/fsfast-gcs/src/options.rs:222`) | 16 MiB (256 KiB steps, max 256 MiB) | No | The only GCS upload knob, because one chunk is in flight (`crates/fsfast-gcs/src/write.rs:1-30`). Chunk sizes do not change the stored object, so it is tuned online between chunks, with a retransmit-cost term | 1 |
+| Coalescing gap | `IoHints.coalesce_gap`; every coalescing site (core `cat_ranges` `fs.rs:484`, GCS vectored read `read.rs:507`, local handles `handles.rs:230`, `plan_ranges` `crates/fsfast-py/src/ops.rs:754-816`) | 1 MiB object stores; 64 KiB SMB/local; 256 KiB SFTP; guard 64 KiB | No | One shared planner in fsfast-engine: Arrow's BDP rule plus price-weighted request and byte costs (loop 6) | 1 |
+| Maximum coalesced range | `IoHints.max_coalesced` | 32 MiB (object stores) | No | gap × f/(1−f), f = 0.9, capped at 64 MiB | 1 |
+| Readahead window | `ReaderConfig` (`crates/fsfast-engine/src/reader/mod.rs:131-161, 473`); Python `cache_options` | min 256 KiB, max 8 × request_size within [1, 128] MiB (128 MiB for Python S3 today) | Yes: per handle, binary, resets to 0 | The level 2 classifier picks the strategy; the maximum comes from the BDP; a cap on wasted bytes per file | 2 |
+| Block cache size | `cache_options.maxblocks` | 32 blocks (`reader/mod.rs:57-75`) | No | ARC-style ghost hits size it within the budget | 2 |
+| Write-behind buffer for small writes | `FsfastFile` write buffer (block size) | the block size | No | Sized per file from observed write sizes, within the budget share | 2 |
+| Hedged-request delay | new (§4.5 "Hedged requests", not yet implemented) | off | No | Hedge a small GET after its size bucket's p95 TTFB; extra requests charged to the request bound; off under `"cost"` | 1 |
+| Listing fan-out | `find`/`walk` prefix-parallel listing (§4.5) | fixed | No | Number of concurrent prefix listings, as a derived share of the endpoint limit | 1 |
+| SFTP outstanding requests | `max_inflight` (`crates/fsfast-sftp/src/options.rs:308-309`, accepts 1–1024) | 64; slow start from 8 (`handle.rs:44`) | Grow only, per handle | Window = BDP ÷ request size, with Vegas-style decrease on RTT inflation | 1 |
+| SFTP request size | `read_chunk_size`/`write_chunk_size` | Server `limits@openssh.com`, else 32 KiB (`crates/fsfast-sftp/src/session.rs:46`) | No | Stays at the server limit online; only `fsf tune` may lower it | 4 |
+| SMB outstanding requests | `max_inflight`, `max_credits` (`crates/fsfast-smb/src/config.rs:242,251`) | 16 per operation; target 2048 credits | Server credits only | Window = BDP ÷ request size, capped by `credits.available() ÷ credit_charge(request size)` (⌈len ÷ 64 KiB⌉ credits per request). Credit starvation counts as a throttle signal | 1 |
+| SMB read chunk | `read_chunk_size` (`config.rs:245`) | 2 MiB, clamped to MaxRead | No (clamped once) | A one-rung-at-a-time ladder {512 KiB … MaxRead} | 1 |
+| SMB write chunk | `write_chunk_size` (`config.rs:248`) | 2 MiB | No | Offline only: writes swung up to 3× with no pattern (`docs/dev/wave2-reports.md:92`) | 4 |
+| Connections (SMB, SFTP) | `connections` (`crates/fsfast-smb/src/config.rs:254`, `crates/fsfast-sftp/src/options.rs:305`) | 4, created lazily | Lazy growth to the cap | Add a connection when a probe shows the aggregate rate rises (per-channel crypto limit). The existing 5 s backoff (`crates/fsfast-sftp/src/pool.rs:28-30`) applies only after a failed connection attempt; probes have their own epoch | 1 |
+| Batch fan-out | Python `batch_size` (`python/fsfast/_base.py:170, 218-227`); S3/GCS delete concurrency 16/32 (`crates/fsfast-s3/src/ops.rs:28-32`, `crates/fsfast-gcs/src/ops.rs:20`) | 1280 or `io_hints().max_concurrency` (16) | No | A derived share of the per-endpoint limit instead of a fixed 16. At 20 ms RTT, 16-way gives about 800 files/s against the references' about 6,400 (`docs/BENCHMARKS.md:594-612`) | 1 |
+| Parquet footer prefetch | none (new) | none | No | Learned footer size per endpoint and suffix (level 2) | 2 |
+| Pool idle size, `rotate_dns` | `pool_max_idle_per_host`, `rotate_dns` (`config.rs:158, 196`) | per-host maximum; off | No | Profile-only: set from the profile or `fsf tune`, never moved online | 3 |
+| Copy part size | S3 `copy_part_size` | 64 MiB | No | Profile and `fsf tune` only | 3/4 |
+| Memory budget | `FSFAST_MEMORY_BUDGET` (`crates/fsfast-engine/src/budget.rs:51`) | min(2 GiB, RAM/4) per process | Implicit pressure, not recorded | **Not tuned.** It is the hard cap for every controller, and controllers aim well below it (see "Memory"). When the user has not set it and level 3 sees N fsfast processes on the host, the default becomes min(2 GiB, RAM ÷ (4 × N)). It becomes visible in `stats()`, and Python can resize it (`budget.rs:156`) | — |
+
+Knobs with no option name today (coalescing gap, maximum coalesced range,
+readahead maximum, h2 connections per host, hedge delay) get fsfast-only
+options (`coalesce_gap`, `max_coalesced`, `readahead_max`,
+`http2_connections`, `hedge_after`) so that users and `fsf tune` can pin
+them.
+
+#### Structure: where it lives
+
+- **`fsfast-engine::tune`** holds the controllers. Each one is a pure state
+  machine, `(state, Observation) → (state, Decision)`, with no I/O,
+  clock or RNG of its own. This makes the controllers unit-testable and
+  able to replay traces, and lets shuttle and loom model them (DST_PLAN
+  §4.6).
+- **`EndpointRegistry`** is a value, not a process static. It is passed as
+  `Arc<EndpointRegistry>` through the HTTP client builder and the backend
+  constructors (SMB and SFTP pools take it the same way). Production code
+  uses `EndpointRegistry::process_default()`, created lazily; a DST world
+  installs its own through a seam modelled on `localio::install`
+  (`crates/fsfast-core/src/localio.rs:537`), which returns a guard and
+  drops the registry with the world, so no learned state leaks between
+  worlds run one after another in one process. The lazily created default
+  is listed explicitly in the DST lint allow-list (DST_PLAN §4.2, "Global
+  state"). Two processes are modelled as two registries in one world.
+- **Entries** are keyed by `EndpointKey { protocol, host, port, namespace
+  (bucket, container or share), optional prefix, negotiated HTTP version }`.
+  Each entry holds the shared limiter, the live `TunedHints`, aggregated
+  Stats, the decision log and the profile state. S3, GCS and Azure
+  filesystem instances are not bound to a bucket, and S3 resolves its host
+  and region lazily (`crates/fsfast-s3/src/lib.rs:187-203`), so an entry is
+  created on the **first request** to each (endpoint, namespace), after host
+  and region resolution. That is when the registry loads the matching
+  profile from the store and applies it. A client shared across buckets
+  still gets one entry per bucket. Profiles therefore work identically for
+  Python, the `fsf` CLI and Rust users; fsfast-py does no profile loading
+  of its own. When the registry evicts an idle entry (the successor of
+  today's `MAX_TRACKED_HOSTS` rule), it keeps the learned estimators in a
+  compact cold map and hands them to the profile store, instead of
+  dropping them.
+- **Pins per instance.** The fsspec instance cache stays as it is. Two
+  instances with different options that talk to one endpoint share its
+  limiter; a per-instance pin (for example `max_concurrency=8`) is a local
+  semaphore layered on top of the shared limiter, never a change to it.
+- **Dynamic hints.** `TunedHints` holds atomics. Handles take a snapshot
+  per operation, not per open, so long-lived handles follow the tuner.
+  `FileSystem::io_hints()` is already a method, so making it return a live
+  snapshot needs no core trait change; only the handle-level copies of
+  `self.inner.hints` (for example `crates/fsfast-s3/src/read.rs:222, 304`)
+  change. `IoHints` in core stays as it is.
+- **One range planner.** The amplification guard and the cost-aware gap
+  (loop 6) move into a shared planner in fsfast-engine (or into core as an
+  additive function, decided in the core ADR). Every coalescing site
+  (core's default `cat_ranges`, the GCS vectored read, local handles,
+  `plan_ranges` in fsfast-py) calls it with the gap from the backend's live
+  `io_hints()`, so Rust, CLI and Python callers get the same plan.
+- **Observations.** `record_request` (`crates/fsfast-engine/src/stats.rs:295`)
+  gains bytes, TTFB, the request's price class (GET/HEAD versus
+  PUT/POST/LIST/COPY), the in-flight count and limit at issue, whether a
+  caller was waiting for the result (the app-limited flag of level 1), and
+  the negotiated HTTP version. This adds size-bucketed latency histograms.
+  Without them, throughput per request size cannot be measured today.
+- **Explicit options.** `OptionReader` (`crates/fsfast-core/src/options.rs:54-208`)
+  gains an additive record of the keys that were present. Per-open values
+  get the same treatment: the Python classes (S3, GCS, Azure, HTTP, SMB,
+  SFTP, local) pass `None` for `block_size`, `cache_type` and each
+  `cache_options` key unless the caller supplied it, and the class default
+  travels next to it as a separate "effective default" value. A per-backend
+  table maps option names to knobs and to their pin kind (below). Today
+  only some options track this (S3's `default_block_size` flag,
+  `crates/fsfast-s3/src/options.rs:125`).
+- **The known "default looks explicit" bug blocks level 2.** Until A0a
+  and A0b land, every Python open reports its `block_size` (`_s3.py:620`,
+  `_gcs.py:568`), its `cache_type` (`_s3.py:622`, `_file.py:68, 107`) and
+  its `cache_options` `request_size`/`concurrency` (`_file.py:110-111`) as
+  user-set, so all of them would count as pins and level 2 would never run.
+  A0a (Python) and A0b (Rust) fix the plumbing without changing the
+  effective values; a test checks that a default `fs.open()` reports
+  source `default`, not a `user-*` source, in `stats()["tuner"]`.
+
+**Timescales and ownership.** Loops that share a bottleneck oscillate when
+they react to each other. Each resource therefore has one owner, the loops
+are separated by timescale, and only one size knob per endpoint probes in
+any epoch. The scheduler hands out a probe token in turn, with a seeded
+random phase per process so that processes do not probe in lockstep.
+
+| Loop | Owns | Reacts every | Signal |
+|---|---|---|---|
+| Throttle governor | Request rate ceiling | Response (ms), at most one cut per time epoch | 429, 503 SlowDown, credit starvation, SFTP stall, timeouts |
+| Per-endpoint limiter | Total in-flight requests (streams per read, upload concurrency, batch and listing fan-out are derived shares) | Time epoch: max(2 × min RTT, 100 ms) | Delivery rate, TTFB gradient, utilization |
+| Size knobs (part, request, chunk, gap, readahead maximum, h2 connections, SMB/SFTP connections) | Their own value | Size epoch: ≥ 2 s and ≥ 32 backlogged samples (constants calibrated, see "Objective") | Per-request efficiency |
+| Per-file strategy | One file's readahead and cache | Per open file | Access pattern |
+| Profiles | Starting values | Per session | Aggregated estimates |
+
+#### Level 1: online control loops
+
+All size and concurrency controllers share one shape, borrowed from BBR:
+- **App-limited samples.** fsspec use is often app-limited: pandas or Arrow
+  decode between reads, and a Python consumer drains slowly. A sample is
+  tagged app-limited when, at issue, the in-flight count was below the
+  limit or window or no caller was waiting (BBR's `is_app_limited`).
+  App-limited samples never raise the BtlBw maximum and never enter probe
+  comparisons; when most of an epoch is app-limited, the controller skips
+  probes and growth for that epoch, and the knobs stay where they are
+  instead of ratcheting down towards the consumer's pace.
+- **Estimators:** the windowed maximum of the backlogged delivery rate over
+  the last 10 epochs (BtlBw), the windowed minimum of TTFB or RTT over 10 s
+  (RTprop), and a cached **single-connection rate**: the per-connection
+  delivery rate measured while few requests were in flight, refreshed
+  during floor re-measurement. These are not averages: cloud latency is
+  heavy-tailed.
+- **States:** STARTUP doubles the knob while the backlogged delivery rate
+  grows at least 25% per epoch, and leaves after 3 epochs without growth.
+  Then a probe cycle repeats: one epoch at ×1.25 (UP), one epoch at ×0.8
+  (DRAIN), then six epochs holding. Its phase starts at a seeded random
+  offset.
+- **Comparison and hysteresis:** probes are interleaved as A/B/A sub-epochs
+  and judged on per-request efficiency (see "Objective") with a paired test:
+  Mann–Whitney on per-request rates, or a sequential probability ratio test
+  that stops as soon as the evidence suffices. A new value is kept only if
+  the test passes at the deadband. A decrease needs two failed comparisons
+  in a row. Throttle reactions skip this and act at once.
+- **Floor re-measurement:** if the minimum RTT has not been refreshed for
+  10 s, concurrency drops to half for max(1 RTT, 200 ms). This keeps
+  queueing delay that the tuner caused out of the baseline, and refreshes
+  the single-connection rate.
+- **Bounds:** each knob lives in [floor, ceiling]. The ceiling is the
+  smallest of the user's cap, the hard cap and the knob's memory target
+  (see "Memory" and "Safety rules").
+
+The loops:
+
+1. **Throttle governor (per endpoint).** A throttle cuts a token-bucket
+   rate by 0.7, at most once per time epoch of max(2 × min RTT, 100 ms).
+   This is deliberately time-based, unlike today's decrease-generation
+   rule, so that a burst of 503s from requests issued before the cut counts
+   once. The rate recovers along a CUBIC curve towards the rate where the
+   throttle happened, plus a seeded jitter so that workers sharing a prefix
+   do not recover in step. `Retry-After` is honoured. This governor is
+   separate from throughput probing, so a 503 storm is never read as "the
+   link is slow". S3 raises prefix capacity gradually, so a 503 burst right
+   after a ramp changes the session's rate but not the saved profile,
+   unless the throttling lasts more than 60 s. The retry total-deadline
+   error is not congestion (see DST_PLAN §8.1, candidate 7: `retry.rs:201`,
+   `aimd.rs:113`).
+2. **Per-endpoint limiter** (the owner of total in-flight requests). AIMD
+   stays for loss. A Gradient2-style controller is added: gradient =
+   clamp(long-term TTFB × 2 ÷ short-term TTFB, 0.5, 1.0), new limit =
+   limit × gradient + √limit, where the √limit growth term applies only
+   when the limit was utilized in the epoch (`in_flight × 2 ≥ limit`, the
+   rule the existing AIMD already uses), so an unused limit does not creep
+   upwards. It uses TTFB, not total duration, because large GETs make
+   duration a measure of bytes, not of queueing. This replaces the dormant
+   `latency_aimd` path. On h2 endpoints, total streams and the number of
+   h2 connections are separate: the limiter owns streams, and the
+   connection count is a size knob probed on the per-connection rate.
+   Derived shares (streams per read, upload concurrency, batch and listing
+   fan-out, hedges) are recomputed from the limit each epoch, never probed.
+3. **Ranged GET: part size, with derived streams** (S3, GCS, Azure, HTTP).
+   The joint target is streams × part ≈ 2 × BDP, where BDP = BtlBw × min
+   TTFB, within the memory target. Only the part size is probed. Its
+   starting point is the smallest part whose TTFB overhead is at most 10%,
+   computed from the cached single-connection rate r₁ (not from the rate
+   per stream at the current stream count, which falls as streams rise on a
+   shared bottleneck and would shrink parts and multiply requests):
+   part ≥ 9 × TTFB × r₁, rounded up to 1 MiB and kept within [4 MiB,
+   64 MiB]. The retransmit term (below) lowers it on lossy links. Streams
+   per read = min(endpoint limit ÷ active readers, ⌈2 × BDP ÷ part⌉). On
+   h2, r₁ is measured per connection and extra bandwidth comes from more
+   h2 connections (loop 2), not from more streams. Reads below 2 × part
+   are not split (today's rule in `crates/fsfast-s3/src/read.rs:219-235`,
+   rclone's cutoff), because splitting a small object only adds requests.
+4. **Uploads** (PartUploader, `crates/fsfast-engine/src/upload.rs:121-153`).
+   **Part size is not tuned online.** At upload start it is a deterministic
+   function of (expected size, profile value or pinned value): CRT-style
+   max(min part, expected size ÷ 9,000, profile value), with the PartSizer
+   schedule as the floor so the part limit holds when the size is unknown.
+   Limits come from the backend's `UploadConfig` (`min_part_size`,
+   `max_part_size`, `max_parts`: S3 [5 MiB, 5 GiB] and 10,000 parts; Azure
+   up to 50,000 blocks of up to 4,000 MiB with no 5 MiB minimum), not from
+   one global cap. An equal-parts mode (every part but the last the same
+   size) can be turned on for S3-compatible stores that require it, and
+   profiles for such endpoints record it. The same file with the same
+   profile always gets the same layout and the same multipart ETag; a
+   profile update changes the layout only for later uploads. Upload
+   concurrency is tuned online as a derived share of the endpoint limit.
+   For GCS, only the resumable chunk size is tuned, between chunks, because
+   one chunk is in flight and chunk sizes do not affect the stored object:
+   chunk ≥ 9 × RTT × bandwidth, in 256 KiB steps, at most 256 MiB, within
+   the memory target and lowered by the retransmit term.
+5. **SFTP and SMB windows.** outstanding = clamp(⌈gain × BtlBw × min RTT ÷
+   request size⌉, 2, ceiling), where gain is 2 in STARTUP and follows the
+   probe cycle afterwards. Vegas-style decrease: queue = window × (1 − min
+   RTT ÷ RTT), shrink when the queue is more than 4 requests. This
+   replaces the SFTP slow start that only grows. On SMB the ceiling is
+   `credits.available() ÷ credit_charge(request size)`, since a request of
+   len bytes costs ⌈len ÷ 64 KiB⌉ credits, and `max_inflight`. The window is
+   per connection and shared by the handles on it. Connections grow by
+   probe, as in the inventory.
+6. **Coalescing gap** (the shared planner). Bridging a gap of g bytes saves
+   one request and costs g wasted bytes. In seconds:
+   bridge if g ÷ bw + λ_b·g ≤ TTFB + λ_GET, where λ_GET is seconds per GET
+   request and λ_b seconds per byte, both derived from prices and the value
+   of time (see "Objective"). With both λ at zero (`"throughput"`) this is
+   Arrow's `MakeFromNetworkMetrics` rule: gap = TTFB × bandwidth. When
+   egress is billed, λ_b dominates (one GET costs about as much as a few
+   KiB of egress), so the gap shrinks to almost nothing; in-region it is
+   close to Arrow's rule. The maximum coalesced range is gap × f/(1−f) with
+   f = 0.9, capped at 64 MiB. The amplification guard (bridge only if the
+   gap is at most the useful bytes it joins) stays as a hard bound, except
+   under `"throughput"`. Evidence: with the 1 MiB gap, 500 random 64 KiB
+   reads fetched 163 MiB to return 31 MiB. The guard took HTTP W6 from
+   0.72× to 2.50× but made Azure W6 25% slower (`docs/BENCHMARKS.md:530-560`).
+   A fixed gap cannot be right for both.
+7. **Readahead maximum.** max_readahead = 2 × r₁ × TTFB, within [1 MiB,
+   128 MiB]. The level 2 classifier decides whether readahead runs at all.
+8. **Hedged requests.** For small GETs, a hedge is sent when a request
+   exceeds its size bucket's p95 TTFB; the delay follows the p95. Hedges
+   are charged to the request bound; when the bound is reached, hedging
+   stops. Off under `"cost"`.
+9. **Listing fan-out.** The number of concurrent prefix listings in
+   `find`/`walk` is a derived share of the endpoint limit, with LIST priced
+   in the PUT/POST/LIST class.
+
+**Retransmit cost.** Bigger parts and chunks are not free on lossy or
+throttled links: a failed 64 MiB part or a 256 MiB GCS chunk is resent in
+full. Size controllers add the expected retransmit cost
+p_fail(size) × size to their objective, with p_fail estimated from the
+observed per-request mid-body error rate per byte, and step the size down
+towards its floor when the request error rate exceeds 1% (calibrated in the
+fault-proxy tier).
+
+**Memory.** Controllers set targets. The budget still gates every buffer,
+so a target can never exceed it. Controllers aim at no more than 50% of the
+budget in total; a knob goes above its share of that 50% only when the
+extra gain passes the deadband in the paired test. A buffer that fails
+`try_acquire` because of budget pressure is an observation: if more than
+10% of a probe's acquisitions fail, the controller stops raising the knob.
+This does not count as congestion. Open files get a fair share: each gets
+at least `min_readahead`, and the rest is divided by demand. The per-host
+process count from level 3 shrinks the default budget (inventory), so 8
+Dask workers on one host do not together reach 2× RAM. Peak budget use
+caused by the tuner is shown in `stats()`.
+
+**Instability.** An oscillation detector freezes a knob at its best median
+value for 60 s if it reversed direction 4 times in 8 epochs, or if the
+coefficient of variation of the **epoch means** of efficiency over the last
+8 epochs exceeds a threshold calibrated from the netem and fault-proxy
+noise (a starting guess of 30%; per-request CoV is not used, since it is
+routinely far above that on S3). After 3 freezes in 10 minutes, the
+endpoint falls back to the better of the profile values and the defaults,
+for the rest of the session. A probe that raises the non-throttle error
+rate more than 2× is reverted at once.
+
+#### Level 2: access-pattern classifier
+
+Each open read handle (`FileReader`, `reader/mod.rs`) and each vectored
+call is classified from a sliding window of its last 16 reads: offsets,
+lengths, distance from EOF, up to 4 interleaved stream cursors (as Linux
+readahead and ZFS zfetch track them), and the file size. The path suffix
+(`.parquet`, `.zarr` chunk keys) is a prior only.
+
+| Class | Detected by | Strategy |
+|---|---|---|
+| Unknown (first 2 reads) | — | Today's behaviour (`min_readahead`) |
+| Sequential scan | ≥ 3 reads that start where a cursor ended | Window grows ×4 then ×2 (Linux); the next fetch starts at half the window; reads ≥ 2 × request size bypass the cache (today's rule); blocks are not kept after use, so a scan does not evict the hot set. A non-sequential read halves the window instead of resetting it |
+| Interleaved sequential (Parquet columns read in parallel, readers with lookahead) | 2–4 cursors, each sequential | One window per cursor; their total stays within the file's budget share |
+| Footer then columns (Parquet, ORC, zip central directory) | First read within the last 64 KiB or at size − 8, then reads elsewhere | Fetch a learned footer size (per endpoint and suffix: starts at 64 KiB, follows the observed p95, at most 8 MiB); pin footer blocks in the cache; column ranges go through the shared range planner |
+| Random lookups (zarr/COG chunks, index probes) | No sequential runs, small reads | Readahead off; read exactly the range, 4 KiB aligned (as `plan_ranges` does); small-block LRU; coalescing only within one call |
+| Small whole file | Size ≤ max(`min_readahead`, 1 MiB) and first read at offset 0, or a second sequential read on a file ≤ 2 × request size | One request for the whole file. A first read on a larger file grows readahead geometrically from the read size instead, so format sniffing (xarray, `open_files`, magic-byte checks) costs one small request per file. Whole-file bytes count towards the waste cap |
+
+Within a class, a few discrete strategies compete through discounted UCB
+(γ = 0.95 per file), per (endpoint, class). Examples: footer of 64 KiB,
+the learned p95, or the whole file if it is under 8 MiB; readahead maximum
+×1 or ×2. The reward is the file's efficiency under the objective. Ties are
+broken through the entropy seam. Ghost-hit counts (ARC) on recently evicted
+blocks size the block cache within the budget. Wasted prefetch is capped:
+when a file has wasted max(8 MiB, 25% of the bytes it consumed), prefetch
+stops for that file.
+
+Explicit hints win. A `cache_type`, `block_size` or `cache_options` key
+that the caller actually supplied (after the A0a plumbing fix, not the class
+default) is recorded and never overridden. `cache_type="none"` turns the
+classifier off for that file. `fsspec.parquet.open_parquet_file` passes
+known ranges, which count as explicit too.
+
+#### Level 3: persistent profile store
+
+| Aspect | Decision |
+|---|---|
+| Location | `$FSFAST_TUNE_DIR`, else the platform cache directory: `$XDG_CACHE_HOME/fsfast/tune/` (Linux), `~/Library/Caches/fsfast/tune/` (macOS), `%LOCALAPPDATA%\fsfast\tune\` (Windows). A cache, so deleting it is always safe. Directory mode 0700, files 0600. If the default directory is on NFS or another network filesystem (detected through the filesystem type where the platform reports it), the store runs memory-only unless `FSFAST_TUNE_DIR` names a local directory |
+| Key | `EndpointKey` (protocol, host, port, bucket/container/share, optional prefix depth, default 0, negotiated HTTP version). The client network is **not** part of the key: a coarse fingerprint (default-route interface name and a hash of the gateway address or MAC, where available) is stored as a weak hint only. Each endpoint keeps up to 4 profiles, one per RTT bucket (< 2 ms, 2–20 ms, 20–80 ms, > 80 ms); the first requests' measured min RTT chooses among them, and the fingerprint only breaks ties. User names and credentials are never part of the key |
+| Files | Per writer: `<first 16 hex of sha256(key)>.<pid>.<rand>.json`, the random part from the entropy seam. Plus heartbeat files `peers/<key hash>.<pid>.<rand>` refreshed every 10 s while a process tunes that endpoint |
+| Contents | `schema`, fsfast version, key, created/updated/expires, `source` (`online` or `fsf-tune`), sample count; **estimator state** with intervals (BtlBw, min RTT, TTFB per size bucket, single-connection rate, error rate); per knob `{value, lo, hi, confidence}`, both the per-process value and the aggregate across concurrent tuners, with the number of concurrent tuners seen; per pattern class (footer size, chosen strategy); exploration arms (below); equal-parts requirement; last throttle rate and time; provenance (objective, trace hash for `fsf tune`, network hint) |
+| Versioning | An integer `schema`. A newer schema than the reader knows: read nothing, never overwrite. An older one: migrate or discard. A new fsfast minor version: use as a prior with confidence halved. A new major version: discard |
+| Expiry and validation | TTL 7 days after the last update for `online`, 30 days for `fsf-tune`. Confidence halves every 2 days of age. **Fast validation:** after the first 8 requests, if measured min RTT or BtlBw is outside the stored interval, the profile is dropped for this session at once and the defaults apply (the RTT bucket may select another profile). `fsf tune --forget` and `fsfast.tuning.forget()` delete entries |
+| Trust | Profiles are untrusted input. On load (Unix), files not owned by the current uid or that are group- or world-writable are rejected; files are opened with `O_NOFOLLOW`; temp and heartbeat files are created with `O_EXCL` under random names; files over 64 KiB are rejected; the schema is validated strictly; every value is clamped to the hard caps and used only as a prior with bounded confidence. A profile whose values would raise requests or billed bytes above the default plan by more than 10% is ignored until online measurement confirms it. Each rejected file logs a WARN |
+| Privacy | No paths, object keys, credentials, user names or payloads. Host and bucket names are stored in clear, so that users can audit and delete profiles; `FSFAST_TUNE_HASH_NAMES=1` hashes them too |
+| Multi-process safety | Lock-free. Each process writes only its own fragment, by temp file + fsync + atomic rename. Readers merge all fresh fragments for a key (per knob, weighted by sample count and recency) and garbage-collect fragments older than the TTL, keeping the directory to at most 1,000 keys. No advisory locks are used, so NFS lock semantics do not matter. Saves happen at most every 60 s and at close or interpreter exit, **after any session with at least 32 backlogged samples**, even if no knob moved: the estimators let the next process compute starting values with the loop formulas. An unwritable directory means memory-only operation (a debug log line). After fork, the child resets its save timer and gets a fresh fragment name (§4.4 fork safety) |
+| Concurrent tuners | The number of fresh heartbeat files for an endpoint is N, the tuners on this host. Starting concurrency is the stored aggregate ÷ N (never above the per-process value), ramping from there with STARTUP; a lone process after a contended run starts from the per-process value instead. N also shrinks the default memory budget (inventory). Where heartbeats cannot be written, N = 1 and starting concurrency is the per-process value halved |
+| Short processes | Most fsspec processes open a few files and exit. Each may try one bounded perturbation (one knob, one √2 step) within its probe budget, chosen through the entropy seam; its result is stored as an arm in the profile, and arms are combined across processes as a bandit (discounted UCB), so many short runs together tune what none could alone |
+| `localio` | Profile I/O goes through `fsfast_core::localio`, so simulated worlds can test the merges. The store needs `read_dir`, no-follow and exclusive open flags, and owner and mode in `metadata`, which `localio` lacks today. These are additive, backward-compatible extensions recorded in a core ADR and coordinated with DST Phase 0 (the seam) and Phase 4 (its simulated backing) |
+| Use | Lazy, in fsfast-engine, on the first request to each (endpoint, namespace), after host and region resolution (see "Structure"). Values apply only to knobs the user did not pin. They are the controllers' starting points, with bounds from the stored interval. Online loops keep running unless `autotune="profile"` |
+
+#### Level 4: offline `fsf tune`
+
+- **Traces.** `fsfast.tuning.record(path)` (a context manager),
+  `FSFAST_TRACE=path`, or `--record` on `fsf` commands. The workload trace
+  schema is defined in `fsfast-engine::tune::trace`. The format is
+  Darshan-like: zstd-compressed JSON lines. A header carries the schema,
+  fsfast version, protocol and endpoint key. Each event holds a timestamp
+  in µs, a task id, the op, a path id (salted hash), offset, length, bytes
+  returned, error kind and duration. File sizes are recorded per path id.
+  There are no payloads. `--keep-paths` stores real paths for in-place,
+  read-only replay. A workload driver in `fsfast-sim` consumes this schema
+  (DST workloads, DST_PLAN §4.4) and folds each replayed event into the
+  simulation's trace hash (`crates/fsfast-sim/src/trace.rs`, which records
+  event digests, not structured events). The W1–W8 workloads of `fsf bench`
+  (`crates/fsfast-cli/src/bench.rs`) are built-in traces.
+- **Replay.** By default, against synthetic objects of the recorded sizes
+  in a scratch prefix (`--scratch s3://bucket/tmp/`), each run under its
+  own `fsf-tune-<run id>/` sub-prefix. With `--keep-paths`, against the
+  recorded objects, read-only. `fsf tune` refuses to write outside the
+  scratch prefix. It deletes what it created and aborts multipart uploads
+  on exit, including on Ctrl-C; because SIGKILL or OOM can skip that, every
+  run starts by listing and aborting stale multipart uploads and deleting
+  leftover objects under earlier `fsf-tune-*` sub-prefixes, and `--plan`
+  suggests a lifecycle rule on the scratch prefix (abort incomplete
+  multipart uploads after 1 day, expire objects after 1 day).
+- **Billing traps.** Before an in-place replay, `fsf tune` HEADs a sample
+  of the recorded objects and refuses non-Standard storage classes (S3
+  Standard-IA, One Zone-IA and Glacier Instant Retrieval charge per GB
+  retrieved; Glacier objects fail outright; GCS Nearline/Coldline/Archive
+  and Azure Cool/Cold/Archive likewise) and requester-pays buckets, unless
+  `--allow-retrieval-fees` is given. It asks whether egress is billed for
+  this client (`--egress-billed`), which feeds the objective.
+- **Search.**
+  1. Classify the trace (level 2 classes, sizes, read/write mix).
+  2. Start from the class prior and the stored profile.
+  3. Select at most 6 relevant knobs: no upload knobs for a read trace, no
+     coalescing knobs without vectored reads. Use ladders in steps of √2.
+  4. Successive halving: 12–16 configurations (the prior plus a seeded
+     Latin hypercube) on short replay slices (10% of the trace or 30 s).
+     Keep the best third, triple the slice, and repeat until 2 remain.
+  5. Optionally refine with Bayesian optimisation (GP, expected
+     improvement). Stop when the expected improvement is under 5%
+     (CherryPick).
+  6. Validate the winner, the runner-up and the defaults on held-out trace
+     segments, interleaved A/B/A/B three times, with the same paired test
+     as the online loops. The winner is emitted only if it beats the
+     defaults by more than the deadband at that test's confidence and stays
+     within the objective's request bound. Otherwise the output is "keep
+     the defaults".
+- **Budgets.** `--max-requests` (default 20,000), `--max-bytes` (default
+  2 GiB), `--max-time` (default 10 min) and `--max-cost` with
+  `--price-per-1k-requests` (per class) and `--price-per-gb`. There are
+  built-in price estimates for the standard tiers of S3, GCS and Azure,
+  marked as estimates. `--plan` prints the expected requests by class,
+  bytes, synthetic objects created (their PUT-class requests and storage)
+  and the estimated cost before anything runs; `--max-cost` counts all of
+  them. When a budget runs out, the best result so far is emitted and
+  marked partial.
+- **Burst credits.** A sustained drop of more than 30% for 30 s during the
+  run triggers a warning, and the defaults are measured again at the end,
+  as a control.
+- **Output.** (1) A pinned `storage_options` dict, as JSON or a Python
+  literal, using the reference option names where they exist
+  (`max_concurrency`, `request_size`, `part_size`,
+  `config_kwargs={"max_pool_connections": …}`, `max_credits`, …) and the
+  fsfast-only names otherwise. (2) A profile file (`source: fsf-tune`),
+  saved to the store with `--save` or written with `--out`. (3) A report:
+  the trial table with efficiency, requests by class, bytes and intervals,
+  and the winner against the defaults.
+
+#### Objective
+
+The controllers compare two settings, A and B, in interleaved sub-epochs
+(online) or in replay trials (offline). Wall-clock throughput is not
+compared directly: it depends on how fast the application asks for data,
+which changes from epoch to epoch. The measure is **cost per useful byte,
+expressed in seconds**, computed from requests issued while backlogged:
+
+C = t + Σ_class λ_class · n_class + λ_e · F (+ w_l · p99 under `"latency"`)
+
+- t is time per useful byte for backlogged requests issued at the same
+  concurrency (the inverse of the backlogged delivery rate); useful bytes
+  are bytes delivered to the caller, not bytes fetched.
+- n_class is requests per useful byte, per price class: GET/HEAD, and
+  PUT/POST/LIST/COPY (about 12.5× a GET on S3). Prices come from a
+  per-provider table (S3, GCS, Azure; zero for SMB, SFTP, local and HTTP
+  unless the user sets prices).
+- F is fetched bytes per useful byte, so waste is counted; λ_e is non-zero
+  only when egress is billed (`autotune_egress_billed`, default `False`,
+  which suits in-region use; `fsf tune` asks). When billed, egress
+  dominates request cost by roughly 100–200× per MiB of gap.
+- λ_class = price_class ÷ V and λ_e = price_per_byte ÷ V, in seconds per
+  request and seconds per byte, where V is the value of time
+  (`autotune_value_of_time`, in currency per hour of wall time).
+- Retransmit cost enters through t (resent bytes take time) and through
+  the size controllers' p_fail term.
+
+B wins if log(C_A ÷ C_B) passes the deadband in the paired test. Log
+ratios make large steps symmetric: halving the part size doubles requests,
+and that is judged by its real cost, not by a linear elasticity. On top of
+the objective, every preset has a **hard request bound**:
+R_max = default plan × (1 + probe budget + slack), where the default plan
+is what today's fixed settings would have issued for the same useful bytes.
+The same bound is used by the controllers, by the DST oracle and by the
+benchmark acceptance.
+
+| `autotune_objective` | V (default) | Slack in R_max | Extra rules |
+|---|---|---|---|
+| `"balanced"` (default) | 10 per hour | 3% (so R_max = defaults × 1.05 with the 2% probe budget) | — |
+| `"throughput"` | 1,000 per hour | 25% | Amplification guard off |
+| `"cost"` | 0.5 per hour | 0% | Prefetch only after a sequential run is detected; wasted-byte cap 10%; no hedging; must save requests or bytes where the default plan amplifies (below) |
+| `"latency"` | 10 per hour | 10% | p99 of the dominant op weighted (w_l = 1); smaller parts allowed for small reads |
+| dict | user V, prices, slack | user | — |
+
+The deadband (starting guess 5%), the minimum samples per comparison
+(starting guess 32) and the CoV freeze threshold are first guesses. Before
+they are fixed, they are calibrated against the run-to-run and
+per-request noise measured in the netem and fault-proxy tiers, so that a
+real 5% gain is detected within a few epochs and noise below the deadband
+causes no changes. Memory is a constraint (the 50% target), not a weight.
+
+This replaces the `profile="throughput"` idea in §10. The option cannot be
+called `profile`: s3fs already uses `profile` for the AWS profile name.
+
+#### Safety rules
+
+1. **User options win.** A user-set option is recorded with a pin kind,
+   and the tuner logs what it did with it once per knob. Options that
+   change what goes on the wire (`part_size`, `fixed_upload_size`,
+   `request_size`, `upload_chunk_size`, a per-open `block_size`) are exact
+   pins. For concurrency-type options (`max_pool_connections`,
+   `limit_per_host`, `max_concurrency`, `upload_concurrency`) there are two
+   possible meanings, and the owner decides which is the default (§13,
+   decision 8): an exact pin, as fsspec users may expect, or a ceiling,
+   which avoids freezing fsfast at s3fs-era workaround values (many users
+   copy `max_pool_connections=10–50`, and fsspec config files and wrapper
+   libraries inject keys, so "key present" does not prove intent). The pin
+   table supports both kinds from A0b. Either way, `stats()` reports the
+   knob as `user-pinned` or `user-ceiling`, `autotune_bounds={"max_concurrency":
+   (4, 64)}` gives an explicit range, and `autotune=False` restores
+   exact pinning of everything. Per-instance pins are local semaphores on
+   the shared limiter (see "Structure"). A pinned concurrency is still a
+   ceiling for the throttle governor, which cuts below it on 429 or 503,
+   as today.
+2. **Hard caps** bound the tuner and profiles, not the user: concurrency
+   per endpoint ≤ 256 (the AIMD maximum) and ≤ `max_connections_per_host`;
+   upload parts within the backend's `UploadConfig` limits; ranged-GET
+   parts within [4 MiB, 64 MiB]; gap within [0, 8 MiB]; readahead
+   ≤ 128 MiB; SFTP outstanding requests ≤ 256; SMB within the granted
+   credits divided by the credit charge. A user value outside a cap (for
+   example SFTP `max_inflight=1024`, which the option accepts) is honoured
+   as given; the tuner never moves a knob beyond a cap on its own.
+3. **The memory budget is never exceeded,** and controllers aim at no more
+   than half of it. Controllers request; the budget decides.
+4. **Cost caps.** Probing, exploration and hedging may spend at most 2% of
+   an endpoint's requests in any 10 minutes, and those requests are counted
+   (`probe_requests`). The objective's request bound R_max holds at all
+   times. Wasted bytes are capped per file (level 2) and per endpoint
+   (`autotune_max_waste`: 25% balanced, 10% cost).
+5. **No semantic changes** (see non-goals), including multipart ETag
+   reproducibility.
+6. **Fall back when unstable**: the freeze and fallback rules of level 1.
+7. **Regret guard against the defaults.** Every 5 minutes or every 1,000
+   requests, the tuner runs a control epoch at the defaults and, if the
+   session started from a profile with different values, one at the
+   profile values, as BBR's ProbeRTT does for RTT. If the tuned efficiency
+   is worse than the better control by more than the deadband in 3 control
+   rounds in a row, the session reverts to the better of the two and logs
+   a WARN. A stale or bad profile can therefore never be the reference.
+8. **Kill switch.** `autotune=False` or `FSFAST_AUTOTUNE=0` gives exactly
+   today's knob values. The existing AIMD stays on, as it is today.
+
+#### Observability
+
+- **`fs.stats()["tuner"]`** shows:
+  - the mode, objective, V, egress flag and endpoint keys (one per
+    namespace in use);
+  - per knob: value, default, source (`default`, `profile`, `online`,
+    `user-pinned`, `user-ceiling`), bounds, last change and reason;
+  - estimators: BtlBw, min RTT, TTFB p50 per size bucket, single-connection
+    rate, error rate, app-limited fraction, negotiated HTTP version;
+  - counters: decisions, probes, `probe_requests`, hedges, reverts,
+    freezes, fallbacks, `requests_saved` and requests by class against the
+    default plan and R_max, `bytes_wasted`, `bytes_prefetched`, readahead
+    hits and misses, cache ghost hits, peak budget use caused by the tuner,
+    concurrent tuners seen on the host, profiles rejected;
+  - files per pattern class.
+
+  It also shows the signals that are hidden today: the AIMD limit and
+  in-flight count per host (`aimd.rs:183-194`), budget capacity, in-use and
+  over-commit (`budget.rs:128-145`), coalescing amplification (useful
+  against fetched bytes), the SFTP window and SMB credits. The wire stats
+  gain per-request bytes and size-bucketed TTFB histograms.
+- **Logs** use the `tracing` target `fsfast::tune`:
+  - INFO for accepted changes, at most one per knob per 10 s;
+  - DEBUG for probes;
+  - WARN for freezes, fallbacks, regret reverts and rejected profiles.
+
+  Each event carries the endpoint, knob, old and new value, reason, the
+  test statistic and log cost ratio, an estimator snapshot and the seed.
+- **The decision log** is a ring buffer of the last 256 decisions per
+  endpoint, read by `fsfast.tuning.decisions(fs)` and written into DST
+  traces.
+- **`fsf tune --explain [URL | profile.json]`** prints the profile and the
+  knob table with sources and reasons, and the trial table for a trace run.
+  `fsf bench --autotune on|off` compares the two.
+
+#### Python API
+
+These storage options are fsfast-only and accepted by every fsfast class.
+They are read strictly through `OptionReader`, so unknown values are
+errors.
+
+| Option | Values | Meaning |
+|---|---|---|
+| `autotune` | `True`, `False`, `"online"`, `"profile"` | All levels; nothing (today's behaviour); online loops without persistence; apply the stored profile without online changes (reproducible runs) |
+| `autotune_objective` | `"balanced"`, `"throughput"`, `"cost"`, `"latency"`, or a dict (V, prices, slack, w_l) | The objective preset |
+| `autotune_value_of_time` | currency per hour | Overrides the preset's V |
+| `autotune_egress_billed` | bool, default `False` | Whether fetched bytes are billed |
+| `autotune_profile` | a path or a dict | Use this pinned profile (for example from `fsf tune`) instead of the store |
+| `autotune_bounds` | dict: knob → (lo, hi) | Explicit ranges |
+| `autotune_equal_parts` | bool | Equal-sized upload parts, for S3-compatible stores that require it |
+| `autotune_seed` | int | Seed for the tuner's randomness (probe phase, jitter, tie-breaks, exploration, `fsf tune` sampling) |
+| `coalesce_gap`, `max_coalesced`, `readahead_max`, `http2_connections`, `hedge_after` | bytes, count or seconds | New pinnable knobs that have no reference name |
+
+Environment variables: `FSFAST_AUTOTUNE`, `FSFAST_TUNE_DIR`,
+`FSFAST_TUNE_OBJECTIVE`, `FSFAST_TUNE_HASH_NAMES`, `FSFAST_TRACE`. The
+`autotune*` keys take part in fsspec's instance tokenization like any other
+option. Learned state lives in the registry, so it never changes a token.
+Pickling carries the options, not the state; a worker loads the profile
+from its own disk on its first request. The `fsfast.tuning` module
+provides:
+- `record(path)`;
+- `profile(fs_or_url)`, which returns the learned profile as a dict;
+- `pinned_options(fs_or_url)`, which turns the current learned state into a
+  `storage_options` dict;
+- `forget(url=None)`;
+- `decisions(fs)` and `explain(fs)`;
+- `set_memory_budget(nbytes)`, which calls `MemoryBudget::resize`.
+
+#### Testing
+
+- **Unit and property tests** on the pure controllers:
+  - bounds are never violated and pinned knobs never move;
+  - controllers converge on synthetic response surfaces;
+  - noise smaller than the deadband causes zero changes;
+  - app-limited samples never lower BtlBw or move a knob;
+  - throttles always cut, at most once per time epoch;
+  - the regret guard reverts a planted bad profile to the defaults;
+  - the upload part layout is a pure function of (expected size, profile);
+  - a default Python `fs.open()` reports source `default` for
+    `block_size`, `cache_type` and `cache_options` in `stats()["tuner"]`,
+    for every backend class;
+  - planted, oversized, symlinked, foreign-owned and group-writable profile
+    files are rejected with a WARN and change nothing.
+- **Simulation performance model.** Today `SimNet` models per-write latency
+  and bounded-buffer flow control only (`crates/fsfast-sim/src/net.rs:40-52`),
+  and DST Phase 3 object stores run over a request-level wire with no byte
+  timing; the byte-level wire comes in DST Phase 5. The bandwidth-dependent
+  loops need a `PerfModel` in `fsfast-sim`, built with the DST owners: a
+  shared bottleneck rate with a FIFO queue, a per-connection rate cap
+  standing in for the TCP congestion window (with h2 streams sharing one
+  connection's cap), TTFB as server time plus RTT, and the capacity and
+  throttle model. It plugs into `SimFs` (request level) and `SimNet` (byte
+  level). It is validated against the netem and fault-proxy tiers so that
+  convergence in simulation means something. The DST oracles prove the
+  controller logic (convergence, stability, bounds, determinism), not
+  real-world optimality; that is the benchmarks' job.
+- **DST worlds** (`crates/fsfast-sim/src/worlds/`, [DST_PLAN.md](DST_PLAN.md)
+  §4.1, §7), each with its own injected `EndpointRegistry`. Scenarios:
+  - a stationary link;
+  - an RTT step from 1 to 50 ms;
+  - a bandwidth step down by 10× (burst-credit depletion);
+  - 1% loss or timeouts, and 1% mid-body resets;
+  - 503 bursts from the capacity model;
+  - two clients competing for one link;
+  - 8 tuners (8 registries) on one capacity model, warm-started from one
+    shared profile;
+  - a slow consumer (app-limited reads);
+  - h2 and HTTP/1.1 variants of the object-store worlds;
+  - sequential, then random access in one file;
+  - the memory budget shrunk mid-run;
+  - a stale, wrong profile;
+  - two processes (two registries) merging profile fragments over the
+    simulated `localio`.
+
+  Oracles:
+  - convergence to within 10% of the best static configuration (found by
+    sweeping the same world, which is cheap in simulation) within N epochs;
+  - after convergence, no oscillation beyond the deadband;
+  - fairness between competing clients (Jain index ≥ 0.9), and total 503s
+    of the 8-tuner world no higher than 8 untuned clients at the defaults;
+  - with a slow consumer, knobs do not ratchet down;
+  - with mid-body resets, bytes sent ÷ useful bytes stays below a bound
+    derived from the error rate;
+  - requests ≤ R_max (the objective's bound);
+  - no knob ever outside its bounds;
+  - the same seed gives the same decision-trace hash under double run and
+    regardless of world order in the process (DST_PLAN §4.7).
+- **Fault proxy** ([DST_PLAN.md](DST_PLAN.md) §9, built in DST Phase 0
+  track B). toxiproxy latency and bandwidth toxics run in front of RustFS,
+  Samba, OpenSSH, fake-gcs-server and Azurite: 20 ms at 1 Gbit/s, 80 ms at
+  100 Mbit/s, jitter, a bandwidth step and mid-body resets, over HTTP/1.1
+  and h2. This tier is not deterministic; it also measures the noise from
+  which the deadband, sample counts and run counts are calibrated.
+- **Benchmark acceptance.** The `bench/` harness gains netem and toxiproxy
+  profiles at the RTTs of §8.2; all runs so far are loopback only. Run
+  counts per cell are chosen from the measured variance (writes have
+  swung up to 3× between runs, `docs/dev/wave2-reports.md:92`). For each
+  (backend, workload W1–W8, RTT) cell:
+  - tuned ≥ 90% of the best static configuration, found by a grid sweep
+    over at most 3 knobs per cell on a coarse √2 ladder;
+  - the lower 90% confidence bound of tuned ÷ defaults is ≥ 0.95 (a
+    one-sided test), and tuned beats the defaults on the 20 ms and 80 ms
+    medians, except in cells whose bottleneck is the server (Samba
+    writeback, Azurite), which are excluded from the "better than
+    defaults" check;
+  - requests ≤ R_max for the objective; under `"cost"`, cells where the
+    default plan amplifies fetched bytes by more than 1.5× (W6 random
+    reads) must also issue ≥ 20% fewer requests or fetch ≥ 20% fewer bytes;
+  - a warm start from a profile reaches 90% of steady state within 2 s,
+    or within the first 5% of the run;
+  - a multi-worker run (8 processes on the 4-core box) stays within the
+    host memory budget and shows N = 8 in `stats()`.
+- **Determinism.** The `tune` module is under the DST lints (DST_PLAN §4.2):
+  no `std::time`, no `rand` outside the entropy seam, no `HashMap`
+  iteration order in decisions, no process statics apart from the
+  allow-listed registry default.
 
 ---
 
@@ -538,7 +1327,8 @@ and its maintainers accept upstream work, we contribute upstream instead.
   `posix-rename@`, `statvfs@`, `fsync@`, `hardlink@`, `copy-data` (copying
   on the server) and `expand-path@`.
 - **Pipelining:** many READ/WRITE requests in flight. OpenSSH's own client
-  defaults to 64 × 32 KiB; we tune this adaptively by RTT. Out-of-order
+  defaults to 64 × 32 KiB; we tune this adaptively by RTT (§4.9, level 1;
+  today the window only grows). Out-of-order
   replies are reassembled.
 - **Authentication and configuration:** password, public key (OpenSSH and
   PEM formats, encrypted keys; PPK later), ssh-agent, keyboard-interactive,
@@ -662,6 +1452,7 @@ and its maintainers accept upstream work, we contribute upstream instead.
 | SMB W4/W6, 1 ms RTT | ≥ 10× fsspec `smb` |
 | SFTP W1, 1 Gbps / 20 ms RTT | ≥ OpenSSH `sftp` defaults |
 | Python boundary | Cached `info` < 5 µs; per-call overhead for a small operation < 20 µs plus the network |
+| Autotuner, all backends, W1–W6 at 20/80 ms RTT | ≥ 90% of the best static configuration; lower 90% bound of tuned ÷ defaults ≥ 0.95 in every cell (server-bound cells excluded from "better than defaults"); requests ≤ R_max = defaults × 1.05 (balanced objective, §4.9) |
 
 ---
 
@@ -679,6 +1470,48 @@ SMB track runs alongside the main track from Phase 1.
 | **3: GCS and Azure; SMB enterprise** | 14–21 | GCS, Azure Blob plus ADLS Gen2. SMB S3 milestone (Kerberos, DFS, durable handles, leases). | **v0.3 beta:** all clouds plus SMB at definition-of-done level |
 | **4: SFTP and the remaining tier-1 polish** | 21–27 | SFTP, compression codecs, free-threaded wheels, a Windows/macOS performance pass, SMB S4 (multichannel, compression, QUIC) | **v0.4:** the full tier-1 set |
 | **5: Tier 2 and hardening, then 1.0** | 27–38 | Reference FS, zip/tar, HF, FTP/FTPS, WebDAV, HDFS (wrap). Sustained fuzzing, an external security review, docs site, published benchmarks. | **v1.0:** tier 1 + 2 stable; API frozen; semver |
+| **6: Autotuner (track, §9.1)** | `bench/` and `python/` work starts now; in-crate plumbing after DST Phase 0; engine loops after DST Phase 1 | The autotuner of §4.9: signals, engine control loops, backend loops, persistent profiles, `fsf tune` | Tuned ≥ 90% of the best static configuration and lower 90% bound of tuned ÷ defaults ≥ 0.95 in every netem benchmark cell; requests ≤ R_max; DST convergence and stability worlds green; on by default (owner decision, §13) |
+
+### 9.1 Autotuner track
+
+The owner ranks the autotuner among the most important features, so it
+comes before the remaining Tier 2 work in Phase 5. Its order relative to
+the deterministic-simulation work in [DST_PLAN.md](DST_PLAN.md) §12
+follows what each piece actually needs:
+- work outside the directories DST Phase 0 is editing (`bench/`,
+  `python/`, design documents) starts now;
+- in-crate signals and plumbing wait for DST Phase 0 to land (crate
+  conflicts; the clock, entropy and `localio` seams);
+- the engine controllers are among the state machines that DST Phase 1
+  extracts, and their convergence tests need the simulated clock and
+  entropy plus a performance model that DST does not yet have (§4.9,
+  "Testing");
+- the object-store loops do **not** wait for DST Phase 3: its
+  request-level wire carries no byte timing, so it adds nothing to
+  bandwidth tuning. They are gated on A1, the fault-proxy tier (DST Phase 0
+  track B) and netem acceptance; the DST Phase 3 object-store worlds come
+  later as hardening.
+
+The S3 ranged-GET and upload-concurrency loops ship first, because they
+matter to the most users.
+
+Effort is in engineer-days (ed), as in DST_PLAN; one agent wave delivers
+about 15–20 ed. The total is about 130–160 ed.
+
+| Phase | Deliverables | Exit criteria | Effort | Depends on |
+|---|---|---|---|---|
+| **A0a: start now** (no crate changes) | In `python/`: the explicit-flag plumbing for `block_size`, `cache_type` and `cache_options` in every backend class, passing `None` plus the class default as a separate effective value, so effective values (50 MiB for Python S3 reads) stay exactly as today. In `bench/`: netem and toxiproxy profiles (20 and 80 ms RTT, bandwidth caps, h2 and HTTP/1.1). The design ADR: core hooks (`OptionReader` key set, live `io_hints()` snapshot, shared range planner), the injectable `EndpointRegistry` seam, and the additive `localio` extension (`read_dir`, no-follow and exclusive open, owner and mode), coordinated with the DST owners | Python tests pass with identical requests on the wire; netem profiles reproduce their RTT and rate; ADR accepted by the DST owners | 5–6 ed | nothing |
+| **Benchmark sweep infrastructure** | Grid sweeps limited to ≤ 3 knobs per cell on a coarse √2 ladder, run-count selection from measured variance, one-sided tuned ÷ default tests, request counts by price class; the static baseline sweep for S3 first | Baseline report for S3 W1–W6 at 20/80 ms with noise estimates that calibrate the deadband and sample counts | 5–8 ed | A0a netem profiles |
+| **A0b: signals and plumbing** (no behaviour change) | Per-request bytes, TTFB, price class, in-flight and app-limited flag in `record_request`, with size-bucketed histograms. Hidden signals in `stats()`: AIMD limit and in-flight count, budget, readahead window and hits, coalescing amplification, SFTP window, SMB credits. `EndpointRegistry` as an injected value with HTTP limiters looked up there and eviction that keeps learned state. Rust side of explicit-option tracking and the pin table (both pin kinds). Workload trace schema in `fsfast-engine::tune::trace` and `--record` | `stats()` shows every signal in §4.9 "Observability"; a default `fs.open()` reports source `default`; benchmarks within noise of before; knob values identical to today's for every backend | 8–10 ed | DST Phase 0 landed; A0a |
+| **A0c: Python S3 read-size default** (a behaviour change) | Move the effective request size of Python S3 and GCS `open()` from the forwarded class default (50 / 16 MiB) to the value the baseline sweep supports, with its own netem run | Lower 90% bound of new ÷ old ≥ 0.95 in every read cell, with fewer bytes wasted on random reads; release note | 1–2 ed | Sweep infrastructure |
+| **Simulation performance model** (in `fsfast-sim`, with the DST owners) | `PerfModel`: shared bottleneck rate with a FIFO queue, per-connection rate cap (h2 streams share one), TTFB as server time plus RTT, capacity and throttle; plugged into `SimFs` and `SimNet` | Validated against the netem and fault-proxy tiers on W1/W3/W6 (simulated and measured rates agree within a stated tolerance) | 5–8 ed | DST Phase 0; DST owners' agreement |
+| **A1a: tuner framework** | `fsfast-engine::tune`: pure controllers, scheduler with probe tokens and seeded phase, app-limited tagging, objective (cost in seconds, price classes, R_max), paired tests, regret guard against the defaults, freeze and fallback. Loops 1 (throttle governor), 2 (per-endpoint limiter, utilization-gated) and 7 (readahead maximum). Dynamic `TunedHints` and live `io_hints()`. `autotune` options, default **off** (experimental) | Convergence, stability, slow-consumer and determinism oracles pass on `SimFs`/memory worlds for the swarm seed budget; property tests green; with `autotune=False`, behaviour identical | 20–24 ed | **DST Phase 1**; A0b; performance model |
+| **A1b: read and upload controllers** | Loop 3 (part size with derived streams, single-connection rate), loop 4 (deterministic upload part layout, equal-parts mode, online upload concurrency), retransmit-cost term, the shared range planner with loop 6 at every coalescing site, hedging and listing fan-out. Level 2 classifier and discounted UCB in `FileReader` | Oracles of §4.9 pass on the simulated object-store and local worlds, including mid-body resets and h2/HTTP/1.1 variants; upload layout property test green | 18–22 ed | A1a |
+| **A2b: object stores and HTTP** (S3 first) | Per-endpoint limiter shared across instances with per-instance pins as local semaphores; throttle governor (`retries.mode="adaptive"`); loops 3 and 4 wired into S3, then GCS, Azure and HTTP; GCS chunk loop; h2 connection count; batch and listing fan-out from the limiter | Fault proxy over RustFS, fake-gcs-server and Azurite with 503 bursts, bandwidth steps and resets; netem acceptance for W1–W6 met with requests ≤ R_max; S3 ranged-GET and upload concurrency can ship (opt-in) as soon as their cells pass | 22–26 ed | A1a, A1b; fault-proxy tier (DST Phase 0 track B); netem profiles. DST Phase 3 object-store worlds follow as hardening, not a gate |
+| **A2a: SMB and SFTP loops** | Window = BDP ÷ request size with Vegas decrease (replaces the SFTP grow-only slow start); SMB ceiling of credits ÷ credit charge and credit starvation as a throttle; SMB read-chunk ladder; connection growth by probe | DST SMB/SFTP worlds with RTT steps and loss converge and stay stable; fault-proxy runs against Samba and OpenSSH at 20/80 ms meet the acceptance criteria (Samba writeback cells excluded from "better than defaults"); SFTP W1 at 20 ms ≥ OpenSSH `sftp` defaults (§8.4) | 12–14 ed | **DST Phase 2**; A1a |
+| **A3: persistent profiles** | Lock-free fragment store through the extended `localio` (location, key, RTT buckets, schema, merge, expiry, privacy, trust checks, NFS detection); heartbeat-based concurrent-tuner count with 1/N starting concurrency and budget share; estimator persistence after short sessions; cross-process exploration arms; lazy load per (endpoint, namespace) in the engine; `fsfast.tuning` helpers; `autotune="profile"` | Two-registry merge and 8-tuner worlds in DST; warm start reaches 90% of steady state within 2 s in the benchmarks; a wrong profile is dropped within the first 8 requests; planted profiles are rejected; unwritable or NFS directories are harmless; multi-worker memory test passes | 14–16 ed | A1a; `localio` extension landed (DST Phase 0/4 coordination); can run in parallel with A2 |
+| **A4: `fsf tune`** | Trace replay (synthetic scratch objects under per-run sub-prefixes, and in-place), storage-class and requester-pays checks, stale-upload cleanup at start, successive halving with seeded sampling, optional BO refinement, held-out validation with the paired test, budgets and `--plan` (including synthetic object creation), burst-credit detection, pinned `storage_options` and profile output, `--explain`; the `fsfast-sim` workload driver for recorded traces | On netem benchmarks the emitted configuration is ≥ the online tuner's steady state and ≥ the defaults (one-sided test); it never exceeds its request, byte, time or cost budget; it leaves no objects or open multipart uploads behind after being killed mid-run by the fault proxy and restarted | 18–20 ed | A1b, A3; a small real-cloud budget to validate on real endpoints (owner decision, §13) |
+| **A5: default on** | Flip the default to `autotune=True` after the A2 and A3 acceptance, with release notes and the kill switch documented | The acceptance criteria of §4.9 hold for every backend; one release cycle with it opt-in and no regressions reported | 2–3 ed | A2a, A2b, A3; owner decision |
 
 Release engineering: maturin wheels for manylinux and musllinux
 (x86_64/aarch64), macOS (x86_64/arm64) and Windows (x86_64/arm64); abi3 for
@@ -695,7 +1528,12 @@ follows from v0.2.
 | Kerberos across platforms | Enterprise adoption is blocked | `sspi` (pure Rust) everywhere, plus system GSSAPI on Unix; a Samba AD DC in CI |
 | Drift in fsspec or upstream semantics (s3fs changes behaviour) | Breaks drop-in compatibility | Pinned upstream suites run against both the pinned and the latest versions, nightly; golden schemas; differential tests |
 | The Python bridge eats the gains (the obstore lesson) | The value proposition fails | Spike in Phase 0; Rust owns the sync methods, file objects and caches; batch APIs; per-call overhead budget in CI |
-| Aggressive parallelism raises memory use or cloud cost | Out-of-memory failures; billing surprises | Global memory budget; request counts in every benchmark; conservative defaults with documented tuning profiles (`profile="throughput"`) |
+| Aggressive parallelism raises memory use or cloud cost | Out-of-memory failures; billing surprises | Global memory budget; request counts in every benchmark; conservative defaults with selectable objectives (`autotune_objective="throughput"`, §4.9; not `profile`, which s3fs uses for the AWS profile) |
+| Autotuner loops oscillate or fight each other | Throughput swings, worse than static defaults | Timescale separation, one probing knob per endpoint, deadband and hysteresis, oscillation freeze, regret guard against the defaults (§4.9); DST stability worlds |
+| Autotuner spends money (probes, prefetch, tiny parts, retransmits, `fsf tune` replays) | Billing surprises | Requests by price class and billed bytes in the objective; a hard request bound R_max per objective; 2% probe budget; waste caps; retransmit-cost term on part sizes; `"cost"` objective; `fsf tune` storage-class, requester-pays and stale-upload checks; `probe_requests` and `bytes_wasted` in `stats()` |
+| Many workers on one host tune the same endpoint | 503 storms, N× concurrency, memory exhaustion | Heartbeat count of concurrent tuners; starting concurrency ÷ N; seeded probe phase and recovery jitter; default memory budget shrinks with N; controllers aim at half the budget (§4.9); 8-tuner DST world |
+| Learned profiles are stale, overfitted or planted (burst credits, a benchmark, another network, a hostile shared directory) | A bad start for the next process; request amplification | Profiles are priors with bounds, not pins; TTL and confidence decay; profiles chosen by measured RTT and dropped within 8 requests if they do not match; owner, mode, no-follow and size checks; values clamped to hard caps; cost-raising profiles ignored until confirmed; regret guard against the defaults; held-out validation and burst detection in `fsf tune` |
+| Profile files on shared home directories (Dask on NFS) | Corrupt or stale files | Lock-free per-writer fragments with atomic rename; NFS detection with memory-only fallback; `FSFAST_TUNE_DIR` on local disk |
 | Asyncio, fork and threading pitfalls | Hangs in Dask or multiprocessing | Fork hooks, runtime rebuild, dedicated tests (fork, spawn, forkserver, threads, free-threaded) |
 | Scope (12+ backends) | The launch slips | Strict tier order; Tier 2 reuses the transport, engine and crates (HDFS is wrapped); each backend gated by the definition of done |
 | Weight or gaps in auth crates (aws-config, Azure, GCP) | Wheel size; edge cases | Evaluate in Phase 0; feature-gate them; fall back to thin credential chains of our own |
@@ -752,6 +1590,46 @@ follows from v0.2.
 4. **The `fsf` CLI:** a product of its own (rclone/s5cmd-like), or just a
    benchmark tool? *Recommendation: a benchmark tool until 1.0.*
 5. **License:** Apache-2.0 OR MIT. *Recommended.*
+6. **Autotuner default.** Should `autotune` be on by default once phase A5's
+   criteria hold, or stay opt-in until 1.0? *Recommendation: on by default
+   after one opt-in release; `FSFAST_AUTOTUNE=0` as the kill switch.*
+7. **Profile persistence.** Should profiles be written to the user cache
+   directory by default, or only when the user opts in (some clusters put
+   home directories on NFS)? *Recommendation: opt-in until A3 has run on a
+   multi-worker Dask setup, then on by default.*
+8. **User-set concurrency limits.** Does an explicit `max_concurrency`
+   (or `limit_per_host`, `max_pool_connections`, `upload_concurrency`) pin
+   the knob exactly, or act as a ceiling for the tuner? This is a genuine
+   trade-off, so both sides are stated. *Exact pin:* matches what fsspec
+   users may expect and makes runs reproducible, but freezes fsfast at
+   values copied from s3fs-era workarounds (`max_pool_connections=10–50`)
+   and treats keys injected by fsspec config files and wrapper libraries as
+   deliberate. *Ceiling:* lets fsfast stay below a user's limit when the
+   endpoint is congested and never exceeds it, but a user who meant
+   "exactly 32" sees fewer. Either way, wire-shaping size options
+   (`part_size`, `fixed_upload_size`, `request_size`) stay exact pins,
+   `stats()` reports `user-pinned` or `user-ceiling`, and `autotune_bounds`
+   or `autotune=False` give exact control (§4.9, safety rule 1).
+9. **New fsfast-only option names** for knobs the references lack
+   (`coalesce_gap`, `max_coalesced`, `readahead_max`, `autotune*`). They
+   make a `storage_options` dict unusable with the reference class.
+   *Recommendation: accept this; `fsf tune` can emit a reference-only
+   variant.*
+10. **Objective presets and the 5% guarantees.** The value of time per
+    preset (10 per hour balanced, 0.5 cost, 1,000 throughput), the request
+    slack in R_max (3% balanced, so defaults × 1.05), `autotune_egress_billed`
+    defaulting to `False`, and the deadband and sample counts. The last two
+    are calibrated from the netem and fault-proxy noise before they are
+    fixed; the others are the owner's call on how much time is worth.
+11. **Real-endpoint budget for the autotuner** (shared with DST_PLAN
+    decision 9): emulators do not show S3 prefix scaling, burst credits or
+    real egress costs.
+12. **Python S3 read size.** Python S3 `open()` reads with 50 MiB requests
+    today because s3fs's `default_block_size` is forwarded as explicit. A0a
+    keeps that; A0c moves it to the value the baseline sweep supports. Is
+    that drop-in behaviour change acceptable before the autotuner is on by
+    default? *Recommendation: yes, if its netem run passes, with a release
+    note.*
 
 ---
 
