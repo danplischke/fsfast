@@ -1,0 +1,162 @@
+{
+  "azure/defaults": {
+    "hints.coalesce_gap": 1048576,
+    "hints.max_coalesced": 33554432,
+    "hints.max_concurrency": 16,
+    "hints.request_size": 8388608,
+    "http.max_connections_per_host": 64,
+    "max_concurrency": 16,
+    "request_size": 8388608,
+    "upload_block_size": 8388608,
+    "upload_concurrency": 8
+  },
+  "azure/typical": {
+    "hints.coalesce_gap": 1048576,
+    "hints.max_coalesced": 33554432,
+    "hints.max_concurrency": 4,
+    "hints.request_size": 2097152,
+    "http.max_connections_per_host": 64,
+    "max_concurrency": 4,
+    "request_size": 2097152,
+    "upload_block_size": 4194304,
+    "upload_concurrency": 16
+  },
+  "gcs/defaults": {
+    "hints.coalesce_gap": 1048576,
+    "hints.max_coalesced": 33554432,
+    "hints.max_concurrency": 16,
+    "hints.request_size": 8388608,
+    "http.max_connections_per_host": 64,
+    "max_concurrency": 16,
+    "request_size": 8388608,
+    "upload_chunk_size": 16777216
+  },
+  "gcs/typical": {
+    "hints.coalesce_gap": 1048576,
+    "hints.max_coalesced": 33554432,
+    "hints.max_concurrency": 8,
+    "hints.request_size": 4194304,
+    "http.max_connections_per_host": 64,
+    "max_concurrency": 8,
+    "request_size": 4194304,
+    "upload_chunk_size": 8388608
+  },
+  "http/defaults": {
+    "block_size": 5242880,
+    "hints.coalesce_gap": 1048576,
+    "hints.max_coalesced": 33554432,
+    "hints.max_concurrency": 8,
+    "hints.request_size": 5242880,
+    "http.max_connections_per_host": 64
+  },
+  "http/streaming": {
+    "block_size": 0,
+    "hints.coalesce_gap": 1048576,
+    "hints.max_coalesced": 33554432,
+    "hints.max_concurrency": 8,
+    "hints.request_size": 5242880,
+    "http.max_connections_per_host": 64
+  },
+  "http/typical": {
+    "block_size": 1048576,
+    "hints.coalesce_gap": 1048576,
+    "hints.max_coalesced": 33554432,
+    "hints.max_concurrency": 4,
+    "hints.request_size": 1048576,
+    "http.max_connections_per_host": 4
+  },
+  "s3/defaults": {
+    "copy_part_size": 67108864,
+    "default_block_size": 52428800,
+    "hints.coalesce_gap": 1048576,
+    "hints.max_coalesced": 33554432,
+    "hints.max_concurrency": 16,
+    "hints.request_size": 8388608,
+    "http.initial_connections_per_host": 64,
+    "http.max_connections_per_host": 256,
+    "max_concurrency": 16,
+    "part_size": 16777216,
+    "request_size": 8388608
+  },
+  "s3/part-and-limit": {
+    "copy_part_size": 67108864,
+    "default_block_size": 52428800,
+    "hints.coalesce_gap": 1048576,
+    "hints.max_coalesced": 33554432,
+    "hints.max_concurrency": 16,
+    "hints.request_size": 8388608,
+    "http.initial_connections_per_host": 8,
+    "http.max_connections_per_host": 8,
+    "max_concurrency": 16,
+    "part_size": 33554432,
+    "request_size": 8388608
+  },
+  "s3/python-class-defaults": {
+    "copy_part_size": 67108864,
+    "default_block_size": 52428800,
+    "hints.coalesce_gap": 1048576,
+    "hints.max_coalesced": 33554432,
+    "hints.max_concurrency": 10,
+    "hints.request_size": 8388608,
+    "http.initial_connections_per_host": 64,
+    "http.max_connections_per_host": 256,
+    "max_concurrency": 10,
+    "part_size": 16777216,
+    "request_size": 8388608
+  },
+  "s3/typical": {
+    "copy_part_size": 134217728,
+    "default_block_size": 8388608,
+    "hints.coalesce_gap": 1048576,
+    "hints.max_coalesced": 33554432,
+    "hints.max_concurrency": 32,
+    "hints.request_size": 16777216,
+    "http.initial_connections_per_host": 50,
+    "http.max_connections_per_host": 50,
+    "max_concurrency": 32,
+    "part_size": 8388608,
+    "request_size": 16777216
+  },
+  "sftp/defaults": {
+    "connections": 4,
+    "hints.coalesce_gap": 262144,
+    "hints.max_coalesced": 8388608,
+    "hints.max_concurrency": 32,
+    "hints.request_size": 4194304,
+    "max_inflight": 64,
+    "read_chunk_size": 0,
+    "write_chunk_size": 0
+  },
+  "sftp/typical": {
+    "connections": 8,
+    "hints.coalesce_gap": 262144,
+    "hints.max_coalesced": 8388608,
+    "hints.max_concurrency": 32,
+    "hints.request_size": 4194304,
+    "max_inflight": 128,
+    "read_chunk_size": 65536,
+    "write_chunk_size": 0
+  },
+  "smb/defaults": {
+    "connections": 4,
+    "hints.coalesce_gap": 65536,
+    "hints.max_coalesced": 8388608,
+    "hints.max_concurrency": 64,
+    "hints.request_size": 2097152,
+    "max_credits": 2048,
+    "max_inflight": 16,
+    "read_chunk_size": 2097152,
+    "write_chunk_size": 2097152
+  },
+  "smb/typical": {
+    "connections": 2,
+    "hints.coalesce_gap": 65536,
+    "hints.max_coalesced": 4194304,
+    "hints.max_concurrency": 64,
+    "hints.request_size": 1048576,
+    "max_credits": 512,
+    "max_inflight": 32,
+    "read_chunk_size": 1048576,
+    "write_chunk_size": 4194304
+  }
+}

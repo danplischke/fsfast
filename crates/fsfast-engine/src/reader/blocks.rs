@@ -19,7 +19,7 @@
 //! never evicted while it runs (the cache may exceed `max_blocks` for the
 //! duration of one read and is trimmed afterwards).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use fsfast_core::{Error, ErrorKind, Result};
@@ -36,7 +36,9 @@ pub(super) struct Blocks {
     block_size: u64,
     max_blocks: usize,
     prefetch: bool,
-    map: HashMap<u64, Entry>,
+    /// Ordered so that iteration (`forget_failed`) visits blocks in a fixed
+    /// order: deterministic under simulation (docs/DST_PLAN.md section 4.2).
+    map: BTreeMap<u64, Entry>,
     /// tick -> block index, oldest first.
     lru: BTreeMap<u64, u64>,
     tick: u64,
@@ -48,7 +50,7 @@ impl Blocks {
             block_size: block_size.max(1),
             max_blocks: max_blocks.max(1),
             prefetch,
-            map: HashMap::new(),
+            map: BTreeMap::new(),
             lru: BTreeMap::new(),
             tick: 0,
         }

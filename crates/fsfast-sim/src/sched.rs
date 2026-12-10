@@ -142,6 +142,12 @@ impl PollGate for TaskGate {
         }
         self.polls += 1;
         if self.shared.perturb().panic_at == Some((self.ordinal, self.polls)) {
+            *self
+                .shared
+                .stats_mut()
+                .sometimes
+                .entry("fault:shutdown-panic".to_owned())
+                .or_default() += 1;
             panic!(
                 "simulated panic of task {} at poll {}",
                 self.ordinal, self.polls
@@ -170,6 +176,15 @@ pub struct OpContext {
 
 thread_local! {
     static CURRENT_OP: Cell<Option<OpContext>> = const { Cell::new(None) };
+    static CANCELLING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the operation future being dropped on this thread is being
+/// cancelled by the driver (cancellation by poll count), so that probes
+/// dropped mid-await can tell a driver cancellation from an internal drop
+/// (a `select!` losing branch, a stream dropped on an early return).
+pub fn cancelling() -> bool {
+    CANCELLING.with(Cell::get)
 }
 
 /// The operation being polled on this thread, if any.
@@ -242,7 +257,9 @@ impl<T> Future for OpFuture<'_, T> {
             // cancellation point.
             let prev = CURRENT_OP.with(|c| c.replace(Some(this.ctx)));
             let scope = OpScope(prev);
+            CANCELLING.with(|c| c.set(true));
             this.inner = None;
+            CANCELLING.with(|c| c.set(false));
             drop(scope);
             let (id, n) = (this.ctx.id, this.polls);
             this.shared

@@ -6,7 +6,9 @@ native tools. Every number below comes from `bench/run.py`, run against
 the local test services on one shared 4-core VM. The raw documents are in
 [`bench/results/`](../bench/results). Read the [caveats](#caveats) before
 quoting a number: the services run on loopback, and three of them are
-emulators.
+emulators. [Network emulation profiles](#network-emulation-profiles-benchnetem)
+describes how to run the same benchmarks at 20 and 80 ms RTT with a
+bandwidth cap.
 
 ## Summary
 
@@ -656,6 +658,266 @@ this task.
 * W6 is not run for sshfs (see item 7).
 * The paramiko size override.
 
+## Network emulation profiles (`bench/netem`)
+
+Every number above was measured on loopback. `bench/netem/` adds network
+profiles with a set RTT and bandwidth cap between the benchmark client and
+the shared test services. The services and the host's `lo` stay untouched,
+so other engineers' tests against the same services keep running at
+loopback speed. This is the autotuner's phase A0a benchmark prerequisite
+(PLAN.md §9.1). The tooling only adds options: a run without
+`--net-profile` behaves exactly as before.
+
+| file | purpose |
+|---|---|
+| `bench/netem/profiles.toml` | profile definitions, service ports, addresses |
+| `bench/netem/netem.py` | `list`, `apply NAME`, `remove`, `status`, `exec NAME -- CMD`, `netns` (all idempotent) |
+| `bench/netem/validate.py` | measures every profile and checks it against its definition (±15%) |
+| `bench/netem/test_netem.py` | tests that need no root (`.venv/bin/python -m pytest bench/netem/test_netem.py`) |
+| `bench/results/netem/` | the recorded validation runs |
+
+### Profiles
+
+| profile | RTT | rate (down = up) | note |
+|---|---:|---:|---|
+| `rtt20` | 20 ms | no cap | latency only |
+| `rtt80` | 80 ms | no cap | latency only |
+| `rtt20-1g` | 20 ms | 1 Gbit/s | fault-proxy reference point (PLAN §4.9) |
+| `rtt20-100m` | 20 ms | 100 Mbit/s | |
+| `rtt80-1g` | 80 ms | 1 Gbit/s | |
+| `rtt80-100m` | 80 ms | 100 Mbit/s | fault-proxy reference point |
+
+A profile has these fields: `rtt_ms`; `rate_mbit`, the download rate in
+Mbit/s of IP packets, shared by all connections; `rate_up_mbit`, which
+defaults to `rate_mbit`; `jitter_ms`; and `queue_ms`, the bottleneck queue
+depth (default 25 ms). Unknown keys are errors. To add a profile, add a
+`[profile.NAME]` table, then run `validate.py NAME` to check it.
+
+### How it works
+
+```
+netns fsfast-net0                               host netns
+client -> 127.0.0.1:9000 (unchanged env)        toxiproxy (docker, host network)
+   | iptables DNAT -> 10.213.77.1:39000         listener 10.213.77.1:39000 (fsfast-net0-s3)
+   v                                               | latency toxics, rtt/2 each way (toxiproxy backend)
+fsfn0n 10.213.77.2 ====== veth ====== fsfn0h 10.213.77.1
+  egress TBF: upload rate                 egress TBF: download rate
+                                                   v
+                                        RustFS / Samba / sshd / fake-gcs / Azurite on 127.0.0.1
+```
+
+* The client runs in its own network namespace. Inside it, iptables DNAT
+  sends `127.0.0.1:<service port>` across a veth pair to one toxiproxy
+  forwarder per service (`s3` 9000→39000, `smb` 445→30445, `sftp`
+  2222→32222, `gcs` 4443→34443, `azure` 10000→40000). The forwarders listen
+  only on the veth address. As a result, `scripts/test-services.sh env`
+  works unchanged inside the namespace. So do URLs that a server sends back
+  (fake-gcs-server's resumable upload `Location` is `127.0.0.1:4443`) and
+  SFTP host names.
+* **Rate.** A TBF qdisc sits on each veth end: the host end limits
+  downloads and the namespace end limits uploads. There is one qdisc per
+  direction, so all connections share the cap, as they would on a real
+  bottleneck link. They do not each get their own cap. (toxiproxy's
+  `bandwidth` toxic works per connection, which is why it is not used.)
+* **Delay.** The `netem` backend puts `netem delay rtt/2` on both veth ends
+  when the kernel has `sch_netem`. Otherwise the `toxiproxy` backend uses
+  `latency` toxics of rtt/2 on each forwarder's upstream and downstream.
+  `--backend auto` (the default) probes for `sch_netem` on a throwaway veth
+  pair in the slot's namespace (never on the slot's own veth, whose root
+  qdisc is occupied once a profile is applied) and picks one; the choice is
+  recorded as `backend`.
+* **Slots.** `--slot N` (in `netem.py`, `validate.py` and `run.py
+  --net-slot`) runs N independent paths side by side: namespace
+  `fsfast-netN`, addresses `10.213.77.(4N+1)/(4N+2)`, proxies
+  `fsfast-netN-*`. `remove` deletes the slot's proxies and its namespace,
+  which also removes both veth ends and their qdiscs. It never touches
+  other proxies on the shared toxiproxy, such as the fault-proxy tier's
+  `fsfast-s3` and the chaos driver's private ones. `apply` can switch a
+  live slot from one profile to another in place: it replaces the qdiscs
+  and updates the toxics.
+
+Requirements: root, plus `ip`/`tc` (iproute2), `iptables` and docker for
+toxiproxy. `netem.py` runs `scripts/test-services.sh start proxy` when the
+toxiproxy API on 127.0.0.1:8474 is down; that command is idempotent and
+safe for shared services. In this container iproute2 was not installed
+(`apt-get install -y iproute2`). The kernel (6.18, `/proc/config.gz`) has
+`CONFIG_NET_SCH_TBF`, `CONFIG_VETH` and `CONFIG_NET_NS` but **no
+`CONFIG_NET_SCH_NETEM`**, and it cannot load modules. Every number below
+was therefore measured with the **toxiproxy delay backend**. The `netem`
+backend's command plan is unit tested, but it has not been run against a
+kernel here.
+
+### What the toxiproxy backend does and does not reproduce
+
+* **Reproduced:** every application-level round trip pays the RTT: HTTP
+  request→response, SMB2 request→response (so SMB credits work as a
+  window per RTT), SFTP request→response (so the 64 × 32 KiB request window
+  limits throughput per RTT), and S3/GCS/Azure listing pages. The shared
+  bottleneck rate and its queue are reproduced as well.
+* **Not reproduced: TCP-level effects.** toxiproxy ends the client's TCP
+  connection on the host, so TCP sees a near-zero RTT through the shaper:
+  - A new connection costs 0 extra RTTs. On a real link the TCP handshake
+    costs 1 RTT, and TLS costs more. Connection-pool and h2-vs-HTTP/1.1
+    connection-setup effects are therefore understated.
+  - There is no slow start, and the congestion window is never limited by
+    the bandwidth-delay product. One TCP stream reaches the cap at any RTT.
+    On a real 80 ms / 1 Gbit/s link one stream needs a 10 MB window. The
+    advantage of parallel streams that comes from per-connection BDP limits
+    is therefore missing. Application windows (above) are still
+    reproduced.
+* **Systematic offset:** toxiproxy adds 0.8–1.7 ms per round trip on top
+  of the configured latency (Go timer and scheduling cost, see the table).
+  The toxiproxy backend also accepts only whole milliseconds, so `rtt_ms`
+  must be even.
+* **Rate is the IP-level rate.** TBF counts packet bytes, so TCP payload
+  goodput is about 96% of the nominal rate.
+
+The autotuner work in PLAN §9.1 should keep this in mind. Cells whose
+outcome depends on per-connection BDP limits or on connection setup cost
+need the `netem` backend: for example, streams per read at 80 ms / 1 Gbit/s,
+or h2 connection count. Use a runner whose kernel has `sch_netem` (GitHub's
+`ubuntu-latest` images normally ship it; this was not verified here), or
+the simulator's `PerfModel` per-connection cap. Which tier gates those
+cells is part of the open autotuner decisions in PLAN §13 (6–12). The
+tooling supports either answer: `--backend netem` uses the same path and
+the same commands.
+
+### HTTP/1.1 and h2
+
+Profiles shape at the TCP level, so they apply to any HTTP version.
+RustFS speaks h2c (HTTP/2 over cleartext with prior knowledge).
+fake-gcs-server and Azurite speak only HTTP/1.1 in cleartext. `validate.py`
+measures the added RTT over both HTTP/1.1 and h2c wherever the endpoint
+supports the protocol (curl, one connection per sample run). fsfast's
+object-store backends offer HTTP/2 only via ALPN (`http2`, a TLS feature).
+The transport's `http2_prior_knowledge` setting is not exposed as a
+`storage_options` key. A fsfast h2 benchmark against these local endpoints
+therefore needs either a TLS-terminating front end or a new option, and
+neither exists yet. It is a follow-up for the A2b h2 connection-count
+work, not part of A0a.
+
+### Benchmarks under a profile
+
+```sh
+eval "$(scripts/test-services.sh env)"
+sudo -E .venv/bin/python bench/run.py --targets s3 sftp --profile default \
+  --net-profile rtt20-1g --out bench/results --label default
+# or any command:
+sudo -E .venv/bin/python bench/netem/netem.py exec rtt80-100m -- \
+  .venv/bin/python bench/run.py --targets smb --impls fsfast,reference -w W1
+```
+
+`--net-profile NAME` applies the profile and re-runs the same `run.py`
+command inside the namespace. After the run it removes the profile, unless
+you pass `--net-keep`. Only `s3 gcs azure smb smb-enc sftp` are shaped.
+With a profile, `--targets all` means those six targets, and an explicit
+`local`, `memory`, `http` or URL target is an error. The document records
+the profile and its delay backend as `meta.net_profile`. The file name ends
+in `-net-<profile>`, and the Markdown report starts with a line naming the
+profile. `compare.py` only compares documents made under the same
+profile (or all on loopback): with `--history` it ignores documents whose
+`meta.net_profile` differs from the current one, and a `--baseline` from
+another profile is an error (exit status 2).
+
+A smoke run (`--profile tiny -w W1,W5`, all five services, fsfast,
+reference and native, `rtt20-100m`) behaved as the profile predicts.
+Sequential `info()` ran at 39–47 ops/s, about 1/(20 ms + server time).
+Reads of the 2 MiB object ran at 8–11 MB/s, under the 12.5 MB/s
+(100 Mbit/s) cap.
+
+### Validation
+
+`validate.py` applies each profile in turn and measures from inside the
+namespace. Afterwards it restores the slot's previous state and removes its
+test objects.
+
+* **Path (asserted):** a private echo/bulk server on the host's loopback
+  sits behind a forwarder with the profile's toxics, on the same veth and
+  qdiscs as the services. RTT is the median of 50 ping-pongs of 32 bytes on
+  one connection. Download and upload rates come from one bulk transfer
+  each, sized for about 3 s at the cap (64 MiB without a cap). The download
+  is timed from its first byte. The upload is timed until the server's
+  acknowledgement, minus one RTT.
+* **Services (RTT asserted):** the RTT a profile adds to a real protocol
+  exchange through each service's forwarder, computed as median(shaped) −
+  median(direct, from the host). The exchanges are 30 HTTP/1.1 requests on
+  one keep-alive connection (plus h2c on RustFS), SMB2 ECHO after NEGOTIATE
+  (smbprotocol) and SFTP `stat('.')` (paramiko).
+* **Services (rate):** the download rate of one object through the native
+  client (curl for S3 with `--aws-sigv4`, GCS and Azure with an account
+  SAS; `smbclient`; OpenSSH `sftp`). It is computed as (size − 64 KiB) /
+  (t(large) − t(64 KiB)), the best of two runs each, which removes session
+  setup. The rate is asserted for the HTTP services when the direct rate is
+  at least 1.15× the cap. For SMB and SFTP it is only reported, because
+  their clients' request windows limit throughput per round trip.
+
+```sh
+eval "$(scripts/test-services.sh env)"
+sudo -E .venv/bin/python bench/netem/validate.py --out bench/results/netem   # all profiles, ~8 min
+sudo -E .venv/bin/python bench/netem/validate.py rtt20-1g --services none    # path only, seconds
+```
+
+It exits with status 1 when an asserted check is off by more than
+`--tolerance` (default 0.15).
+
+**Recorded run** (`bench/results/netem/netem-validate-20261210T194034Z.{json,md}`,
+toxiproxy delay backend, all 6 profiles × 5 services, about 8 minutes, exit
+status 0). All 62 asserted checks pass (84 rows in all; the other 22 are reported only). RTT columns show the RTT the profile
+added. The direct (unshaped) RTTs were 0.15–1.1 ms. Rates are in Mbit/s.
+
+| profile | path RTT | path down / up | S3 h1 / h2c RTT | GCS h1 RTT | Azure h1 RTT | SMB echo RTT | SFTP stat RTT | S3 / GCS / Azure download | SMB / SFTP download (reported) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `rtt20` | 20.8 | 9716 / 11933 | 21.1 / 21.4 | 20.9 | 21.7 | 21.5 | 21.1 | 6015 / 6703 / 2473 | 3989 / 745 |
+| `rtt80` | 81.3 | 6121 / 6616 | 82.0 / 82.1 | 81.3 | 81.8 | 81.3 | 81.7 | 5769 / 5015 / 2145 | 1481 / 199 |
+| `rtt20-1g` | 20.8 | 958 / 958 | 21.1 / 20.9 | 21.0 | 21.4 | 21.0 | 21.1 | 956 / 957 / 958 | 957 / 743 |
+| `rtt20-100m` | 20.9 | 96.0 / 96.0 | 21.5 / 21.2 | 21.0 | 21.5 | 21.3 | 21.1 | 95.6 / 95.7 / 95.7 | 95.4 / 95.2 |
+| `rtt80-1g` | 80.9 | 958 / 957 | 81.5 / 81.7 | 81.1 | 81.9 | 81.4 | 81.8 | 956 / 959 / 957 | 881 / 200 |
+| `rtt80-100m` | 81.4 | 96.0 / 96.0 | 81.8 / 81.7 | 81.0 | 81.9 | 81.4 | 81.4 | 95.6 / 95.8 / 95.8 | 95.8 / 92.7 |
+
+How to read the table:
+* **RTT errors.** The errors range from +1.2% to +8.6%. The positive bias
+  is toxiproxy's 0.8–1.7 ms per round trip. It is largest relative to the
+  RTT at 20 ms, and largest in absolute terms on Azurite (+1.4–1.7 ms).
+* **Capped rates.** The capped rates are −4.0% to −4.6% below the nominal
+  value. That gap is TCP/IP header overhead, because TBF counts IP bytes.
+* **SFTP.** OpenSSH `sftp` reaches about 200 Mbit/s at 80 ms and about
+  745 Mbit/s at 20 ms whatever the cap. That matches its window of 64 × 32
+  KiB requests per round trip (64 × 32 KiB / 81 ms ≈ 207 Mbit/s). The
+  emulation reproduces exactly this protocol-window effect. It is why the
+  SMB and SFTP rates are reported rather than asserted. smbclient falls to
+  881 Mbit/s at 80 ms / 1 Gbit/s for the same reason.
+* **h2c** was measured on RustFS only. fake-gcs-server and Azurite refused
+  prior-knowledge HTTP/2 (curl reported version 0); the JSON records this
+  as `h2c_unavailable`.
+
+### In CI or the bench workflow
+
+The workflows were not changed: they are outside this track. To run a
+profile matrix in `.github/workflows/bench.yml`, add these steps after
+"Start test services":
+
+```yaml
+      - name: Network emulation tooling
+        run: |
+          sudo apt-get install -y iproute2 iptables
+          scripts/test-services.sh start proxy
+          sudo -E env "PATH=$PATH" python bench/netem/validate.py --out bench-results/netem
+      - name: Benchmarks under a profile
+        run: |
+          sudo -E env "PATH=$PATH" python bench/run.py --fsf target/release/fsf \
+            --profile "$PROFILE" --targets s3 smb sftp --net-profile rtt20-1g \
+            --out bench-results --label "$PROFILE"
+```
+
+Make the profile a matrix axis (`rtt20-1g`, `rtt80-100m`, ...), and keep
+one history per profile (compare.py skips documents from other profiles,
+but `--keep` prunes the whole directory, so separate directories keep each
+history at full length). Run the validation step first: if it fails, it shows that the
+runner cannot reproduce the profile (a noisy neighbour, or a missing qdisc)
+before any benchmark number is trusted. On a runner with `sch_netem`,
+`--backend auto` picks the kernel backend. Also add `bench/netem/test_netem.py`
+to the `pytest bench/test_bench.py` step of `ci.yml`; it needs no root.
+
 ## Caveats
 
 * **Loopback understates network latency.** Every service runs on the same
@@ -665,7 +927,9 @@ this task.
   fall further behind on a real network. Conversely, fsfast's 1 MiB
   coalescing gap for object stores pays off only when round trips are
   expensive (finding 2). PLAN.md §8.2 asks for `tc netem` shaping (0.2, 2,
-  20 and 80 ms); that has not been done here.
+  20 and 80 ms). The tooling for 20 and 80 ms profiles with bandwidth caps
+  now exists ([Network emulation profiles](#network-emulation-profiles-benchnetem)),
+  but every result on this page is still from loopback.
 * **Emulators are not the cloud.** RustFS (S3), fake-gcs-server (GCS) and
   Azurite (Azure) have their own bottlenecks. fake-gcs-server is CPU bound
   (it used up to 3.5 cores during listings of 10,000 objects). Azurite's

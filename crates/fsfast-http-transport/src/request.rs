@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use fsfast_core::{ByteRange, Error, ErrorKind, Result};
-use fsfast_engine::stats::{OpKind, Stats};
+use fsfast_engine::stats::{OpKind, PriceClass, Stats};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
@@ -307,6 +307,7 @@ pub struct Request {
     pub(crate) headers: HeaderMap,
     pub(crate) body: RequestBody,
     pub(crate) op: OpKind,
+    pub(crate) price: Option<PriceClass>,
     pub(crate) retry: Option<bool>,
     pub(crate) pass: Vec<u16>,
     pub(crate) kinds: Vec<(u16, ErrorKind)>,
@@ -367,6 +368,7 @@ impl Request {
         }
         Ok(Request {
             op: default_op(&method),
+            price: None,
             method,
             url,
             headers: HeaderMap::new(),
@@ -480,6 +482,31 @@ impl Request {
     pub fn op(mut self, op: OpKind) -> Self {
         self.op = op;
         self
+    }
+
+    /// The price class recorded in the statistics (`stats()
+    /// ["requests_by_class"]`), when the method does not give it.
+    pub fn price_class(mut self, class: PriceClass) -> Self {
+        self.price = Some(class);
+        self
+    }
+
+    /// The price class: the one set with [`Request::price_class`], else
+    /// derived from the method (GET and HEAD are `Get`, DELETE is `Free`,
+    /// everything else `Put`), except that a listing (op `List`, a GET in
+    /// S3, GCS and Azure) is priced as `Put`, as those stores bill it.
+    pub fn price(&self) -> PriceClass {
+        if let Some(p) = self.price {
+            return p;
+        }
+        if self.op == OpKind::List {
+            return PriceClass::Put;
+        }
+        match self.method {
+            Method::GET | Method::HEAD => PriceClass::Get,
+            Method::DELETE => PriceClass::Free,
+            _ => PriceClass::Put,
+        }
     }
 
     /// Override whether the request may be retried. By default only

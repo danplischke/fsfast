@@ -61,6 +61,7 @@ use tokio::task::{JoinError, JoinSet};
 
 use crate::budget::{BudgetGuard, MemoryBudget};
 use crate::concurrency::join_error;
+use crate::sm::upload::{Reserve, exceeds_max_parts, must_wait_for_slot, reserve_step};
 
 /// Destination of a multipart upload (one per object being written).
 #[async_trait]
@@ -469,7 +470,7 @@ impl<S: PartSink> PartUploader<S> {
 
     async fn dispatch(&mut self, part: Bytes) -> Result<()> {
         let n = self.next_part;
-        if n > self.sizer.max_parts() {
+        if exceeds_max_parts(n, self.sizer.max_parts()) {
             return self
                 .fail(Error::invalid_input(format!(
                     "upload exceeds the maximum of {} parts",
@@ -483,7 +484,7 @@ impl<S: PartSink> PartUploader<S> {
                 return self.fail(e).await;
             }
         }
-        while self.in_flight.len() >= self.concurrency {
+        while must_wait_for_slot(self.in_flight.len(), self.concurrency) {
             self.join_one().await?;
         }
         let len = part.len();
@@ -505,11 +506,13 @@ impl<S: PartSink> PartUploader<S> {
     /// finish; with nothing in flight, over-commit so the upload progresses.
     async fn reserve(&mut self, len: usize) -> Result<BudgetGuard> {
         loop {
-            if let Some(g) = self.budget.try_acquire(len) {
-                return Ok(g);
-            }
-            if self.in_flight.is_empty() {
-                return Ok(self.budget.force_acquire(len));
+            // The policy (`sm/upload.rs`): take what is free now; with none
+            // of our parts in flight, over-commit; else wait for either.
+            let now = self.budget.try_acquire(len);
+            match reserve_step(now.is_some(), self.in_flight.len()) {
+                Reserve::Got => return Ok(now.expect("acquired")),
+                Reserve::Force => return Ok(self.budget.force_acquire(len)),
+                Reserve::Wait => {}
             }
             let budget = self.budget.clone();
             tokio::select! {

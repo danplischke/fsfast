@@ -15,14 +15,14 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use fsfast_core::{
     Error, ErrorKind, FileInfo, IoHints, ReadHandle, Result, WriteHandle, async_trait,
 };
 use fsfast_engine::budget::{BudgetGuard, MemoryBudget};
-use fsfast_engine::stats::{OpKind, Stats};
+use fsfast_engine::stats::{OpKind, RequestRecord, Stats};
 use fsfast_smb_proto::FileId;
 use fsfast_smb_proto::msg::{CloseFlags, CloseRequest, CloseResponse, ReadRequest, WriteRequest};
 use futures::StreamExt;
@@ -140,8 +140,15 @@ impl SmbReadHandle {
             Ok::<_, Error>((asked, read_result(resp.recv().await?, &self.info.name)?))
         }
         .await;
-        self.stats
-            .record_request(OpKind::Read, started.elapsed(), first.is_ok());
+        let n = first.as_ref().map_or(0, |(_, d)| d.len() as u64);
+        record_reply(
+            &self.stats,
+            OpKind::Read,
+            started.elapsed(),
+            first.is_ok(),
+            n,
+            0,
+        );
         let (asked, first) = first?;
         if first.len() >= len {
             return Ok(first.slice(..len));
@@ -161,8 +168,15 @@ impl SmbReadHandle {
                 Ok::<_, Error>((asked, read_result(resp.recv().await?, &self.info.name)?))
             }
             .await;
-            self.stats
-                .record_request(OpKind::Read, started.elapsed(), r.is_ok());
+            let n = r.as_ref().map_or(0, |(_, d)| d.len() as u64);
+            record_reply(
+                &self.stats,
+                OpKind::Read,
+                started.elapsed(),
+                r.is_ok(),
+                n,
+                0,
+            );
             let (asked, d) = r?;
             out.extend_from_slice(&d[..d.len().min(len - out.len())]);
             if d.len() < asked {
@@ -286,26 +300,33 @@ impl SmbReadHandle {
                 pieces.push(None);
                 let at = next;
                 next += want;
-                let (stats, started) = (&self.stats, Instant::now());
+                let started = Instant::now();
                 inflight.push(async move {
                     let reply = resp.recv_read().await;
-                    // One wire request per READ message.
-                    stats.record_request(OpKind::Read, started.elapsed(), reply.is_ok());
-                    (idx, at, want, reply)
+                    // One wire request per READ message, recorded below once
+                    // its payload length is known.
+                    (idx, at, want, reply, started.elapsed())
                 });
             }
-            let Some((idx, at, asked, reply)) = inflight.next().await else {
+            let Some((idx, at, asked, reply, latency)) = inflight.next().await else {
                 break;
             };
-            let (mut dest, len) = match reply? {
-                ReadReply::Direct { dest, len } => (dest, len),
-                ReadReply::Message { msg, mut dest } => {
-                    let data = read_result(msg, &self.info.name)?;
-                    let len = data.len().min(asked);
-                    dest[..len].copy_from_slice(&data[..len]);
-                    (dest, len)
+            // `ok` is whether the reply arrived, as before F-a0-004.
+            let arrived = reply.is_ok();
+            let parsed = match reply {
+                Ok(ReadReply::Direct { dest, len }) => Ok((dest, len)),
+                Ok(ReadReply::Message { msg, mut dest }) => {
+                    read_result(msg, &self.info.name).map(|data| {
+                        let len = data.len().min(asked);
+                        dest[..len].copy_from_slice(&data[..len]);
+                        (dest, len)
+                    })
                 }
+                Err(e) => Err(e),
             };
+            let n = parsed.as_ref().map_or(0, |(_, len)| *len as u64);
+            record_reply(&self.stats, OpKind::Read, latency, arrived, n, 0);
+            let (mut dest, len) = parsed?;
             if len < asked {
                 valid = valid.min(at + len);
             }
@@ -455,8 +476,15 @@ impl SmbWriteHandle {
             Ok(())
         }
         .await;
-        self.stats
-            .record_request(OpKind::Write, started.elapsed(), res.is_ok());
+        let sent = if res.is_ok() { w.len as u64 } else { 0 };
+        record_reply(
+            &self.stats,
+            OpKind::Write,
+            started.elapsed(),
+            res.is_ok(),
+            0,
+            sent,
+        );
         if res.is_ok() {
             self.stats.add_bytes_written(w.len as u64);
         }
@@ -713,4 +741,24 @@ async fn send_close(ctx: &Ctx, fid: FileId) -> Result<Vec<Response>> {
         .shared
         .send(chain.into_messages(), &ctx.sec())
         .await
+}
+
+/// Record one SMB request whose reply took `latency`: SMB answers with a
+/// single message, so the reply time is also the time to first byte
+/// (F-a0-004). `bytes_in`/`bytes_out` are the payload bytes of a READ reply
+/// or a WRITE request. Observation only: nothing on the wire changes.
+pub(crate) fn record_reply(
+    stats: &Stats,
+    op: OpKind,
+    latency: Duration,
+    ok: bool,
+    bytes_in: u64,
+    bytes_out: u64,
+) {
+    stats.record(&RequestRecord {
+        ttfb: ok.then_some(latency),
+        bytes_in,
+        bytes_out,
+        ..RequestRecord::new(op, latency, ok)
+    });
 }

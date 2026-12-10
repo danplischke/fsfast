@@ -1,0 +1,28 @@
+[package]
+name = "fsfast-models"
+description = "Concurrency models (loom, shuttle) of fsfast-engine's pure state machines, with planted mutants (test-only; never part of a wheel or release binary)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# docs/dst/concurrency.md. No dependency on fsfast-engine: build.rs copies
+# the engine's pure-state-machine sources (crates/fsfast-engine/src/elastic.rs
+# and src/sm/{window,budget,upload}.rs) with their primitive imports pointed
+# at loom's or shuttle's, and plants the mutants. Production code is not
+# generic over the primitives, so it pays nothing for the models.
+#
+# The checkers are ordinary dependencies of this test-only crate (nothing
+# depends on it), so `cargo test -p fsfast-models` needs no cfg or feature.
+
+[dependencies]
+# Only `select!`/`pin!` (no runtime): the budget's resize-aware wait uses them.
+tokio.workspace = true
+loom = "0.7.2"
+shuttle = "0.9.11"
+
+[dev-dependencies]
+# `select`/`select_all` for cancellation and join-next in the shuttle models.
+futures.workspace = true

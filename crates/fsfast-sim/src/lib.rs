@@ -13,14 +13,24 @@
 //! release binary.
 
 pub mod check;
+pub mod cover;
+pub mod defaults;
+pub mod failpoint;
+pub mod handles;
 pub mod history;
+pub mod hostfs;
 pub mod interpose;
+pub mod lockcheck;
 pub mod model;
+pub mod names;
 pub mod net;
 pub mod rng;
 pub mod sched;
 pub mod simfs;
 pub mod trace;
+pub mod versions;
+pub mod vobj;
+pub mod watchdog;
 pub mod world;
 pub mod worlds;
 

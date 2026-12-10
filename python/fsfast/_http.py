@@ -400,22 +400,48 @@ class HTTPFileSystem(FsfastFileSystem):
         size: int | None = None,
         **kwargs: Any,
     ) -> Any:
+        from fsspec.implementations.http import DEFAULT_BLOCK_SIZE  # noqa: PLC0415
+
         from ._file import FsfastFile
 
         rust_fs = None
+        default_block = None
         if mode == "rb":
-            block_size = block_size if block_size is not None else self.block_size
+            # Reads fall back to the filesystem's block size; writes pass
+            # only the caller's.
+            default_block = self.block_size if block_size is None else None
             # Request options apply to every request of the file (the
             # metadata request at open and the ranged reads).
             rust_fs = self._for_request(kwargs)._rfs
+        # The caller's values travel as given (``None``: not supplied), the
+        # defaults separately, so the effective values are those of the
+        # older ``block_size or self.block_size`` /
+        # ``cache_options or self.cache_options`` (autotuner phase A0a).
+        instance = set()
+        if self.block_size != DEFAULT_BLOCK_SIZE:
+            instance.add("block_size")
+        if self.cache_options:
+            instance.update({"max_blocks", "request_size", "concurrency"})
+        # fsspec's http opens with ``cache_type or self.cache_type``
+        # (F-a0-012). Only a cache_type the user gave the filesystem counts:
+        # the class default ("bytes" in the reference) keeps fsfast's
+        # readahead reader.
+        default_cache_type = "readahead"
+        if "cache_type" in self._fsfast_user_keys and self.cache_type:
+            default_cache_type = self.cache_type
+            instance.add("cache_type")
         return FsfastFile(
             self,
             path,
             mode,
-            block_size=block_size or None,
+            block_size=block_size,
+            default_block_size=default_block,
             autocommit=True if autocommit is None else autocommit,
-            cache_type=cache_type or "readahead",
-            cache_options=cache_options or self.cache_options,
+            cache_type=cache_type or None,
+            default_cache_type=default_cache_type,
+            cache_options=cache_options,
+            default_cache_options=self.cache_options,
+            instance_defaults=frozenset(instance),
             extra=kwargs or None,
             rust_fs=rust_fs,
         )

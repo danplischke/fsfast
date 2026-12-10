@@ -57,6 +57,8 @@ use fsfast_core::{
 };
 use fsfast_engine::budget::MemoryBudget;
 use fsfast_engine::stats::Stats;
+use fsfast_engine::tune::pins::{Knob, KnobReport};
+use fsfast_engine::tune::registry::TuneContext;
 use fsfast_http_transport::{HttpClient, HttpConfig, ProxyConfig};
 
 use crate::auth::token::{
@@ -223,10 +225,22 @@ impl AzureBlobFileSystem {
         Self::from_config(cfg)
     }
 
+    /// [`AzureBlobFileSystem::from_options`] with an injected tuner context
+    /// (the endpoint registry its HTTP client looks host limiters up in).
+    pub fn from_options_in(opts: Options, tune: &TuneContext) -> Result<Self> {
+        Self::from_config_in(AzureConfig::from_options(opts, &process_env)?, tune.clone())
+    }
+
     /// Build from a parsed configuration.
     pub fn from_config(cfg: AzureConfig) -> Result<Self> {
+        Self::from_config_in(cfg, TuneContext::for_new_client())
+    }
+
+    /// Build from a parsed configuration with a tuner context.
+    pub fn from_config_in(cfg: AzureConfig, tune: TuneContext) -> Result<Self> {
         let stats = Arc::new(Stats::new());
         let http = HttpClient::builder(cfg.http.clone())
+            .tune(tune)
             .stats(stats.clone())
             .error_parser(Arc::new(AzureErrorParser))
             .build()?;
@@ -250,6 +264,43 @@ impl AzureBlobFileSystem {
     /// The parsed configuration.
     pub fn config(&self) -> &AzureConfig {
         &self.sh.cfg
+    }
+
+    /// The effective knob values with their sources (ADR-0004 §6). In A0b
+    /// every value is the one the options give; only sources are new.
+    pub fn knobs(&self) -> KnobReport {
+        let c = &self.sh.cfg;
+        KnobReport::build(
+            options::PINS,
+            &c.sources,
+            self.sh.client.http.tune_context().concurrency_pins,
+            &[
+                (
+                    Knob::RequestSize,
+                    c.request_size as u64,
+                    options::DEFAULT_REQUEST_SIZE as u64,
+                ),
+                (Knob::StreamsPerRead, c.max_concurrency as u64, 16),
+                (Knob::UploadConcurrency, c.upload_concurrency as u64, 8),
+                (
+                    Knob::UploadChunkSize,
+                    c.upload_block_size() as u64,
+                    options::DEFAULT_UPLOAD_BLOCK as u64,
+                ),
+                (
+                    Knob::EndpointConcurrency,
+                    c.http.max_connections_per_host as u64,
+                    HttpConfig::default().max_connections_per_host as u64,
+                ),
+                (Knob::CoalesceGap, 1 << 20, 1 << 20),
+                (Knob::MaxCoalesced, 32 << 20, 32 << 20),
+            ],
+        )
+    }
+
+    /// The HTTP client (for diagnostics: statistics, endpoint registry).
+    pub fn http_client(&self) -> &HttpClient {
+        &self.sh.client.http
     }
 
     /// The blob endpoint requests go to.

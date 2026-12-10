@@ -34,7 +34,7 @@ use futures::stream::FuturesUnordered;
 use fsfast_core::{
     Error, ErrorKind, FileInfo, IoHints, ReadHandle, Result, WriteHandle, async_trait,
 };
-use fsfast_engine::stats::Stats;
+use fsfast_engine::stats::{OpKind, RequestRecord, Stats};
 
 use crate::pool::Lease;
 use crate::proto::{FileAttributes, Payload, Request};
@@ -273,6 +273,30 @@ impl<'a> ReadPipeline<'a> {
     }
 }
 
+/// READ-window observations of one filesystem's handles (a tuner signal;
+/// recording it does not change the window).
+#[derive(Debug, Default)]
+pub(crate) struct WindowStats {
+    max: AtomicU64,
+    last: AtomicU64,
+}
+
+impl WindowStats {
+    fn note(&self, w: usize) {
+        let w = w as u64;
+        self.max.fetch_max(w, Ordering::Relaxed);
+        self.last.store(w, Ordering::Relaxed);
+    }
+
+    /// `(largest window, window of the latest finished read)`.
+    pub(crate) fn get(&self) -> (u64, u64) {
+        (
+            self.max.load(Ordering::Relaxed),
+            self.last.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// A file opened for reading.
 pub struct SftpReadHandle {
     lease: Lease,
@@ -282,6 +306,8 @@ pub struct SftpReadHandle {
     max_inflight: usize,
     closed: AtomicBool,
     stats: Arc<Stats>,
+    /// Where finished reads report their window (`None` in unit tests).
+    windows: Option<Arc<WindowStats>>,
     /// The size last observed (at open, then by [`ReadHandle::current_size`]);
     /// where `read_at` expects the data to end, so reads inside the file
     /// are fully pipelined and only reads past it probe for more.
@@ -320,7 +346,14 @@ impl SftpReadHandle {
             max_inflight,
             closed: AtomicBool::new(false),
             stats,
+            windows: None,
         }
+    }
+
+    /// Report finished reads' windows to `w`.
+    pub(crate) fn with_window_stats(mut self, w: Arc<WindowStats>) -> Self {
+        self.windows = Some(w);
+        self
     }
 
     /// The session the handle lives on.
@@ -424,10 +457,17 @@ impl ReadHandle for SftpReadHandle {
         .until_eof(known.min(end))
         .collect()
         .await;
-        self.stats
-            .record_request(fsfast_engine::stats::OpKind::Read, t.elapsed(), r.is_ok());
+        // F-a0-004: one record per (pipelined) read_at, with its payload.
+        // No TTFB: the latency covers the whole pipeline.
+        self.stats.record(&RequestRecord {
+            bytes_in: r.as_ref().map_or(0, |b| b.len() as u64),
+            ..RequestRecord::new(OpKind::Read, t.elapsed(), r.is_ok())
+        });
         if let Ok(b) = &r {
             self.stats.add_bytes_read(b.len() as u64);
+        }
+        if let Some(w) = &self.windows {
+            w.note(self.window.load(Ordering::Relaxed));
         }
         r
     }
@@ -506,7 +546,9 @@ pub struct SftpWriteHandle {
     buf: BytesMut,
     offset: u64,
     written: u64,
-    inflight: VecDeque<PendingCall>,
+    /// WRITEs awaiting their status, with their payload length and when
+    /// they were sent (for [`Stats::record`]).
+    inflight: VecDeque<(PendingCall, u64, std::time::Instant)>,
     error: Option<(ErrorKind, String)>,
     state: WState,
     undo: Undo,
@@ -575,9 +617,10 @@ impl SftpWriteHandle {
     /// status (which would let `close` report success after a failed WRITE).
     async fn reap_one(&mut self) -> Result<()> {
         let timeout = self.lease.request_timeout();
-        let Some(call) = self.inflight.front_mut() else {
+        let Some((call, len, sent)) = self.inflight.front_mut() else {
             return Ok(());
         };
+        let (len, sent) = (*len, *sent);
         let reply = match timeout {
             Some(d) => tokio::time::timeout(d, call).await.unwrap_or_else(|_| {
                 Err(Error::timeout(format!("SFTP WRITE timed out after {d:?}")))
@@ -587,6 +630,14 @@ impl SftpWriteHandle {
         // No await between the completion and the removal.
         self.inflight.pop_front();
         let r = reply.and_then(|r| status_reply(r, "write", &self.path));
+        // F-a0-004: one wire request per WRITE. Statuses are reaped lazily
+        // (oldest first, when the window is full or on drain), so the
+        // latency is an upper bound and no TTFB is claimed.
+        let latency = sent.elapsed();
+        self.stats.record(&RequestRecord {
+            bytes_out: if r.is_ok() { len } else { 0 },
+            ..RequestRecord::new(OpKind::Write, latency, r.is_ok())
+        });
         r.map_err(|e| self.record(e))
     }
 
@@ -609,7 +660,8 @@ impl SftpWriteHandle {
             self.queue.pop_front();
             self.offset += len;
             self.stats.add_bytes_written(len);
-            self.inflight.push_back(call);
+            self.inflight
+                .push_back((call, len, std::time::Instant::now()));
         }
         // Collect statuses that are already there without waiting.
         Ok(())

@@ -18,6 +18,9 @@ members = [
     "crates/fsfast-cli",
     # Deterministic simulation testing (docs/dst/simulator.md); test-only.
     "crates/fsfast-sim",
+    # loom and shuttle models of the engine's state machines
+    # (docs/dst/concurrency.md); test-only.
+    "crates/fsfast-models",
     # Fault-proxy tier (docs/dst/fault-proxy.md); test-only.
     "crates/fsfast-chaos",
     # Fuzz targets (stable corpus replay); the cargo-fuzz package in fuzz/ is a

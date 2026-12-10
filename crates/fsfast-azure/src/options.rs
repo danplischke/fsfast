@@ -36,7 +36,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fsfast_core::{Error, OptionReader, Options, Result, Value};
+use fsfast_core::{Error, OptionReader, OptionSources, Options, Result, Value};
+use fsfast_engine::tune::pins::{Knob, PinRule};
 use fsfast_http_transport::HttpConfig;
 use zeroize::Zeroizing;
 
@@ -247,7 +248,19 @@ pub struct AzureConfig {
     pub server_timeout: Option<u64>,
     /// HTTP client configuration.
     pub http: HttpConfig,
+    /// Where each supplied option came from. Feeds [`PINS`].
+    pub sources: OptionSources,
 }
+
+/// The pin table (ADR-0004 §6): which adlfs/fsfast options set which knob.
+/// Only the reported source depends on it; no value changes in A0b.
+pub const PINS: &[PinRule] = &[
+    PinRule::wire("request_size", Knob::RequestSize),
+    PinRule::wire("blocksize", Knob::UploadChunkSize),
+    PinRule::concurrency("max_concurrency", Knob::StreamsPerRead),
+    PinRule::concurrency("upload_concurrency", Knob::UploadConcurrency),
+    PinRule::concurrency("limit_per_host", Knob::EndpointConcurrency),
+];
 
 /// Environment lookup (injectable for tests).
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -432,7 +445,7 @@ impl AzureConfig {
                 env!("CARGO_PKG_VERSION")
             ));
         }
-        r.finish()?;
+        let sources = r.finish_with_sources()?;
 
         let authority = normalize_authority(
             authority_kw
@@ -599,6 +612,7 @@ impl AzureConfig {
             request_size,
             server_timeout,
             http,
+            sources,
         })
     }
 

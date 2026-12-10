@@ -40,6 +40,27 @@ class _WritePickleError(ValueError, RuntimeError):
     s3fs's and fsspec's buffered files ``RuntimeError``; this is both."""
 
 
+def _positive(n: Any) -> int | None:
+    """A block size the caller supplied, or ``None`` (fsspec's ``None`` and
+    ``"default"``; fsfast also treats ``0`` and negatives as "not given")."""
+    return n if isinstance(n, int) and n > 0 else None
+
+
+def _sources(values: dict[str, tuple[Any, Any]], instance: frozenset[str] | set[str]) -> dict[str, str]:
+    """Where each per-open value came from: ``explicit`` (the ``open()``
+    call), ``instance`` (a filesystem option the user set) or ``default``
+    (the class's or the backend's default)."""
+    out = {}
+    for name, (given, fallback) in values.items():
+        if given is not None:
+            out[name] = "explicit"
+        elif fallback is not None and name in instance:
+            out[name] = "instance"
+        else:
+            out[name] = "default"
+    return out
+
+
 class FsfastFile(io.RawIOBase):
     """A file of an fsfast filesystem, opened in mode ``rb``, ``wb``, ``ab``
     or ``xb``.
@@ -50,6 +71,18 @@ class FsfastFile(io.RawIOBase):
     ``cache_type`` takes fsspec's names; ``cache_options`` accepts
     ``maxblocks`` plus fsfast's ``request_size`` and ``concurrency``;
     ``autocommit=False`` defers a ``wb`` write until :meth:`commit`.
+
+    ``block_size``, ``cache_type`` and ``cache_options`` are what the
+    *caller* of ``open()`` supplied (``None``, ``"default"`` or a
+    non-positive block size: not supplied). The values a filesystem class
+    uses when the caller gives none (s3fs's 50 MiB ``default_block_size``,
+    ``default_cache_type``, ...) go in ``default_block_size``,
+    ``default_cache_type`` and ``default_cache_options`` instead; the
+    effective values are the same, but the Rust reader/writer learns which
+    ones the caller set (autotuner phase A0a, docs/PLAN.md §4.9).
+    ``instance_defaults`` names the defaults that come from an option the
+    user gave the filesystem (``S3FileSystem(default_block_size=...)``)
+    rather than from the class. See :attr:`_option_sources`.
     """
 
     DEFAULT_BLOCK_SIZE = 5 * 2**20
@@ -58,6 +91,8 @@ class FsfastFile(io.RawIOBase):
     #: ``blockcache::`` sets ``f.cache = MMapCache(..., f._fetch_range,
     #: ...)``); when set, ``read``/``readinto`` are served through it.
     _py_cache: Any = None
+    _reader: Any = None
+    _writer: Any = None
 
     def __init__(
         self,
@@ -66,12 +101,16 @@ class FsfastFile(io.RawIOBase):
         mode: str = "rb",
         block_size: int | str | None = "default",
         autocommit: bool = True,
-        cache_type: str = "readahead",
+        cache_type: str | None = None,
         cache_options: dict[str, Any] | None = None,
         size: int | None = None,
         version: str | None = None,
         extra: dict[str, Any] | None = None,
         rust_fs: Any = None,
+        default_block_size: int | None = None,
+        default_cache_type: str | None = None,
+        default_cache_options: dict[str, Any] | None = None,
+        instance_defaults: frozenset[str] | set[str] = frozenset(),
         **kwargs: Any,
     ) -> None:
         self.path = path
@@ -79,17 +118,36 @@ class FsfastFile(io.RawIOBase):
         self.mode = mode
         if mode not in {"rb"} | _WRITE_MODES:
             raise NotImplementedError("File mode not supported")
-        explicit_block = block_size if isinstance(block_size, int) and block_size > 0 else None
-        self.blocksize = explicit_block or self.DEFAULT_BLOCK_SIZE
+        explicit_block = _positive(block_size)
+        fallback_block = _positive(default_block_size)
+        self.blocksize = explicit_block or fallback_block or self.DEFAULT_BLOCK_SIZE
         self.autocommit = autocommit
-        self.cache_type = cache_type
-        self.cache_options = dict(cache_options or {})
+        self.cache_type = cache_type if cache_type is not None else (default_cache_type or "readahead")
+        # A caller's ``cache_options`` replaces the default dict whole (as
+        # fsspec's http does with ``cache_options or self.cache_options``).
+        explicit_opts = dict(cache_options or {})
+        fallback_opts = {} if cache_options else dict(default_cache_options or {})
         if "trim" in kwargs:  # fsspec's deprecated spelling of a cache option
-            self.cache_options["trim"] = kwargs.pop("trim")
+            explicit_opts["trim"] = kwargs.pop("trim")
+        self.cache_options = {**fallback_opts, **explicit_opts}
+        #: Where each per-open value came from (private, read-only by
+        #: convention): ``{name: "explicit" | "instance" | "default"}``, with
+        #: the names of :attr:`_knobs` (``maxblocks`` is ``max_blocks``).
+        #: The Rust side reports ``instance`` as ``default``.
+        self._option_sources: dict[str, str] = _sources(
+            {
+                "block_size": (explicit_block, fallback_block),
+                "cache_type": (cache_type, default_cache_type),
+                "max_blocks": (explicit_opts.get("maxblocks"), fallback_opts.get("maxblocks")),
+                "request_size": (explicit_opts.get("request_size"), fallback_opts.get("request_size")),
+                "concurrency": (explicit_opts.get("concurrency"), fallback_opts.get("concurrency")),
+            }
+            if mode == "rb"
+            else {"block_size": (explicit_block, fallback_block), "buffer_size": (None, None)},
+            instance_defaults,
+        )
         self.kwargs = kwargs
         self._closed = False
-        self._reader: Any = None
-        self._writer: Any = None
         self._target = path
         self._committed = False
         self._discarded = False
@@ -107,17 +165,25 @@ class FsfastFile(io.RawIOBase):
                 path,
                 cache_type=cache_type,
                 block_size=explicit_block,
-                max_blocks=self.cache_options.get("maxblocks"),
-                request_size=self.cache_options.get("request_size"),
-                concurrency=self.cache_options.get("concurrency"),
+                max_blocks=explicit_opts.get("maxblocks"),
+                request_size=explicit_opts.get("request_size"),
+                concurrency=explicit_opts.get("concurrency"),
                 version=version,
                 extra=extra,
+                defaults={
+                    "cache_type": default_cache_type,
+                    "block_size": fallback_block,
+                    "max_blocks": fallback_opts.get("maxblocks"),
+                    "request_size": fallback_opts.get("request_size"),
+                    "concurrency": fallback_opts.get("concurrency"),
+                },
             )
             self.size = self._reader.size
         else:
             if not autocommit and mode == "wb":
                 if fs._spool_transactions:
                     self._spool = tempfile.NamedTemporaryFile(prefix="fsfast-", delete=False)
+                    self._spool_pid = os.getpid()
                     return
                 # Deferred write: a hidden sibling renamed into place at commit.
                 self._target = fs._transaction_temp_path(path)
@@ -129,7 +195,11 @@ class FsfastFile(io.RawIOBase):
                 if found is not None and found["type"] == "file":
                     self._tell_base = found["size"]
             self._writer = rfs.open_write(
-                self._target, mode, block_size=explicit_block, extra=extra
+                self._target,
+                mode,
+                block_size=explicit_block,
+                extra=extra,
+                defaults={"block_size": fallback_block},
             )
 
     # ------------------------------------------------------------------
@@ -195,6 +265,15 @@ class FsfastFile(io.RawIOBase):
         # local block store is used (AbstractBufferedFile reads through
         # ``self.cache._fetch``).
         self._py_cache = value
+
+    @property
+    def _knobs(self) -> dict[str, dict[str, Any]] | None:
+        """The per-open values as the Rust reader/writer resolved them:
+        ``{name: {"value": v, "source": "explicit" | "default"}}``
+        (``None`` for a deferred write spooled to a local file). Private and
+        read-only: for diagnostics and the autotuner's pin table."""
+        handle = self._reader if self._reader is not None else self._writer
+        return None if handle is None else handle.knobs
 
     def _fetch_range(self, start: int, end: int) -> bytes:
         """Bytes ``[start, end)`` from the backend, without moving the
@@ -430,12 +509,18 @@ class FsfastFile(io.RawIOBase):
             if self._committed:
                 return
             self._closed = True
-            spool, self._spool = self._spool, None
+            spool = self._spool
+            spool.close()
+            # Like s3fs (which drops its buffer only once the upload
+            # succeeded), keep the spool until put_file returns: a failed
+            # upload leaves it in place, so a retried commit() uploads again
+            # instead of returning silently with the data gone (F-p1-018).
+            self.fs._rfs.put_file(spool.name, self.path, "overwrite")
+            self._spool = None
             try:
-                spool.close()
-                self.fs._rfs.put_file(spool.name, self.path, "overwrite")
-            finally:
                 os.unlink(spool.name)
+            except OSError:
+                pass
             self._committed = True
             self._invalidate()
             return
@@ -529,5 +614,15 @@ class FsfastFile(io.RawIOBase):
         if not self.closed:
             try:
                 self.close()
+            except Exception:
+                pass
+        # A spool whose commit failed and was neither retried nor discarded
+        # (only in the process that created it: a forked child's copy of
+        # this object must not delete the parent's spool).
+        spool = getattr(self, "_spool", None)
+        if spool is not None and getattr(self, "_spool_pid", None) == os.getpid():
+            try:
+                spool.close()
+                os.unlink(spool.name)
             except Exception:
                 pass

@@ -6,38 +6,67 @@
 //! read for sequential detection.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use fsfast_core::Result;
 
 use super::{Ctx, Fetch};
+use crate::sm::readahead::{RaWindow, WindowSet, plan_chunk};
+use crate::tune::signals::ReadaheadStats;
 
 pub(super) struct Readahead {
     chunks: VecDeque<Fetch>,
-    /// Target bytes to keep prefetched beyond the read position; 0 = random.
-    window: u64,
-    /// End of the previous completed read.
-    last_end: Option<u64>,
-    /// Bytes consumed since the window last grew.
-    consumed: u64,
-    min_window: u64,
-    max_window: u64,
+    /// Window size, end of the previous read and bytes consumed since the
+    /// window grew (`sm/readahead.rs`).
+    win: RaWindow,
+    /// Counters for `stats()["readahead"]` (observation only).
+    stats: Option<Arc<ReadaheadStats>>,
 }
 
 impl Readahead {
     pub(super) fn new(min_window: u64, max_window: u64) -> Self {
         Readahead {
             chunks: VecDeque::new(),
-            window: 0,
-            last_end: None,
-            consumed: 0,
-            min_window: min_window.clamp(1, max_window.max(1)),
-            max_window: max_window.max(1),
+            win: RaWindow::new(min_window, max_window),
+            stats: None,
         }
+    }
+
+    pub(super) fn set_stats(&mut self, stats: Arc<ReadaheadStats>) {
+        self.stats = Some(stats);
     }
 
     pub(super) fn clear(&mut self) {
         self.chunks.clear();
+    }
+
+    /// Drop every chunk; the bytes beyond `consumed` (the end of the last
+    /// read) that nobody read are counted as wasted.
+    fn drop_chunks(&mut self) {
+        if let Some(st) = &self.stats {
+            let from = self.win.last_end().unwrap_or(0);
+            let wasted: u64 = self
+                .chunks
+                .iter()
+                .map(|c| c.end.saturating_sub(c.start.max(from)))
+                .sum();
+            if wasted > 0 {
+                st.add_wasted(wasted);
+            }
+        }
+        self.chunks.clear();
+    }
+
+    /// Count a window change the state machine made (a set to the same
+    /// value counts too).
+    fn note_set(&self, set: Option<WindowSet>) {
+        if let (Some(st), Some(s)) = (&self.stats, set) {
+            if s.to == 0 && s.from != 0 {
+                st.add_reset();
+            }
+            st.note_window(s.to);
+        }
     }
 
     fn covers(&self, pos: u64) -> bool {
@@ -50,78 +79,36 @@ impl Readahead {
     /// A seek away from the prefetched range cancels the prefetches now, so
     /// their bandwidth is freed even if no read follows.
     pub(super) fn on_seek(&mut self, pos: u64) {
-        if !self.covers(pos) && self.last_end != Some(pos) && !self.chunks.is_empty() {
+        if !self.covers(pos) && self.win.last_end() != Some(pos) && !self.chunks.is_empty() {
             tracing::trace!(pos, "readahead: seek away, cancelling prefetch");
-            self.chunks.clear();
+            self.drop_chunks();
         }
-    }
-
-    /// Linux `get_init_ra_size`: 4x small reads, 2x medium ones, else max.
-    fn init_window(&self, n: usize) -> u64 {
-        let req = (n as u64)
-            .max(1)
-            .checked_next_power_of_two()
-            .unwrap_or(u64::MAX);
-        let max = self.max_window;
-        let w = if req <= max / 32 {
-            req * 4
-        } else if req <= max / 4 {
-            req * 2
-        } else {
-            max
-        };
-        w.clamp(self.min_window, max)
-    }
-
-    /// Linux `get_next_ra_size`: 4x while small, then 2x, capped.
-    fn next_window(&self, cur: u64) -> u64 {
-        let max = self.max_window;
-        let w = if cur < max / 16 {
-            cur.saturating_mul(4)
-        } else if cur <= max / 2 {
-            cur.saturating_mul(2)
-        } else {
-            max
-        };
-        w.min(max)
     }
 
     /// Classify the read at `pos` and drop/cancel what it makes useless.
     fn observe(&mut self, pos: u64, n: usize) {
         if self.covers(pos) {
+            if let Some(st) = &self.stats {
+                st.add_hit();
+            }
             while self.chunks.front().is_some_and(|c| c.end <= pos) {
                 self.chunks.pop_front();
             }
-            if self.window == 0 {
-                self.window = self.init_window(n);
-            }
+            let set = self.win.on_hit(n);
+            self.note_set(set);
             return;
         }
-        self.chunks.clear();
-        let sequential = match self.last_end {
-            Some(end) => end == pos,
-            None => pos == 0,
-        };
-        if sequential {
-            if self.window == 0 {
-                self.window = self.init_window(n);
-                self.consumed = 0;
-                tracing::trace!(
-                    pos,
-                    window = self.window,
-                    "readahead: sequential access detected"
-                );
-            }
-        } else {
-            self.window = 0;
-            self.consumed = 0;
+        if let Some(st) = &self.stats {
+            st.add_miss();
         }
-    }
-
-    fn chunk_size(&self, ctx: &Ctx) -> u64 {
-        (ctx.request_size as u64)
-            .min(self.window.max(self.min_window))
-            .max(1)
+        self.drop_chunks();
+        let set = self.win.on_miss(pos, n);
+        self.note_set(set);
+        if let Some(s) = set
+            && s.to != 0
+        {
+            tracing::trace!(pos, window = s.to, "readahead: sequential access detected");
+        }
     }
 
     /// Extend the pipeline from its end (or `from` if empty): chunks below
@@ -135,29 +122,34 @@ impl Readahead {
     /// thousands of tiny requests (and tasks).
     fn issue(&mut self, ctx: &Ctx, from: u64, need_until: u64) {
         let mut next = self.chunks.back().map_or(from, |c| c.end);
-        let ahead_until = need_until.saturating_add(self.window).min(ctx.size);
-        let chunk = self.chunk_size(ctx);
+        let ahead_until = self.win.ahead_until(need_until, ctx.size);
+        let chunk = self.win.chunk_size(ctx.request_size as u64);
         let mut in_flight = self.chunks.iter().filter(|c| c.in_flight()).count();
-        while next < ahead_until {
-            let mandatory = next < need_until;
-            if !mandatory && in_flight >= ctx.concurrency {
-                break;
-            }
-            let want = if mandatory {
-                chunk.max((need_until - next).min(ctx.request_size as u64))
-            } else {
-                chunk
-            };
-            let len = want.min(ctx.size - next) as usize;
-            let guard = if mandatory {
-                ctx.budget.force_acquire(len)
+        while let Some(planned) = plan_chunk(
+            next,
+            need_until,
+            ahead_until,
+            chunk,
+            ctx.request_size as u64,
+            ctx.size,
+            in_flight,
+            ctx.concurrency,
+        ) {
+            let len = planned.len;
+            let fetch = if planned.mandatory {
+                Fetch::spawn(ctx, next, len, ctx.budget.force_acquire(len))
             } else {
                 match ctx.budget.try_acquire(len) {
-                    Some(g) => g,
+                    Some(g) => {
+                        if let Some(st) = &self.stats {
+                            st.add_prefetched(len as u64);
+                        }
+                        Fetch::spawn_speculative(ctx, next, len, g)
+                    }
                     None => break,
                 }
             };
-            self.chunks.push_back(Fetch::spawn(ctx, next, len, guard));
+            self.chunks.push_back(fetch);
             next += len as u64;
             in_flight += 1;
         }
@@ -166,18 +158,15 @@ impl Readahead {
     /// Book-keeping after a completed read ending at `end`: grow the window
     /// and top up the prefetch pipeline.
     fn after_read(&mut self, ctx: &Ctx, end: u64, n: u64) {
-        self.last_end = Some(end);
-        if self.window == 0 {
-            return;
+        let (set, sequential) = self.win.after_read(end, n);
+        if let Some(s) = set
+            && s.to != s.from
+        {
+            tracing::trace!(from = s.from, to = s.to, "readahead: window grows");
         }
-        self.consumed += n;
-        if self.consumed >= self.window / 2 {
-            let w = self.next_window(self.window);
-            if w != self.window {
-                tracing::trace!(from = self.window, to = w, "readahead: window grows");
-            }
-            self.window = w;
-            self.consumed = 0;
+        self.note_set(set);
+        if !sequential {
+            return;
         }
         if end < ctx.size {
             self.issue(ctx, end, end);
@@ -219,7 +208,7 @@ impl Readahead {
             debug_assert!(self.chunks.is_empty(), "pipeline must be exhausted here");
             let cursor = pos + done as u64;
             let rest = &mut dst[done..];
-            if self.window == 0 || ctx.is_large(rest.len()) {
+            if self.win.window() == 0 || ctx.is_large(rest.len()) {
                 // Random access, or too large to be worth staging: fetch
                 // directly (in parallel parts when large).
                 return ctx.fetch_into(cursor, rest).await;
@@ -254,7 +243,7 @@ impl Readahead {
     async fn read_bytes_inner(&mut self, ctx: &Ctx, pos: u64, n: usize) -> Result<Bytes> {
         self.observe(pos, n);
         if self.chunks.is_empty() {
-            if self.window == 0 || ctx.is_large(n) {
+            if self.win.window() == 0 || ctx.is_large(n) {
                 // Direct fetch; the backend's buffer is returned as-is.
                 return ctx.fetch(pos, n).await;
             }
@@ -280,7 +269,7 @@ impl Readahead {
 
     #[cfg(test)]
     pub(super) fn window(&self) -> u64 {
-        self.window
+        self.win.window()
     }
 
     #[cfg(test)]
@@ -295,7 +284,7 @@ mod tests {
 
     #[test]
     fn window_sizing_follows_linux() {
-        let ra = Readahead::new(1, 1 << 20);
+        let ra = RaWindow::new(1, 1 << 20);
         // Small reads: 4x the rounded-up size.
         assert_eq!(ra.init_window(1000), 4096);
         // Medium reads: 2x.
@@ -307,10 +296,10 @@ mod tests {
         assert_eq!(ra.next_window(64 << 10), 128 << 10);
         assert_eq!(ra.next_window(512 << 10), 1 << 20);
         assert_eq!(ra.next_window(1 << 20), 1 << 20);
-        let ra = Readahead::new(256 << 10, 1 << 20);
+        let ra = RaWindow::new(256 << 10, 1 << 20);
         assert_eq!(ra.init_window(1), 256 << 10, "clamped to the minimum");
-        let ra = Readahead::new(10, 5);
-        assert_eq!((ra.min_window, ra.max_window), (5, 5));
+        let ra = RaWindow::new(10, 5);
+        assert_eq!((ra.min_window(), ra.max_window()), (5, 5));
         assert_eq!(ra.init_window(usize::MAX), 5);
     }
 }

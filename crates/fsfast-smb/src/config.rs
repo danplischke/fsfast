@@ -8,7 +8,8 @@
 use std::fmt;
 use std::time::Duration;
 
-use fsfast_core::{Error, OptionReader, Options, Result, Value};
+use fsfast_core::{Error, OptionReader, OptionSources, Options, Result, Value};
+use fsfast_engine::tune::pins::{Knob, PinRule};
 use fsfast_smb_proto::Dialect;
 use fsfast_smb_proto::fscc::ShareAccess;
 
@@ -106,7 +107,20 @@ pub struct SmbConfig {
     /// connection dead, failing its requests, and the next operation
     /// reconnects.
     pub keepalive_interval: Option<Duration>,
+    /// Where each supplied option came from (empty when built in code).
+    /// Feeds [`PINS`].
+    pub sources: OptionSources,
 }
+
+/// The pin table (ADR-0004 §6): which fsfast SMB options set which knob.
+/// Only the reported source depends on it; no value changes in A0b.
+pub const PINS: &[PinRule] = &[
+    PinRule::wire("read_chunk_size", Knob::SmbReadChunk),
+    PinRule::wire("write_chunk_size", Knob::SmbWriteChunk),
+    PinRule::concurrency("max_inflight", Knob::SmbMaxInflight),
+    PinRule::concurrency("max_credits", Knob::SmbMaxCredits),
+    PinRule::concurrency("connections", Knob::Connections),
+];
 
 impl fmt::Debug for SmbConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -156,6 +170,7 @@ impl SmbConfig {
             connections: 4,
             request_timeout: None,
             keepalive_interval: Some(Duration::from_secs(60)),
+            sources: OptionSources::default(),
         }
     }
 
@@ -259,7 +274,7 @@ impl SmbConfig {
             c.keepalive_interval = (!d.is_zero()).then_some(d);
         }
         r.accept_ignored(IGNORED_BASE_OPTIONS);
-        r.finish()?;
+        c.sources = r.finish_with_sources()?;
         Ok(c)
     }
 

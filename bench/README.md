@@ -13,6 +13,7 @@ Markdown summary. Method, environment, results and caveats are in
 | `benchcfg.py` | profiles (workload parameters shared by every implementation), targets, storage options |
 | `test_bench.py` | harness tests without services (`.venv/bin/python -m pytest bench/test_bench.py`) |
 | `compare.py` | compare a document with a baseline document or with the trailing median of a history directory; exit 1 on a regression beyond the threshold (default 5%) |
+| `netem/` | network emulation profiles (20/80 ms RTT, 100 Mbit/s and 1 Gbit/s caps) on a private network namespace: `netem.py` applies/removes them, `validate.py` measures them, `run.py --net-profile NAME` benchmarks under one (root; see docs/BENCHMARKS.md, "Network emulation profiles") |
 | `results/` | documents kept with the repository (the ones docs/BENCHMARKS.md quotes); `results/raw/` (git-ignored) is the default output |
 
 ## Implementations (`--impls`)

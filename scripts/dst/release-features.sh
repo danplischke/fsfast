@@ -41,11 +41,25 @@ check() {
     fi
 }
 
+# Every feature of a package except the test-only `sim` (fsfast-py and
+# fsfast-cli have one: the Python/CLI DST tier, scripts/dst/py-sim.sh and
+# crates/fsfast-cli/tests/blast_radius.rs). Release artifacts may use any
+# combination of the others.
+release_features() {
+    cargo metadata --no-deps --format-version 1 2>/dev/null | python3 -c '
+import json, sys
+pkg = sys.argv[1]
+meta = json.load(sys.stdin)
+feats = next(p["features"] for p in meta["packages"] if p["name"] == pkg)
+print(",".join(sorted(f for f in feats if f not in ("sim", "default"))))
+' "$1"
+}
+
 echo "== release features exclude sim (scripts/dst/release-features.sh)"
 check "fsfast-py (wheel features)" -p fsfast-py --features extension-module "$@"
-check "fsfast-py (all features)" -p fsfast-py --all-features "$@"
+check "fsfast-py (all release features)" -p fsfast-py --features "$(release_features fsfast-py)" "$@"
 check "fsfast-cli (default features)" -p fsfast-cli "$@"
-check "fsfast-cli (all features)" -p fsfast-cli --all-features "$@"
+check "fsfast-cli (all release features)" -p fsfast-cli --features "$(release_features fsfast-cli)" "$@"
 # The production selection the blocking CI jobs build and test. Dev
 # dependencies count here: tests must exercise the production seams.
 out=$(cargo tree --workspace --exclude fsfast-sim -e features -i fsfast-core "$@" 2>&1)

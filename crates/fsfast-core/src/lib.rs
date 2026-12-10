@@ -44,7 +44,7 @@ pub use fs::{
     read_ranges_coalesced_within,
 };
 pub use info::{FileInfo, FileType};
-pub use options::{OptionReader, Options};
+pub use options::{EXPLICIT_KEYS_OPTION, OptionReader, OptionSource, OptionSources, Options};
 pub use range::{ByteRange, CoalescedRange, coalesce_ranges, split_range};
 pub use value::Value;
 

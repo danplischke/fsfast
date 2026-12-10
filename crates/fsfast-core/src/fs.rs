@@ -319,6 +319,14 @@ pub trait FileSystem: Send + Sync + fmt::Debug + 'static {
     async fn mkdir(&self, path: &str, create_parents: bool) -> Result<()>;
 
     /// `makedirs(path, exist_ok)`.
+    ///
+    /// With `exist_ok`, a directory that a concurrent creator makes between
+    /// the existence check and `mkdir` is success, as in fsspec (memory:
+    /// `except FileExistsError: if not exist_ok: raise`; local:
+    /// `os.makedirs(exist_ok=True)`). A file at `path` is still an error. If
+    /// the re-check itself fails, its error is returned rather than
+    /// `AlreadyExists`: nothing established that a non-directory is there
+    /// (CPython's `path.isdir` swallows that error instead).
     async fn makedirs(&self, path: &str, exist_ok: bool) -> Result<()> {
         match self.info(path).await {
             Ok(i) if i.is_dir() => {
@@ -329,7 +337,19 @@ pub trait FileSystem: Send + Sync + fmt::Debug + 'static {
                 }
             }
             Ok(_) => Err(Error::already_exists(path)),
-            Err(e) if e.kind() == ErrorKind::NotFound => self.mkdir(path, true).await,
+            Err(e) if e.kind() == ErrorKind::NotFound => match self.mkdir(path, true).await {
+                // Lost the race to a concurrent creator (F-p1-006): re-check
+                // that what won is a directory before reporting success.
+                Err(e) if exist_ok && e.kind() == ErrorKind::AlreadyExists => {
+                    match self.info(path).await {
+                        Ok(i) if i.is_dir() => Ok(()),
+                        Ok(_) => Err(e),
+                        Err(re) if re.kind() == ErrorKind::NotFound => Err(e),
+                        Err(re) => Err(re),
+                    }
+                }
+                r => r,
+            },
             Err(e) => Err(e),
         }
     }
@@ -394,7 +414,9 @@ pub trait FileSystem: Send + Sync + fmt::Debug + 'static {
     }
 
     /// Download to a local file, fetching chunks concurrently and writing them
-    /// in order. A partially written local file is removed on failure.
+    /// in order. A partially written local file is removed on failure,
+    /// including when the call is cancelled (its future dropped) after the
+    /// local file was created.
     ///
     /// The local side goes through [`crate::localio`] (the determinism seam
     /// for local files: `tokio::fs` in production).
@@ -402,16 +424,34 @@ pub trait FileSystem: Send + Sync + fmt::Debug + 'static {
         let h = self.open_read(remote, &ReadOptions::default()).await?;
         let hints = h.io_hints();
         let size = h.size();
+        // Armed once the local file exists; removes it if this future is
+        // dropped before the download finishes (F-p1-004). The error path
+        // below keeps its async removal; the guard only covers cancellation.
+        let mut partial = RemoveOnDrop {
+            path: local,
+            armed: false,
+        };
         let res = async {
             let mut f = crate::localio::create(local).await?;
+            partial.armed = true;
             let chunks = split_range(0..size, hints.request_size.max(1) as u64);
             let mut s = stream::iter(chunks.into_iter().map(|r| {
                 let h = &h;
-                async move { h.read_at(r.start, (r.end - r.start) as usize).await }
+                async move {
+                    (
+                        r.clone(),
+                        h.read_at(r.start, (r.end - r.start) as usize).await,
+                    )
+                }
             }))
             .buffered(hints.max_concurrency.max(1));
-            while let Some(chunk) = s.next().await {
-                f.write_all(&chunk?).await?;
+            while let Some((r, chunk)) = s.next().await {
+                let chunk = chunk?;
+                let last = short_chunk_ends_copy(&*h, remote, r, &chunk).await?;
+                f.write_all(&chunk).await?;
+                if last {
+                    break;
+                }
             }
             f.flush().await?;
             Ok::<_, Error>(())
@@ -421,6 +461,7 @@ pub trait FileSystem: Send + Sync + fmt::Debug + 'static {
         if res.is_err() {
             let _ = crate::localio::remove_file(local).await;
         }
+        partial.armed = false;
         res
     }
 
@@ -575,6 +616,82 @@ pub async fn find_bfs<F: FileSystem + ?Sized>(
     Ok(out)
 }
 
+/// Removes a local file when dropped while `armed`: the cancellation half of
+/// [`FileSystem::get_file`]'s "a partially written local file is removed on
+/// failure" (an awaited removal cannot run when the future is dropped).
+///
+/// Removal is a synchronous `unlink` through [`crate::localio::sync`]. It
+/// runs only on the cancellation path and is a single metadata syscall, so
+/// doing it inline in `Drop` is preferred over spawning a task: a spawned
+/// removal could still be pending when the caller (e.g. Python after a
+/// `KeyboardInterrupt`) looks at the file, and there may be no runtime left
+/// to spawn on. Residual gap: on a real disk, cancelling while `create`'s
+/// blocking `open` is still in flight leaves the file it creates (the guard
+/// is not armed yet, and arming earlier would remove a pre-existing file the
+/// call may never have touched).
+struct RemoveOnDrop<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            // Best effort, like the error path's removal: the file may
+            // already be gone, and `Drop` has no way to report a failure.
+            let _ = crate::localio::sync::remove_file(self.path);
+        }
+    }
+}
+
+/// Checks one chunk of a chunked copy ([`FileSystem::get_file`],
+/// [`copy_via_stream`]) that fetches the planned ranges `0..size` several at a
+/// time and writes them in order. Returns whether the copy must end after
+/// writing `chunk` (the chunk reached the file's end).
+///
+/// A chunk shorter than `range` on a handle that is not pinned at open
+/// ([`ReadHandle::current_size`] is `Some`) means the file shrank during the
+/// copy (F-p1-003). Later chunks may already hold the old version's bytes, so
+/// appending them would shift them to the wrong offsets. Instead:
+/// - a non-empty short chunk ends at the file's current end: everything
+///   written so far is a consistent (possibly torn) prefix of that length,
+///   so the copy ends there, as fsspec's sequential `get_file` does;
+/// - an empty chunk ends the copy if the file now ends exactly at its start;
+/// - otherwise the file is now shorter than the bytes already copied (or grew
+///   back after the empty read) and the copy fails with
+///   [`ErrorKind::PreconditionFailed`] rather than returning a copy that
+///   matches no version.
+///
+/// `current_size` is only asked on a short chunk, so the common path costs
+/// nothing. Pinned handles are not changed here: a short read inside a pinned
+/// file is a backend contract violation (F-p1-002, tracked separately).
+async fn short_chunk_ends_copy<H: ReadHandle + ?Sized>(
+    h: &H,
+    path: &str,
+    range: Range<u64>,
+    chunk: &Bytes,
+) -> Result<bool> {
+    let want = range.end - range.start;
+    let got = chunk.len() as u64;
+    if got >= want {
+        return Ok(false);
+    }
+    match h.current_size().await? {
+        None => Ok(false),
+        Some(_) if got > 0 => Ok(true),
+        Some(cur) if cur == range.start => Ok(true),
+        Some(cur) => Err(Error::new(
+            ErrorKind::PreconditionFailed,
+            format!(
+                "file changed during copy: a read at offset {} returned no data \
+                 and the file is now {cur} bytes long",
+                range.start
+            ),
+        )
+        .with_path(path)),
+    }
+}
+
 /// Copy by streaming through the client, `request_size` at a time with a few
 /// reads in flight.
 pub async fn copy_via_stream<F: FileSystem + ?Sized>(fs: &F, src: &str, dst: &str) -> Result<()> {
@@ -588,11 +705,21 @@ pub async fn copy_via_stream<F: FileSystem + ?Sized>(fs: &F, src: &str, dst: &st
         let chunks = split_range(0..h.size(), hints.request_size.max(1) as u64);
         let mut s = stream::iter(chunks.into_iter().map(|r| {
             let h = &h;
-            async move { h.read_at(r.start, (r.end - r.start) as usize).await }
+            async move {
+                (
+                    r.clone(),
+                    h.read_at(r.start, (r.end - r.start) as usize).await,
+                )
+            }
         }))
         .buffered(hints.max_concurrency.clamp(1, 4));
-        while let Some(chunk) = s.next().await {
-            w.write(chunk?).await?;
+        while let Some((r, chunk)) = s.next().await {
+            let chunk = chunk?;
+            let last = short_chunk_ends_copy(&*h, src, r, &chunk).await?;
+            w.write(chunk).await?;
+            if last {
+                break;
+            }
         }
         w.close().await
     }

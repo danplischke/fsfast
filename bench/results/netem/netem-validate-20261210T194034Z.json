@@ -1,0 +1,1345 @@
+{
+ "created_at": "20261210T194034Z",
+ "tolerance": 0.15,
+ "machine": {
+  "node": "vm",
+  "kernel": "6.18.44-fc-v1478",
+  "cpus": 4
+ },
+ "direct": {
+  "s3": {
+   "http/1.1": 0.151,
+   "h2c": 0.27899999999999997,
+   "download_mbit": 7834.7
+  },
+  "gcs": {
+   "http/1.1": 0.3915,
+   "h2c_unavailable": "probe http failed: [\"RuntimeError: curl h2c http://127.0.0.1:4443/storage/v1/b/fsfast-netem-17306-1796931634: negotiated {'0'}\"]",
+   "download_mbit": 15438.6
+  },
+  "azure": {
+   "http/1.1": 0.733,
+   "h2c_unavailable": "probe http failed: [\"RuntimeError: curl h2c http://127.0.0.1:10000/devstoreaccount1?comp=list: negotiated {'0'}\"]",
+   "download_mbit": 2899.0
+  },
+  "smb": {
+   "smb2-echo": 0.26936599999771715,
+   "download_mbit": 8745.0
+  },
+  "sftp": {
+   "sftp-stat": 0.18261299999267067,
+   "download_mbit": 5342.4
+  }
+ },
+ "profiles": [
+  {
+   "profile": {
+    "name": "rtt20",
+    "rtt_ms": 20,
+    "rate_mbit": null,
+    "rate_up_mbit": null,
+    "jitter_ms": 0.0,
+    "queue_ms": 25.0,
+    "description": "20 ms RTT, no rate cap"
+   },
+   "backend": "toxiproxy",
+   "checks": [
+    {
+     "check": "path.rtt_ms",
+     "measured": 20.807,
+     "expected": 20,
+     "error_pct": 4.0,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "path.down_mbit",
+     "measured": 9715.451,
+     "expected": null,
+     "error_pct": null,
+     "asserted": false,
+     "ok": null,
+     "note": "no cap"
+    },
+    {
+     "check": "path.up_mbit",
+     "measured": 11933.306,
+     "expected": null,
+     "error_pct": null,
+     "asserted": false,
+     "ok": null,
+     "note": "no cap"
+    },
+    {
+     "check": "s3.http/1.1.added_rtt_ms",
+     "measured": 21.065,
+     "expected": 20,
+     "error_pct": 5.3,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.h2c.added_rtt_ms",
+     "measured": 21.42,
+     "expected": 20,
+     "error_pct": 7.1,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.download_mbit",
+     "measured": 6015.174,
+     "expected": null,
+     "error_pct": null,
+     "asserted": false,
+     "ok": null,
+     "note": "no cap"
+    },
+    {
+     "check": "gcs.http/1.1.added_rtt_ms",
+     "measured": 20.931,
+     "expected": 20,
+     "error_pct": 4.7,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "gcs.download_mbit",
+     "measured": 6702.697,
+     "expected": null,
+     "error_pct": null,
+     "asserted": false,
+     "ok": null,
+     "note": "no cap"
+    },
+    {
+     "check": "azure.http/1.1.added_rtt_ms",
+     "measured": 21.723,
+     "expected": 20,
+     "error_pct": 8.6,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "azure.download_mbit",
+     "measured": 2472.776,
+     "expected": null,
+     "error_pct": null,
+     "asserted": false,
+     "ok": null,
+     "note": "no cap"
+    },
+    {
+     "check": "smb.smb2-echo.added_rtt_ms",
+     "measured": 21.525,
+     "expected": 20,
+     "error_pct": 7.6,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "smb.download_mbit",
+     "measured": 3989.398,
+     "expected": null,
+     "error_pct": null,
+     "asserted": false,
+     "ok": null,
+     "note": "no cap"
+    },
+    {
+     "check": "sftp.sftp-stat.added_rtt_ms",
+     "measured": 21.126,
+     "expected": 20,
+     "error_pct": 5.6,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "sftp.download_mbit",
+     "measured": 744.778,
+     "expected": null,
+     "error_pct": null,
+     "asserted": false,
+     "ok": null,
+     "note": "no cap"
+    }
+   ],
+   "path": {
+    "connect_ms": 1.7748900002061418,
+    "rtt_ms": 20.807064999871727,
+    "rtt_p10_ms": 20.678520599972217,
+    "rtt_p90_ms": 20.977080499983458,
+    "down_bytes": 67108864,
+    "down_mbit": 9715.451280019113,
+    "up_bytes": 67108864,
+    "up_mbit": 11933.30563336978
+   },
+   "services": {
+    "s3": {
+     "http/1.1": {
+      "rtt_ms": 21.216,
+      "direct_ms": 0.151,
+      "added_ms": 21.065
+     },
+     "h2c": {
+      "rtt_ms": 21.699,
+      "direct_ms": 0.279,
+      "added_ms": 21.42
+     },
+     "download": {
+      "mbit": 6015.2,
+      "bytes": 402653184,
+      "direct_mbit": 7834.7
+     }
+    },
+    "gcs": {
+     "http/1.1": {
+      "rtt_ms": 21.322,
+      "direct_ms": 0.392,
+      "added_ms": 20.931
+     },
+     "download": {
+      "mbit": 6702.7,
+      "bytes": 402653184,
+      "direct_mbit": 15438.6
+     }
+    },
+    "azure": {
+     "http/1.1": {
+      "rtt_ms": 22.456,
+      "direct_ms": 0.733,
+      "added_ms": 21.723
+     },
+     "download": {
+      "mbit": 2472.8,
+      "bytes": 402653184,
+      "direct_mbit": 2899.0
+     }
+    },
+    "smb": {
+     "smb2-echo": {
+      "rtt_ms": 21.794,
+      "direct_ms": 0.269,
+      "added_ms": 21.525
+     },
+     "download": {
+      "mbit": 3989.4,
+      "bytes": 402653184,
+      "direct_mbit": 8745.0
+     }
+    },
+    "sftp": {
+     "sftp-stat": {
+      "rtt_ms": 21.309,
+      "direct_ms": 0.183,
+      "added_ms": 21.126
+     },
+     "download": {
+      "mbit": 744.8,
+      "bytes": 402653184,
+      "direct_mbit": 5342.4
+     }
+    }
+   },
+   "ok": true
+  },
+  {
+   "profile": {
+    "name": "rtt80",
+    "rtt_ms": 80,
+    "rate_mbit": null,
+    "rate_up_mbit": null,
+    "jitter_ms": 0.0,
+    "queue_ms": 25.0,
+    "description": "80 ms RTT, no rate cap"
+   },
+   "backend": "toxiproxy",
+   "checks": [
+    {
+     "check": "path.rtt_ms",
+     "measured": 81.277,
+     "expected": 80,
+     "error_pct": 1.6,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "path.down_mbit",
+     "measured": 6121.072,
+     "expected": null,
+     "error_pct": null,
+     "asserted": false,
+     "ok": null,
+     "note": "no cap"
+    },
+    {
+     "check": "path.up_mbit",
+     "measured": 6616.262,
+     "expected": null,
+     "error_pct": null,
+     "asserted": false,
+     "ok": null,
+     "note": "no cap"
+    },
+    {
+     "check": "s3.http/1.1.added_rtt_ms",
+     "measured": 81.95,
+     "expected": 80,
+     "error_pct": 2.4,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.h2c.added_rtt_ms",
+     "measured": 82.095,
+     "expected": 80,
+     "error_pct": 2.6,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.download_mbit",
+     "measured": 5768.46,
+     "expected": null,
+     "error_pct": null,
+     "asserted": false,
+     "ok": null,
+     "note": "no cap"
+    },
+    {
+     "check": "gcs.http/1.1.added_rtt_ms",
+     "measured": 81.282,
+     "expected": 80,
+     "error_pct": 1.6,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "gcs.download_mbit",
+     "measured": 5015.425,
+     "expected": null,
+     "error_pct": null,
+     "asserted": false,
+     "ok": null,
+     "note": "no cap"
+    },
+    {
+     "check": "azure.http/1.1.added_rtt_ms",
+     "measured": 81.755,
+     "expected": 80,
+     "error_pct": 2.2,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "azure.download_mbit",
+     "measured": 2144.997,
+     "expected": null,
+     "error_pct": null,
+     "asserted": false,
+     "ok": null,
+     "note": "no cap"
+    },
+    {
+     "check": "smb.smb2-echo.added_rtt_ms",
+     "measured": 81.283,
+     "expected": 80,
+     "error_pct": 1.6,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "smb.download_mbit",
+     "measured": 1480.567,
+     "expected": null,
+     "error_pct": null,
+     "asserted": false,
+     "ok": null,
+     "note": "no cap"
+    },
+    {
+     "check": "sftp.sftp-stat.added_rtt_ms",
+     "measured": 81.71,
+     "expected": 80,
+     "error_pct": 2.1,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "sftp.download_mbit",
+     "measured": 198.783,
+     "expected": null,
+     "error_pct": null,
+     "asserted": false,
+     "ok": null,
+     "note": "no cap"
+    }
+   ],
+   "path": {
+    "connect_ms": 1.3783550000425748,
+    "rtt_ms": 81.27678700009255,
+    "rtt_p10_ms": 81.08820879999712,
+    "rtt_p90_ms": 82.00566249988697,
+    "down_bytes": 67108864,
+    "down_mbit": 6121.072271134941,
+    "up_bytes": 67108864,
+    "up_mbit": 6616.262026475111
+   },
+   "services": {
+    "s3": {
+     "http/1.1": {
+      "rtt_ms": 82.101,
+      "direct_ms": 0.151,
+      "added_ms": 81.95
+     },
+     "h2c": {
+      "rtt_ms": 82.374,
+      "direct_ms": 0.279,
+      "added_ms": 82.095
+     },
+     "download": {
+      "mbit": 5768.5,
+      "bytes": 402653184,
+      "direct_mbit": 7834.7
+     }
+    },
+    "gcs": {
+     "http/1.1": {
+      "rtt_ms": 81.673,
+      "direct_ms": 0.392,
+      "added_ms": 81.282
+     },
+     "download": {
+      "mbit": 5015.4,
+      "bytes": 402653184,
+      "direct_mbit": 15438.6
+     }
+    },
+    "azure": {
+     "http/1.1": {
+      "rtt_ms": 82.488,
+      "direct_ms": 0.733,
+      "added_ms": 81.755
+     },
+     "download": {
+      "mbit": 2145.0,
+      "bytes": 402653184,
+      "direct_mbit": 2899.0
+     }
+    },
+    "smb": {
+     "smb2-echo": {
+      "rtt_ms": 81.553,
+      "direct_ms": 0.269,
+      "added_ms": 81.283
+     },
+     "download": {
+      "mbit": 1480.6,
+      "bytes": 402653184,
+      "direct_mbit": 8745.0
+     }
+    },
+    "sftp": {
+     "sftp-stat": {
+      "rtt_ms": 81.892,
+      "direct_ms": 0.183,
+      "added_ms": 81.71
+     },
+     "download": {
+      "mbit": 198.8,
+      "bytes": 402653184,
+      "direct_mbit": 5342.4
+     }
+    }
+   },
+   "ok": true
+  },
+  {
+   "profile": {
+    "name": "rtt20-1g",
+    "rtt_ms": 20,
+    "rate_mbit": 1000,
+    "rate_up_mbit": null,
+    "jitter_ms": 0.0,
+    "queue_ms": 25.0,
+    "description": "20 ms RTT, 1 Gbit/s (fault-proxy reference point)"
+   },
+   "backend": "toxiproxy",
+   "checks": [
+    {
+     "check": "path.rtt_ms",
+     "measured": 20.83,
+     "expected": 20,
+     "error_pct": 4.2,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "path.down_mbit",
+     "measured": 957.641,
+     "expected": 1000,
+     "error_pct": -4.2,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "path.up_mbit",
+     "measured": 957.507,
+     "expected": 1000,
+     "error_pct": -4.2,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.http/1.1.added_rtt_ms",
+     "measured": 21.128,
+     "expected": 20,
+     "error_pct": 5.6,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.h2c.added_rtt_ms",
+     "measured": 20.911,
+     "expected": 20,
+     "error_pct": 4.6,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.download_mbit",
+     "measured": 956.381,
+     "expected": 1000,
+     "error_pct": -4.4,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "gcs.http/1.1.added_rtt_ms",
+     "measured": 21.005,
+     "expected": 20,
+     "error_pct": 5.0,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "gcs.download_mbit",
+     "measured": 957.399,
+     "expected": 1000,
+     "error_pct": -4.3,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "azure.http/1.1.added_rtt_ms",
+     "measured": 21.444,
+     "expected": 20,
+     "error_pct": 7.2,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "azure.download_mbit",
+     "measured": 957.505,
+     "expected": 1000,
+     "error_pct": -4.2,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "smb.smb2-echo.added_rtt_ms",
+     "measured": 20.968,
+     "expected": 20,
+     "error_pct": 4.8,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "smb.download_mbit",
+     "measured": 956.453,
+     "expected": 1000,
+     "error_pct": -4.4,
+     "asserted": false,
+     "ok": null,
+     "note": "reported only: the client's per-round-trip window limits it"
+    },
+    {
+     "check": "sftp.sftp-stat.added_rtt_ms",
+     "measured": 21.063,
+     "expected": 20,
+     "error_pct": 5.3,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "sftp.download_mbit",
+     "measured": 742.632,
+     "expected": 1000,
+     "error_pct": -25.7,
+     "asserted": false,
+     "ok": null,
+     "note": "reported only: the client's per-round-trip window limits it"
+    }
+   ],
+   "path": {
+    "connect_ms": 1.763660000051459,
+    "rtt_ms": 20.83044100004372,
+    "rtt_p10_ms": 20.742245500059653,
+    "rtt_p90_ms": 21.032160300228497,
+    "down_bytes": 374341632,
+    "down_mbit": 957.640631507254,
+    "up_bytes": 374341632,
+    "up_mbit": 957.5068472046942
+   },
+   "services": {
+    "s3": {
+     "http/1.1": {
+      "rtt_ms": 21.279,
+      "direct_ms": 0.151,
+      "added_ms": 21.128
+     },
+     "h2c": {
+      "rtt_ms": 21.19,
+      "direct_ms": 0.279,
+      "added_ms": 20.911
+     },
+     "download": {
+      "mbit": 956.4,
+      "bytes": 402653184,
+      "direct_mbit": 7834.7
+     }
+    },
+    "gcs": {
+     "http/1.1": {
+      "rtt_ms": 21.397,
+      "direct_ms": 0.392,
+      "added_ms": 21.005
+     },
+     "download": {
+      "mbit": 957.4,
+      "bytes": 402653184,
+      "direct_mbit": 15438.6
+     }
+    },
+    "azure": {
+     "http/1.1": {
+      "rtt_ms": 22.177,
+      "direct_ms": 0.733,
+      "added_ms": 21.444
+     },
+     "download": {
+      "mbit": 957.5,
+      "bytes": 402653184,
+      "direct_mbit": 2899.0
+     }
+    },
+    "smb": {
+     "smb2-echo": {
+      "rtt_ms": 21.237,
+      "direct_ms": 0.269,
+      "added_ms": 20.968
+     },
+     "download": {
+      "mbit": 956.5,
+      "bytes": 402653184,
+      "direct_mbit": 8745.0
+     }
+    },
+    "sftp": {
+     "sftp-stat": {
+      "rtt_ms": 21.245,
+      "direct_ms": 0.183,
+      "added_ms": 21.063
+     },
+     "download": {
+      "mbit": 742.6,
+      "bytes": 402653184,
+      "direct_mbit": 5342.4
+     }
+    }
+   },
+   "ok": true
+  },
+  {
+   "profile": {
+    "name": "rtt20-100m",
+    "rtt_ms": 20,
+    "rate_mbit": 100,
+    "rate_up_mbit": null,
+    "jitter_ms": 0.0,
+    "queue_ms": 25.0,
+    "description": "20 ms RTT, 100 Mbit/s"
+   },
+   "backend": "toxiproxy",
+   "checks": [
+    {
+     "check": "path.rtt_ms",
+     "measured": 20.852,
+     "expected": 20,
+     "error_pct": 4.3,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "path.down_mbit",
+     "measured": 95.956,
+     "expected": 100,
+     "error_pct": -4.0,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "path.up_mbit",
+     "measured": 95.965,
+     "expected": 100,
+     "error_pct": -4.0,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.http/1.1.added_rtt_ms",
+     "measured": 21.476,
+     "expected": 20,
+     "error_pct": 7.4,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.h2c.added_rtt_ms",
+     "measured": 21.238,
+     "expected": 20,
+     "error_pct": 6.2,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.download_mbit",
+     "measured": 95.63,
+     "expected": 100,
+     "error_pct": -4.4,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "gcs.http/1.1.added_rtt_ms",
+     "measured": 21.026,
+     "expected": 20,
+     "error_pct": 5.1,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "gcs.download_mbit",
+     "measured": 95.71,
+     "expected": 100,
+     "error_pct": -4.3,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "azure.http/1.1.added_rtt_ms",
+     "measured": 21.521,
+     "expected": 20,
+     "error_pct": 7.6,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "azure.download_mbit",
+     "measured": 95.737,
+     "expected": 100,
+     "error_pct": -4.3,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "smb.smb2-echo.added_rtt_ms",
+     "measured": 21.286,
+     "expected": 20,
+     "error_pct": 6.4,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "smb.download_mbit",
+     "measured": 95.411,
+     "expected": 100,
+     "error_pct": -4.6,
+     "asserted": false,
+     "ok": null,
+     "note": "reported only: the client's per-round-trip window limits it"
+    },
+    {
+     "check": "sftp.sftp-stat.added_rtt_ms",
+     "measured": 21.06,
+     "expected": 20,
+     "error_pct": 5.3,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "sftp.download_mbit",
+     "measured": 95.161,
+     "expected": 100,
+     "error_pct": -4.8,
+     "asserted": false,
+     "ok": null,
+     "note": "reported only: the client's per-round-trip window limits it"
+    }
+   ],
+   "path": {
+    "connect_ms": 1.5680090000387281,
+    "rtt_ms": 20.85201199997755,
+    "rtt_p10_ms": 20.74077619986383,
+    "rtt_p90_ms": 21.063700299873744,
+    "down_bytes": 36700160,
+    "down_mbit": 95.95624196907242,
+    "up_bytes": 36700160,
+    "up_mbit": 95.96543287880482
+   },
+   "services": {
+    "s3": {
+     "http/1.1": {
+      "rtt_ms": 21.627,
+      "direct_ms": 0.151,
+      "added_ms": 21.476
+     },
+     "h2c": {
+      "rtt_ms": 21.517,
+      "direct_ms": 0.279,
+      "added_ms": 21.238
+     },
+     "download": {
+      "mbit": 95.6,
+      "bytes": 50331648,
+      "direct_mbit": 7834.7
+     }
+    },
+    "gcs": {
+     "http/1.1": {
+      "rtt_ms": 21.417,
+      "direct_ms": 0.392,
+      "added_ms": 21.026
+     },
+     "download": {
+      "mbit": 95.7,
+      "bytes": 50331648,
+      "direct_mbit": 15438.6
+     }
+    },
+    "azure": {
+     "http/1.1": {
+      "rtt_ms": 22.254,
+      "direct_ms": 0.733,
+      "added_ms": 21.521
+     },
+     "download": {
+      "mbit": 95.7,
+      "bytes": 50331648,
+      "direct_mbit": 2899.0
+     }
+    },
+    "smb": {
+     "smb2-echo": {
+      "rtt_ms": 21.555,
+      "direct_ms": 0.269,
+      "added_ms": 21.286
+     },
+     "download": {
+      "mbit": 95.4,
+      "bytes": 50331648,
+      "direct_mbit": 8745.0
+     }
+    },
+    "sftp": {
+     "sftp-stat": {
+      "rtt_ms": 21.242,
+      "direct_ms": 0.183,
+      "added_ms": 21.06
+     },
+     "download": {
+      "mbit": 95.2,
+      "bytes": 50331648,
+      "direct_mbit": 5342.4
+     }
+    }
+   },
+   "ok": true
+  },
+  {
+   "profile": {
+    "name": "rtt80-1g",
+    "rtt_ms": 80,
+    "rate_mbit": 1000,
+    "rate_up_mbit": null,
+    "jitter_ms": 0.0,
+    "queue_ms": 25.0,
+    "description": "80 ms RTT, 1 Gbit/s"
+   },
+   "backend": "toxiproxy",
+   "checks": [
+    {
+     "check": "path.rtt_ms",
+     "measured": 80.927,
+     "expected": 80,
+     "error_pct": 1.2,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "path.down_mbit",
+     "measured": 957.662,
+     "expected": 1000,
+     "error_pct": -4.2,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "path.up_mbit",
+     "measured": 957.398,
+     "expected": 1000,
+     "error_pct": -4.3,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.http/1.1.added_rtt_ms",
+     "measured": 81.49,
+     "expected": 80,
+     "error_pct": 1.9,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.h2c.added_rtt_ms",
+     "measured": 81.674,
+     "expected": 80,
+     "error_pct": 2.1,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.download_mbit",
+     "measured": 955.679,
+     "expected": 1000,
+     "error_pct": -4.4,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "gcs.http/1.1.added_rtt_ms",
+     "measured": 81.134,
+     "expected": 80,
+     "error_pct": 1.4,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "gcs.download_mbit",
+     "measured": 959.284,
+     "expected": 1000,
+     "error_pct": -4.1,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "azure.http/1.1.added_rtt_ms",
+     "measured": 81.867,
+     "expected": 80,
+     "error_pct": 2.3,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "azure.download_mbit",
+     "measured": 957.407,
+     "expected": 1000,
+     "error_pct": -4.3,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "smb.smb2-echo.added_rtt_ms",
+     "measured": 81.406,
+     "expected": 80,
+     "error_pct": 1.8,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "smb.download_mbit",
+     "measured": 881.016,
+     "expected": 1000,
+     "error_pct": -11.9,
+     "asserted": false,
+     "ok": null,
+     "note": "reported only: the client's per-round-trip window limits it"
+    },
+    {
+     "check": "sftp.sftp-stat.added_rtt_ms",
+     "measured": 81.848,
+     "expected": 80,
+     "error_pct": 2.3,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "sftp.download_mbit",
+     "measured": 199.609,
+     "expected": 1000,
+     "error_pct": -80.0,
+     "asserted": false,
+     "ok": null,
+     "note": "reported only: the client's per-round-trip window limits it"
+    }
+   ],
+   "path": {
+    "connect_ms": 1.4086999999562977,
+    "rtt_ms": 80.9267265001381,
+    "rtt_p10_ms": 80.84186159999263,
+    "rtt_p90_ms": 81.20453799992902,
+    "down_bytes": 374341632,
+    "down_mbit": 957.6624003252897,
+    "up_bytes": 374341632,
+    "up_mbit": 957.3977822289216
+   },
+   "services": {
+    "s3": {
+     "http/1.1": {
+      "rtt_ms": 81.641,
+      "direct_ms": 0.151,
+      "added_ms": 81.49
+     },
+     "h2c": {
+      "rtt_ms": 81.953,
+      "direct_ms": 0.279,
+      "added_ms": 81.674
+     },
+     "download": {
+      "mbit": 955.7,
+      "bytes": 402653184,
+      "direct_mbit": 7834.7
+     }
+    },
+    "gcs": {
+     "http/1.1": {
+      "rtt_ms": 81.525,
+      "direct_ms": 0.392,
+      "added_ms": 81.134
+     },
+     "download": {
+      "mbit": 959.3,
+      "bytes": 402653184,
+      "direct_mbit": 15438.6
+     }
+    },
+    "azure": {
+     "http/1.1": {
+      "rtt_ms": 82.6,
+      "direct_ms": 0.733,
+      "added_ms": 81.867
+     },
+     "download": {
+      "mbit": 957.4,
+      "bytes": 402653184,
+      "direct_mbit": 2899.0
+     }
+    },
+    "smb": {
+     "smb2-echo": {
+      "rtt_ms": 81.675,
+      "direct_ms": 0.269,
+      "added_ms": 81.406
+     },
+     "download": {
+      "mbit": 881.0,
+      "bytes": 402653184,
+      "direct_mbit": 8745.0
+     }
+    },
+    "sftp": {
+     "sftp-stat": {
+      "rtt_ms": 82.03,
+      "direct_ms": 0.183,
+      "added_ms": 81.848
+     },
+     "download": {
+      "mbit": 199.6,
+      "bytes": 402653184,
+      "direct_mbit": 5342.4
+     }
+    }
+   },
+   "ok": true
+  },
+  {
+   "profile": {
+    "name": "rtt80-100m",
+    "rtt_ms": 80,
+    "rate_mbit": 100,
+    "rate_up_mbit": null,
+    "jitter_ms": 0.0,
+    "queue_ms": 25.0,
+    "description": "80 ms RTT, 100 Mbit/s (fault-proxy reference point)"
+   },
+   "backend": "toxiproxy",
+   "checks": [
+    {
+     "check": "path.rtt_ms",
+     "measured": 81.375,
+     "expected": 80,
+     "error_pct": 1.7,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "path.down_mbit",
+     "measured": 95.97,
+     "expected": 100,
+     "error_pct": -4.0,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "path.up_mbit",
+     "measured": 95.977,
+     "expected": 100,
+     "error_pct": -4.0,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.http/1.1.added_rtt_ms",
+     "measured": 81.761,
+     "expected": 80,
+     "error_pct": 2.2,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.h2c.added_rtt_ms",
+     "measured": 81.694,
+     "expected": 80,
+     "error_pct": 2.1,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "s3.download_mbit",
+     "measured": 95.598,
+     "expected": 100,
+     "error_pct": -4.4,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "gcs.http/1.1.added_rtt_ms",
+     "measured": 80.984,
+     "expected": 80,
+     "error_pct": 1.2,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "gcs.download_mbit",
+     "measured": 95.752,
+     "expected": 100,
+     "error_pct": -4.2,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "azure.http/1.1.added_rtt_ms",
+     "measured": 81.868,
+     "expected": 80,
+     "error_pct": 2.3,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "azure.download_mbit",
+     "measured": 95.777,
+     "expected": 100,
+     "error_pct": -4.2,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "smb.smb2-echo.added_rtt_ms",
+     "measured": 81.392,
+     "expected": 80,
+     "error_pct": 1.7,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "smb.download_mbit",
+     "measured": 95.757,
+     "expected": 100,
+     "error_pct": -4.2,
+     "asserted": false,
+     "ok": null,
+     "note": "reported only: the client's per-round-trip window limits it"
+    },
+    {
+     "check": "sftp.sftp-stat.added_rtt_ms",
+     "measured": 81.416,
+     "expected": 80,
+     "error_pct": 1.8,
+     "asserted": true,
+     "ok": true,
+     "note": ""
+    },
+    {
+     "check": "sftp.download_mbit",
+     "measured": 92.706,
+     "expected": 100,
+     "error_pct": -7.3,
+     "asserted": false,
+     "ok": null,
+     "note": "reported only: the client's per-round-trip window limits it"
+    }
+   ],
+   "path": {
+    "connect_ms": 1.4663530000689207,
+    "rtt_ms": 81.37470349993237,
+    "rtt_p10_ms": 81.12858000004053,
+    "rtt_p90_ms": 81.70220429983601,
+    "down_bytes": 36700160,
+    "down_mbit": 95.9701411258361,
+    "up_bytes": 36700160,
+    "up_mbit": 95.97720251156962
+   },
+   "services": {
+    "s3": {
+     "http/1.1": {
+      "rtt_ms": 81.912,
+      "direct_ms": 0.151,
+      "added_ms": 81.761
+     },
+     "h2c": {
+      "rtt_ms": 81.972,
+      "direct_ms": 0.279,
+      "added_ms": 81.694
+     },
+     "download": {
+      "mbit": 95.6,
+      "bytes": 50331648,
+      "direct_mbit": 7834.7
+     }
+    },
+    "gcs": {
+     "http/1.1": {
+      "rtt_ms": 81.375,
+      "direct_ms": 0.392,
+      "added_ms": 80.984
+     },
+     "download": {
+      "mbit": 95.8,
+      "bytes": 50331648,
+      "direct_mbit": 15438.6
+     }
+    },
+    "azure": {
+     "http/1.1": {
+      "rtt_ms": 82.601,
+      "direct_ms": 0.733,
+      "added_ms": 81.868
+     },
+     "download": {
+      "mbit": 95.8,
+      "bytes": 50331648,
+      "direct_mbit": 2899.0
+     }
+    },
+    "smb": {
+     "smb2-echo": {
+      "rtt_ms": 81.661,
+      "direct_ms": 0.269,
+      "added_ms": 81.392
+     },
+     "download": {
+      "mbit": 95.8,
+      "bytes": 50331648,
+      "direct_mbit": 8745.0
+     }
+    },
+    "sftp": {
+     "sftp-stat": {
+      "rtt_ms": 81.598,
+      "direct_ms": 0.183,
+      "added_ms": 81.416
+     },
+     "download": {
+      "mbit": 92.7,
+      "bytes": 50331648,
+      "direct_mbit": 5342.4
+     }
+    }
+   },
+   "ok": true
+  }
+ ],
+ "backend": "toxiproxy"
+}

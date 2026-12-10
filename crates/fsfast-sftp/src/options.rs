@@ -6,7 +6,8 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use fsfast_core::{Error, OptionReader, Options, Result, Value};
+use fsfast_core::{Error, OptionReader, OptionSources, Options, Result, Value};
+use fsfast_engine::tune::pins::{Knob, PinRule};
 
 use crate::ssh::known_hosts::HostKeyPolicy;
 
@@ -143,7 +144,19 @@ pub struct SftpConfig {
     pub keepalive_interval: Option<Duration>,
     /// fsfast: `fsync@openssh.com` before closing written files.
     pub fsync_on_close: bool,
+    /// Where each supplied option came from (empty when built in code).
+    /// Feeds [`PINS`].
+    pub sources: OptionSources,
 }
+
+/// The pin table (ADR-0004 §6): which fsfast SFTP options set which knob.
+/// Only the reported source depends on it; no value changes in A0b.
+pub const PINS: &[PinRule] = &[
+    PinRule::wire("read_chunk_size", Knob::SftpChunk),
+    PinRule::wire("write_chunk_size", Knob::SftpChunk),
+    PinRule::concurrency("max_inflight", Knob::SftpMaxInflight),
+    PinRule::concurrency("connections", Knob::Connections),
+];
 
 impl SftpConfig {
     /// Defaults for `host`.
@@ -175,6 +188,7 @@ impl SftpConfig {
             request_timeout: None,
             keepalive_interval: None,
             fsync_on_close: false,
+            sources: OptionSources::default(),
         }
     }
 
@@ -322,7 +336,7 @@ impl SftpConfig {
             c.fsync_on_close = b;
         }
         r.accept_ignored(IGNORED_BASE_OPTIONS);
-        r.finish()?;
+        c.sources = r.finish_with_sources()?;
         Ok(c)
     }
 }

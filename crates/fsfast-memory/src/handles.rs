@@ -186,8 +186,12 @@ impl AppendBuf {
 pub(crate) struct MemoryWriteHandle {
     pub store: Arc<Store>,
     pub path: String,
-    /// Generation of the store entry this handle owns.
+    /// Generation of the store entry as this handle last published (or
+    /// opened) it.
     pub generation: u64,
+    /// Identity of the file object this handle writes to
+    /// ([`MemFile::identity`]).
+    identity: u64,
     /// The entry to put back on abort (append to an existing file).
     pub restore: Option<MemFile>,
     /// Content already published (or pre-existing, in append mode) while no
@@ -220,6 +224,7 @@ impl MemoryWriteHandle {
             store,
             path,
             generation: slot.generation,
+            identity: slot.identity,
             restore: slot.restore,
             base: slot.base,
             buf: None,
@@ -318,6 +323,10 @@ impl MemoryWriteHandle {
     }
 
     fn publish(&mut self, last: bool) {
+        // The unpublished chunks, kept (cheap `Bytes` refcount clones) in case
+        // another handle wrote to the file meanwhile and they must be appended
+        // to its current content instead (F-p1-008).
+        let delta = self.chunks.clone();
         let data = if self.chunks.is_empty() {
             match last.then(|| self.compact()).flatten() {
                 Some(d) => d,
@@ -335,8 +344,32 @@ impl MemoryWriteHandle {
             .inner
             .write()
             .commit(&self.path, self.generation, data);
-        match committed {
-            Some(g) => self.generation = g,
+        if let Some(g) = committed {
+            self.generation = g;
+            return;
+        }
+        if delta.is_empty() {
+            // Nothing new of ours to add; what we published earlier is
+            // already in the file (or the file is gone).
+            return;
+        }
+        // Another handle wrote to the file since we last published (fsspec:
+        // all handles on a path share one `MemoryFile`): append our new
+        // chunks at its current end, then continue from the merged content.
+        let merged = self
+            .store
+            .inner
+            .write()
+            .commit_append(&self.path, self.identity, &delta);
+        match merged {
+            Some((g, data, prior)) => {
+                self.generation = g;
+                self.base = data;
+                self.buf = None;
+                // Abort now only undoes this append, never other handles'
+                // published data.
+                self.restore = Some(prior);
+            }
             None => tracing::debug!(
                 path = %self.path,
                 "memory file was replaced or deleted while open; dropping its writes"

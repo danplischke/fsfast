@@ -52,6 +52,10 @@ __all__ = ["FsfastFileSystem"]
 
 #: ``AbstractFileSystem`` / ``AsyncFileSystem`` constructor options that only
 #: concern the Python layer; they are not passed to the Rust backend.
+#: Reserved backend option listing the user-supplied option names
+#: (``fsfast_core::EXPLICIT_KEYS_OPTION``).
+EXPLICIT_KEYS_OPTION = "_fsfast_explicit"
+
 PYTHON_OPTIONS = frozenset(
     {
         "skip_instance_cache",
@@ -162,6 +166,16 @@ class FsfastFileSystem(AsyncFileSystem):
     async_impl = True
     mirror_sync_methods = True
 
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        # The keyword arguments the caller gave (plus fsspec config
+        # defaults, which the user set): ``__init__`` of the subclasses
+        # forwards its own defaults too, and the Rust side tells the two
+        # apart through ``_fsfast_explicit`` (ADR-0004 step 6). Nothing here
+        # changes an option value.
+        obj = super().__new__(cls)
+        obj._fsfast_user_keys = frozenset(kwargs) - PYTHON_OPTIONS
+        return obj
+
     def __init__(
         self,
         *args: Any,
@@ -186,7 +200,14 @@ class FsfastFileSystem(AsyncFileSystem):
     def _rust_options(self, storage_options: dict[str, Any]) -> dict[str, Any]:
         """Translate ``storage_options`` into the backend's options (the
         backend rejects unknown names)."""
-        return {k: v for k, v in storage_options.items() if k not in PYTHON_OPTIONS}
+        opts = {k: v for k, v in storage_options.items() if k not in PYTHON_OPTIONS}
+        user = getattr(self, "_fsfast_user_keys", None)
+        if user is not None:
+            # Which options the user supplied (the rest are class defaults
+            # forwarded by ``__init__``): only the reported knob sources
+            # depend on it.
+            opts[EXPLICIT_KEYS_OPTION] = sorted(user)
+        return opts
 
     @property
     def loop(self) -> Any:

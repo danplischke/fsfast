@@ -192,6 +192,38 @@ static AZURE: Backend = Backend {
     in_process: false,
 };
 
+/// Test-only simulated backend (`sim` feature): `sim://root/path`, one
+/// shared store per `world` option (`--opt sim:world=NAME`), with injected
+/// faults and a ground-truth mutation log (docs/DST_PLAN.md section 8.9).
+#[cfg(feature = "sim")]
+static SIM: Backend = Backend {
+    protocols: fsfast_sim::hostfs::PROTOCOLS,
+    build: |o| {
+        Ok(Built {
+            fs: Arc::new(fsfast_sim::hostfs::HostFs::from_options(o)?),
+            stats: None,
+        })
+    },
+    strip_protocol: sim_strip_protocol,
+    url_options: no_url_options,
+    in_process: true,
+};
+
+/// `sim://a/b/` -> `/a/b` (the posix layout of `HostFs`).
+#[cfg(feature = "sim")]
+fn sim_strip_protocol(p: &str) -> String {
+    let rest = p
+        .strip_prefix("sim://")
+        .or_else(|| p.strip_prefix("sim:"))
+        .unwrap_or(p);
+    let t = rest.trim_matches('/');
+    if t.is_empty() {
+        String::new()
+    } else {
+        format!("/{t}")
+    }
+}
+
 /// Every compiled-in backend.
 pub static BACKENDS: &[&Backend] = &[
     #[cfg(feature = "local")]
@@ -210,6 +242,8 @@ pub static BACKENDS: &[&Backend] = &[
     &GCS,
     #[cfg(feature = "azure")]
     &AZURE,
+    #[cfg(feature = "sim")]
+    &SIM,
 ];
 
 /// The backend serving `protocol` (any alias, case-insensitive like URL

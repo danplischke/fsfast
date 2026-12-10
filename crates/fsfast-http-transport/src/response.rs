@@ -25,7 +25,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use fsfast_core::{ByteRange, Error, ErrorKind, Result};
 use fsfast_engine::aimd::AimdPermit;
-use fsfast_engine::stats::Stats;
+use fsfast_engine::stats::{OpKind, Stats};
 use futures::stream::BoxStream;
 use futures::{Future, Stream, StreamExt};
 use reqwest::header::{AsHeaderName, ETAG, HeaderMap};
@@ -45,6 +45,10 @@ pub struct Response {
     method: Method,
     /// Longest wait for the next body chunk.
     read_timeout: Option<Duration>,
+    /// Read-rate sampling for `stats()` size buckets: when the request was
+    /// issued and the body bytes received so far. (Writes are sampled in
+    /// `HttpClient::attempt` when the response head arrives.)
+    timing: Option<(Instant, u64)>,
 }
 
 impl fmt::Debug for Response {
@@ -88,7 +92,21 @@ impl Response {
             path,
             method,
             read_timeout,
+            timing: None,
         }
+    }
+
+    /// Record a read-rate sample (bytes of the body over the time since
+    /// `started`) when the body has been read to its end.
+    pub(crate) fn with_transfer_timing(mut self, started: Instant) -> Self {
+        self.timing = Some((started, 0));
+        self
+    }
+
+    /// Body bytes this response is expected to carry (`Content-Length`;
+    /// `None` for HEAD, 204, 304 or an unknown length).
+    pub(crate) fn expected_body_len(&self) -> Option<u64> {
+        self.body_len_hint()
     }
 
     /// The status code.
@@ -147,6 +165,12 @@ impl Response {
 
     /// Report the outcome to the concurrency limiter and release the permit.
     fn finish(&mut self, err: Option<&Error>) {
+        if err.is_none()
+            && let Some((started, bytes)) = self.timing.take()
+        {
+            self.stats
+                .record_transfer(OpKind::Read, bytes, started.elapsed());
+        }
         if let Some(p) = self.permit.take() {
             match err {
                 None => p.success(),
@@ -175,6 +199,9 @@ impl Response {
         match next {
             Ok(Some(c)) => {
                 self.stats.add_bytes_read(c.len() as u64);
+                if let Some((_, n)) = &mut self.timing {
+                    *n += c.len() as u64;
+                }
                 Ok(Some(c))
             }
             Ok(None) => {

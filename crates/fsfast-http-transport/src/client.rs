@@ -1,6 +1,5 @@
 //! [`HttpClient`]: a pooled reqwest client plus fsfast's request policy.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -9,8 +8,9 @@ use std::time::Duration;
 use fsfast_core::{Error, ErrorKind, Result};
 use fsfast_engine::aimd::{AimdConfig, AimdLimiter};
 use fsfast_engine::retry::{RetryPolicy, retry_with_stats};
-use fsfast_engine::stats::Stats;
-use parking_lot::Mutex;
+use fsfast_engine::stats::{HttpVersion, OpKind, RequestRecord, Stats};
+use fsfast_engine::tune::registry::{EndpointRegistry, HostHandle, HostKey, TuneContext};
+use fsfast_engine::tune::signals::is_speculative;
 use reqwest::header::{CONTENT_LENGTH, HeaderValue};
 use reqwest::{Method, Proxy, Url, redirect};
 use tokio::time::Instant;
@@ -23,10 +23,6 @@ use crate::idle::{self, Activity};
 use crate::request::{Request, redact_url};
 use crate::resolver::RotatingResolver;
 use crate::response::Response;
-
-/// Per-host limiters beyond this count are pruned (idle ones only), so a
-/// client that talks to many hosts does not grow without bound.
-const MAX_TRACKED_HOSTS: usize = 1024;
 
 /// A shared HTTP client: connection pool (HTTP/1.1 and HTTP/2), proxy and
 /// TLS configuration, retries with backoff for retry-safe requests, an
@@ -43,7 +39,10 @@ struct Inner {
     retry: RetryPolicy,
     stats: Arc<Stats>,
     aimd: AimdConfig,
-    limiters: Mutex<HashMap<String, AimdLimiter>>,
+    /// Where the per-host limiters live. By default a registry private to
+    /// this client ([`TuneContext::for_new_client`]): 1,024 tracked hosts,
+    /// idle limiters pruned beyond that, as before the registry existed.
+    tune: TuneContext,
     parser: Option<Arc<dyn ErrorParser>>,
     query: Vec<(String, String)>,
     config: HttpConfig,
@@ -53,7 +52,7 @@ impl fmt::Debug for HttpClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpClient")
             .field("retry", &self.inner.retry)
-            .field("hosts", &self.inner.limiters.lock().len())
+            .field("hosts", &self.inner.tune.registry.hot_hosts())
             .finish_non_exhaustive()
     }
 }
@@ -65,9 +64,17 @@ pub struct HttpClientBuilder {
     config: HttpConfig,
     stats: Option<Arc<Stats>>,
     parser: Option<Arc<dyn ErrorParser>>,
+    tune: Option<TuneContext>,
 }
 
 impl HttpClientBuilder {
+    /// Look host limiters up in `ctx.registry` instead of a registry
+    /// private to this client (shared registries, simulated worlds).
+    pub fn tune(mut self, ctx: TuneContext) -> Self {
+        self.tune = Some(ctx);
+        self
+    }
+
     /// Record into `stats` (e.g. the filesystem's statistics).
     pub fn stats(mut self, stats: Arc<Stats>) -> Self {
         self.stats = Some(stats);
@@ -185,7 +192,7 @@ impl HttpClientBuilder {
                 retry,
                 stats: self.stats.unwrap_or_default(),
                 aimd,
-                limiters: Mutex::new(HashMap::new()),
+                tune: self.tune.unwrap_or_else(TuneContext::for_new_client),
                 parser: self.parser,
                 query: cfg.query.clone(),
                 config: cfg,
@@ -206,6 +213,7 @@ impl HttpClient {
             config,
             stats: None,
             parser: None,
+            tune: None,
         }
     }
 
@@ -228,6 +236,25 @@ impl HttpClient {
     /// The current concurrency limit for `url`'s host (for diagnostics).
     pub fn host_limit(&self, url: &Url) -> usize {
         self.limiter(url).limit()
+    }
+
+    /// The registry holding this client's host limiters.
+    pub fn registry(&self) -> &Arc<EndpointRegistry> {
+        &self.inner.tune.registry
+    }
+
+    /// The tuner context the client was built with.
+    pub fn tune_context(&self) -> &TuneContext {
+        &self.inner.tune
+    }
+
+    /// The registry key of `url`'s host (`scheme://host:port`).
+    pub fn host_key(url: &Url) -> HostKey {
+        HostKey::new(
+            url.scheme(),
+            url.host_str().unwrap_or(""),
+            url.port_or_known_default().unwrap_or(0),
+        )
     }
 
     /// Send `req`, retrying failures before the response body (connection
@@ -270,22 +297,14 @@ impl HttpClient {
     }
 
     fn limiter(&self, url: &Url) -> AimdLimiter {
-        let key = format!(
-            "{}://{}:{}",
-            url.scheme(),
-            url.host_str().unwrap_or(""),
-            url.port_or_known_default().unwrap_or(0)
-        );
-        let mut map = self.inner.limiters.lock();
-        if let Some(l) = map.get(&key) {
-            return l.clone();
-        }
-        if map.len() >= MAX_TRACKED_HOSTS {
-            map.retain(|_, l| l.in_flight() > 0);
-        }
-        let l = AimdLimiter::new(self.inner.aimd.clone());
-        map.insert(key, l.clone());
-        l
+        self.host(url).limiter
+    }
+
+    fn host(&self, url: &Url) -> HostHandle {
+        self.inner
+            .tune
+            .registry
+            .host(&Self::host_key(url), &self.inner.aimd)
     }
 
     async fn attempt(&self, req: &Request) -> Result<Response> {
@@ -297,8 +316,15 @@ impl HttpClient {
         }
         // Wait for the host's permit before taking a one-shot body out of
         // its slot: a cancelled wait must not lose the stream.
-        let limiter = self.limiter(&req.url);
-        let permit = limiter.acquire().await;
+        let host = self.host(&req.url);
+        let permit = host.limiter.acquire().await;
+        // Signals for `stats()` (observation only, ADR-0004 §7).
+        let mut record = RequestRecord::new(req.op, Duration::ZERO, false);
+        record.class = req.price();
+        record.bytes_out = req.body.len().unwrap_or(0);
+        record.in_flight_at_issue = u32::try_from(permit.in_flight_at_issue()).unwrap_or(u32::MAX);
+        record.limit_at_issue = u32::try_from(permit.limit_at_issue()).unwrap_or(u32::MAX);
+        record.waiter = !is_speculative();
         let activity = Activity::new();
         let (body, explicit_len) = req.body.to_reqwest(&inner.stats, &activity)?;
         // hyper sends no Content-Length for an empty body, but RFC 9110 §8.6
@@ -332,10 +358,11 @@ impl HttpClient {
             Err(elapsed) => Err(elapsed.into_error("waiting for the response", &path)),
         };
         let elapsed = started.elapsed();
+        record.latency = elapsed;
         let resp = match sent {
             Ok(r) => r,
             Err(err) => {
-                inner.stats.record_request(req.op, elapsed, false);
+                inner.stats.record(&record);
                 // Timeouts are a congestion signal; refused or reset
                 // connections say nothing about load.
                 if matches!(err.kind(), ErrorKind::Timeout | ErrorKind::Throttled) {
@@ -352,20 +379,44 @@ impl HttpClient {
             }
         };
         let status = resp.status();
+        let version = match resp.version() {
+            reqwest::Version::HTTP_2 | reqwest::Version::HTTP_3 => HttpVersion::Http2,
+            _ => HttpVersion::Http1,
+        };
+        host.note_http_version(version);
+        record.http_version = version;
+        record.ttfb = Some(elapsed);
         if status.as_u16() < 400 || req.pass.contains(&status.as_u16()) {
-            inner.stats.record_request(req.op, elapsed, true);
-            return Ok(Response::new(
+            record.ok = true;
+            let resp = Response::new(
                 resp,
                 permit,
                 inner.stats.clone(),
                 path,
                 req.method.clone(),
                 read_timeout,
-            ));
+            );
+            record.bytes_in = resp.expected_body_len().unwrap_or(0);
+            inner.stats.record(&record);
+            // Rate samples (time from issue to the last payload byte). A
+            // write's payload is the request body, which the server has
+            // received in full once it answers: sample it now, since many
+            // callers (S3 `UploadPart`/`PutObject`) never read the response
+            // body (F-a0-005). A read's sample waits for its body's end.
+            return Ok(match req.op {
+                OpKind::Write => {
+                    inner
+                        .stats
+                        .record_transfer(OpKind::Write, record.bytes_out, elapsed);
+                    resp
+                }
+                OpKind::Read => resp.with_transfer_timing(started),
+                _ => resp,
+            });
         }
         let headers = resp.headers().clone();
         let body = read_error_body(resp, read_timeout).await;
-        inner.stats.record_request(req.op, elapsed, false);
+        inner.stats.record(&record);
         let parser = req.parser.as_deref().or(inner.parser.as_deref());
         let err = from_status(
             status,

@@ -41,10 +41,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use fsfast_core::{Error, Result};
-use parking_lot::Mutex;
-use tokio::sync::Notify;
 
-use crate::elastic::{ElasticSemaphore, MAX_PERMITS};
+use crate::elastic::MAX_PERMITS;
+use crate::sm::budget::BudgetCore;
 
 /// Environment variable that overrides the size of the global budget
 /// (bytes, or a size with a binary suffix such as `512MiB` or `4G`).
@@ -56,14 +55,13 @@ pub const DEFAULT_GLOBAL_MAX: usize = 2 << 30;
 /// Default global budget when the machine's memory cannot be determined.
 const FALLBACK_GLOBAL: usize = 1 << 30;
 
-const CHUNK: usize = u32::MAX as usize;
-
 struct Inner {
-    sem: ElasticSemaphore,
-    capacity: AtomicUsize,
-    /// Signalled on resize so waiters re-clamp their request.
-    resized: Notify,
-    resize_lock: Mutex<()>,
+    /// Semaphore, capacity, resize and the resize-aware wait
+    /// (`sm/budget.rs`, checked by the loom and shuttle models).
+    core: BudgetCore,
+    /// Highest `in_use` seen when a guard was handed out (a gauge for
+    /// `stats()`; updated per acquisition, never per byte).
+    peak: AtomicUsize,
 }
 
 /// An async byte semaphore. Cheap to clone; clones share the same budget.
@@ -85,13 +83,10 @@ impl fmt::Debug for MemoryBudget {
 impl MemoryBudget {
     /// A budget of `bytes` bytes (at least 1).
     pub fn new(bytes: usize) -> Self {
-        let cap = bytes.clamp(1, MAX_PERMITS);
         MemoryBudget {
             inner: Arc::new(Inner {
-                sem: ElasticSemaphore::new(cap),
-                capacity: AtomicUsize::new(cap),
-                resized: Notify::new(),
-                resize_lock: Mutex::new(()),
+                core: BudgetCore::new(bytes),
+                peak: AtomicUsize::new(0),
             }),
         }
     }
@@ -126,24 +121,34 @@ impl MemoryBudget {
 
     /// Total size of the budget in bytes.
     pub fn capacity(&self) -> usize {
-        self.inner.capacity.load(Ordering::Acquire)
+        self.inner.core.capacity()
     }
 
     /// Bytes that can be acquired right now.
     pub fn available(&self) -> usize {
-        self.inner.sem.available()
+        self.inner.core.available()
     }
 
     /// Bytes currently held by guards (may exceed the capacity while
     /// over-committed by [`MemoryBudget::force_acquire`]).
     pub fn in_use(&self) -> usize {
-        // Invariant: raw_available + held - debt == capacity.
-        (self.capacity() + self.inner.sem.debt()).saturating_sub(self.inner.sem.raw_available())
+        self.inner.core.in_use()
+    }
+
+    /// Highest number of bytes held at once since the budget was created
+    /// (or [`MemoryBudget::reset_peak`]), sampled at each acquisition.
+    pub fn peak_in_use(&self) -> usize {
+        self.inner.peak.load(Ordering::Relaxed)
+    }
+
+    /// Restart [`MemoryBudget::peak_in_use`] from the current use.
+    pub fn reset_peak(&self) {
+        self.inner.peak.store(self.in_use(), Ordering::Relaxed);
     }
 
     /// Whether forced acquisitions currently exceed the capacity.
     pub fn is_overcommitted(&self) -> bool {
-        self.inner.sem.debt() > 0
+        self.inner.core.debt() > 0
     }
 
     /// Whether `self` and `other` are the same budget.
@@ -154,21 +159,13 @@ impl MemoryBudget {
     /// Change the capacity. Shrinking below the bytes currently held takes
     /// effect as guards are released; waiters re-clamp their requests.
     pub fn resize(&self, bytes: usize) {
-        let new = bytes.clamp(1, MAX_PERMITS);
-        {
-            let _l = self.inner.resize_lock.lock();
-            let old = self.inner.capacity.load(Ordering::Acquire);
-            if new > old {
-                self.inner.sem.give(new - old);
-            } else if new < old {
-                self.inner.sem.take(old - new);
-            }
-            self.inner.capacity.store(new, Ordering::Release);
-        }
-        self.inner.resized.notify_waiters();
+        self.inner.core.resize(bytes);
     }
 
     fn guard(&self, bytes: usize) -> BudgetGuard {
+        if bytes > 0 {
+            self.inner.peak.fetch_max(self.in_use(), Ordering::Relaxed);
+        }
         BudgetGuard {
             inner: Some(self.inner.clone()),
             bytes,
@@ -187,69 +184,16 @@ impl MemoryBudget {
     /// at once) waits for its first `u32::MAX` bytes and takes the rest as
     /// over-commit, like [`force_acquire`](MemoryBudget::force_acquire).
     pub async fn acquire(&self, bytes: usize) -> BudgetGuard {
-        loop {
-            let resized = self.inner.resized.notified();
-            tokio::pin!(resized);
-            resized.as_mut().enable();
-            let want = bytes.min(self.capacity());
-            let acquire = self.acquire_exact(want);
-            tokio::pin!(acquire);
-            loop {
-                tokio::select! {
-                    biased;
-                    g = &mut acquire => return g,
-                    () = &mut resized => {
-                        // Re-arm before reading the capacity so that no
-                        // resize can slip in between.
-                        resized.set(self.inner.resized.notified());
-                        resized.as_mut().enable();
-                        if bytes.min(self.capacity()) != want {
-                            // Restart with the new clamp (dropping
-                            // `acquire` returns its partial grant).
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    async fn acquire_exact(&self, want: usize) -> BudgetGuard {
-        // Tokio takes at most `u32::MAX` permits per acquisition. A larger
-        // request waits (in FIFO order) for its first `CHUNK` and then takes
-        // the remainder as recorded over-commit, repaid before anyone else
-        // acquires. Waiting for further chunks while holding the first would
-        // be hold-and-wait: a waiter queued in between could deadlock with
-        // it.
-        let first = want.min(CHUNK);
-        self.inner.sem.acquire(first as u32).await;
-        if want > first {
-            self.inner.sem.take(want - first);
-        }
+        let want = self.inner.core.acquire(bytes).await;
         self.guard(want)
     }
 
     /// Take `bytes` (clamped to the capacity) if available right now.
     pub fn try_acquire(&self, bytes: usize) -> Option<BudgetGuard> {
-        let want = bytes.min(self.capacity());
-        if want <= CHUNK {
-            return self
-                .inner
-                .sem
-                .try_acquire(want as u32)
-                .then(|| self.guard(want));
-        }
-        // Never waits, so taking several chunks cannot deadlock; a failure
-        // releases the chunks already taken.
-        let mut g = self.guard(0);
-        while g.bytes < want {
-            let c = (want - g.bytes).min(CHUNK);
-            if !self.inner.sem.try_acquire(c as u32) {
-                return None; // `g` releases the partial grant
-            }
-            g.bytes += c;
-        }
-        Some(g)
+        let got = self.inner.core.try_acquire(bytes)?;
+        // Every size, including the multi-chunk path above `u32::MAX`, goes
+        // through `guard` so `peak_in_use` is sampled (F-a0-006).
+        Some(self.guard(got))
     }
 
     /// Take `bytes` immediately, over-committing the budget if necessary.
@@ -257,7 +201,7 @@ impl MemoryBudget {
     /// Used for mandatory work so it always makes progress. The over-commit
     /// is repaid from the next releases before other acquirers proceed.
     pub fn force_acquire(&self, bytes: usize) -> BudgetGuard {
-        self.inner.sem.take(bytes);
+        self.inner.core.force_acquire(bytes);
         self.guard(bytes)
     }
 }
@@ -307,7 +251,7 @@ impl Drop for BudgetGuard {
         if let Some(inner) = &self.inner
             && self.bytes > 0
         {
-            inner.sem.give(self.bytes);
+            inner.core.release(self.bytes);
         }
     }
 }
@@ -400,6 +344,8 @@ pub fn parse_size(s: &str) -> Result<usize> {
 mod tests {
     use std::time::Duration;
 
+    use parking_lot::Mutex;
+
     use super::*;
 
     #[test]
@@ -450,6 +396,22 @@ mod tests {
         drop(small);
         assert_eq!(big.await.unwrap(), 100);
         assert_eq!(b.available(), 100);
+    }
+
+    /// F-a0-006: a non-blocking acquisition above `u32::MAX` bytes (the
+    /// multi-chunk path) must sample `peak_in_use` like every other path.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn f_a0_006_try_acquire_above_u32_max_samples_peak() {
+        let big = u32::MAX as usize + 5;
+        let b = MemoryBudget::new(u32::MAX as usize + 10);
+        let g = b.try_acquire(big).unwrap();
+        assert_eq!(g.bytes(), big);
+        assert_eq!(b.in_use(), big);
+        assert_eq!(b.peak_in_use(), big);
+        drop(g);
+        assert_eq!(b.in_use(), 0);
+        assert_eq!(b.peak_in_use(), big);
     }
 
     #[test]

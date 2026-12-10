@@ -371,6 +371,10 @@ impl LocalIo for MemLocalIo {
 
     async fn remove_file(&self, path: &Path) -> io::Result<()> {
         self.yield_point().await;
+        self.remove_file_sync(path)
+    }
+
+    fn remove_file_sync(&self, path: &Path) -> io::Result<()> {
         self.check(LocalOpKind::Remove, path, None)?;
         let k = key(path);
         let mut nodes = lock(&self.shared.nodes);

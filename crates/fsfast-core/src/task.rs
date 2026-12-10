@@ -148,6 +148,13 @@ mod slot {
     crate::sim::hook_slot!(super::SpawnHook);
 }
 
+/// Whether a simulator installed this seam's hook on the current thread
+/// (`sim::in_world`).
+#[cfg(feature = "sim")]
+pub(crate) fn sim_installed() -> bool {
+    slot::current().is_some()
+}
+
 #[cfg(feature = "sim")]
 #[track_caller]
 fn gated<F: Future>(hook: &dyn SpawnHook, kind: SpawnKind, fut: F) -> Gated<F> {

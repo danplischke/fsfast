@@ -115,15 +115,12 @@ fn local_io_error(e: std::io::Error, path: &Path) -> Error {
     }
 }
 
+/// Blocking work on the blocking pool, through the blocking seam
+/// (`fsfast_core::blocking::spawn_blocking`: tokio's pool in production, the
+/// simulator's executor under simulation; panics resume in the caller, a
+/// pool shutting down is `Cancelled`, as before).
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    match tokio::task::spawn_blocking(f).await {
-        Ok(r) => r,
-        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-        Err(e) => Err(Error::new(
-            ErrorKind::Cancelled,
-            format!("blocking task cancelled: {e}"),
-        )),
-    }
+    fsfast_core::blocking::spawn_blocking(f).await
 }
 
 impl MemoryFileSystem {

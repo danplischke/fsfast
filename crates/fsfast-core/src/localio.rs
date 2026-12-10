@@ -472,6 +472,18 @@ pub mod sync {
         #[allow(clippy::disallowed_methods)] // this is the seam
         std::fs::metadata(path).map(|m| Metadata::from_std(&m))
     }
+
+    /// Remove a file (`std::fs::remove_file`). For cleanup in `Drop`, where
+    /// the async [`super::remove_file`] cannot be awaited.
+    pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        #[cfg(feature = "sim")]
+        if let Some(io) = super::slot::current() {
+            return io.remove_file_sync(path);
+        }
+        #[allow(clippy::disallowed_methods)] // this is the seam
+        std::fs::remove_file(path)
+    }
 }
 
 #[cfg(feature = "sim")]
@@ -484,6 +496,13 @@ pub use sim_impl::{LocalFile, LocalIo, install};
 #[cfg(feature = "sim")]
 mod slot {
     crate::sim::hook_slot!(super::LocalIo);
+}
+
+/// Whether a simulator installed this seam's hook on the current thread
+/// (`sim::in_world`).
+#[cfg(feature = "sim")]
+pub(crate) fn sim_installed() -> bool {
+    slot::current().is_some()
 }
 
 #[cfg(feature = "sim")]
@@ -530,6 +549,15 @@ mod sim_impl {
         fn read_sync(&self, path: &Path) -> io::Result<Vec<u8>>;
         /// Metadata of `path`, synchronously.
         fn metadata_sync(&self, path: &Path) -> io::Result<Metadata>;
+        /// Remove the file `path`, synchronously (used from `Drop` guards,
+        /// e.g. core `get_file` removing a partial download when it is
+        /// cancelled). The provided default drives [`LocalIo::remove_file`]
+        /// to completion on the current thread, which is correct for
+        /// implementations whose futures do not wait on an external event
+        /// (`MemLocalIo` overrides it with a direct removal).
+        fn remove_file_sync(&self, path: &Path) -> io::Result<()> {
+            futures::executor::block_on(self.remove_file(path))
+        }
     }
 
     /// Route local file I/O on this thread to `io` until the guard is

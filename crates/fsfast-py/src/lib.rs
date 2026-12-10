@@ -18,6 +18,8 @@
 //! * `ext` — backend-specific methods (`RustFileSystem.call`).
 //! * `filesystem` / `ops` — `RustFileSystem` and its operations.
 //! * `file` — `RustReader` / `RustWriter`.
+//! * `knobs` — per-open values (`block_size`, `cache_type`, ...) and
+//!   whether the caller set them or a default applied.
 //! * `convert`, `buffer`, `errors`, `out` — conversions, the buffer
 //!   protocol, exception mapping and result conversion.
 //!
@@ -34,11 +36,14 @@ mod ext;
 mod file;
 mod filesystem;
 mod gate;
+mod knobs;
 mod ops;
 mod out;
 mod owned;
 mod registry;
 mod runtime;
+#[cfg(feature = "sim")]
+mod sim;
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -46,6 +51,45 @@ use pyo3::types::PyDict;
 pub use errors::PreconditionFailed;
 pub use file::{LineIter, RustReader, RustWriter};
 pub use filesystem::RustFileSystem;
+
+/// Evaluate the named failpoint (docs/DST_PLAN.md section 8.7, Tier C):
+/// nothing at all unless the test-only `sim` feature is on. Call sites
+/// must be detached from the interpreter when the point may pause (a
+/// parked thread holding the interpreter lock would stop every Python
+/// thread); attached sites are documented as count-only.
+#[inline(always)]
+pub(crate) fn failpoint(name: &'static str) {
+    #[cfg(feature = "sim")]
+    {
+        // Errors are ignored: bridge points only park, sleep, count or panic.
+        let _ = fsfast_sim::failpoint::eval(name);
+    }
+    #[cfg(not(feature = "sim"))]
+    let _ = name;
+}
+
+/// Guard of a watched blocking operation (`sim` builds: see
+/// `fsfast_sim::watchdog`; otherwise nothing).
+#[cfg(feature = "sim")]
+pub(crate) type WatchGuard = fsfast_sim::watchdog::Guard;
+/// Guard of a watched blocking operation (nothing without `sim`: a
+/// zero-sized value, so callers bind it the same way in every build).
+#[cfg(not(feature = "sim"))]
+pub(crate) struct WatchGuard;
+
+/// Mark a blocking bridge operation for the watchdog (`sim` builds only).
+#[inline(always)]
+pub(crate) fn watch(label: &'static str) -> WatchGuard {
+    #[cfg(feature = "sim")]
+    {
+        fsfast_sim::watchdog::begin(|| label.to_owned())
+    }
+    #[cfg(not(feature = "sim"))]
+    {
+        let _ = label;
+        WatchGuard
+    }
+}
 
 /// Protocol names served by the backends compiled into this build.
 #[pyfunction]
@@ -123,5 +167,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_after_fork_parent, m)?)?;
     m.add_function(wrap_pyfunction!(_after_fork_child, m)?)?;
     register_fork_hook(m)?;
+    #[cfg(feature = "sim")]
+    sim::register(m)?;
     Ok(())
 }

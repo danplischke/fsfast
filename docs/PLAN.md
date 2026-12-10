@@ -396,12 +396,22 @@ passes `block_size or self.default_block_size` (50 MiB, s3fs's
 (`_gcs.py:568`). `FsfastFile` forwards the block size as an explicit
 value, defaults `cache_type="readahead"` and forwards
 `cache_options["request_size"]`/`["concurrency"]` on every open
-(`python/fsfast/_file.py:67-111`), and `crates/fsfast-s3/src/read.rs:305-306`
-turns the block size into `hints.request_size`. So **every Python S3
-`open()` reads with 50 MiB requests today, not 8 MiB**, and its readahead
-maximum is clamp(8 × 50 MiB) = 128 MiB (`reader/mod.rs:473`). Phases A0a
-and A0b make this visible without changing it; changing it is a separately
-benchmarked step (§9.1, A0c).
+(`python/fsfast/_file.py:67-111`). The forwarded block size is only the
+block size of the `blockcache`/`background` cache modes
+(`CacheMode::from_fsspec`, `crates/fsfast-engine/src/reader/mod.rs`), and
+those blocks are still fetched in `request_size` parts. The ranged-GET size
+comes from `cache_options["request_size"]`: fsfast-py fills
+`ReadOptions.block_size` from it, which `crates/fsfast-s3/src/read.rs:305-306`
+turns into `hints.request_size`; unset, the backend's own
+`IoHints.request_size` applies (8 MiB for S3). So a default Python S3
+`open()` reads with **ranged GETs of at most 8 MiB, the same as Rust and the
+CLI**, and its readahead maximum is clamp(8 × request size) = 64 MiB (`reader/mod.rs:497`); only
+`cache_options={"request_size": …}` changes either (F-a0-011, pinned by
+`tests/python/test_plan_s3_read_size.py`). The 50 MiB class default is
+still visible on the wire as the block-cache block size and as the upload
+part size (PUT bodies of 50 MiB). Phases A0a and A0b keep all of this
+unchanged; any change to Python defaults is a separately benchmarked step
+(§9.1, A0c).
 
 #### Goals and non-goals
 
@@ -465,7 +475,7 @@ never probed on their own.
 | Concurrent requests per endpoint (**owner of total in-flight requests**) | S3/GCS/Azure/HTTP: `limit_per_host`, S3 `config_kwargs.max_pool_connections` (`crates/fsfast-http-transport/src/config.rs:390`, `crates/fsfast-s3/src/options.rs:325`) | AIMD starts at 16 (`config.rs:49`), capped at 64 (`:46`) | Yes: loss-based AIMD per host, per client | Move the limiter into the per-endpoint registry so instances share it; keep learned state when an idle entry is evicted. Add a utilization-gated latency-gradient decrease based on TTFB. Throttle governor in front of it | 1 |
 | Throttle recovery / adaptive retry | S3 `retries.mode` (accepted, **ignored**: `crates/fsfast-s3/src/options.rs:407`); GCS retry delays (`crates/fsfast-gcs/src/options.rs:150-156`) | Retry with full jitter, 100 ms–20 s (`crates/fsfast-engine/src/retry.rs:43-50`); `Retry-After` honoured | Partly: one AIMD cut per decrease generation | Token-bucket rate governor with CUBIC-style recovery and a time-based epoch. Makes `retries.mode="adaptive"` real | 1 |
 | HTTP connections per host (h2) | `http2` (`config.rs:213`, on by default); GCS and Azure negotiate h2 by ALPN | One h2 connection per host carries all streams | No | For h2 endpoints, the number of h2 connections is the knob that adds bandwidth (streams on one connection share one congestion window). Probed on the per-connection rate | 1 |
-| Ranged-GET part size | S3/GCS/Azure `request_size`; HTTP `block_size`; Python `open(block_size=…)` | 8 MiB in Rust and the CLI; **50 MiB for Python S3 `open()`** and 16 MiB for Python GCS `open()` (the class default is forwarded as explicit); HTTP 5 MiB (`crates/fsfast-http/src/lib.rs:67`) | No | Part size from the single-connection rate × TTFB plus a retransmit-cost term, within [4 MiB, 64 MiB] in 1 MiB steps (the bracket includes today's 50 MiB) | 1 |
+| Ranged-GET part size | S3/GCS/Azure `request_size`; HTTP `block_size`; Python `open(block_size=…)` | 8 MiB in Rust, the CLI and Python `open()` (Python's `block_size` class default, 50 MiB for S3 and 16 MiB for GCS, sizes only block-cache blocks and upload parts, not ranged GETs; F-a0-011); HTTP 5 MiB (`crates/fsfast-http/src/lib.rs:67`) | No | Part size from the single-connection rate × TTFB plus a retransmit-cost term, within [4 MiB, 64 MiB] in 1 MiB steps | 1 |
 | Ranged-GET streams per read | `max_concurrency` (S3/GCS/Azure); HTTP fixed at 8 (`crates/fsfast-http/src/lib.rs:73`) | 16 | No (only the budget gates them: `crates/fsfast-engine/src/parallel.rs:43`) | **Derived, never probed:** min(endpoint limit ÷ active readers, ⌈2 × BDP ÷ part⌉), within the budget share | 1 |
 | Upload part size | S3 `part_size`; Azure upload block; PartSizer (`crates/fsfast-engine/src/upload.rs:157-255`) | S3 16 MiB, Azure 8 MiB; fixed doubling schedule | No (a fixed schedule) | Decided once at upload start from (expected size, profile or pinned value), deterministic for that input; per-backend limits from `UploadConfig` (`min_part_size`, `max_part_size`, `max_parts`); optional equal-parts mode. Never changed during an upload | 3/4 |
 | Upload concurrency | S3 `max_concurrency`; Azure `upload_concurrency` | 16 / 8 | No | Online, as a derived share of the endpoint limit, driven by PUT delivery rate | 1 |
@@ -1500,10 +1510,10 @@ about 15–20 ed. The total is about 130–160 ed.
 
 | Phase | Deliverables | Exit criteria | Effort | Depends on |
 |---|---|---|---|---|
-| **A0a: start now** (no crate changes) | In `python/`: the explicit-flag plumbing for `block_size`, `cache_type` and `cache_options` in every backend class, passing `None` plus the class default as a separate effective value, so effective values (50 MiB for Python S3 reads) stay exactly as today. In `bench/`: netem and toxiproxy profiles (20 and 80 ms RTT, bandwidth caps, h2 and HTTP/1.1). The design ADR: core hooks (`OptionReader` key set, live `io_hints()` snapshot, shared range planner), the injectable `EndpointRegistry` seam, and the additive `localio` extension (`read_dir`, no-follow and exclusive open, owner and mode), coordinated with the DST owners | Python tests pass with identical requests on the wire; netem profiles reproduce their RTT and rate; ADR accepted by the DST owners | 5–6 ed | nothing |
+| **A0a: start now** (no crate changes) | In `python/`: the explicit-flag plumbing for `block_size`, `cache_type` and `cache_options` in every backend class, passing `None` plus the class default as a separate effective value, so effective values (8 MiB ranged GETs, 50 MiB block-cache blocks and upload parts for Python S3) stay exactly as today. In `bench/`: netem and toxiproxy profiles (20 and 80 ms RTT, bandwidth caps, h2 and HTTP/1.1). The design ADR: core hooks (`OptionReader` key set, live `io_hints()` snapshot, shared range planner), the injectable `EndpointRegistry` seam, and the additive `localio` extension (`read_dir`, no-follow and exclusive open, owner and mode), coordinated with the DST owners | Python tests pass with identical requests on the wire; netem profiles reproduce their RTT and rate; ADR accepted by the DST owners | 5–6 ed | nothing |
 | **Benchmark sweep infrastructure** | Grid sweeps limited to ≤ 3 knobs per cell on a coarse √2 ladder, run-count selection from measured variance, one-sided tuned ÷ default tests, request counts by price class; the static baseline sweep for S3 first | Baseline report for S3 W1–W6 at 20/80 ms with noise estimates that calibrate the deadband and sample counts | 5–8 ed | A0a netem profiles |
 | **A0b: signals and plumbing** (no behaviour change) | Per-request bytes, TTFB, price class, in-flight and app-limited flag in `record_request`, with size-bucketed histograms. Hidden signals in `stats()`: AIMD limit and in-flight count, budget, readahead window and hits, coalescing amplification, SFTP window, SMB credits. `EndpointRegistry` as an injected value with HTTP limiters looked up there and eviction that keeps learned state. Rust side of explicit-option tracking and the pin table (both pin kinds). Workload trace schema in `fsfast-engine::tune::trace` and `--record` | `stats()` shows every signal in §4.9 "Observability"; a default `fs.open()` reports source `default`; benchmarks within noise of before; knob values identical to today's for every backend | 8–10 ed | DST Phase 0 landed; A0a |
-| **A0c: Python S3 read-size default** (a behaviour change) | Move the effective request size of Python S3 and GCS `open()` from the forwarded class default (50 / 16 MiB) to the value the baseline sweep supports, with its own netem run | Lower 90% bound of new ÷ old ≥ 0.95 in every read cell, with fewer bytes wasted on random reads; release note | 1–2 ed | Sweep infrastructure |
+| **A0c: Python S3 read-size default** (a behaviour change) | Decide the Python S3 and GCS `open()` sizes from the baseline sweep: the ranged-GET size is already the backend's 8 MiB (F-a0-011), so A0c is about whether the forwarded class default (50 / 16 MiB) should keep sizing block-cache blocks and upload parts, and whether s3fs-like larger reads are worth it; with its own netem run | Lower 90% bound of new ÷ old ≥ 0.95 in every read cell, with fewer bytes wasted on random reads; release note | 1–2 ed | Sweep infrastructure |
 | **Simulation performance model** (in `fsfast-sim`, with the DST owners) | `PerfModel`: shared bottleneck rate with a FIFO queue, per-connection rate cap (h2 streams share one), TTFB as server time plus RTT, capacity and throttle; plugged into `SimFs` and `SimNet` | Validated against the netem and fault-proxy tiers on W1/W3/W6 (simulated and measured rates agree within a stated tolerance) | 5–8 ed | DST Phase 0; DST owners' agreement |
 | **A1a: tuner framework** | `fsfast-engine::tune`: pure controllers, scheduler with probe tokens and seeded phase, app-limited tagging, objective (cost in seconds, price classes, R_max), paired tests, regret guard against the defaults, freeze and fallback. Loops 1 (throttle governor), 2 (per-endpoint limiter, utilization-gated) and 7 (readahead maximum). Dynamic `TunedHints` and live `io_hints()`. `autotune` options, default **off** (experimental) | Convergence, stability, slow-consumer and determinism oracles pass on `SimFs`/memory worlds for the swarm seed budget; property tests green; with `autotune=False`, behaviour identical | 20–24 ed | **DST Phase 1**; A0b; performance model |
 | **A1b: read and upload controllers** | Loop 3 (part size with derived streams, single-connection rate), loop 4 (deterministic upload part layout, equal-parts mode, online upload concurrency), retransmit-cost term, the shared range planner with loop 6 at every coalescing site, hedging and listing fan-out. Level 2 classifier and discounted UCB in `FileReader` | Oracles of §4.9 pass on the simulated object-store and local worlds, including mid-body resets and h2/HTTP/1.1 variants; upload layout property test green | 18–22 ed | A1a |
@@ -1624,11 +1634,13 @@ follows from v0.2.
 11. **Real-endpoint budget for the autotuner** (shared with DST_PLAN
     decision 9): emulators do not show S3 prefix scaling, burst credits or
     real egress costs.
-12. **Python S3 read size.** Python S3 `open()` reads with 50 MiB requests
-    today because s3fs's `default_block_size` is forwarded as explicit. A0a
-    keeps that; A0c moves it to the value the baseline sweep supports. Is
-    that drop-in behaviour change acceptable before the autotuner is on by
-    default? *Recommendation: yes, if its netem run passes, with a release
+12. **Python S3 read size.** Python S3 `open()` reads with 8 MiB ranged
+    GETs today (the backend's `IoHints.request_size`); s3fs's
+    `default_block_size` (50 MiB), forwarded as explicit, sizes only
+    block-cache blocks and upload parts (F-a0-011). A0a keeps all of that;
+    A0c may move any of these sizes to the value the baseline sweep
+    supports. Is that drop-in behaviour change acceptable before the
+    autotuner is on by default? *Recommendation: yes, if its netem run passes, with a release
     note.*
 
 ---

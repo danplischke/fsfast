@@ -33,6 +33,8 @@ class RustReader:
     def closed(self) -> bool: ...
     @property
     def cache_mode(self) -> str: ...
+    @property
+    def knobs(self) -> dict[str, dict[str, Any]]: ...
     def read(self, n: int | None = None) -> bytes: ...
     def readinto(self, buf: _Buffer) -> int: ...
     def readline(self, limit: int | None = None) -> bytes: ...
@@ -56,6 +58,8 @@ class RustWriter:
     def closed(self) -> bool: ...
     @property
     def path(self) -> str: ...
+    @property
+    def knobs(self) -> dict[str, dict[str, Any]]: ...
     def write(self, data: _Buffer) -> int: ...
     def flush(self) -> None: ...
     def close(self) -> None: ...
@@ -135,24 +139,28 @@ class RustFileSystem:
     def open_read(
         self,
         path: str,
-        cache_type: str = "readahead",
+        cache_type: str | None = None,
         block_size: int | None = None,
         max_blocks: int | None = None,
         request_size: int | None = None,
         concurrency: int | None = None,
         version: str | None = None,
         extra: dict[str, Any] | None = None,
+        *,
+        defaults: dict[str, Any] | None = None,
     ) -> RustReader: ...
     def open_read_async(
         self,
         path: str,
-        cache_type: str = "readahead",
+        cache_type: str | None = None,
         block_size: int | None = None,
         max_blocks: int | None = None,
         request_size: int | None = None,
         concurrency: int | None = None,
         version: str | None = None,
         extra: dict[str, Any] | None = None,
+        *,
+        defaults: dict[str, Any] | None = None,
     ) -> Awaitable[RustReader]: ...
     # writing
     def pipe_file(
@@ -184,6 +192,8 @@ class RustFileSystem:
         block_size: int | None = None,
         buffer_size: int | None = None,
         extra: dict[str, Any] | None = None,
+        *,
+        defaults: dict[str, Any] | None = None,
     ) -> RustWriter: ...
     def open_write_async(
         self,
@@ -192,6 +202,8 @@ class RustFileSystem:
         block_size: int | None = None,
         buffer_size: int | None = None,
         extra: dict[str, Any] | None = None,
+        *,
+        defaults: dict[str, Any] | None = None,
     ) -> Awaitable[RustWriter]: ...
     def touch(self, path: str, truncate: bool = True) -> None: ...
     def touch_async(self, path: str, truncate: bool = True) -> Awaitable[None]: ...

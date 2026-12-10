@@ -98,6 +98,8 @@ use fsfast_core::{
 };
 use fsfast_engine::budget::MemoryBudget;
 use fsfast_engine::stats::Stats;
+use fsfast_engine::tune::pins::{Knob, KnobReport};
+use fsfast_engine::tune::registry::TuneContext;
 use fsfast_http_transport::HttpClient;
 
 #[doc(hidden)]
@@ -157,8 +159,19 @@ impl GCSFileSystem {
         Self::with_options(GcsOptions::parse_with_env(opts, env)?)
     }
 
+    /// [`GCSFileSystem::from_options`] with an injected tuner context (the
+    /// endpoint registry its HTTP client looks host limiters up in).
+    pub fn from_options_in(opts: Options, tune: &TuneContext) -> Result<Self> {
+        Self::with_options_in(GcsOptions::parse(opts)?, tune.clone())
+    }
+
     /// Build from parsed options.
     pub fn with_options(opts: GcsOptions) -> Result<Self> {
+        Self::with_options_in(opts, TuneContext::for_new_client())
+    }
+
+    /// Build from parsed options with a tuner context.
+    pub fn with_options_in(opts: GcsOptions, tune: TuneContext) -> Result<Self> {
         let location = opts.location()?;
         let on_google = location.contains(&format!("torage.{}", opts.universe_domain()));
         let creds = Arc::new(Credentials::new(
@@ -170,6 +183,7 @@ impl GCSFileSystem {
         )?);
         let stats = Arc::new(Stats::new());
         let http = HttpClient::builder(opts.http.clone())
+            .tune(tune)
             .stats(stats.clone())
             .error_parser(Arc::new(GcsErrorParser))
             .build()?;
@@ -197,6 +211,36 @@ impl GCSFileSystem {
     /// The parsed options.
     pub fn options(&self) -> &GcsOptions {
         &self.inner.opts
+    }
+
+    /// The effective knob values with their sources (ADR-0004 §6). In A0b
+    /// every value is the one the options give; only sources are new.
+    pub fn knobs(&self) -> KnobReport {
+        let o = &self.inner.opts;
+        let h = &self.inner.hints;
+        let d = options::gcs_http_defaults();
+        KnobReport::build(
+            options::PINS,
+            &o.sources,
+            self.inner.client.http.tune_context().concurrency_pins,
+            &[
+                (Knob::RequestSize, o.request_size as u64, 8 << 20),
+                (Knob::StreamsPerRead, o.max_concurrency as u64, 16),
+                (Knob::UploadConcurrency, o.max_concurrency as u64, 16),
+                (
+                    Knob::UploadChunkSize,
+                    o.upload_chunk_size as u64,
+                    options::round_chunk(options::DEFAULT_UPLOAD_CHUNK) as u64,
+                ),
+                (
+                    Knob::EndpointConcurrency,
+                    o.http.max_connections_per_host as u64,
+                    d.max_connections_per_host as u64,
+                ),
+                (Knob::CoalesceGap, h.coalesce_gap, 1 << 20),
+                (Knob::MaxCoalesced, h.max_coalesced, 32 << 20),
+            ],
+        )
     }
 
     /// Request statistics (requests, errors, bytes, retries, throttles,

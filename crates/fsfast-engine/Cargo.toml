@@ -14,6 +14,9 @@ testing = []
 # Test-only: forwards to `fsfast-core/sim` (simulation hooks in the
 # determinism seams), so the engine's seam tests can run.
 sim = ["fsfast-core/sim"]
+# Workload trace schema and the recording filesystem decorator
+# (`tune::trace`, ADR-0004 §8): JSON lines through serde.
+trace = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 fsfast-core.workspace = true
@@ -23,10 +26,12 @@ futures.workspace = true
 parking_lot.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
 # Self dev-dependency: integration tests and benches get the `testing` mocks.
-fsfast-engine = { path = ".", features = ["testing"] }
+fsfast-engine = { path = ".", features = ["testing", "trace"] }
 fastrand = "2"
 criterion = { version = "0.8", default-features = false, features = ["async_tokio", "cargo_bench_support"] }
 proptest = "1.5"

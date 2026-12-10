@@ -78,6 +78,7 @@ mod session;
 mod tests;
 
 use std::sync::Arc;
+use tokio::time::Instant;
 
 use bytes::Bytes;
 use fsfast_core::{
@@ -85,6 +86,8 @@ use fsfast_core::{
     ReadOptions, Result, WriteHandle, WriteMode, WriteOptions, async_trait, copy_via_stream,
 };
 use fsfast_engine::stats::{OpKind, Stats};
+use fsfast_engine::tune::pins::{DEFAULT_CONCURRENCY_PINS, Knob, KnobReport};
+use fsfast_engine::tune::signals::SmbSignals;
 use fsfast_smb_proto::fscc::{CreateAction, CreateDisposition, ShareAccess};
 
 pub use config::{SmbConfig, get_kwargs_from_urls, parent, parse_dialect, strip_protocol};
@@ -180,6 +183,64 @@ impl SmbFileSystem {
     /// The configuration.
     pub fn config(&self) -> &SmbConfig {
         &self.client.cfg
+    }
+
+    /// The effective knob values with their sources (ADR-0004 §6). In A0b
+    /// every value is the one the options give; only sources are new.
+    pub fn knobs(&self) -> KnobReport {
+        let c = &self.client.cfg;
+        let d = SmbConfig::new(String::new());
+        KnobReport::build(
+            config::PINS,
+            &c.sources,
+            DEFAULT_CONCURRENCY_PINS,
+            &[
+                (
+                    Knob::SmbReadChunk,
+                    c.read_chunk_size as u64,
+                    d.read_chunk_size as u64,
+                ),
+                (
+                    Knob::SmbWriteChunk,
+                    c.write_chunk_size as u64,
+                    d.write_chunk_size as u64,
+                ),
+                (
+                    Knob::SmbMaxInflight,
+                    c.max_inflight as u64,
+                    d.max_inflight as u64,
+                ),
+                (
+                    Knob::SmbMaxCredits,
+                    u64::from(c.max_credits),
+                    u64::from(d.max_credits),
+                ),
+                (
+                    Knob::Connections,
+                    c.connections as u64,
+                    d.connections as u64,
+                ),
+                (Knob::CoalesceGap, 64 << 10, 64 << 10),
+                (
+                    Knob::MaxCoalesced,
+                    (c.read_chunk_size * 4) as u64,
+                    (d.read_chunk_size * 4) as u64,
+                ),
+            ],
+        )
+    }
+
+    /// Credit signals summed over the live connections (zero before the
+    /// first connection).
+    pub fn signals(&self) -> SmbSignals {
+        let mut s = SmbSignals::default();
+        for live in self.client.live_connections() {
+            let c = &live.conn.shared.credits;
+            s.credits_available += c.available() as u64;
+            s.credits_outstanding += c.outstanding() as u64;
+            s.credit_waits += c.waits();
+        }
+        s
     }
 
     /// Request/byte/retry counters and latency histograms.
@@ -640,50 +701,61 @@ impl FileSystem for SmbFileSystem {
         let chunk = self.client.cfg.read_chunk_size;
         // The inline read is one compound round trip (CREATE+READ+CLOSE):
         // one wire request. `None` (too large) also cost that request.
+        let started = Instant::now();
         let fast = self
             .client
-            .stats
-            .measure(
-                OpKind::Read,
-                self.client.run(&p, true, |ctx| {
-                    let p = &p;
-                    async move {
-                        let max = if ctx.multi_credit() {
-                            ctx.max_read()
-                        } else {
-                            65536
-                        };
-                        let inline = ctx.credit_limited(chunk.min(max));
-                        let len = match want {
-                            Some(w) if w > inline as u64 => return Ok(Inline::TooLarge),
-                            Some(w) => w as usize,
-                            // A read of unknown length is speculative (the
-                            // server allocates the full length): at most 1 MiB,
-                            // enough for typical small files.
-                            None => inline.min(INLINE_READ),
-                        };
-                        let (meta, data) = ops::read_small(&ctx, p, share, start, len).await?;
-                        let eof = meta.end_of_file;
-                        let end = match want {
-                            Some(w) => start.saturating_add(w).min(eof),
-                            None => eof,
-                        };
-                        if end <= start {
-                            return Ok(Inline::Done(Bytes::new()));
-                        }
-                        let need = (end - start) as usize;
-                        if data.len() >= need {
-                            return Ok(Inline::Done(data.slice(..need)));
-                        }
-                        if want.is_some() {
-                            // Short read of a bounded range: the file ended.
-                            return Ok(Inline::Done(data));
-                        }
-                        Ok(Inline::Partial { data, eof })
+            .run(&p, true, |ctx| {
+                let p = &p;
+                async move {
+                    let max = if ctx.multi_credit() {
+                        ctx.max_read()
+                    } else {
+                        65536
+                    };
+                    let inline = ctx.credit_limited(chunk.min(max));
+                    let len = match want {
+                        Some(w) if w > inline as u64 => return Ok(Inline::TooLarge),
+                        Some(w) => w as usize,
+                        // A read of unknown length is speculative (the
+                        // server allocates the full length): at most 1 MiB,
+                        // enough for typical small files.
+                        None => inline.min(INLINE_READ),
+                    };
+                    let (meta, data) = ops::read_small(&ctx, p, share, start, len).await?;
+                    let eof = meta.end_of_file;
+                    let end = match want {
+                        Some(w) => start.saturating_add(w).min(eof),
+                        None => eof,
+                    };
+                    if end <= start {
+                        return Ok(Inline::Done(Bytes::new()));
                     }
-                }),
-            )
+                    let need = (end - start) as usize;
+                    if data.len() >= need {
+                        return Ok(Inline::Done(data.slice(..need)));
+                    }
+                    if want.is_some() {
+                        // Short read of a bounded range: the file ended.
+                        return Ok(Inline::Done(data));
+                    }
+                    Ok(Inline::Partial { data, eof })
+                }
+            })
             .await;
+        // F-a0-004: the compound's READ payload (none when too large).
+        let n = match &fast {
+            Ok(Inline::Done(b)) => b.len() as u64,
+            Ok(Inline::Partial { data, .. }) => data.len() as u64,
+            _ => 0,
+        };
+        handle::record_reply(
+            &self.client.stats,
+            OpKind::Read,
+            started.elapsed(),
+            fast.is_ok(),
+            n,
+            0,
+        );
         match fast {
             Ok(Inline::Done(b)) => {
                 self.client.stats.add_bytes_read(b.len() as u64);
@@ -731,7 +803,8 @@ impl FileSystem for SmbFileSystem {
                     }
                 })
         };
-        let res = async {
+        let started = Instant::now();
+        let res: Result<bool> = async {
             let done = match small().await {
                 Err(e) if e.kind() == ErrorKind::NotFound && self.client.cfg.auto_mkdir => {
                     self.ensure_parent(&p).await?;
@@ -742,9 +815,24 @@ impl FileSystem for SmbFileSystem {
             if !done {
                 self.write_via_handle(&p, data.clone(), opts).await?;
             }
-            Ok(())
+            Ok(done)
+        }
+        .await;
+        // F-a0-004: an inline (compound) write carries the payload here; a
+        // handle write already recorded it per WRITE reply.
+        let sent = match res {
+            Ok(true) => len as u64,
+            _ => 0,
         };
-        self.measure(OpKind::Write, res).await?;
+        handle::record_reply(
+            &self.client.stats,
+            OpKind::Write,
+            started.elapsed(),
+            res.is_ok(),
+            0,
+            sent,
+        );
+        res?;
         self.client.stats.add_bytes_written(len as u64);
         Ok(())
     }

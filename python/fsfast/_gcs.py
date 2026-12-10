@@ -558,17 +558,25 @@ class GCSFileSystem(ObjectStoreFileSystem):
             extra["consistency"] = consistency
         if "content_type" in kwargs:
             extra["content_type"] = kwargs.pop("content_type")
-        cache_type = kwargs.pop("cache_type", "readahead")
+        cache_type = kwargs.pop("cache_type", None)
         if mode != "rb" and not extra:
             extra = {}
+        # The caller's values travel as given (``None``: not supplied), the
+        # class/instance default separately, where the older
+        # ``block_size or self.default_block_size`` used it: same
+        # effective values (autotuner phase A0a).
+        instance = frozenset({"block_size"}) if self.default_block_size != GCSFileSystem.default_block_size else frozenset()
         return FsfastFile(
             self,
             self._strip(path),
             mode,
-            block_size=block_size or self.default_block_size,
+            block_size=block_size,
+            default_block_size=None if block_size else self.default_block_size,
             autocommit=autocommit,
             cache_type=cache_type,
+            default_cache_type="readahead",
             cache_options=cache_options,
+            instance_defaults=instance,
             version=generation,
             extra=(extra or None) if mode != "rb" else None,
         )

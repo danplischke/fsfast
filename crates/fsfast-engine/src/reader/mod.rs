@@ -293,6 +293,30 @@ impl Fetch {
         }
     }
 
+    /// [`Fetch::spawn`] for speculative bytes (readahead beyond what the
+    /// caller asked for): the task runs in the speculative scope, so its
+    /// requests are recorded as app-limited (`waiter = false`).
+    ///
+    /// Speculative chunks are at most one request long (`chunk_size`), so
+    /// they are a single `read_at` in this task; a large one would spawn
+    /// its parts outside the scope and count them as demand reads.
+    fn spawn_speculative(ctx: &Ctx, start: u64, len: usize, guard: BudgetGuard) -> Self {
+        let task = if ctx.is_large(len) {
+            Fetch::spawn_task(ctx, start, len)
+        } else {
+            let h = ctx.handle.clone();
+            AbortOnDrop::spawn(crate::tune::signals::speculative(async move {
+                h.read_at(start, len).await
+            }))
+        };
+        Fetch {
+            start,
+            end: start + len as u64,
+            state: FetchState::Pending(task),
+            _guard: Arc::new(guard),
+        }
+    }
+
     /// One request for the consecutive pieces `lens` starting at `start`,
     /// returned as one `Fetch` per piece; `guard` (for all of the bytes) is
     /// released when the last piece is dropped. Small cache blocks are
@@ -498,6 +522,17 @@ impl FileReader {
             closed: false,
             size_may_change: true,
             clipped: None,
+        }
+    }
+
+    /// Count this reader's readahead activity into `stats` (hits, misses,
+    /// window, prefetched and wasted bytes; `stats()["readahead"]`). Only
+    /// readers in readahead mode report anything. Counting never changes
+    /// what is read.
+    pub fn set_readahead_stats(&mut self, stats: Arc<crate::tune::signals::ReadaheadStats>) {
+        if let State::Readahead(ra) = &mut self.state {
+            stats.add_file();
+            ra.set_stats(stats);
         }
     }
 

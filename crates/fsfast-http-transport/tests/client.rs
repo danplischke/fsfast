@@ -826,3 +826,170 @@ async fn http2_prior_knowledge_multiplexes_ranged_reads() {
     let r = c.send(Request::get(&url).unwrap()).await.unwrap();
     assert_eq!(r.version(), fsfast_http_transport::Version::HTTP_11);
 }
+
+/// A0b signals (ADR-0004 §7): per-request bytes, TTFB, price class, the
+/// limiter's in-flight count and limit, the app-limited flag, the size
+/// buckets with a rate sample, and the host limiter in an injected
+/// registry. Observation only: the same requests reach the server.
+#[tokio::test]
+async fn request_signals_and_injected_registry() {
+    use fsfast_engine::stats::{HttpVersion, OpKind, PriceClass, SizeBucket};
+    use fsfast_engine::tune::registry::{EndpointRegistry, RegistryConfig, TuneContext};
+    use fsfast_engine::tune::signals::speculative;
+
+    let (addr, _) = serve().await;
+    let shared = EndpointRegistry::new(RegistryConfig::default());
+    let c = HttpClient::builder(HttpConfig {
+        max_connections_per_host: 4,
+        initial_connections_per_host: 4,
+        ..fast_retries()
+    })
+    .tune(TuneContext::with_registry(shared.clone()))
+    .build()
+    .unwrap();
+    let url = format!("http://{addr}/data");
+    let body = c
+        .send(Request::get(&url).unwrap())
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(body.len(), data().len());
+    // A listing GET is priced as PUT; a DELETE is free.
+    c.send(Request::get(&url).unwrap().op(OpKind::List))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let _ = c
+        .send(Request::delete(&format!("http://{addr}/nothing")).unwrap())
+        .await;
+    // A speculative (prefetch) request is app-limited by definition.
+    speculative(async {
+        c.send(Request::get(&url).unwrap())
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+    })
+    .await;
+    // An upload of 70 KiB.
+    c.send(
+        Request::put(&format!("http://{addr}/echo"))
+            .unwrap()
+            .body(vec![7u8; 70 << 10]),
+    )
+    .await
+    .unwrap()
+    .bytes()
+    .await
+    .unwrap();
+
+    let s = c.stats().snapshot();
+    assert_eq!(s.requests, 5);
+    assert_eq!(s.requests_by_class(PriceClass::Get), 2);
+    assert_eq!(s.requests_by_class(PriceClass::Put), 2);
+    assert_eq!(s.requests_by_class(PriceClass::Free), 1);
+    assert_eq!(s.bytes_for(OpKind::Read), 2 * data().len() as u64);
+    assert!(s.bytes_for(OpKind::Write) >= 70 << 10);
+    assert_eq!(s.ttfb(OpKind::Read).count, 2);
+    // Every request ran with 1 of 4 permits in use: all app-limited.
+    assert_eq!(s.app_limited, 5);
+    let bucket = SizeBucket::of(data().len() as u64);
+    let b = s.size_bucket(OpKind::Read, bucket).unwrap();
+    assert_eq!(b.count, 2);
+    assert_eq!(b.rate.count, 2, "one rate sample per completed body");
+    let w = s.size_bucket(OpKind::Write, SizeBucket::K64M1).unwrap();
+    assert_eq!((w.count, w.rate.count), (1, 1));
+
+    // The limiter lives in the injected registry, keyed by host.
+    let snap = shared.snapshot();
+    assert_eq!(snap.hosts.len(), 1);
+    assert_eq!(snap.hosts[0].key, format!("http://{addr}"));
+    assert_eq!(snap.hosts[0].in_flight, 0);
+    assert_eq!(snap.hosts[0].limit, 4);
+    assert_eq!(snap.hosts[0].http_version, HttpVersion::Http1);
+    assert!(std::sync::Arc::ptr_eq(c.registry(), &shared));
+
+    // By default every client has its own registry (no sharing in A0b).
+    let a = client();
+    let b2 = client();
+    assert!(!std::sync::Arc::ptr_eq(a.registry(), b2.registry()));
+    assert_eq!(a.registry().owner(), "client");
+}
+
+/// The waiter flag alone decides app-limited when the limiter is full: with
+/// a limit of 1 a demand request (1 of 1 in flight) is not app-limited, the
+/// same request in the speculative scope is.
+#[tokio::test]
+async fn speculative_scope_marks_requests_app_limited() {
+    use fsfast_engine::tune::signals::speculative;
+
+    let (addr, _) = serve().await;
+    let c = HttpClient::new(HttpConfig {
+        max_connections_per_host: 1,
+        initial_connections_per_host: 1,
+        ..fast_retries()
+    })
+    .unwrap();
+    let url = format!("http://{addr}/data");
+    c.send(Request::get(&url).unwrap())
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(c.stats().snapshot().app_limited, 0, "demand at the limit");
+    speculative(async {
+        c.send(Request::get(&url).unwrap())
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(c.stats().snapshot().app_limited, 1, "speculative request");
+}
+
+/// F-a0-005: an upload whose response body is never read (S3 `UploadPart`
+/// and `PutObject` keep only the `ETag` header) still gives its size bucket
+/// a write-rate sample. The upload is complete when the response head
+/// arrives, so the sample does not wait for the body.
+#[tokio::test]
+async fn write_rate_sampled_when_response_body_is_not_read() {
+    use fsfast_engine::stats::{OpKind, SizeBucket};
+
+    let (addr, _) = serve().await;
+    let c = client();
+    let url = format!("http://{addr}/echo");
+    // Dropped without reading the body.
+    let r = c
+        .send(Request::put(&url).unwrap().body(vec![7u8; 70 << 10]))
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    drop(r);
+    // Only the status is looked at, as the S3 upload handlers do.
+    let status = c
+        .send_with(
+            Request::put(&url).unwrap().body(vec![1u8; 100]),
+            |r| async move { Ok(r.status()) },
+        )
+        .await
+        .unwrap();
+    assert!(status.is_success());
+
+    let s = c.stats().snapshot();
+    let w = s.size_bucket(OpKind::Write, SizeBucket::K64M1).unwrap();
+    assert_eq!(
+        (w.count, w.rate.count),
+        (1, 1),
+        "70 KiB upload, body unread"
+    );
+    let w = s.size_bucket(OpKind::Write, SizeBucket::of(100)).unwrap();
+    assert_eq!((w.count, w.rate.count), (1, 1), "100 B upload, body unread");
+}

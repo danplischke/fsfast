@@ -111,6 +111,13 @@ pub struct SuiteConfig {
     pub local_temp_dir: Option<PathBuf>,
     /// Leave everything the suite wrote in place (for debugging).
     pub keep_files: bool,
+    /// Name of the run directory below `root` (`fsfast-testkit-<run_id>`).
+    /// `None` (the default) derives a unique one from the process id, the
+    /// wall clock and a process-wide counter, so concurrent runs against one
+    /// root do not interfere. A deterministic simulation passes its own id
+    /// so that the paths the suite touches depend only on the seed
+    /// (docs/DST_PLAN.md section 8.1).
+    pub run_id: Option<String>,
 }
 
 impl Default for SuiteConfig {
@@ -125,6 +132,7 @@ impl Default for SuiteConfig {
             max_stream_bytes: 64 << 20,
             local_temp_dir: None,
             keep_files: false,
+            run_id: None,
         }
     }
 }
@@ -153,6 +161,12 @@ impl SuiteConfig {
     /// Set [`SuiteConfig::large_file_bytes`].
     pub fn large_file_bytes(mut self, n: u64) -> Self {
         self.large_file_bytes = n;
+        self
+    }
+
+    /// Set [`SuiteConfig::run_id`].
+    pub fn run_id(mut self, id: impl Into<String>) -> Self {
+        self.run_id = Some(id.into());
         self
     }
 
@@ -328,7 +342,10 @@ pub async fn run_suite(fs: Arc<dyn FileSystem>, root: &str, cfg: SuiteConfig) ->
     let hints = fs.io_hints();
     let run_dir = path::join(
         &path::normalize(root),
-        &format!("fsfast-testkit-{}", unique_suffix()),
+        &format!(
+            "fsfast-testkit-{}",
+            cfg.run_id.clone().unwrap_or_else(unique_suffix)
+        ),
     );
     let mut report = SuiteReport {
         backend: fs.protocols().first().copied().unwrap_or("?").to_owned(),

@@ -16,6 +16,11 @@ path = "src/bin/dst/main.rs"
 # The simulator installs its hooks through the seams of fsfast-core.
 fsfast-core = { workspace = true, features = ["sim"] }
 fsfast-memory.workspace = true
+# Phase 1 (docs/dst/phase1.md): the engine world drives the real FileReader,
+# PartUploader, MemoryBudget and AimdLimiter; the testkit world runs the
+# conformance suite under the simulator.
+fsfast-engine = { workspace = true, features = ["sim"] }
+fsfast-testkit.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true

@@ -386,7 +386,9 @@ pub(crate) async fn concurrent_read_at(ctx: &Ctx) -> CheckResult {
         let h = h.clone();
         // Spawned so that multi-threaded runtimes issue the calls truly in
         // parallel on the one handle.
-        tasks.push(tokio::spawn(async move {
+        // Through the spawn seam (`tokio::spawn` in production; numbered and
+        // perturbed under simulation).
+        tasks.push(fsfast_core::task::spawn(async move {
             (off, len, h.read_at(off, len).await)
         }));
     }

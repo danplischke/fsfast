@@ -10,9 +10,11 @@
 //! to `fsspec.url_to_fs`.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use fsfast_core::{Error, Options, Result, path as fspath};
+use fsfast_engine::tune::trace::{Recorder, RecordingFileSystem};
 use parking_lot::Mutex;
 
 use crate::backends::{self, Backend, Built};
@@ -170,6 +172,9 @@ impl Resolved {
 pub struct Session {
     opts: OptionSet,
     cache: Mutex<HashMap<String, Built>>,
+    /// `--record`: where workload traces go, and the recorders opened.
+    record: Option<PathBuf>,
+    recorders: Mutex<Vec<Arc<Recorder>>>,
 }
 
 impl Session {
@@ -178,7 +183,43 @@ impl Session {
         Session {
             opts,
             cache: Mutex::new(HashMap::new()),
+            record: None,
+            recorders: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Record every call of the filesystems built from now on into a
+    /// workload trace at `path` (the n-th filesystem, n > 1, writes
+    /// `path.n`). Recording passes results through unchanged.
+    pub fn record_to(&mut self, path: PathBuf) {
+        self.record = Some(path);
+    }
+
+    fn wrap_recording(&self, backend: &Backend, mut b: Built) -> Result<Built> {
+        let Some(base) = &self.record else {
+            return Ok(b);
+        };
+        let mut recs = self.recorders.lock();
+        let path = if recs.is_empty() {
+            base.clone()
+        } else {
+            let mut p = base.clone().into_os_string();
+            p.push(format!(".{}", recs.len() + 1));
+            PathBuf::from(p)
+        };
+        // dst-allow(local-files): the --record trace file is a CLI output, not backend I/O.
+        let file = std::fs::File::create(&path)
+            .map_err(|e| Error::from(e).with_path(path.display().to_string()))?;
+        let rec = Recorder::new(
+            Box::new(std::io::BufWriter::new(file)),
+            backend.name(),
+            None,
+            false,
+        )
+        .map_err(|e| Error::from(e).with_path(path.display().to_string()))?;
+        recs.push(rec.clone());
+        b.fs = Arc::new(RecordingFileSystem::from_arc(b.fs, rec));
+        Ok(b)
     }
 
     /// Parse every location of one command, checking option scoping.
@@ -203,7 +244,7 @@ impl Session {
         let built = match cache.get(&fs_key) {
             Some(b) => b.clone(),
             None => {
-                let b = (loc.backend.build)(opts)?;
+                let b = self.wrap_recording(loc.backend, (loc.backend.build)(opts)?)?;
                 cache.insert(fs_key.clone(), b.clone());
                 b
             }
@@ -239,6 +280,12 @@ impl Session {
         for fs in fss {
             if let Err(e) = fs.close().await {
                 tracing::debug!(error = %e, "closing filesystem failed");
+            }
+        }
+        let recs: Vec<Arc<Recorder>> = std::mem::take(&mut *self.recorders.lock());
+        for r in recs {
+            if let Err(e) = r.finish() {
+                tracing::warn!(error = %e, "finishing the workload trace failed");
             }
         }
     }

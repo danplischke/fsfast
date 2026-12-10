@@ -23,13 +23,16 @@ use fsfast_core::{
     ByteRange, DynFileSystem, Error, ErrorKind, FindOptions, Options, ReadOptions, Result,
     WriteMode, WriteOptions,
 };
+use fsfast_engine::tune::pins::{Knob as TKnob, KnobSource};
+use fsfast_engine::tune::signals::{CoalescingStats, OpenSources, ReadaheadStats};
 use fsfast_engine::{CacheMode, FileReader, OpKind, ReaderConfig, Stats};
 use futures::stream::{self, FuturesOrdered, StreamExt};
 
 use crate::errors::invalid;
 use crate::file::{RustReader, RustWriter};
+use crate::knobs::{ReadKnobs, WriteKnobs};
 use crate::out::{Item, PyOut};
-use crate::registry::{AnyFs, Backend};
+use crate::registry::{AnyFs, Backend, BackendTune};
 
 /// The backend instance together with the fork generation it was built in
 /// (see [`crate::runtime::fork_generation`]).
@@ -38,6 +41,7 @@ struct FsSlot {
     fs: DynFileSystem,
     any: AnyFs,
     wire: Option<Arc<Stats>>,
+    tune: Option<Arc<dyn BackendTune>>,
 }
 
 /// Shared state of a `RustFileSystem`.
@@ -47,6 +51,12 @@ pub(crate) struct FsInner {
     pub options: Options,
     slot: ArcSwap<FsSlot>,
     pub stats: Arc<Stats>,
+    /// Readahead counters of this instance's readers (`stats()`).
+    pub readahead: Arc<ReadaheadStats>,
+    /// Range-coalescing counters of `cat_ranges` (`stats()`).
+    pub coalescing: Arc<CoalescingStats>,
+    /// Per-open knob sources (`stats()["tuner"]["opens"]`).
+    pub opens: Arc<OpenSources>,
 }
 
 impl FsInner {
@@ -64,8 +74,12 @@ impl FsInner {
                 fs: built.fs,
                 any: built.any,
                 wire: built.wire,
+                tune: built.tune,
             }),
             stats: Arc::new(Stats::new()),
+            readahead: Arc::default(),
+            coalescing: Arc::default(),
+            opens: Arc::default(),
         })
     }
 
@@ -88,6 +102,11 @@ impl FsInner {
         self.slot().ok().and_then(|s| s.wire.clone())
     }
 
+    /// The backend's knob report and signals, if it has them.
+    pub(crate) fn tune(&self) -> Option<Arc<dyn BackendTune>> {
+        self.slot().ok().and_then(|s| s.tune.clone())
+    }
+
     fn slot(&self) -> Result<Arc<FsSlot>> {
         let slot = self.slot.load_full();
         let generation = crate::runtime::fork_generation();
@@ -100,6 +119,7 @@ impl FsInner {
             fs: built.fs,
             any: built.any,
             wire: built.wire,
+            tune: built.tune,
         });
         self.slot.store(fresh.clone());
         Ok(fresh)
@@ -723,7 +743,10 @@ async fn read_group(
     }
     let mut data = fs
         .stats
-        .measure(OpKind::Read, read_ranges_guarded(b, path, &ranges))
+        .measure(
+            OpKind::Read,
+            read_ranges_guarded(b, path, &ranges, &fs.coalescing),
+        )
         .await?
         .into_iter();
     if data.len() != ranges.len() {
@@ -805,17 +828,33 @@ async fn read_ranges_guarded(
     b: &DynFileSystem,
     path: &str,
     ranges: &[Range<u64>],
+    co: &CoalescingStats,
 ) -> Result<Vec<Bytes>> {
     let hints = b.io_hints();
     let open_ended = ranges.iter().any(|r| r.end == u64::MAX);
-    let plain =
+    let plain_groups: Vec<Range<u64>> =
         fsfast_core::coalesce_ranges(ranges, hints.coalesce_gap, hints.max_coalesced.max(1))
-            .iter()
-            .filter(|g| g.range.end > g.range.start)
-            .count();
+            .into_iter()
+            .map(|g| g.range)
+            .filter(|g| g.end > g.start)
+            .collect();
+    let plain = plain_groups.len();
     let plan = plan_ranges(ranges, hints.coalesce_gap, hints.max_coalesced);
     if open_ended || plan.len() <= plain {
+        // Amplification signal: the backend's own grouping is assumed to
+        // follow the plain rule (what `coalesce_ranges` gives with its
+        // hints); open-ended ranges have no known length.
+        if !open_ended {
+            co.record_plan(ranges, &plain_groups);
+        }
         return b.cat_ranges(path, ranges).await;
+    }
+    {
+        let spans: Vec<Range<u64>> = plan
+            .iter()
+            .map(|(g, _)| (g.start & !(PAGE - 1))..g.end.div_ceil(PAGE).saturating_mul(PAGE))
+            .collect();
+        co.record_plan(ranges, &spans);
     }
     tracing::debug!(
         path,
@@ -1249,14 +1288,24 @@ pub(crate) async fn sign(fs: Arc<FsInner>, path: String, expiration: f64) -> Res
     Ok(PyOut::Str(url))
 }
 
+/// Count the sources of one open's knobs (`stats()["tuner"]["opens"]`).
+/// An explicit `open()` argument is a user pin of the per-open value.
+fn note_open_sources(opens: &OpenSources, k: &ReadKnobs) {
+    let src = |s: crate::knobs::Source| match s {
+        crate::knobs::Source::Explicit => KnobSource::UserPinned,
+        crate::knobs::Source::Default => KnobSource::Default,
+    };
+    opens.add(TKnob::RequestSize, src(k.request_size.source));
+    opens.add(TKnob::CacheStrategy, src(k.cache_type.source));
+    opens.add(TKnob::BlockCacheBlocks, src(k.max_blocks.source));
+    opens.add(TKnob::StreamsPerRead, src(k.concurrency.source));
+}
+
 /// Options of [`open_read`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct OpenReadOptions {
-    pub cache_type: String,
-    pub block_size: Option<usize>,
-    pub max_blocks: Option<usize>,
-    pub request_size: Option<usize>,
-    pub concurrency: Option<usize>,
+    /// Cache type, block cache and I/O sizes, with their sources.
+    pub knobs: ReadKnobs,
     pub version: Option<String>,
     /// Backend-specific read options (`ReadOptions::extra`).
     pub extra: Options,
@@ -1264,10 +1313,11 @@ pub(crate) struct OpenReadOptions {
 
 /// Open a file for reading behind a [`FileReader`].
 pub(crate) async fn open_read(fs: Arc<FsInner>, path: String, o: OpenReadOptions) -> Result<PyOut> {
-    let cache = CacheMode::from_fsspec(&o.cache_type, o.block_size, o.max_blocks)?;
+    let k = &o.knobs;
+    let cache = CacheMode::from_fsspec(k.cache_type(), k.block_size.get(), k.max_blocks.get())?;
     let b = fs.fs()?;
     let ropts = ReadOptions {
-        block_size: o.request_size,
+        block_size: k.request_size.get(),
         version: o.version,
         extra: o.extra,
         ..ReadOptions::default()
@@ -1278,12 +1328,14 @@ pub(crate) async fn open_read(fs: Arc<FsInner>, path: String, o: OpenReadOptions
         .await?;
     let cfg = ReaderConfig {
         cache,
-        request_size: o.request_size,
-        concurrency: o.concurrency,
+        request_size: k.request_size.get(),
+        concurrency: k.concurrency.get(),
         ..ReaderConfig::default()
     };
     let info = handle.info().clone();
-    let reader = FileReader::new(handle, cfg.clone());
+    let mut reader = FileReader::new(handle, cfg.clone());
+    reader.set_readahead_stats(fs.readahead.clone());
+    note_open_sources(&fs.opens, k);
     Ok(PyOut::Reader(Box::new(RustReader::new(
         reader,
         cfg,
@@ -1291,6 +1343,7 @@ pub(crate) async fn open_read(fs: Arc<FsInner>, path: String, o: OpenReadOptions
         path,
         fs.backend,
         fs.stats.clone(),
+        o.knobs,
     ))))
 }
 
@@ -1303,16 +1356,18 @@ pub(crate) fn default_write_buffer(b: &DynFileSystem, block_size: Option<usize>)
         .clamp(64 << 10, 16 << 20)
 }
 
-/// Open a file for writing.
+/// Open a file for writing. `knobs.block_size` is the backend's part-size
+/// hint, `knobs.buffer_size` the write-buffer size (default:
+/// [`default_write_buffer`]).
 pub(crate) async fn open_write(
     fs: Arc<FsInner>,
     path: String,
     mode: WriteMode,
-    block_size: Option<usize>,
-    buffer_size: Option<usize>,
+    knobs: WriteKnobs,
     extra: Options,
 ) -> Result<PyOut> {
     let b = fs.fs()?;
+    let block_size = knobs.block_size.get();
     let opts = WriteOptions {
         mode,
         block_size,
@@ -1323,7 +1378,9 @@ pub(crate) async fn open_write(
         .stats
         .measure(OpKind::Open, b.open_write(&path, &opts))
         .await?;
-    let buffer = buffer_size
+    let buffer = knobs
+        .buffer_size
+        .get()
         .map(|n| n.max(1))
         .unwrap_or_else(|| default_write_buffer(&b, block_size));
     Ok(PyOut::Writer(Box::new(RustWriter::new(
@@ -1331,6 +1388,7 @@ pub(crate) async fn open_write(
         path,
         buffer,
         fs.stats.clone(),
+        knobs,
     ))))
 }
 
@@ -1492,6 +1550,50 @@ mod tests {
         assert_eq!(plan_ranges(&[0..10, 10..20], gap, 15).len(), 2);
         let empty: Vec<Range<u64>> = vec![5..5, 9..9];
         assert!(plan_ranges(&empty, gap, max).is_empty());
+    }
+
+    /// F-a0-003: guarded groups need not lie within the plain rule's
+    /// groups once `max_len` binds; pin the counterexample and check the
+    /// properties [`plan_ranges`] documents instead.
+    #[test]
+    fn plan_ranges_may_cross_plain_groups_when_max_len_binds() {
+        let (gap, max) = (1u64 << 20, 150_000);
+        let ranges = [0..1, 100_000..100_001, 140_000..160_000];
+        let plain: Vec<Vec<usize>> = fsfast_core::coalesce_ranges(&ranges, gap, max)
+            .into_iter()
+            .map(|g| g.members)
+            .collect();
+        assert_eq!(plain, vec![vec![0, 1], vec![2]]);
+        let plan = plan_ranges(&ranges, gap, max);
+        for (_, m) in &plan {
+            assert!(
+                plain.iter().any(|p| m.iter().all(|i| p.contains(i))),
+                "OLDCLAIM guarded group {m:?} crosses plain groups"
+            );
+        }
+        let members: Vec<&[usize]> = plan.iter().map(|(_, m)| m.as_slice()).collect();
+        assert_eq!(members, vec![&[0][..], &[1, 2][..]]);
+        assert_eq!(plan[1].0, 100_000..160_000);
+        // The documented properties: bounded holes, max_len, each range once.
+        let mut seen = [0; 3];
+        for (g, m) in &plan {
+            assert!(m.len() == 1 || g.end - g.start <= max);
+            let mut end = ranges[m[0]].end;
+            let mut useful = ranges[m[0]].end - ranges[m[0]].start;
+            for &i in m {
+                seen[i] += 1;
+                assert!(g.start <= ranges[i].start && ranges[i].end <= g.end);
+            }
+            for &i in &m[1..] {
+                let want = ranges[i].end - ranges[i].start;
+                let hole = ranges[i].start.saturating_sub(end);
+                assert!(hole <= gap);
+                assert!(hole <= (useful + want).max(MIN_BRIDGED_GAP.min(gap)));
+                end = end.max(ranges[i].end);
+                useful += want;
+            }
+        }
+        assert_eq!(seen, [1, 1, 1]);
     }
 
     #[test]

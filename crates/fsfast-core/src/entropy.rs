@@ -86,6 +86,13 @@ mod slot {
     crate::sim::hook_slot!(super::EntropySource);
 }
 
+/// Whether a simulator installed this seam's hook on the current thread
+/// (`sim::in_world`).
+#[cfg(feature = "sim")]
+pub(crate) fn sim_installed() -> bool {
+    slot::current().is_some()
+}
+
 #[cfg(feature = "sim")]
 mod sim_impl {
     use std::ops::{Bound, RangeBounds};

@@ -632,16 +632,21 @@ class AzureBlobFileSystem(ObjectStoreFileSystem):
         # An explicit size (here or on the filesystem) sets the Rust
         # handle's block size; otherwise the backend's tuned defaults apply
         # (8 MiB upload blocks and ranged reads), while ``f.blocksize``
-        # reports adlfs's value.
-        explicit = block_size or (self.blocksize if self.blocksize != _DEFAULT_BLOCK_SIZE else None)
+        # reports adlfs's value. The caller's value travels as given and the
+        # filesystem's separately (autotuner phase A0a): same effective
+        # values as before.
+        instance_block = self.blocksize if self.blocksize != _DEFAULT_BLOCK_SIZE else None
         f = FsfastFile(
             self,
             self._strip(path),
             mode,
-            block_size=explicit,
+            block_size=block_size,
+            default_block_size=None if block_size else instance_block,
             autocommit=autocommit,
-            cache_type="readahead" if cache_type is None else cache_type,
+            cache_type=cache_type,
+            default_cache_type="readahead",
             cache_options=cache_options,
+            instance_defaults=frozenset({"block_size"}),
             version=version_id,
             extra=extra,
         )

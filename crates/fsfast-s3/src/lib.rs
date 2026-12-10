@@ -125,6 +125,8 @@ use fsfast_core::{
 };
 use fsfast_engine::budget::MemoryBudget;
 use fsfast_engine::stats::Stats;
+use fsfast_engine::tune::pins::{Knob, KnobReport};
+use fsfast_engine::tune::registry::{RegistrySnapshot, TuneContext};
 use fsfast_http_transport::HttpClient;
 use tokio::sync::OnceCell;
 
@@ -168,6 +170,8 @@ pub(crate) struct Inner {
     pub stats: Arc<Stats>,
     /// Result of the conditional-write probe (see `write.rs`).
     pub conditional_writes: OnceCell<bool>,
+    /// Tuner context handed to the HTTP client (registry, pin policy).
+    pub tune: TuneContext,
 }
 
 /// Resolved configuration and the client (built on first use).
@@ -187,8 +191,19 @@ impl S3FileSystem {
         Ok(Self::with_options(S3Options::parse(opts)?))
     }
 
+    /// [`S3FileSystem::from_options`] with an injected tuner context (the
+    /// endpoint registry its HTTP client looks host limiters up in).
+    pub fn from_options_in(opts: Options, tune: &TuneContext) -> Result<Self> {
+        Ok(Self::with_options_in(S3Options::parse(opts)?, tune.clone()))
+    }
+
     /// Build from parsed options.
     pub fn with_options(opts: S3Options) -> Self {
+        Self::with_options_in(opts, TuneContext::for_new_client())
+    }
+
+    /// Build from parsed options with a tuner context.
+    pub fn with_options_in(opts: S3Options, tune: TuneContext) -> Self {
         let hints = IoHints {
             request_size: opts.request_size,
             max_concurrency: opts.max_concurrency,
@@ -204,8 +219,68 @@ impl S3FileSystem {
                 hints,
                 stats: Arc::new(Stats::new()),
                 conditional_writes: OnceCell::new(),
+                tune,
             }),
         }
+    }
+
+    /// The effective knob values with their sources (ADR-0004 §6). In A0b
+    /// every value is the one the options give; only sources are new.
+    pub fn knobs(&self) -> KnobReport {
+        let o = &self.inner.opts;
+        let defaults = options::s3_http_defaults();
+        KnobReport::build(
+            options::PINS,
+            &o.sources,
+            self.inner.tune.concurrency_pins,
+            &[
+                (
+                    Knob::RequestSize,
+                    o.request_size as u64,
+                    options::DEFAULT_REQUEST_SIZE as u64,
+                ),
+                (
+                    Knob::StreamsPerRead,
+                    o.max_concurrency as u64,
+                    options::DEFAULT_MAX_CONCURRENCY as u64,
+                ),
+                (
+                    Knob::UploadConcurrency,
+                    o.max_concurrency as u64,
+                    options::DEFAULT_MAX_CONCURRENCY as u64,
+                ),
+                (
+                    Knob::PartSize,
+                    o.part_size as u64,
+                    options::DEFAULT_PART_SIZE as u64,
+                ),
+                (
+                    Knob::CopyPartSize,
+                    o.copy_part_size,
+                    options::DEFAULT_COPY_PART,
+                ),
+                (
+                    Knob::EndpointConcurrency,
+                    o.http.max_connections_per_host as u64,
+                    defaults.max_connections_per_host as u64,
+                ),
+                (Knob::CoalesceGap, self.inner.hints.coalesce_gap, 1 << 20),
+                (
+                    Knob::MaxCoalesced,
+                    self.inner.hints.max_coalesced,
+                    (options::DEFAULT_REQUEST_SIZE as u64).max(32 << 20),
+                ),
+            ],
+        )
+    }
+
+    /// The endpoint registry of the HTTP client, once built (`None` before
+    /// the first operation, since the client is built lazily).
+    pub fn registry_snapshot(&self) -> Option<RegistrySnapshot> {
+        self.inner
+            .state
+            .get()
+            .map(|s| s.client.http.registry().snapshot())
     }
 
     /// The parsed options.
@@ -377,6 +452,7 @@ async fn build_state(inner: &Inner) -> Result<State> {
         Some(Arc::new(CredentialsCache::new(provider)))
     };
     let client = HttpClient::builder(http)
+        .tune(inner.tune.clone())
         .stats(inner.stats.clone())
         .error_parser(Arc::new(S3ErrorParser))
         .build()?;

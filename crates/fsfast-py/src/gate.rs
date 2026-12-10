@@ -188,6 +188,9 @@ pub(crate) fn close_for_fork() {
         backoff.wait();
     }
     CLOSED_BY_ME.with(|c| c.set(true));
+    // Tier C: the gate is closed, polls in progress still draining
+    // (the forking thread is detached here).
+    crate::failpoint("py.gate.closed");
     let mut backoff = Backoff::new();
     while ACTIVE.iter().any(|s| s.0.load(Ordering::SeqCst) != 0) {
         if Instant::now() >= deadline {

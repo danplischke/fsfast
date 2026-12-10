@@ -30,7 +30,10 @@ use crate::sched::{OpContext, OpFuture, PerturbConfig, SimBlocking, SimSpawnHook
 use crate::trace::{Tag, Trace};
 
 /// A boxed world body.
-pub type Body = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+///
+/// Not `Send`: the body runs on the world's own thread (`block_on`), and
+/// some futures under test (the testkit suite) are not provably `Send`.
+pub type Body = Pin<Box<dyn Future<Output = ()> + 'static>>;
 
 /// A named world.
 #[derive(Clone, Copy)]
@@ -152,6 +155,13 @@ pub struct Stats {
     pub per_kind: BTreeMap<String, (u64, Vec<u64>)>,
     /// `true` when the interposer served this world's clock reads.
     pub interposed: bool,
+    /// `sometimes!` counters: how often each named state or fault class
+    /// was reached in this run (docs/DST_PLAN.md section 4.8, coverage
+    /// feedback; [`crate::cover`]).
+    pub sometimes: BTreeMap<String, u64>,
+    /// Per operation kind: the await points (probe labels) at which an
+    /// operation of that kind was cancelled ([`crate::cover`]).
+    pub cancel_points: BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 /// State shared by a world's hooks and its body.

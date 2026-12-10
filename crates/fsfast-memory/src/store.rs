@@ -13,7 +13,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
@@ -23,8 +22,12 @@ use crate::paths::{parent, strip_protocol};
 
 /// Current time truncated to microseconds, the resolution of Python's
 /// `datetime.now()`, so `created` round-trips exactly through the bindings.
+///
+/// Read through the wall-clock seam (`fsfast_core::clock::wall_now`:
+/// `SystemTime::now()` in production, the world's virtual clock under
+/// simulation, docs/DST_PLAN.md section 8.1).
 fn now() -> SystemTime {
-    let d = SystemTime::now()
+    let d = fsfast_core::clock::wall_now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO);
     UNIX_EPOCH + Duration::from_micros(d.as_micros() as u64)
@@ -38,30 +41,36 @@ fn timestamp(t: SystemTime) -> f64 {
     }
 }
 
-fn next_generation() -> u64 {
-    static GENERATION: AtomicU64 = AtomicU64::new(1);
-    GENERATION.fetch_add(1, Ordering::Relaxed)
-}
-
 /// One file (fsspec `MemoryFile`).
 #[derive(Debug, Clone)]
 pub(crate) struct MemFile {
     pub data: Bytes,
     pub created: SystemTime,
     pub modified: SystemTime,
-    /// Process-unique id of this content version; becomes `FileInfo::version`
-    /// and lets write handles detect that their file was replaced.
+    /// Store-unique id of this content version; becomes `FileInfo::version`
+    /// and lets write handles detect that their file was replaced. Drawn
+    /// from the store's own counter ([`Inner::next_generation`]), not a
+    /// process-global one, so it is deterministic per store
+    /// (docs/DST_PLAN.md section 4.2, "process-global state").
     pub generation: u64,
+    /// Store-unique id of this file object (fsspec: the `MemoryFile`
+    /// instance): the generation it was created with. It survives commits
+    /// and appends and changes only when the path is replaced (a new entry),
+    /// so a write handle can tell "another handle wrote to my file" (keep
+    /// both, as fsspec's handles share one buffer) from "my file was replaced
+    /// or deleted" (drop, as fsspec orphans the old `MemoryFile`).
+    pub identity: u64,
 }
 
 impl MemFile {
-    pub fn new(data: Bytes) -> Self {
+    pub fn new(data: Bytes, generation: u64) -> Self {
         let t = now();
         MemFile {
             data,
             created: t,
             modified: t,
-            generation: next_generation(),
+            generation,
+            identity: generation,
         }
     }
 }
@@ -96,6 +105,8 @@ fn dir_info(name: &str) -> FileInfo {
 pub(crate) struct WriteSlot {
     /// Generation of the entry the handle owns.
     pub generation: u64,
+    /// [`MemFile::identity`] of that entry.
+    pub identity: u64,
     /// Existing content the writes are appended to (append mode).
     pub base: Bytes,
     /// The entry to put back on abort (append to an existing file); `None`
@@ -108,6 +119,8 @@ pub(crate) struct WriteSlot {
 pub(crate) struct Inner {
     pub files: BTreeMap<String, MemFile>,
     pub pseudo_dirs: BTreeSet<String>,
+    /// Last generation handed out (generations start at 1).
+    generation: u64,
 }
 
 impl Default for Inner {
@@ -115,6 +128,7 @@ impl Default for Inner {
         Inner {
             files: BTreeMap::new(),
             pseudo_dirs: BTreeSet::from([String::new()]),
+            generation: 0,
         }
     }
 }
@@ -157,9 +171,28 @@ fn not_empty(path: &str) -> Error {
 }
 
 impl Inner {
+    /// A new generation, unique within this store.
+    pub fn next_generation(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
+    /// A new file entry holding `data`.
+    fn new_file(&mut self, data: Bytes) -> MemFile {
+        let g = self.next_generation();
+        MemFile::new(data, g)
+    }
+
     /// Reset to an empty store.
+    ///
+    /// The generation counter survives: a write handle opened before the
+    /// clear must never match an entry created after it (its commit/abort
+    /// would otherwise clobber or delete an unrelated new file), as with the
+    /// former process-global counter.
     pub fn clear(&mut self) {
+        let generation = self.generation;
         *self = Inner::default();
+        self.generation = generation;
     }
 
     fn has_descendant(&self, path: &str) -> bool {
@@ -389,7 +422,8 @@ impl Inner {
     pub fn cp_file(&mut self, src: &str, dst: &str) -> Result<()> {
         if let Some(f) = self.files.get(src) {
             let data = f.data.clone();
-            self.files.insert(dst.to_owned(), MemFile::new(data));
+            let nf = self.new_file(data);
+            self.files.insert(dst.to_owned(), nf);
             Ok(())
         } else if self.is_dir(src) {
             self.pseudo_dirs.insert(dst.to_owned());
@@ -414,7 +448,8 @@ impl Inner {
                 return Err(Error::is_a_directory(dst));
             }
             let f = self.files.remove(src).expect("checked above");
-            self.files.insert(dst.to_owned(), MemFile::new(f.data));
+            let nf = self.new_file(f.data);
+            self.files.insert(dst.to_owned(), nf);
             return Ok(());
         }
         if !self.is_dir(src) {
@@ -466,7 +501,8 @@ impl Inner {
         let rebase = |p: &str| format!("{dst}{}", &p[src.len()..]);
         for name in moved_files {
             let f = self.files.remove(&name).expect("collected above");
-            self.files.insert(rebase(&name), MemFile::new(f.data));
+            let nf = self.new_file(f.data);
+            self.files.insert(rebase(&name), nf);
         }
         for d in moved_dirs {
             self.pseudo_dirs.remove(&d);
@@ -519,15 +555,17 @@ impl Inner {
         {
             return Ok(WriteSlot {
                 generation: existing.generation,
+                identity: existing.identity,
                 base: existing.data.clone(),
                 restore: Some(existing.clone()),
             });
         }
-        let f = MemFile::new(Bytes::new());
+        let f = self.new_file(Bytes::new());
         let generation = f.generation;
         self.files.insert(path.to_owned(), f);
         Ok(WriteSlot {
             generation,
+            identity: generation,
             base: Bytes::new(),
             restore: None,
         })
@@ -545,27 +583,68 @@ impl Inner {
                 buf.extend_from_slice(&data);
                 existing.data = buf.freeze();
                 existing.modified = now();
-                existing.generation = next_generation();
+                let g = self.generation + 1;
+                self.generation = g;
+                existing.generation = g;
             }
             return Ok(());
         }
-        self.files.insert(path.to_owned(), MemFile::new(data));
+        let nf = self.new_file(data);
+        self.files.insert(path.to_owned(), nf);
         Ok(())
     }
 
-    /// Publish a write handle's content if the handle still owns the entry.
-    /// Returns the new generation, or `None` if the entry was replaced or
-    /// deleted meanwhile (the data is then dropped, as fsspec drops writes to
-    /// an orphaned `MemoryFile`).
+    /// Publish a write handle's content if nobody changed the entry since the
+    /// handle last published. Returns the new generation, or `None` if the
+    /// entry changed (see [`Inner::commit_append`]) or is gone.
     pub fn commit(&mut self, path: &str, generation: u64, data: Bytes) -> Option<u64> {
-        let f = self.files.get_mut(path)?;
-        if f.generation != generation {
+        if self.files.get(path)?.generation != generation {
             return None;
         }
+        let g = self.next_generation();
+        let f = self.files.get_mut(path)?;
         f.data = data;
         f.modified = now();
-        f.generation = next_generation();
-        Some(f.generation)
+        f.generation = g;
+        Some(g)
+    }
+
+    /// Fallback of [`Inner::commit`] when the entry changed under the handle:
+    /// if it is still the same file object (another handle appended to or
+    /// published it — fsspec gives every handle on a path the same
+    /// `MemoryFile`, so all their writes land in it), append `delta`, the
+    /// handle's not yet published chunks, at the current end, like O_APPEND.
+    ///
+    /// Returns the new generation, the new content and the entry as it was
+    /// just before the append (the handle's new abort point: aborting must
+    /// never roll back or delete what other handles published). Returns
+    /// `None` if the file was replaced or deleted (the data is then dropped,
+    /// as fsspec drops writes to an orphaned `MemoryFile`). Callers pass a
+    /// non-empty `delta`.
+    pub fn commit_append(
+        &mut self,
+        path: &str,
+        identity: u64,
+        delta: &[Bytes],
+    ) -> Option<(u64, Bytes, MemFile)> {
+        let g = self.generation + 1;
+        let f = self.files.get_mut(path)?;
+        if f.identity != identity {
+            return None;
+        }
+        let prior = f.clone();
+        let extra: usize = delta.iter().map(Bytes::len).sum();
+        let mut buf = BytesMut::with_capacity(f.data.len() + extra);
+        buf.extend_from_slice(&f.data);
+        for c in delta {
+            buf.extend_from_slice(c);
+        }
+        let data = buf.freeze();
+        f.data = data.clone();
+        f.modified = now();
+        f.generation = g;
+        self.generation = g;
+        Some((g, data, prior))
     }
 
     /// Undo a write handle: remove the entry it created, or restore the file

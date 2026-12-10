@@ -35,7 +35,11 @@ pub struct HookGuard {
 }
 
 impl HookGuard {
-    pub(crate) fn new(restore: impl FnOnce() + 'static) -> Self {
+    /// A guard that runs `restore` when dropped. Public so that seams
+    /// outside core (the engine's ambient endpoint registry, ADR-0004 §4)
+    /// return the same guard type and a simulator keeps all of them in one
+    /// list.
+    pub fn new(restore: impl FnOnce() + 'static) -> Self {
         HookGuard {
             restore: Some(Box::new(restore)),
             _not_send: PhantomData,
@@ -87,6 +91,19 @@ macro_rules! hook_slot {
     };
 }
 pub(crate) use hook_slot;
+
+/// Whether any of the five seam hooks is installed on the current thread:
+/// the thread runs (part of) a simulated world. Process-wide defaults that
+/// must never be reached from world code (the engine's process-default
+/// endpoint registry) check this to fail loudly instead of leaking state
+/// between worlds.
+pub fn in_world() -> bool {
+    crate::clock::sim_installed()
+        || crate::entropy::sim_installed()
+        || crate::task::sim_installed()
+        || crate::blocking::sim_installed()
+        || crate::localio::sim_installed()
+}
 
 /// All five seam hooks of one simulated world. Fields left `None` keep the
 /// production default for that seam.

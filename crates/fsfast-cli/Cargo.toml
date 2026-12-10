@@ -27,10 +27,16 @@ smb = ["dep:fsfast-smb"]
 sftp = ["dep:fsfast-sftp"]
 gcs = ["dep:fsfast-gcs"]
 azure = ["dep:fsfast-azure"]
+# Test-only (docs/DST_PLAN.md sections 8.9 and 14, decision 2): the `sim`
+# protocol over `fsfast_sim::hostfs` (named worlds, injected faults, a
+# ground-truth mutation log) for the blast-radius property
+# (tests/blast_radius.rs). Never part of a release binary
+# (scripts/dst/release-features.sh checks it).
+sim = ["dep:fsfast-sim"]
 
 [dependencies]
 fsfast-core.workspace = true
-fsfast-engine.workspace = true
+fsfast-engine = { workspace = true, features = ["trace"] }
 fsfast-local = { workspace = true, optional = true }
 fsfast-memory = { workspace = true, optional = true }
 fsfast-http = { workspace = true, optional = true }
@@ -39,6 +45,8 @@ fsfast-smb = { workspace = true, optional = true }
 fsfast-sftp = { workspace = true, optional = true }
 fsfast-gcs = { workspace = true, optional = true }
 fsfast-azure = { workspace = true, optional = true }
+# Test-only, behind the `sim` feature.
+fsfast-sim = { path = "../fsfast-sim", optional = true }
 bytes.workspace = true
 clap = { version = "4.6", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions"] }
 fastrand = "2"
@@ -51,3 +59,4 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 
 [dev-dependencies]
 tempfile = "3"
+fsfast-testkit.workspace = true

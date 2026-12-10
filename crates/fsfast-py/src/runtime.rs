@@ -281,7 +281,10 @@ where
     F::Output: Send,
 {
     let slot = runtime();
-    py.detach(move || drive_with(&slot, fut, false))
+    py.detach(move || {
+        let _watch = crate::watch("py.sync block_on");
+        drive_with(&slot, fut, false)
+    })
 }
 
 /// [`block_on`] for a future that is *one* operation: while it is polled,
@@ -297,7 +300,10 @@ where
 {
     let slot = runtime();
     let inline = sync_inline_enabled();
-    py.detach(move || drive_with(&slot, fut, inline))
+    py.detach(move || {
+        let _watch = crate::watch("py.sync block_on_inline");
+        drive_with(&slot, fut, inline)
+    })
 }
 
 /// Drive `fut` on the current (detached) thread; backends' blocking steps
@@ -871,6 +877,9 @@ impl Task {
                             fut.as_mut().poll(cx)
                         })
                         .await;
+                        // Tier C: park a finished async call before its
+                        // result is handed to the loop (C3).
+                        crate::failpoint("py.async.done");
                         let completer = task.completer.clone();
                         completer.push(Completion::Done(task, out));
                     });
@@ -889,6 +898,10 @@ impl Task {
         };
         let fut = fut.bind(py);
         if fut.call_method0(pyo3::intern!(py, "done"))?.is_truthy()? {
+            // The caller was told "cancelled" and `out` is dropped here,
+            // whatever it holds (C3). Count-only: the loop thread is
+            // attached.
+            crate::failpoint("py.async.resolve.discarded");
             return Ok(());
         }
         set_outcome(py, fut, out.into_pyobject(py))
@@ -897,6 +910,8 @@ impl Task {
     /// The asyncio future was cancelled: drop the Rust future (cancelling
     /// the operation) or abort the tokio task driving it.
     fn cancel(&self, py: Python<'_>) {
+        // Count-only (attached).
+        crate::failpoint("py.async.cancel");
         let stage = std::mem::replace(&mut *self.fut.lock(), Stage::Gone);
         match stage {
             Stage::Loop(fut) => {

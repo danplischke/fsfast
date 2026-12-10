@@ -152,6 +152,66 @@ blocking seam, a check that connecting to a closed port is refused, and
 and all of it when the plan is not lossy. Liveness: reads time out after
 an hour of virtual time.
 
+## Phase 1 worlds: core, engine, testkit
+
+Phase 1 (DST_PLAN section 8.1) adds three worlds, each with a `-strict`
+twin. The candidate verdicts and seeds are in
+`docs/dst/phase1-candidates.md`, and the bugs are in `docs/dst/findings.md`
+(`F-p1-NNN`).
+
+* **`core`** (`src/worlds/core.rs`) drives the default method bodies of
+  `fsfast_core::FileSystem` (`cat_file`, `cat_ranges`, `pipe_file`,
+  `makedirs`, `cp_file`/`copy_via_stream`, `mv_file`, `put_file`,
+  `get_file`, `touch`, `find`, ...). It runs either through `DefaultsFs`,
+  which forwards only the primitives so the defaults run, or directly on a
+  memory backend. The substrate is an isolated `MemoryFileSystem` behind
+  `SimFs` in Phase 1 mode, with handles wrapped in `SimReadHandle` and
+  `SimWriteHandle` (`src/handles.rs`). These inject the common catalogue
+  (errors before and after the effect, hangs, latency, short reads,
+  unpinned handles, capability masks) and keep a registry of open handles
+  and their closes. A swarm-drawn config picks the cancellation density, a
+  second actor that mutates the same names, an append race, and virtual
+  large objects (`src/vobj.rs`: content computed from offset, so GiB-sized
+  files cost nothing). Names come from `src/names.rs`, including
+  adversarial components (spaces, quotes, `*`, non-ASCII, very long names).
+  Results are checked against the version log (`src/versions.rs`), which
+  records every version a path had during an operation.
+* **`engine`** (`src/worlds/engine.rs`) runs `FileReader` in every cache
+  mode over `SimReadHandle`, with one shared `MemoryBudget` and background
+  faults, and `PartUploader` over `SimPartSink`. At the end, a heal phase
+  (`SimCtx::set_quiet(true)`: faults off, latency kept) checks that every
+  reader recovers. A separate budget pool runs the `force_acquire`/`acquire`
+  pressure scenario, and `panic_at` injects panics into spawned tasks. At
+  the end the world checks that the budget is back to full and that no read
+  handle leaked.
+* **`testkit`** (`src/worlds/testkit.rs`) runs the `fsfast-testkit`
+  conformance suite (random `parallelism`, `run_id` = seed) over a memory
+  backend. With no fault, the suite must pass. With one of 26 semantic
+  faults (the `Broken` wrapper), at least one named check must fail.
+
+**Known findings and strict worlds.** Each world has a `KNOWN` list of
+finding tags. In the base world a tagged failure only bumps the
+`finding:<tag>` counter, so the CI worlds stay green while the bug is open
+and still test everything else. The `-strict` world fails on it, so
+`dst run --world core-strict` finds a seed and `dst replay --world
+core-strict --seed S` reproduces it. Fixing a finding means removing its
+tag, after which the base world fails on a regression.
+
+**Coverage.** `dst run --coverage` prints every `sometimes` counter
+(totals and number of seeds), marks never-reached ones, and for `core`
+lists the cancellation points of every default method against
+`cover::DEFAULT_AWAIT_POINTS` (`hit / expected`, plus missed labels).
+Without `--coverage`, only the counters are printed. The counters are part
+of the run report, not of the trace hash.
+
+**Cost oracle.** `SimCtx::cost()` counts the calls that reach the
+substrate (per primitive), the bytes requested and returned, the peak of
+reads in flight, and bytes per operation. The core world checks that a
+fault-free `cat_file` or `get_file` reads exactly the bytes it returns
+(`cost-exact-read`: no read amplification), and that `get_file` keeps no
+more in flight than the world's budget (F-p1-005). Each run's totals are
+recorded in the trace.
+
 ## Determinism self-check
 
 `check.rs` and `dst selfcheck`:
@@ -161,8 +221,9 @@ an hour of virtual time.
   process, and while another world runs on a second thread;
 - cross-process: `dst replay --hash-only` in a fresh process;
 - override comparisons (interposer only): the same seed with clock or
-  random interposition switched off. The memory world is exempt from the
-  clock comparison until its `SystemTime::now` is moved behind the seam.
+  random interposition switched off. Every world takes part; the memory
+  store reads the wall clock through `fsfast_core::clock::wall_now` since
+  Phase 1.
 
 On a mismatch the run is repeated with text and the first divergent event
 is printed.

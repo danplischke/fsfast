@@ -28,6 +28,7 @@ use fsfast_core::{ErrorKind, Result};
 use tokio::time::Instant;
 
 use crate::elastic::{ElasticSemaphore, MAX_PERMITS};
+use crate::sm::window::{Window, ewma};
 
 /// Smoothing factor of the short-term latency average.
 const ALPHA_SHORT: f64 = 0.2;
@@ -121,12 +122,10 @@ impl Outcome {
 struct Inner {
     cfg: AimdConfig,
     sem: ElasticSemaphore,
-    limit: AtomicUsize,
+    /// Limit, decrease epoch and success counter (`sm/window.rs`, the
+    /// lock-free part checked by the loom and shuttle models).
+    window: Window,
     in_flight: AtomicUsize,
-    /// Incremented on every decrease; permits remember the epoch they were
-    /// acquired in.
-    epoch: AtomicU64,
-    successes: AtomicUsize,
     /// f64 bits of the latency averages in microseconds; 0 = no sample yet.
     lat_short: AtomicU64,
     lat_long: AtomicU64,
@@ -162,10 +161,8 @@ impl AimdLimiter {
         AimdLimiter {
             inner: Arc::new(Inner {
                 sem: ElasticSemaphore::new(initial),
-                limit: AtomicUsize::new(initial),
+                window: Window::new(initial),
                 in_flight: AtomicUsize::new(0),
-                epoch: AtomicU64::new(0),
-                successes: AtomicUsize::new(0),
                 lat_short: AtomicU64::new(0),
                 lat_long: AtomicU64::new(0),
                 samples: AtomicU32::new(0),
@@ -181,7 +178,7 @@ impl AimdLimiter {
 
     /// Current concurrency limit.
     pub fn limit(&self) -> usize {
-        self.inner.limit.load(Ordering::Acquire)
+        self.inner.window.limit()
     }
 
     /// Requests currently holding a permit (may briefly exceed the limit
@@ -209,12 +206,32 @@ impl AimdLimiter {
     fn permit(&self) -> AimdPermit {
         let inner = &self.inner;
         let in_flight = inner.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
-        let limit = inner.limit.load(Ordering::Acquire);
+        let limit = inner.window.limit();
         AimdPermit {
             inner: inner.clone(),
-            epoch: inner.epoch.load(Ordering::Acquire),
+            epoch: inner.window.epoch(),
             start: Instant::now(),
             utilized: in_flight * 2 >= limit,
+            in_flight_at_issue: in_flight,
+            limit_at_issue: limit,
+        }
+    }
+
+    /// Whether this handle is the only one referring to the limiter's state
+    /// (no clone and no permit outstanding). The endpoint registry evicts a
+    /// limiter only then, so a task waiting in [`AimdLimiter::acquire`] keeps
+    /// its limiter registered (ADR-0004 §4, F-a0-002).
+    pub fn is_unshared(&self) -> bool {
+        Arc::strong_count(&self.inner) == 1
+    }
+
+    /// The learned state worth keeping when the limiter is dropped (the
+    /// endpoint registry's cold store).
+    pub fn learned(&self) -> AimdLearned {
+        AimdLearned {
+            limit: self.limit(),
+            decreases: self.inner.window.epoch(),
+            successes: self.inner.window.successes(),
         }
     }
 
@@ -240,69 +257,27 @@ impl Inner {
         if !utilized {
             return;
         }
-        let limit = self.limit.load(Ordering::Acquire);
-        if limit >= self.cfg.max_limit {
-            return;
-        }
-        let s = self.successes.fetch_add(1, Ordering::AcqRel) + 1;
-        if s >= limit
-            && self
-                .successes
-                .compare_exchange(s, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            self.increase();
-        }
-    }
-
-    fn increase(&self) {
-        let mut cur = self.limit.load(Ordering::Acquire);
-        while cur < self.cfg.max_limit {
-            match self.limit.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    self.sem.give(1);
-                    tracing::trace!(limit = cur + 1, "aimd increase");
-                    return;
-                }
-                Err(actual) => cur = actual,
-            }
-        }
+        self.window.count_success(self.cfg.max_limit, |limit| {
+            self.sem.give(1);
+            tracing::trace!(limit, "aimd increase");
+        });
     }
 
     fn decrease(&self, epoch: u64, reason: &'static str) {
-        // Only one decrease per epoch: requests issued before the last
-        // decrease reflect the old limit and must not shrink it again.
-        if self
-            .epoch
-            .compare_exchange(epoch, epoch + 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        // Only one decrease per epoch (`Window::decrease`); the permits
+        // above the new limit are removed right after its CAS.
+        let won = self.window.decrease(
+            epoch,
+            self.cfg.backoff_ratio,
+            self.cfg.min_limit,
+            |from, to| {
+                self.sem.take(from - to);
+                tracing::debug!(from, to, reason, "aimd decrease");
+            },
+        );
+        if !won {
             return;
         }
-        let mut cur = self.limit.load(Ordering::Acquire);
-        loop {
-            let new = ((cur as f64 * self.cfg.backoff_ratio) as usize).max(self.cfg.min_limit);
-            if new >= cur {
-                break;
-            }
-            match self
-                .limit
-                .compare_exchange_weak(cur, new, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    self.sem.take(cur - new);
-                    tracing::debug!(from = cur, to = new, reason, "aimd decrease");
-                    break;
-                }
-                Err(actual) => cur = actual,
-            }
-        }
-        self.successes.store(0, Ordering::Release);
         // New latency evidence must accumulate before the next latency-based
         // decrease.
         self.lat_short
@@ -326,21 +301,16 @@ impl Inner {
     }
 }
 
-/// Lock-free exponentially weighted moving average over f64 bits.
-fn ewma(cell: &AtomicU64, sample: f64, alpha: f64) -> f64 {
-    let mut cur = cell.load(Ordering::Acquire);
-    loop {
-        let old = f64::from_bits(cur);
-        let new = if cur == 0 {
-            sample
-        } else {
-            old + alpha * (sample - old)
-        };
-        match cell.compare_exchange_weak(cur, new.to_bits(), Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return new,
-            Err(actual) => cur = actual,
-        }
-    }
+/// What an [`AimdLimiter`] has learned, kept by the endpoint registry when
+/// the limiter is evicted ([`AimdLimiter::learned`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AimdLearned {
+    /// The limit at eviction.
+    pub limit: usize,
+    /// Decreases so far (the decrease epoch).
+    pub decreases: u64,
+    /// Successes counted toward the next increase.
+    pub successes: usize,
 }
 
 /// A slot in an [`AimdLimiter`]. Report how the request ended with one of
@@ -352,6 +322,8 @@ pub struct AimdPermit {
     epoch: u64,
     start: Instant,
     utilized: bool,
+    in_flight_at_issue: usize,
+    limit_at_issue: usize,
 }
 
 impl fmt::Debug for AimdPermit {
@@ -364,6 +336,22 @@ impl fmt::Debug for AimdPermit {
 }
 
 impl AimdPermit {
+    /// Requests holding a permit of this limiter right after this one was
+    /// granted (counting itself).
+    pub fn in_flight_at_issue(&self) -> usize {
+        self.in_flight_at_issue
+    }
+
+    /// The limiter's limit when this permit was granted.
+    pub fn limit_at_issue(&self) -> usize {
+        self.limit_at_issue
+    }
+
+    /// When the permit was granted (tokio's clock).
+    pub fn issued_at(&self) -> Instant {
+        self.start
+    }
+
     /// The request succeeded; latency is measured from acquisition.
     pub fn success(self) {
         let latency = self.start.elapsed();

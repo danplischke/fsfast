@@ -47,11 +47,13 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use fsfast_core::{
     ByteRange, Capabilities, Error, ErrorKind, FileInfo, FileSystem, FindOptions, IoHints,
-    OptionReader, Options, ReadHandle, ReadOptions, Result, WriteHandle, WriteOptions, async_trait,
-    split_range,
+    OptionReader, OptionSources, Options, ReadHandle, ReadOptions, Result, WriteHandle,
+    WriteOptions, async_trait, split_range,
 };
 use fsfast_engine::reader::CacheMode;
 use fsfast_engine::stats::OpKind;
+use fsfast_engine::tune::pins::{Knob, KnobReport, PinRule};
+use fsfast_engine::tune::registry::TuneContext;
 use fsfast_http_transport::header::CONTENT_TYPE;
 use fsfast_http_transport::{
     BodyStream, HttpClient, HttpConfig, Method, Request, RequestBody, log_display, redact_url,
@@ -105,7 +107,17 @@ struct Inner {
     cache_options: Option<Options>,
     encoded: bool,
     hints: IoHints,
+    /// Where each supplied option came from (empty for `with_client`).
+    sources: OptionSources,
 }
+
+/// The pin table (ADR-0004 §6): which fsspec/fsfast options set which knob.
+/// Only the reported source depends on it; no value changes in A0b.
+pub const PINS: &[PinRule] = &[
+    PinRule::wire("block_size", Knob::RequestSize),
+    PinRule::concurrency("limit_per_host", Knob::StreamsPerRead),
+    PinRule::concurrency("limit_per_host", Knob::EndpointConcurrency),
+];
 
 /// What the first request of a large read produced.
 enum First {
@@ -154,6 +166,12 @@ impl HttpFileSystem {
     ///
     /// Anything else, including fsspec's `get_client` callable, is an error.
     pub fn from_options(opts: Options) -> Result<Self> {
+        Self::from_options_in(opts, &TuneContext::for_new_client())
+    }
+
+    /// [`HttpFileSystem::from_options`] with an injected tuner context (the
+    /// endpoint registry its HTTP client looks host limiters up in).
+    pub fn from_options_in(opts: Options, tune: &TuneContext) -> Result<Self> {
         let mut r = OptionReader::new("http", opts);
         let simple_links = r.bool("simple_links")?.unwrap_or(true);
         let block_size = r.usize("block_size")?.unwrap_or(DEFAULT_BLOCK_SIZE);
@@ -166,10 +184,13 @@ impl HttpFileSystem {
         let encoded = r.bool("encoded")?.unwrap_or(false);
         r.accept_ignored(IGNORED_OPTIONS);
         let cfg = HttpConfig::from_options(&mut r)?;
-        r.finish()?;
-        let client = HttpClient::new(Self::http_defaults(cfg)?)?;
+        let sources = r.finish_with_sources()?;
+        let client = HttpClient::builder(Self::http_defaults(cfg)?)
+            .tune(tune.clone())
+            .build()?;
         let mut fs = Self::with_client(client);
         let inner = Arc::get_mut(&mut fs.inner).expect("freshly built");
+        inner.sources = sources;
         inner.simple_links = simple_links;
         inner.same_scheme = same_scheme;
         inner.block_size = block_size;
@@ -214,8 +235,41 @@ impl HttpFileSystem {
                     max_concurrency: concurrency,
                     ..IoHints::default()
                 },
+                sources: OptionSources::default(),
             }),
         }
+    }
+
+    /// The effective knob values with their sources (ADR-0004 §6). In A0b
+    /// every value is the one the options give; only sources are new.
+    pub fn knobs(&self) -> KnobReport {
+        let i = &self.inner;
+        let d = IoHints::default();
+        let conns = HttpConfig::default().max_connections_per_host;
+        KnobReport::build(
+            PINS,
+            &i.sources,
+            i.client.tune_context().concurrency_pins,
+            &[
+                (
+                    Knob::RequestSize,
+                    i.hints.request_size as u64,
+                    DEFAULT_BLOCK_SIZE as u64,
+                ),
+                (
+                    Knob::StreamsPerRead,
+                    i.hints.max_concurrency as u64,
+                    conns.clamp(1, DEFAULT_CONCURRENCY) as u64,
+                ),
+                (
+                    Knob::EndpointConcurrency,
+                    i.client.config().max_connections_per_host as u64,
+                    conns as u64,
+                ),
+                (Knob::CoalesceGap, i.hints.coalesce_gap, d.coalesce_gap),
+                (Knob::MaxCoalesced, i.hints.max_coalesced, d.max_coalesced),
+            ],
+        )
     }
 
     /// The HTTP client (statistics via `client().stats()`).

@@ -10,12 +10,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fsfast_core::{Error, Result};
-use fsfast_engine::{OpKind, StatsSnapshot};
+use fsfast_engine::tune::signals::keys;
+use fsfast_engine::{OpKind, PriceClass, SizeBucket, StatsSnapshot};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use crate::convert::{bytes_from_py, options_from_py, options_to_py, zeroed_bytes};
 use crate::errors::to_pyerr;
+use crate::knobs::{ReadKnobs, WriteKnobs};
 use crate::ops::{self, FsInner, OnError, OpenReadOptions, write_mode};
 use crate::out::{Converted, PyOut, convert};
 use crate::runtime::{block_on, block_on_inline, drive, runtime, spawn_async};
@@ -381,26 +383,36 @@ impl RustFileSystem {
     /// (`readahead` default, `none`, `blockcache`, `background`, `mmap`,
     /// `bytes`, `first`, `all`); `block_size`/`max_blocks` size block caches;
     /// `request_size`/`concurrency` override the backend's I/O hints.
-    #[pyo3(signature = (path, cache_type="readahead", block_size=None, max_blocks=None, request_size=None, concurrency=None, version=None, extra=None))]
+    ///
+    /// Each of these is `None` unless the caller of `open()` gave it; the
+    /// value to use otherwise (a class or filesystem default) goes in
+    /// `defaults` under the same name (`max_blocks` for fsspec's
+    /// `maxblocks`), so the reader can report which values were explicit
+    /// (`RustReader.knobs`). The effective values are the same either way.
+    #[pyo3(signature = (path, cache_type=None, block_size=None, max_blocks=None, request_size=None, concurrency=None, version=None, extra=None, *, defaults=None))]
     #[allow(clippy::too_many_arguments)]
     fn open_read<'py>(
         &self,
         py: Python<'py>,
         path: String,
-        cache_type: &str,
+        cache_type: Option<String>,
         block_size: Option<usize>,
         max_blocks: Option<usize>,
         request_size: Option<usize>,
         concurrency: Option<usize>,
         version: Option<String>,
         extra: Option<&Bound<'py, PyDict>>,
+        defaults: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let o = OpenReadOptions {
-            cache_type: cache_type.to_owned(),
-            block_size,
-            max_blocks,
-            request_size,
-            concurrency,
+            knobs: ReadKnobs::from_py(
+                cache_type,
+                block_size,
+                max_blocks,
+                request_size,
+                concurrency,
+                defaults,
+            )?,
             version,
             extra: options_from_py(extra)?,
         };
@@ -408,26 +420,30 @@ impl RustFileSystem {
     }
 
     /// Awaitable `open_read`.
-    #[pyo3(signature = (path, cache_type="readahead", block_size=None, max_blocks=None, request_size=None, concurrency=None, version=None, extra=None))]
+    #[pyo3(signature = (path, cache_type=None, block_size=None, max_blocks=None, request_size=None, concurrency=None, version=None, extra=None, *, defaults=None))]
     #[allow(clippy::too_many_arguments)]
     fn open_read_async<'py>(
         &self,
         py: Python<'py>,
         path: String,
-        cache_type: &str,
+        cache_type: Option<String>,
         block_size: Option<usize>,
         max_blocks: Option<usize>,
         request_size: Option<usize>,
         concurrency: Option<usize>,
         version: Option<String>,
         extra: Option<&Bound<'py, PyDict>>,
+        defaults: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let o = OpenReadOptions {
-            cache_type: cache_type.to_owned(),
-            block_size,
-            max_blocks,
-            request_size,
-            concurrency,
+            knobs: ReadKnobs::from_py(
+                cache_type,
+                block_size,
+                max_blocks,
+                request_size,
+                concurrency,
+                defaults,
+            )?,
             version,
             extra: options_from_py(extra)?,
         };
@@ -512,7 +528,10 @@ impl RustFileSystem {
     /// Open a file for writing (`mode` `wb`, `xb` or `ab`). `block_size` is
     /// the backend's part size hint; `buffer_size` the write-buffer size
     /// (default: the backend's request size within 64 KiB..16 MiB).
-    #[pyo3(signature = (path, mode="wb", block_size=None, buffer_size=None, extra=None))]
+    /// `defaults` holds the values to use for those not given by the
+    /// caller (see `open_read`; reported by `RustWriter.knobs`).
+    #[pyo3(signature = (path, mode="wb", block_size=None, buffer_size=None, extra=None, *, defaults=None))]
+    #[allow(clippy::too_many_arguments)]
     fn open_write<'py>(
         &self,
         py: Python<'py>,
@@ -521,17 +540,17 @@ impl RustFileSystem {
         block_size: Option<usize>,
         buffer_size: Option<usize>,
         extra: Option<&Bound<'py, PyDict>>,
+        defaults: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let m = self::mode(py, mode)?;
         let extra = options_from_py(extra)?;
-        self.sync(
-            py,
-            ops::open_write(self.fs(), path, m, block_size, buffer_size, extra),
-        )
+        let knobs = WriteKnobs::from_py(block_size, buffer_size, defaults)?;
+        self.sync(py, ops::open_write(self.fs(), path, m, knobs, extra))
     }
 
     /// Awaitable `open_write`.
-    #[pyo3(signature = (path, mode="wb", block_size=None, buffer_size=None, extra=None))]
+    #[pyo3(signature = (path, mode="wb", block_size=None, buffer_size=None, extra=None, *, defaults=None))]
+    #[allow(clippy::too_many_arguments)]
     fn open_write_async<'py>(
         &self,
         py: Python<'py>,
@@ -540,13 +559,12 @@ impl RustFileSystem {
         block_size: Option<usize>,
         buffer_size: Option<usize>,
         extra: Option<&Bound<'py, PyDict>>,
+        defaults: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let m = self::mode(py, mode)?;
         let extra = options_from_py(extra)?;
-        self.spawn(
-            py,
-            ops::open_write(self.fs(), path, m, block_size, buffer_size, extra),
-        )
+        let knobs = WriteKnobs::from_py(block_size, buffer_size, defaults)?;
+        self.spawn(py, ops::open_write(self.fs(), path, m, knobs, extra))
     }
 
     /// Create an empty file, or truncate (`truncate=True`) / update the
@@ -1030,6 +1048,17 @@ impl RustFileSystem {
     /// backend (`source` `"calls"`). `calls` always holds the per-call
     /// counters of this instance (one per backend call made by the
     /// bindings: a batch counts one per item).
+    ///
+    /// Signals for the autotuner (PLAN §4.9 "Observability", ADR-0004 §7;
+    /// read-only, nothing changes a value): `ops[kind]` also has `bytes`,
+    /// `ttfb_p50_us`, `ttfb_p99_us`; `requests_by_class` (`get`/`put`/
+    /// `free`), `app_limited`, `size_buckets[kind][bucket]` (`count`,
+    /// `ttfb_p50_us`, `rate_p50_bps`), `endpoints` (HTTP host limiters:
+    /// `key`, `http_version`, `limit`, `in_flight`, `available`, `owner`),
+    /// `budget`, `readahead`, `coalescing` (with `amplification`), `sftp` and
+    /// `smb` (`None` for other backends), and `tuner` (`mode` `"off"`, the
+    /// knobs with `value`/`default`/`source`/`lo`/`hi`, and per-open sources
+    /// under `opens`).
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let calls = stats_dict(py, &self.inner.stats.snapshot())?;
         let d = match self.inner.wire_stats() {
@@ -1045,6 +1074,7 @@ impl RustFileSystem {
             }
         };
         d.set_item("calls", calls)?;
+        add_signals(py, &d, &self.inner)?;
         Ok(d)
     }
 
@@ -1056,6 +1086,9 @@ impl RustFileSystem {
         if let Some(w) = self.inner.wire_stats() {
             w.reset();
         }
+        self.inner.readahead.reset();
+        self.inner.coalescing.reset();
+        self.inner.opens.reset();
     }
 
     fn __repr__(&self) -> String {
@@ -1099,10 +1132,160 @@ fn stats_dict<'py>(py: Python<'py>, s: &StatsSnapshot) -> PyResult<Bound<'py, Py
         e.set_item("p90_us", us(h.quantile(0.9)))?;
         e.set_item("p99_us", us(h.quantile(0.99)))?;
         e.set_item("max_us", us(h.max()))?;
+        let t = s.ttfb(op);
+        e.set_item(keys::OP_BYTES, s.bytes_for(op))?;
+        e.set_item(keys::TTFB_P50_US, us(t.quantile(0.5)))?;
+        e.set_item(keys::TTFB_P99_US, us(t.quantile(0.99)))?;
         ops.set_item(op.as_str(), e)?;
     }
     d.set_item("ops", ops)?;
+    let by_class = PyDict::new(py);
+    for c in PriceClass::ALL {
+        by_class.set_item(c.as_str(), s.requests_by_class(c))?;
+    }
+    d.set_item(keys::REQUESTS_BY_CLASS, by_class)?;
+    d.set_item(keys::APP_LIMITED, s.app_limited)?;
+    let sized = PyDict::new(py);
+    for op in OpKind::ALL {
+        let per = PyDict::new(py);
+        for b in SizeBucket::ALL {
+            let Some(bs) = s.size_bucket(op, b) else {
+                continue;
+            };
+            if bs.count == 0 {
+                continue;
+            }
+            let e = PyDict::new(py);
+            e.set_item("count", bs.count)?;
+            e.set_item("ttfb_p50_us", us(bs.ttfb.quantile(0.5)))?;
+            e.set_item("rate_p50_bps", bs.rate_p50_bps())?;
+            per.set_item(b.as_str(), e)?;
+        }
+        if !per.is_empty() {
+            sized.set_item(op.as_str(), per)?;
+        }
+    }
+    d.set_item(keys::SIZE_BUCKETS, sized)?;
     Ok(d)
+}
+
+/// The hidden signals and the tuner section of `stats()` (PLAN §4.9
+/// "Observability", ADR-0004 step 7). Read-only: nothing here changes a
+/// knob.
+fn add_signals<'py>(py: Python<'py>, d: &Bound<'py, PyDict>, fs: &ops::FsInner) -> PyResult<()> {
+    let tune = fs.tune();
+    // Endpoints (HTTP backends): the host limiters of the client's registry.
+    let endpoints = PyList::empty(py);
+    let mut registry_owner = None;
+    if let Some(snap) = tune.as_ref().and_then(|t| t.endpoints()) {
+        registry_owner = Some(snap.owner);
+        for h in &snap.hosts {
+            let e = PyDict::new(py);
+            e.set_item("key", &h.key)?;
+            e.set_item("http_version", h.http_version.as_str())?;
+            e.set_item("limit", h.limit)?;
+            e.set_item("in_flight", h.in_flight)?;
+            e.set_item("available", h.available)?;
+            e.set_item("owner", snap.owner)?;
+            endpoints.append(e)?;
+        }
+    }
+    d.set_item(keys::ENDPOINTS, endpoints)?;
+    // Memory budget (process-wide today).
+    let b = fsfast_engine::budget::MemoryBudget::global();
+    let budget = PyDict::new(py);
+    budget.set_item("capacity", b.capacity())?;
+    budget.set_item("in_use", b.in_use())?;
+    budget.set_item("available", b.available())?;
+    budget.set_item("overcommitted", b.is_overcommitted())?;
+    budget.set_item("peak_in_use", b.peak_in_use())?;
+    budget.set_item("scope", "process")?;
+    d.set_item(keys::BUDGET, budget)?;
+    // Readahead of this instance's readers.
+    let r = fs.readahead.snapshot();
+    let ra = PyDict::new(py);
+    ra.set_item("files", r.files)?;
+    ra.set_item("hits", r.hits)?;
+    ra.set_item("misses", r.misses)?;
+    ra.set_item("resets", r.resets)?;
+    ra.set_item("window_bytes_max", r.window_bytes_max)?;
+    ra.set_item("bytes_prefetched", r.bytes_prefetched)?;
+    ra.set_item("bytes_wasted", r.bytes_wasted)?;
+    d.set_item(keys::READAHEAD, ra)?;
+    // Coalescing of cat_ranges.
+    let c = fs.coalescing.snapshot();
+    let co = PyDict::new(py);
+    co.set_item("calls", c.calls)?;
+    co.set_item("ranges", c.ranges)?;
+    co.set_item("groups", c.groups)?;
+    co.set_item("bytes_requested", c.bytes_requested)?;
+    co.set_item("bytes_fetched", c.bytes_fetched)?;
+    co.set_item("amplification", c.amplification())?;
+    d.set_item(keys::COALESCING, co)?;
+    // Protocol signals (None for other backends).
+    match tune.as_ref().and_then(|t| t.sftp()) {
+        Some(w) => {
+            let e = PyDict::new(py);
+            e.set_item("window_max", w.window_max)?;
+            e.set_item("window_last", w.window_last)?;
+            e.set_item("inflight_max", w.inflight_max)?;
+            d.set_item(keys::SFTP, e)?;
+        }
+        None => d.set_item(keys::SFTP, py.None())?,
+    }
+    match tune.as_ref().and_then(|t| t.smb()) {
+        Some(c) => {
+            let e = PyDict::new(py);
+            e.set_item("credits_available", c.credits_available)?;
+            e.set_item("credits_outstanding", c.credits_outstanding)?;
+            e.set_item("credit_waits", c.credit_waits)?;
+            d.set_item(keys::SMB, e)?;
+        }
+        None => d.set_item(keys::SMB, py.None())?,
+    }
+    // Tuner: off in A0b; knobs with their sources and bounds.
+    let report = tune.as_ref().map(|t| t.knobs()).unwrap_or_default();
+    let tuner = PyDict::new(py);
+    tuner.set_item("mode", "off")?;
+    tuner.set_item("objective", py.None())?;
+    tuner.set_item(
+        "concurrency_pins",
+        report
+            .concurrency_pins
+            .unwrap_or(fsfast_engine::tune::pins::DEFAULT_CONCURRENCY_PINS)
+            .as_str(),
+    )?;
+    tuner.set_item("registry", registry_owner)?;
+    let knobs = PyDict::new(py);
+    for (k, st) in &report.knobs {
+        let e = PyDict::new(py);
+        e.set_item("value", st.value)?;
+        e.set_item("default", st.default)?;
+        e.set_item("source", st.source.as_str())?;
+        e.set_item("lo", st.lo)?;
+        e.set_item("hi", st.hi)?;
+        e.set_item("last_change", py.None())?;
+        e.set_item("reason", py.None())?;
+        knobs.set_item(k.name(), e)?;
+    }
+    tuner.set_item("knobs", knobs)?;
+    let opens = PyDict::new(py);
+    for (k, src, n) in fs.opens.snapshot() {
+        let e = match opens.get_item(k.name())? {
+            Some(e) => e.cast_into::<PyDict>()?,
+            None => {
+                let e = PyDict::new(py);
+                opens.set_item(k.name(), &e)?;
+                e
+            }
+        };
+        e.set_item(src.as_str(), n)?;
+    }
+    tuner.set_item("opens", opens)?;
+    tuner.set_item("decisions", 0)?;
+    tuner.set_item("probe_requests", 0)?;
+    d.set_item(keys::TUNER, tuner)?;
+    Ok(())
 }
 
 /// Second phase of a large `cat_file` (see [`ops::cat_file_start`]): the

@@ -27,8 +27,9 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use fsfast_core::{Error, OptionReader, Options, Result, Value};
+use fsfast_core::{Error, OptionReader, OptionSources, Options, Result, Value};
 use fsfast_engine::reader::CacheMode;
+use fsfast_engine::tune::pins::{Knob, PinRule};
 use fsfast_http_transport::{HttpConfig, ProxyConfig};
 
 use crate::credentials::Credentials;
@@ -154,7 +155,26 @@ pub struct S3Options {
     pub copy_part_size: u64,
     /// The environment credentials, regions and endpoints are read from.
     pub env: Env,
+    /// Where each supplied option came from (explicit or forwarded by the
+    /// Python class); dotted paths for nested maps. Feeds [`PINS`].
+    pub sources: OptionSources,
 }
+
+/// The pin table (ADR-0004 §6): which s3fs/fsfast options set which knob.
+/// Only the reported source depends on it; no value changes in A0b.
+pub const PINS: &[PinRule] = &[
+    PinRule::wire("request_size", Knob::RequestSize),
+    PinRule::wire("part_size", Knob::PartSize),
+    PinRule::wire("default_block_size", Knob::PartSize),
+    PinRule::wire("copy_part_size", Knob::CopyPartSize),
+    PinRule::concurrency("max_concurrency", Knob::StreamsPerRead),
+    PinRule::concurrency("max_concurrency", Knob::UploadConcurrency),
+    PinRule::concurrency("limit_per_host", Knob::EndpointConcurrency),
+    PinRule::concurrency(
+        "config_kwargs.max_pool_connections",
+        Knob::EndpointConcurrency,
+    ),
+];
 
 /// HTTP defaults for S3 (s3fs's connect/read timeouts, no automatic
 /// redirects so region redirects can be handled, HTTP/1.1 with many
@@ -242,7 +262,9 @@ impl S3Options {
         let mut region = None;
         let mut bucket_region = None;
         let mut config_from_client: Option<BTreeMap<String, Value>> = None;
+        let mut sources = OptionSources::default();
         if let Some(mut ck) = r.nested("client_kwargs")? {
+            sources.merge(ck.sources());
             if let Some(rn) = ck.string("region_name")? {
                 bucket_region = Some(rn.clone());
                 region = Some(rn);
@@ -301,6 +323,9 @@ impl S3Options {
             configs.push((c, "config_kwargs"));
         }
         for (mut c, what) in configs {
+            if what == "config_kwargs" {
+                sources.merge(c.sources());
+            }
             if let Some(rn) = c.string("region_name")? {
                 region = Some(rn);
             }
@@ -461,7 +486,7 @@ impl S3Options {
             .u64("copy_part_size")?
             .unwrap_or(DEFAULT_COPY_PART)
             .clamp(5 << 20, 5 << 30);
-        r.finish()?;
+        sources.merge(r.finish_with_sources()?);
 
         let credentials = if anon {
             None
@@ -528,6 +553,7 @@ impl S3Options {
             copy_threshold,
             copy_part_size,
             env,
+            sources,
         })
     }
 }

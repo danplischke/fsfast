@@ -1,0 +1,361 @@
+# Autotuner findings
+
+Production bugs and doc defects found during the autotuner work
+(docs/PLAN.md §4.9, docs/adr/0004-autotuner-foundations.md). Ids are
+`F-a0-NNN` for phase A0. Phases A0a and A0b change no behaviour, so none of
+these is fixed there; a later stage fixes them test-first.
+
+| id | title | severity | status |
+|---|---|---|---|
+| F-a0-001 | Python S3 forwards s3fs class defaults as explicit options | medium (autotuner) | source tracking done in A0b (values unchanged) |
+| F-a0-002 | HTTP host limiter evicted while a waiter holds it | low | fixed (`f_a0_002_waiter_granted_permit_keeps_its_limiter`) |
+| F-a0-003 | `plan_ranges` doc comment claims a false invariant | low (docs) | fixed (test `ops::tests::plan_ranges_may_cross_plain_groups_when_max_len_binds`) |
+| F-a0-004 | SMB and SFTP report `ops[*].bytes` 0 and no TTFB or size buckets | low (autotuner signals) | open (raised by the A0b review) |
+| F-a0-005 | No write-rate sample for HTTP uploads whose response body is not read | low (autotuner signals) | fixed (`write_rate_sampled_when_response_body_is_not_read`) |
+| F-a0-006 | `MemoryBudget::try_acquire` above `u32::MAX` bytes never samples `peak_in_use` | low (autotuner signals) | fixed (`budget::tests::f_a0_006_try_acquire_above_u32_max_samples_peak`) |
+| F-a0-011 | PLAN claims Python S3 `open()` reads with 50 MiB requests | medium (planning: A0c premise, decision 12) | fixed (`test_plan_does_not_claim_python_s3_reads_use_50mib_requests`, `test_python_s3_open_ranged_get_size_comes_from_request_size_not_block_size`) |
+| F-a0-012 | Python `HTTPFileSystem.open` ignored the filesystem's `cache_type` | low (parity) | fixed (`test_f_a0_012_instance_cache_type_is_used_by_open`) |
+| F-a0-013 | Invalid filesystem-level `cache_options`/`block_size` raise `ValueError` instead of pyo3's `TypeError`/`OverflowError` | low (A0a error-path behaviour change) | fixed (`test_f_a0_013_invalid_default_cache_options_raise_as_before`, `test_f_a0_013_invalid_default_block_size_raises_as_before`) |
+
+F-a0-001 through F-a0-003 were raised while writing ADR-0004 and moved here
+from its appendix A when this file was created (A0b).
+
+**F-a0-001: Python S3 forwards s3fs class defaults as explicit options,
+including a concurrency limit.**
+
+- *Location:* `python/fsfast/_s3.py:157-180` (`opts.update(...,
+  max_concurrency=max_concurrency, default_cache_type=...,
+  default_fill_cache=..., ...)`), with `max_concurrency: int = 10` in the
+  signature (line 115). Read by `crates/fsfast-s3/src/options.rs:221-225`.
+- *Evidence:* code reading. Every Python `S3FileSystem()` sends
+  `max_concurrency=10`, whether or not the user set it. Rust and CLI
+  callers that do not set it get `DEFAULT_MAX_CONCURRENCY = 16`
+  (`options.rs:46`). `OptionReader` (`crates/fsfast-core/src/options.rs:19-40`)
+  records only which keys were consumed, so Rust cannot tell the two cases
+  apart.
+- *Why it matters:* PLAN §4.9 lists the "default looks explicit" problem
+  only for `block_size`, `cache_type` and `cache_options`. The same
+  problem affects a concurrency option. If decision 8 makes user values
+  exact pins, every Python S3 instance pins streams per read and upload
+  concurrency at 10. If it makes them ceilings, every Python S3 instance
+  is capped at 10. Either way `stats()` reports a source the user never
+  chose. The value 10 itself is correct (s3fs parity); only its source is
+  wrong.
+- *Resolution (designed):* §1 and §6 of this ADR.
+- *Test to write in A0b step 6:* `S3FileSystem(endpoint_url=...)` reports
+  source `default` with value 10 for `streams_per_read`;
+  `S3FileSystem(max_concurrency=10)` reports `user-pinned` or
+  `user-ceiling`.
+- *Severity:* medium for the autotuner (it blocks concurrency tuning for
+  Python S3 and reports sources wrongly). No user-visible bug today.
+
+**F-a0-002: an HTTP host limiter can be evicted while a waiter holds it,
+leaving two limiters for one host.**
+
+- *Location:* `crates/fsfast-http-transport/src/client.rs:272-288`
+  (`limiter`, with `map.retain(|_, l| l.in_flight() > 0)` at 1,024 hosts)
+  and `client.rs:299-300` (the limiter is cloned, then
+  `limiter.acquire().await`). `in_flight` is raised only in `permit()`,
+  after the semaphore grants the permit
+  (`crates/fsfast-engine/src/aimd.rs:199-219`).
+- *Evidence:* reproduced by the independent review (2026-12-10) with a
+  temporary unit test in `client.rs`'s test module (reverted; kept at
+  the scratchpad path in the review report): `current_thread` runtime,
+  `initial_connections_per_host = max_connections_per_host = 1`; take
+  host A's permit, spawn a waiter on A's limiter and yield, register
+  1,023 other hosts, drop the first permit, register one more host, then
+  `client.limiter(A).try_acquire()` succeeds while the waiter also
+  completes with a permit: two permits for host A with limit 1. Run with
+  `cargo test -j 2 -p fsfast-http-transport --lib repro_f_a0_002`; it
+  fails with "two permits held for host A with limit 1". Mechanism: a
+  limiter whose last request has just
+  finished has `in_flight == 0`, even while a task is queued in
+  `acquire()` or has been granted the permit but not yet polled. If a
+  request to a new host (host number 1,025 or later) runs in that window,
+  the limiter is pruned while the waiter still holds a clone. The next
+  request to the same host then creates a second limiter. Together the
+  two admit up to twice the per-host limit, with separate AIMD state.
+  This can happen on a single-thread runtime.
+- *Why it matters:* `max_connections_per_host` can be exceeded, and two
+  AIMD loops react to the same congestion. It also breaks the rule "one
+  owner per resource" that the registry (§4) relies on.
+- *Resolution (designed):* §4, "Eviction that keeps learned state" (evict
+  only when `in_flight() == 0` and the registry holds the only reference).
+- *Test to write in the fix stage, test-first:* a `current_thread` runtime
+  with paused time and one client with 1,024 idle hosts. Set
+  `limit_per_host=1` and saturate host A. Queue a second request to A,
+  finish the first, and insert host number 1,025 before the waiter is
+  polled. Then a third request to A must find the same limiter, and at
+  most one request to A may be in flight.
+- *Severity:* low. It needs more than 1,024 distinct hosts on one client,
+  and the over-admission is at most 2× per duplicate limiter.
+
+**F-a0-003: the doc comment of fsfast-py's `plan_ranges` claims an
+invariant that does not hold.**
+
+- *Location:* `crates/fsfast-py/src/ops.rs:789-790` (766-767 when first
+  raised; the doc comment of `plan_ranges`: "Every group stays
+  within the plain rule's groups, so the plan only ever splits them").
+- *Evidence:* found by the independent review. A faithful port of both
+  functions (`coalesce_ranges` and `plan_ranges`) to Python, gap 1 MiB,
+  `max_len` 150,000, ranges `[0,1)`, `[100000,100001)`,
+  `[140000,160000)`: plain groups `{0,1} {2}`, guarded groups `{0} {1,2}`.
+  The guarded group `{1,2}` crosses a plain group boundary.
+- *Why it matters:* no wrong data. `read_ranges_guarded` only compares
+  group counts, and each planned group is read and sliced correctly.
+  But the comment invites an invariant check or property test that would
+  fail, and the earlier text of this ADR repeated it as a planned
+  property test (fixed in §3).
+- *Severity:* low (documentation; no behaviour impact).
+- *Status:* fixed (documentation only, no behaviour change). The comment
+  (now around `ops.rs:789`) states the counterexample and the properties
+  that do hold (ADR-0004 §3, D19): every bridged hole is `<= gap` and
+  `<= max(useful + want, min(MIN_BRIDGED_GAP, gap))`, every group is within
+  `max_len` unless it is a single range. Test
+  `crates/fsfast-py/src/ops.rs` `ops::tests::plan_ranges_may_cross_plain_groups_when_max_len_binds`:
+  first written to assert the old claim, it failed against the Rust code
+  ("guarded group [1, 2] crosses plain groups"); it now pins plain
+  `{0,1} {2}`, guarded `{0} {1,2}` and checks those properties. Run with
+  `cargo test -p fsfast-py --lib plan_ranges`. The related guard miss
+  (equal group counts send the backend's plain grouping, 100,001 bytes
+  for 2 in the example) is unchanged and not part of this finding.
+
+*A0b status of F-a0-001:* the Python classes now send `_fsfast_explicit`
+(the keyword names the caller gave) and `OptionReader` records sources, so
+`S3FileSystem()` reports `streams_per_read` with value 10 and source
+`default`, and `S3FileSystem(max_concurrency=10)` reports `user-pinned`
+(tests: `tests/python/test_a0b_signals.py`,
+`crates/fsfast-cli/tests/knob_report.rs`). The value sent is unchanged.
+
+*A0b status of F-a0-002:* the registry keeps the bare `in_flight() == 0`
+eviction rule (bug included) so that A0b changes no behaviour;
+`RegistryConfig::evict_only_unshared` (default `false`) is the switch the
+fix stage turns on together with the test described above.
+
+*Fix-stage status of F-a0-002: fixed.* `RegistryConfig::default()` (and so
+`EndpointRegistry::legacy()`, which every `HttpClient` gets by default) now
+has `evict_only_unshared: true`: at the hot-host threshold a limiter is
+evicted only when it has nothing in flight *and* the registry holds the
+only reference (`AimdLimiter::is_unshared`). A task waiting in `acquire()`,
+or granted a permit but not yet polled, holds a clone, so its limiter stays
+registered and the next lookup returns the same limiter. Regression test
+(written first, failed with "two permits held for host 0 with limit 1
+(F-a0-002)", passes after the fix):
+`crates/fsfast-engine/src/tune/registry.rs`
+`tests::f_a0_002_waiter_granted_permit_keeps_its_limiter`; run with
+`cargo test -j 2 -p fsfast-engine --lib f_a0_002`. The engine test
+`eviction_matches_the_old_rule_and_keeps_learned_state`, which pinned the
+buggy rule, now asserts that a referenced idle limiter is kept (1,022
+evictions instead of 1,023). Behaviour change: only for clients that use
+more than 1,024 hosts; referenced idle limiters are no longer evicted, so
+the hot map can briefly exceed 1,024 entries while tasks hold handles.
+
+**F-a0-004: SMB and SFTP do not record per-request signals; `stats()`
+reports their payload bytes as 0.**
+
+- *Location:* A0b added `Stats::record(&RequestRecord)`, but only
+  `crates/fsfast-http-transport/src/client.rs` calls it. SMB
+  (`crates/fsfast-smb/src/handle.rs:144,165,293,459`) and SFTP
+  (`crates/fsfast-sftp/src/fs.rs:239,724,793,1103`,
+  `crates/fsfast-sftp/src/handle.rs:461`) still call
+  `record_request(op, latency, ok)`. fsfast-py renders
+  `ops[kind].bytes` from `StatsSnapshot::bytes_for`, which is 0 then.
+- *Evidence:* found by the independent A0b review. Against the shared
+  services, `fsfast.SMBFileSystem(...)` and `fsfast.SFTPFileSystem(...)`:
+  `pipe` 6 MiB, read it back with `open().read()`, then `rust.stats()`
+  reports `ops.read.bytes == 0`, `ops.write.bytes == 0`,
+  `ttfb_p50_us: None` and `size_buckets == {}`. The same script against
+  S3 reports `ops.read.bytes == 6293456`. The probe script was
+  `/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/rev/probe.py` (ephemeral).
+- *Why it matters:* PLAN §9.1 A0b asks for per-request bytes, TTFB and
+  size-bucketed histograms in `record_request`. ADR-0004 §7 says "an
+  absent key means not measured, never zero", but these zeros look like
+  measurements. The A1a estimators (BtlBw, TTFB per size bucket) would get
+  nothing for SMB and SFTP.
+- *Fix (test-first):* SMB READ/WRITE and SFTP READ/WRITE replies record a
+  `RequestRecord` with `bytes_in`/`bytes_out` and the reply time as
+  `ttfb`. Until then, fsfast-py should report `bytes: None` for backends
+  that do not record it. Test: the same pipe/read on SMB and SFTP gives
+  `ops.read.bytes >= 6 MiB` and a non-empty `size_buckets.read`.
+- *Severity:* low. These are observation-only signals; nothing on the
+  wire changes.
+
+**F-a0-005: HTTP uploads whose response body is never read get no
+write-rate sample.**
+
+- *Location:* `crates/fsfast-http-transport/src/response.rs`. The rate
+  sample (`Stats::record_transfer`) is taken in `Response::finish`, and
+  `finish` runs only when the body is read to its end. `Response` has no
+  `Drop` hook. S3 `UploadPart`/`PutObject` handlers
+  (`crates/fsfast-s3/src/write.rs:147-159`, through `S3Client::execute`)
+  read only the `ETag` header and drop the response.
+- *Evidence:* found by the independent A0b review. Against RustFS, after
+  `pipe` of 6 MiB and a 100-byte object, `rust.stats()["size_buckets"]
+  ["write"]` has `count` 1 in `lt64k` and 1 in `1m_8m`, but
+  `rate_p50_bps: None` in both. The transport test
+  `request_signals_and_injected_registry` passes only because it calls
+  `.bytes()` on the PUT response.
+- *Why it matters:* upload throughput per size bucket, which A1a needs for
+  part-size tuning, is never measured for S3 (and likely not for GCS or
+  Azure, whose upload handlers also read only headers).
+- *Fix (test-first):* take the write sample when the response head
+  arrives (for a write, the request body has been sent by then), or when
+  a `Response` with pending timing is dropped. Test: an S3 upload against
+  the mock or the service gives `rate.count == 1` in its write bucket.
+- *Severity:* low (signal only).
+- *Fixed:* `HttpClient::attempt` (`crates/fsfast-http-transport/src/client.rs`)
+  now records the write-rate sample (request body bytes over the time from
+  issue to the response head) as soon as an accepted response arrives;
+  `Response` keeps rate timing for reads only. Test:
+  `crates/fsfast-http-transport/tests/client.rs::write_rate_sampled_when_response_body_is_not_read`
+  (70 KiB PUT whose response is dropped, 100 B PUT through `send_with` that
+  reads only the status; both give `rate.count == 1`). It fails with
+  `(1, 0)` when the sample in `attempt` is removed. No change on the wire or
+  to the AIMD limiter.
+
+**F-a0-006: `MemoryBudget::try_acquire` of more than `u32::MAX` bytes
+never samples the `peak_in_use` gauge.**
+
+- *Location:* `crates/fsfast-engine/src/budget.rs`, `try_acquire`, in the
+  branch for `got > CHUNK`. Before the DST Phase 1 extraction, this
+  branch built its guard with `self.guard(0)` and added the chunks later
+  (the shape is visible in `git show HEAD:crates/fsfast-engine/src/budget.rs`,
+  lines 244-252; HEAD itself has no peak gauge: `peak_in_use` and the
+  sampling in `guard` are uncommitted A0 work in the same file).
+  `guard` samples `peak.fetch_max(in_use)` only when `bytes > 0`.
+- *Evidence:* code reading during the extraction into
+  `sm/budget.rs::BudgetCore`. Every other acquisition path samples the
+  peak: `acquire`, `force_acquire`, and `try_acquire` of at most
+  `u32::MAX` bytes. The extraction keeps the gap deliberately, because a
+  behaviour-preserving refactor must keep it, and marks it with a
+  comment.
+- *Why it matters:* `peak_in_use` under-reports any peak that comes from
+  a successful non-blocking acquisition above 4 GiB. Such a request is
+  only possible with a budget larger than 4 GiB, so the effect is rare.
+- *Fix (test-first):* build the multi-chunk guard through
+  `self.guard(got)`. Test: on a budget of `u32::MAX as usize + 10` bytes,
+  `try_acquire(u32::MAX as usize + 5)` leaves
+  `peak_in_use() == u32::MAX as usize + 5`.
+- *Severity:* low (signal only; byte accounting is correct).
+- *Status:* fixed. `try_acquire` now builds every guard, including the
+  multi-chunk one, through `self.guard(got)`. Regression test:
+  `crates/fsfast-engine/src/budget.rs`
+  `budget::tests::f_a0_006_try_acquire_above_u32_max_samples_peak`
+  (budget of `u32::MAX + 10` bytes, `try_acquire(u32::MAX + 5)`; it failed
+  before the fix with `peak_in_use() == 0` and passes after it). Run it
+  with `cargo test -p fsfast-engine --lib f_a0_006`.
+
+**F-a0-011: docs/PLAN.md claimed every Python S3 `open()` reads with
+50 MiB requests and a readahead maximum of 8 × 50 MiB.**
+
+(Raised by the A0a Python track as "F-a0-004"; that id was already taken
+by the SMB/SFTP stats finding above, so it is filed here as F-a0-011; F-a0-007 to F-a0-010 were
+left to findings other fix-stage tracks were filing at the same time.)
+
+- *Location:* docs/PLAN.md §4.9 (the "Python layer hides today's real
+  defaults" paragraph), the knob table row "Ranged-GET part size", the
+  §9.1 A0a and A0c rows, and §13 decision 12. Code that shows the real
+  behaviour: `crates/fsfast-py/src/ops.rs` `open_read` (the `block_size`
+  goes only to `CacheMode::from_fsspec`; `ReadOptions.block_size` and
+  `ReaderConfig.request_size` come from `cache_options["request_size"]`),
+  `crates/fsfast-engine/src/reader/mod.rs:493-497` (request size is
+  `cfg.request_size.unwrap_or(hints.request_size)`, readahead maximum
+  `8 × request_size` clamped to [1, 128] MiB),
+  `crates/fsfast-s3/src/read.rs:304-306`.
+- *Evidence:* wire recording through `tests/python/wirecapture.py` in
+  front of RustFS, 56 MiB object read whole: the default open and an
+  explicit `block_size=50 MiB` send only ranged GETs of at most 8 MiB;
+  only `cache_options={"request_size": 50 MiB}` sends a 50 MiB range. The
+  A0a wire baseline (`tests/python/data/a0a_wire_baseline.json`) agrees:
+  `read/seq` and `read/random` are identical between `default` and
+  `explicit_small`; the 50 MiB appears only as block-cache block
+  boundaries and as upload part sizes.
+- *Why it matters:* the A0c step and decision 12 were framed as "move
+  Python S3 reads off 50 MiB requests"; that premise was false. Runtime
+  behaviour is correct and matches the `_file.py` docstring (block size is
+  the block-cache block size; `request_size` is a separate cache option),
+  so no code change.
+- *Fix:* the plan text now says Python S3 reads use the backend's 8 MiB
+  request size, readahead maximum 64 MiB, and that the 50 MiB class
+  default sizes only block-cache blocks and upload parts. A0c and decision
+  12 are reworded around that; the owner's decision itself stays open.
+- *Tests:* `tests/python/test_plan_s3_read_size.py`:
+  `test_plan_does_not_claim_python_s3_reads_use_50mib_requests` (failed
+  before the plan fix, passes after) and
+  `test_python_s3_open_ranged_get_size_comes_from_request_size_not_block_size`
+  (gated on `FSFAST_TEST_S3_ENDPOINT`; pins the wire behaviour, passes
+  before and after since the code was already correct).
+- *Severity:* medium for planning; no runtime bug.
+
+**F-a0-013: A0a changed the exception type for invalid filesystem-level
+`cache_options` and `block_size` values.**
+
+(Raised by the A0a review as "F-a0-005"; that id was already taken by the
+HTTP upload write-rate finding above, and F-a0-007 to F-a0-012 were taken
+or left to other fix-stage tracks, so it is filed here as F-a0-013.)
+
+- *Location:* `crates/fsfast-py/src/knobs.rs`, `Defaults::usize` and
+  `Defaults::string`, reached through `default_cache_options=` /
+  `default_block_size=` in `python/fsfast/_http.py` and the `defaults`
+  dict built in `python/fsfast/_file.py`.
+- *What happened:* before A0a, `HTTPFileSystem(cache_options=X).open(url)`
+  passed `X["maxblocks"]` (and `request_size`, `concurrency`, the
+  filesystem block size) straight into the pyo3 `Option<usize>`
+  parameters, so bad values raised pyo3's own `TypeError` (non-int) or
+  `OverflowError` (negative int). A0a sends filesystem-level values in
+  the separate `defaults` dict, and `Defaults::usize` replaced pyo3's
+  error with `ValueError('default "max_blocks" must be a non-negative
+  int, got x')` (`Defaults::string` likewise replaced it with its own
+  `TypeError`). The same value given to `open()` still raised pyo3's
+  error, so the exception type depended on where the value was set, the
+  message named the internal key `max_blocks` instead of the user's
+  `maxblocks`, and a caller's `except TypeError` no longer caught it.
+  This broke the A0a "no behaviour change" contract (PLAN §9.1).
+- *Evidence:* local HTTP server, `{'maxblocks': 'x'}`,
+  `{'maxblocks': -1}`, `{'request_size': 1.5}`: filesystem-level gave
+  `ValueError`; per-open gave `TypeError` / `OverflowError` /
+  `TypeError`, as HEAD did for both. The reference fsspec also raises
+  `TypeError` for these dicts (BytesCache rejects the keyword).
+- *Fix:* `Defaults::usize`/`Defaults::string` propagate pyo3's extract
+  error unchanged (`v.extract::<usize>()`), the same error the explicit
+  argument raises. Unknown `defaults` keys (an internal-API error that
+  users cannot reach) still raise `ValueError`.
+- *Tests:* `tests/python/test_a0a_explicit_knobs.py`:
+  `test_f_a0_013_invalid_default_cache_options_raise_as_before`
+  (parametrised over four bad dicts; asserts the filesystem-level error
+  has the same type as the per-open one and does not mention "default")
+  and `test_f_a0_013_invalid_default_block_size_raises_as_before` (the
+  Rust `open_read` `defaults` path against the explicit argument). Both
+  failed before the fix and pass after. `test_rust_defaults_are_validated`
+  pinned the old `ValueError` for `defaults={"block_size": "big"}`; it now
+  expects `TypeError`.
+- *Severity:* low (invalid input only).
+
+**F-a0-012: Python `HTTPFileSystem.open` ignored the filesystem's
+`cache_type`.**
+
+(Raised by the A0a Python track as "F-a0-003"; that id was already taken
+by the `plan_ranges` finding above, so it is filed here as F-a0-012.)
+
+- *Location:* `python/fsfast/_http.py` `HTTPFileSystem._open`, which
+  passed `default_cache_type="readahead"` whatever the instance had;
+  reference `fsspec/implementations/http.py` `_open`
+  (`cache_type=cache_type or self.cache_type`).
+- *Evidence:* `fsfast.HTTPFileSystem(cache_type=X).open(url).cache_type`
+  was `"readahead"` for every X (`none`, `bytes`, `mmap`, `blockcache`,
+  `all`), while fsspec's file uses X. A `cache_type` given to `open()`
+  itself was honoured. The behaviour predates A0a (HEAD had
+  `cache_type or "readahead"`); A0a kept it as required.
+- *Severity:* low (parity): data is correct, but the caching strategy and
+  the requests on the wire differ from the reference.
+- *Fix:* `_open` uses `self.cache_type` as the default when the user gave
+  `cache_type` to the filesystem (`"cache_type" in _fsfast_user_keys`,
+  which includes fsspec config defaults) and reports its source as
+  `instance`. When the user gave none, the default stays fsfast's
+  `readahead` (not the reference's class default `bytes`), so default
+  opens, the A0a effective-value baseline and the wire baseline are
+  unchanged.
+- *Tests:* `tests/python/test_http_instance_cache_type.py`:
+  `test_f_a0_012_instance_cache_type_is_used_by_open` (6 cases; failed
+  before the fix, pass after), `test_f_a0_012_open_cache_type_overrides_instance`
+  and `test_f_a0_012_class_default_unchanged` (pass before and after).

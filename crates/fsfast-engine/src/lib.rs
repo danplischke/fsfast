@@ -19,6 +19,8 @@
 //!   S3/GCS/Azure-style backends.
 //! * [`stats`] — [`Stats`]: atomic counters and per-operation latency
 //!   histograms.
+//! * [`tune`] — autotuner plumbing (endpoint registry, pin table, signals,
+//!   workload traces); no controller yet (PLAN §4.9, phase A0b).
 //! * [`concurrency`] — small helpers (order-preserving bounded concurrent
 //!   map, abort-on-drop task handles).
 //!
@@ -72,7 +74,9 @@ mod elastic;
 pub mod parallel;
 pub mod reader;
 pub mod retry;
+mod sm;
 pub mod stats;
+pub mod tune;
 pub mod upload;
 
 #[cfg(any(test, feature = "testing"))]
@@ -96,7 +100,10 @@ pub use reader::{BlockCacheConfig, CacheMode, FileReader, ReaderConfig};
 pub use retry::{
     RetryAfter, RetryEvent, RetryPolicy, retry, retry_after_hint, retry_notify, retry_with_stats,
 };
-pub use stats::{HistogramSnapshot, LatencyHistogram, OpKind, Stats, StatsSnapshot};
+pub use stats::{
+    BucketSnapshot, HistogramSnapshot, HttpVersion, LatencyHistogram, OpKind, PriceClass,
+    RequestRecord, SizeBucket, Stats, StatsSnapshot,
+};
 pub use upload::{
     CompletedPart, PartOutcome, PartSink, PartSizer, PartUploader, UploadConfig, UploadResult,
 };

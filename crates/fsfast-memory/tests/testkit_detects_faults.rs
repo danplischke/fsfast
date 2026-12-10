@@ -37,6 +37,8 @@ enum Fault {
     AbortKeepsData,
     /// `cp_file(p, p)` truncates the file (open destination, then read).
     CpOntoItselfTruncates,
+    /// `mkdir(create_parents=false)` creates missing parents (F-p1-012).
+    MkdirAlwaysParents,
 }
 
 /// A write handle whose `abort` behaves like `close`.
@@ -147,7 +149,8 @@ impl FileSystem for Faulty {
         out
     }
     async fn mkdir(&self, path: &str, create_parents: bool) -> Result<()> {
-        self.inner.mkdir(path, create_parents).await
+        let parents = create_parents || self.fault == Fault::MkdirAlwaysParents;
+        self.inner.mkdir(path, parents).await
     }
     async fn makedirs(&self, path: &str, exist_ok: bool) -> Result<()> {
         self.inner.makedirs(path, exist_ok).await
@@ -323,6 +326,20 @@ async fn copy_onto_itself_must_not_destroy_data() {
     )
     .await;
     assert!(m.contains("src.bin") && m.contains("data mismatch"), "{m}");
+}
+
+/// F-p1-012: `mkdir(create_parents=false)` below a missing parent must not
+/// create that parent (fsspec local raises `FileNotFoundError`; fsspec
+/// memory records only the leaf, so the parent vanishes with it).
+#[tokio::test]
+async fn mkdir_without_parents_must_not_create_them() {
+    let m = failure_of(
+        Fault::MkdirAlwaysParents,
+        "mkdir_rmdir",
+        SuiteConfig::default(),
+    )
+    .await;
+    assert!(m.contains("create_parents=false"), "{m}");
 }
 
 /// A misspelt check name in `only` used to skip every check and report

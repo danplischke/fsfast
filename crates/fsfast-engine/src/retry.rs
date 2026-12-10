@@ -21,6 +21,7 @@ use std::time::Duration;
 use fsfast_core::{Error, ErrorKind, Result};
 use tokio::time::Instant;
 
+use crate::sm::backoff::{self, Step};
 use crate::stats::Stats;
 
 /// How often and how patiently to retry.
@@ -88,11 +89,7 @@ impl RetryPolicy {
     /// Upper bound of the jittered delay before retry `retry` (0-based):
     /// `min(max_delay, base_delay * 2^retry)`.
     pub fn backoff_cap(&self, retry: u32) -> Duration {
-        let factor = 1u32.checked_shl(retry.min(31)).unwrap_or(u32::MAX);
-        self.base_delay
-            .checked_mul(factor)
-            .unwrap_or(self.max_delay)
-            .min(self.max_delay)
+        backoff::backoff_cap(self.base_delay, self.max_delay, retry)
     }
 
     /// A full-jitter delay for retry `retry` (0-based): uniform in
@@ -188,7 +185,6 @@ where
     Fut: Future<Output = Result<T>>,
     N: FnMut(&RetryEvent<'_>),
 {
-    let max_attempts = policy.max_attempts.max(1);
     // A deadline too far away to represent is no deadline.
     let deadline = policy
         .total_timeout
@@ -212,20 +208,27 @@ where
             Ok(v) => return Ok(v),
             Err(e) => e,
         };
-        if attempt >= max_attempts || !err.is_retryable() {
-            return Err(err);
-        }
-        let mut delay = policy.delay_for(attempt - 1);
-        if let Some(hint) = retry_after_hint(&err) {
-            delay = delay.max(hint.min(policy.max_delay));
-        }
-        if let Some(d) = deadline
-            && Instant::now()
-                .checked_add(delay)
-                .is_none_or(|wake| wake >= d)
-        {
-            return Err(err);
-        }
+        // The decision (`sm/backoff.rs`); the jitter draw and the clock
+        // are read only when they were before, in the same order.
+        let step = backoff::after_failure(
+            attempt,
+            policy.max_attempts,
+            err.is_retryable(),
+            |retry| policy.delay_for(retry),
+            || retry_after_hint(&err),
+            policy.max_delay,
+            |delay| {
+                deadline.is_some_and(|d| {
+                    Instant::now()
+                        .checked_add(delay)
+                        .is_none_or(|wake| wake >= d)
+                })
+            },
+        );
+        let delay = match step {
+            Step::GiveUp => return Err(err),
+            Step::Retry(delay) => delay,
+        };
         notify(&RetryEvent {
             attempt,
             error: &err,

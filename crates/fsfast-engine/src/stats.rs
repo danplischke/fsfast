@@ -12,6 +12,18 @@
 //! * `retries` / `throttles` are recorded by
 //!   [`retry_with_stats`](crate::retry::retry_with_stats).
 //! * `bytes_read` / `bytes_written` count payload bytes on the wire.
+//!
+//! Autotuner signals (ADR-0004 §7). A backend that knows more about a
+//! request than its latency reports it with [`Stats::record`] and a
+//! [`RequestRecord`]: payload bytes, time to first byte, price class, the
+//! limiter's in-flight count and limit when the request was issued, and
+//! whether a caller was waiting for it. These feed the per-operation byte
+//! counters, the TTFB histograms, `requests_by_class`, the app-limited
+//! count and the size-bucketed histograms ([`SizeBucket`]); a completed
+//! body transfer adds a rate sample with [`Stats::record_transfer`].
+//! [`Stats::record_request`] keeps working and derives the price class from
+//! the operation kind. Everything is a relaxed atomic add: recording never
+//! changes what goes on the wire.
 
 use std::fmt;
 use std::future::Future;
@@ -267,6 +279,248 @@ impl HistogramSnapshot {
     }
 }
 
+/// Price class of a request, for the cost terms of the autotuner's
+/// objective (PLAN §4.9): S3-style stores bill GET/HEAD in one tier,
+/// PUT/POST/LIST/COPY in a higher one, and DELETE not at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PriceClass {
+    /// GET and HEAD.
+    Get,
+    /// PUT, POST, LIST and COPY (and everything not listed elsewhere).
+    Put,
+    /// DELETE and unpriced requests.
+    Free,
+}
+
+impl PriceClass {
+    /// Number of variants.
+    pub const COUNT: usize = 3;
+    /// All variants in declaration order.
+    pub const ALL: [PriceClass; PriceClass::COUNT] =
+        [PriceClass::Get, PriceClass::Put, PriceClass::Free];
+
+    /// Stable lower-case name (`"get"`, `"put"`, `"free"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PriceClass::Get => "get",
+            PriceClass::Put => "put",
+            PriceClass::Free => "free",
+        }
+    }
+
+    /// The class a request of kind `op` has when nothing more is known
+    /// (reads and metadata are `Get`, deletions `Free`, the rest `Put`).
+    pub fn for_op(op: OpKind) -> PriceClass {
+        match op {
+            OpKind::Info | OpKind::Read => PriceClass::Get,
+            OpKind::Delete => PriceClass::Free,
+            _ => PriceClass::Put,
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Payload size buckets of the size-bucketed histograms (reads and writes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SizeBucket {
+    /// Below 64 KiB.
+    Lt64k,
+    /// 64 KiB to below 1 MiB.
+    K64M1,
+    /// 1 MiB to below 8 MiB.
+    M1M8,
+    /// 8 MiB to below 64 MiB.
+    M8M64,
+    /// 64 MiB and more.
+    Ge64m,
+}
+
+impl SizeBucket {
+    /// Number of variants.
+    pub const COUNT: usize = 5;
+    /// All variants, ascending.
+    pub const ALL: [SizeBucket; SizeBucket::COUNT] = [
+        SizeBucket::Lt64k,
+        SizeBucket::K64M1,
+        SizeBucket::M1M8,
+        SizeBucket::M8M64,
+        SizeBucket::Ge64m,
+    ];
+
+    /// The bucket of a payload of `bytes` bytes.
+    pub fn of(bytes: u64) -> SizeBucket {
+        const K64: u64 = 64 << 10;
+        const M1: u64 = 1 << 20;
+        const M8: u64 = 8 << 20;
+        const M64: u64 = 64 << 20;
+        match bytes {
+            b if b < K64 => SizeBucket::Lt64k,
+            b if b < M1 => SizeBucket::K64M1,
+            b if b < M8 => SizeBucket::M1M8,
+            b if b < M64 => SizeBucket::M8M64,
+            _ => SizeBucket::Ge64m,
+        }
+    }
+
+    /// Stable name used as the `stats()` key (`"lt64k"`, `"64k_1m"`,
+    /// `"1m_8m"`, `"8m_64m"`, `"ge64m"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SizeBucket::Lt64k => "lt64k",
+            SizeBucket::K64M1 => "64k_1m",
+            SizeBucket::M1M8 => "1m_8m",
+            SizeBucket::M8M64 => "8m_64m",
+            SizeBucket::Ge64m => "ge64m",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// The HTTP version a request was answered with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum HttpVersion {
+    /// HTTP/1.0 or HTTP/1.1.
+    Http1,
+    /// HTTP/2.
+    Http2,
+    /// Not an HTTP request (SMB, SFTP), or not known.
+    #[default]
+    NotHttp,
+}
+
+impl HttpVersion {
+    /// Stable name (`"http/1.1"`, `"h2"`, `"none"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HttpVersion::Http1 => "http/1.1",
+            HttpVersion::Http2 => "h2",
+            HttpVersion::NotHttp => "none",
+        }
+    }
+}
+
+/// Everything a backend knows about one completed wire request (one retry
+/// attempt counts as one request), for [`Stats::record`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestRecord {
+    /// Operation category.
+    pub op: OpKind,
+    /// Price class.
+    pub class: PriceClass,
+    /// Whether the request succeeded.
+    pub ok: bool,
+    /// Latency as the backend measures it for `ops[kind]` (HTTP: until the
+    /// response head; SMB/SFTP: until the reply).
+    pub latency: Duration,
+    /// Time to the response head (first byte), when known.
+    pub ttfb: Option<Duration>,
+    /// Payload bytes received (expected body length for HTTP, data bytes
+    /// of an SMB/SFTP read reply).
+    pub bytes_in: u64,
+    /// Payload bytes sent.
+    pub bytes_out: u64,
+    /// Requests in flight to the endpoint when this one was issued,
+    /// counting itself (0: not known, no limiter).
+    pub in_flight_at_issue: u32,
+    /// The endpoint's concurrency limit when it was issued (0: not known).
+    pub limit_at_issue: u32,
+    /// Whether a caller awaited this request (false for prefetch and
+    /// readahead, see [`crate::tune::signals::is_speculative`]).
+    pub waiter: bool,
+    /// HTTP version of the response.
+    pub http_version: HttpVersion,
+}
+
+impl RequestRecord {
+    /// A record with only the fields [`Stats::record_request`] knows; the
+    /// price class follows the operation kind, a caller is waiting.
+    pub fn new(op: OpKind, latency: Duration, ok: bool) -> Self {
+        RequestRecord {
+            op,
+            class: PriceClass::for_op(op),
+            ok,
+            latency,
+            ttfb: None,
+            bytes_in: 0,
+            bytes_out: 0,
+            in_flight_at_issue: 0,
+            limit_at_issue: 0,
+            waiter: true,
+            http_version: HttpVersion::NotHttp,
+        }
+    }
+
+    /// Whether the request was issued app-limited: nobody awaited it, or
+    /// the endpoint had spare permits (in flight below the limit), so its
+    /// timing says nothing about the endpoint's capacity (BBR's rule; an
+    /// app-limited sample never lowers a bandwidth estimate).
+    pub fn app_limited(&self) -> bool {
+        !self.waiter || (self.limit_at_issue > 0 && self.in_flight_at_issue < self.limit_at_issue)
+    }
+
+    /// The payload that sizes the request (received for reads, sent for
+    /// writes); `None` for other kinds.
+    fn sized_payload(&self) -> Option<u64> {
+        match self.op {
+            OpKind::Read => Some(self.bytes_in),
+            OpKind::Write => Some(self.bytes_out),
+            _ => None,
+        }
+    }
+}
+
+/// Count, TTFB and transfer-rate histograms of one size bucket.
+#[derive(Default)]
+struct BucketStats {
+    count: AtomicU64,
+    ttfb: LatencyHistogram,
+    /// Bytes per second, stored in the latency histogram's value slots.
+    rate: LatencyHistogram,
+}
+
+impl BucketStats {
+    fn snapshot(&self) -> BucketSnapshot {
+        BucketSnapshot {
+            count: self.count.load(Relaxed),
+            ttfb: self.ttfb.snapshot(),
+            rate: self.rate.snapshot(),
+        }
+    }
+
+    fn reset(&self) {
+        self.count.store(0, Relaxed);
+        self.ttfb.reset();
+        self.rate.reset();
+    }
+}
+
+/// Snapshot of one size bucket.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BucketSnapshot {
+    /// Requests in the bucket.
+    pub count: u64,
+    /// Time to first byte.
+    pub ttfb: HistogramSnapshot,
+    /// Transfer rate in bytes per second, as microsecond "durations"
+    /// (`quantile(0.5).as_micros()` is the median rate in B/s).
+    pub rate: HistogramSnapshot,
+}
+
+impl BucketSnapshot {
+    /// Median transfer rate in bytes per second.
+    pub fn rate_p50_bps(&self) -> Option<u64> {
+        self.rate
+            .quantile(0.5)
+            .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+    }
+}
+
 /// Atomic counters plus one latency histogram per [`OpKind`].
 #[derive(Default)]
 pub struct Stats {
@@ -277,6 +531,20 @@ pub struct Stats {
     retries: AtomicU64,
     throttles: AtomicU64,
     latency: [LatencyHistogram; OpKind::COUNT],
+    ttfb: [LatencyHistogram; OpKind::COUNT],
+    op_bytes: [AtomicU64; OpKind::COUNT],
+    by_class: [AtomicU64; PriceClass::COUNT],
+    app_limited: AtomicU64,
+    /// `[read buckets, write buckets]`.
+    sized: [[BucketStats; SizeBucket::COUNT]; 2],
+}
+
+fn sized_index(op: OpKind) -> Option<usize> {
+    match op {
+        OpKind::Read => Some(0),
+        OpKind::Write => Some(1),
+        _ => None,
+    }
 }
 
 impl fmt::Debug for Stats {
@@ -291,13 +559,63 @@ impl Stats {
         Stats::default()
     }
 
-    /// Record one completed wire request.
+    /// Record one completed wire request (price class from the operation
+    /// kind; see [`Stats::record`] for the full record).
     pub fn record_request(&self, op: OpKind, latency: Duration, ok: bool) {
         self.requests.fetch_add(1, Relaxed);
         if !ok {
             self.errors.fetch_add(1, Relaxed);
         }
         self.latency[op.index()].record(latency);
+        self.by_class[PriceClass::for_op(op).index()].fetch_add(1, Relaxed);
+    }
+
+    /// Record one completed wire request with everything the backend knows
+    /// about it. Counts it exactly like [`Stats::record_request`] (requests,
+    /// errors, `ops[kind]` latency) and adds the signals of
+    /// [`RequestRecord`].
+    pub fn record(&self, r: &RequestRecord) {
+        let op = r.op.index();
+        self.requests.fetch_add(1, Relaxed);
+        if !r.ok {
+            self.errors.fetch_add(1, Relaxed);
+        }
+        self.latency[op].record(r.latency);
+        self.by_class[r.class.index()].fetch_add(1, Relaxed);
+        if let Some(t) = r.ttfb {
+            self.ttfb[op].record(t);
+        }
+        let bytes = r.bytes_in.saturating_add(r.bytes_out);
+        if bytes > 0 {
+            self.op_bytes[op].fetch_add(bytes, Relaxed);
+        }
+        if r.app_limited() {
+            self.app_limited.fetch_add(1, Relaxed);
+        }
+        if r.ok
+            && let (Some(i), Some(payload)) = (sized_index(r.op), r.sized_payload())
+        {
+            let b = &self.sized[i][SizeBucket::of(payload).index()];
+            b.count.fetch_add(1, Relaxed);
+            if let Some(t) = r.ttfb {
+                b.ttfb.record(t);
+            }
+        }
+    }
+
+    /// Add a transfer-rate sample: a read or write of `bytes` payload bytes
+    /// that took `elapsed` from issue to the last byte. Other kinds and
+    /// empty transfers are ignored.
+    pub fn record_transfer(&self, op: OpKind, bytes: u64, elapsed: Duration) {
+        let Some(i) = sized_index(op) else { return };
+        if bytes == 0 {
+            return;
+        }
+        let us = elapsed.as_micros().max(1);
+        let bps = (u128::from(bytes) * 1_000_000 / us).min(u128::from(u64::MAX)) as u64;
+        self.sized[i][SizeBucket::of(bytes).index()]
+            .rate
+            .record(Duration::from_micros(bps));
     }
 
     /// Run `fut` as one request of kind `op`, recording its latency and
@@ -353,6 +671,11 @@ impl Stats {
             retries: self.retries.load(Relaxed),
             throttles: self.throttles.load(Relaxed),
             latency: std::array::from_fn(|i| self.latency[i].snapshot()),
+            ttfb: std::array::from_fn(|i| self.ttfb[i].snapshot()),
+            op_bytes: std::array::from_fn(|i| self.op_bytes[i].load(Relaxed)),
+            by_class: std::array::from_fn(|i| self.by_class[i].load(Relaxed)),
+            app_limited: self.app_limited.load(Relaxed),
+            sized: std::array::from_fn(|k| std::array::from_fn(|i| self.sized[k][i].snapshot())),
         }
     }
 
@@ -368,8 +691,19 @@ impl Stats {
         ] {
             c.store(0, Relaxed);
         }
-        for h in &self.latency {
+        for h in self.latency.iter().chain(self.ttfb.iter()) {
             h.reset();
+        }
+        for c in self
+            .op_bytes
+            .iter()
+            .chain(self.by_class.iter())
+            .chain(std::iter::once(&self.app_limited))
+        {
+            c.store(0, Relaxed);
+        }
+        for b in self.sized.iter().flatten() {
+            b.reset();
         }
     }
 }
@@ -390,6 +724,12 @@ pub struct StatsSnapshot {
     /// Throttling responses.
     pub throttles: u64,
     latency: [HistogramSnapshot; OpKind::COUNT],
+    ttfb: [HistogramSnapshot; OpKind::COUNT],
+    op_bytes: [u64; OpKind::COUNT],
+    by_class: [u64; PriceClass::COUNT],
+    /// Requests issued app-limited ([`RequestRecord::app_limited`]).
+    pub app_limited: u64,
+    sized: [[BucketSnapshot; SizeBucket::COUNT]; 2],
 }
 
 impl StatsSnapshot {
@@ -401,6 +741,26 @@ impl StatsSnapshot {
     /// Requests recorded for `op`.
     pub fn requests_for(&self, op: OpKind) -> u64 {
         self.latency[op.index()].count
+    }
+
+    /// Time-to-first-byte histogram for `op` (requests recorded with a TTFB).
+    pub fn ttfb(&self, op: OpKind) -> &HistogramSnapshot {
+        &self.ttfb[op.index()]
+    }
+
+    /// Payload bytes of `op` requests recorded with [`Stats::record`].
+    pub fn bytes_for(&self, op: OpKind) -> u64 {
+        self.op_bytes[op.index()]
+    }
+
+    /// Requests of price class `class`.
+    pub fn requests_by_class(&self, class: PriceClass) -> u64 {
+        self.by_class[class.index()]
+    }
+
+    /// The size bucket `b` of `op` (`Read` or `Write`; `None` otherwise).
+    pub fn size_bucket(&self, op: OpKind, b: SizeBucket) -> Option<&BucketSnapshot> {
+        sized_index(op).map(|i| &self.sized[i][b.index()])
     }
 }
 
@@ -491,6 +851,80 @@ mod tests {
         assert_eq!(st.latency(OpKind::Write).count(), 0);
         st.reset();
         assert_eq!(st.snapshot(), StatsSnapshot::default());
+    }
+
+    #[test]
+    fn request_records_feed_the_signals() {
+        let st = Stats::new();
+        let mut r = RequestRecord::new(OpKind::Read, Duration::from_millis(2), true);
+        r.ttfb = Some(Duration::from_millis(2));
+        r.bytes_in = 100 << 10;
+        r.in_flight_at_issue = 1;
+        r.limit_at_issue = 16;
+        st.record(&r);
+        let mut w = RequestRecord::new(OpKind::Write, Duration::from_millis(1), true);
+        w.bytes_out = 10 << 20;
+        w.in_flight_at_issue = 16;
+        w.limit_at_issue = 16;
+        st.record(&w);
+        let mut l = RequestRecord::new(OpKind::List, Duration::from_millis(1), false);
+        l.class = PriceClass::Put;
+        st.record(&l);
+        st.record_request(OpKind::Delete, Duration::from_millis(1), true);
+        st.record_transfer(OpKind::Read, 100 << 10, Duration::from_millis(100));
+        st.record_transfer(OpKind::Info, 1, Duration::from_millis(1));
+        let s = st.snapshot();
+        assert_eq!((s.requests, s.errors), (4, 1));
+        assert_eq!(s.bytes_for(OpKind::Read), 100 << 10);
+        assert_eq!(s.bytes_for(OpKind::Write), 10 << 20);
+        assert_eq!(s.requests_by_class(PriceClass::Get), 1);
+        assert_eq!(s.requests_by_class(PriceClass::Put), 2);
+        assert_eq!(s.requests_by_class(PriceClass::Free), 1);
+        // Read: 1 of 16 in flight -> app-limited; write saturated -> not.
+        assert_eq!(s.app_limited, 1);
+        assert_eq!(s.ttfb(OpKind::Read).count, 1);
+        assert_eq!(s.ttfb(OpKind::Write).count, 0);
+        let rb = s.size_bucket(OpKind::Read, SizeBucket::K64M1).unwrap();
+        assert_eq!(rb.count, 1);
+        assert_eq!(rb.ttfb.count, 1);
+        // 100 KiB in 100 ms = 1,024,000 B/s (within the 25% bucket error).
+        let rate = rb.rate_p50_bps().unwrap() as f64;
+        assert!((rate - 1_024_000.0).abs() / 1_024_000.0 < 0.25, "{rate}");
+        assert_eq!(
+            s.size_bucket(OpKind::Write, SizeBucket::M8M64)
+                .unwrap()
+                .count,
+            1
+        );
+        assert!(s.size_bucket(OpKind::List, SizeBucket::Lt64k).is_none());
+        // The latency histograms count exactly as record_request does.
+        assert_eq!(s.requests_for(OpKind::Read), 1);
+        assert_eq!(s.requests_for(OpKind::List), 1);
+        st.reset();
+        assert_eq!(st.snapshot(), StatsSnapshot::default());
+    }
+
+    #[test]
+    fn app_limited_rule_and_buckets() {
+        let mut r = RequestRecord::new(OpKind::Read, Duration::ZERO, true);
+        assert!(!r.app_limited(), "unknown limit, a waiter: not app-limited");
+        r.waiter = false;
+        assert!(r.app_limited(), "no waiter");
+        r.waiter = true;
+        r.in_flight_at_issue = 4;
+        r.limit_at_issue = 4;
+        assert!(!r.app_limited());
+        r.in_flight_at_issue = 3;
+        assert!(r.app_limited());
+        assert_eq!(SizeBucket::of(0), SizeBucket::Lt64k);
+        assert_eq!(SizeBucket::of((64 << 10) - 1), SizeBucket::Lt64k);
+        assert_eq!(SizeBucket::of(64 << 10), SizeBucket::K64M1);
+        assert_eq!(SizeBucket::of(1 << 20), SizeBucket::M1M8);
+        assert_eq!(SizeBucket::of(8 << 20), SizeBucket::M8M64);
+        assert_eq!(SizeBucket::of(u64::MAX), SizeBucket::Ge64m);
+        assert_eq!(PriceClass::for_op(OpKind::Info), PriceClass::Get);
+        assert_eq!(PriceClass::for_op(OpKind::Copy), PriceClass::Put);
+        assert_eq!(PriceClass::for_op(OpKind::Delete), PriceClass::Free);
     }
 
     #[test]

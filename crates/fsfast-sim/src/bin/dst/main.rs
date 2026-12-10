@@ -31,7 +31,7 @@ use fsfast_sim::{rng, run_world, worlds};
 
 const USAGE: &str = "usage:
   dst list
-  dst run --world <name|all> (--seeds N | --time-budget 60s) [--seed-base S] [--jobs J] [--check-determinism] [limits]
+  dst run --world <name|all> (--seeds N | --time-budget 60s) [--seed-base S] [--jobs J] [--check-determinism] [--coverage] [limits]
   dst replay --world <name> --seed S [--trace] [--hash-only] [limits]
   dst selfcheck [--world <name|all>] [--seeds N]
   dst canaries
@@ -58,6 +58,7 @@ struct Args {
     no_clock: bool,
     no_random: bool,
     wall_timeout: Option<Duration>,
+    coverage: bool,
 }
 
 /// A seed: decimal, `0x` hex, or any other string (hashed).
@@ -110,6 +111,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--trace" => a.trace = true,
             "--hash-only" => a.hash_only = true,
             "--check-determinism" => a.check_det = true,
+            "--coverage" => a.coverage = true,
             "--no-faults" => a.no_faults = true,
             "--no-perturb" => a.no_perturb = true,
             "--no-cancel" => a.no_cancel = true,
@@ -218,6 +220,7 @@ fn cmd_run(a: &Args) -> Result<ExitCode, String> {
     let failed = AtomicBool::new(false);
     let done = AtomicU64::new(0);
     let failures: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+    let agg: Mutex<Coverage> = Mutex::new(Coverage::default());
     let more = |i: u64| match (a.seeds, a.budget) {
         (Some(n), _) if i >= n => false,
         (_, Some(b)) => start.elapsed() < b,
@@ -248,6 +251,7 @@ fn cmd_run(a: &Args) -> Result<ExitCode, String> {
                             run_world(w, cfg)
                         };
                         done.fetch_add(1, Ordering::Relaxed);
+                        agg.lock().unwrap().add(&r);
                         if !r.passed() {
                             print_failure(&r);
                             write_case(&r, "");
@@ -266,6 +270,7 @@ fn cmd_run(a: &Args) -> Result<ExitCode, String> {
         n as f64 / secs.max(1e-9),
         failures.lock().unwrap().len()
     );
+    agg.lock().unwrap().print(a.coverage);
     Ok(if failed.load(Ordering::Relaxed) {
         ExitCode::FAILURE
     } else {
@@ -489,6 +494,69 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("{e}\n{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// `sometimes!` counters and cancellation points summed over a run's seeds
+/// (docs/DST_PLAN.md section 4.8; docs/dst/simulator.md "Coverage").
+#[derive(Default)]
+struct Coverage {
+    /// Counter name -> (total count, seeds that reached it).
+    counters: std::collections::BTreeMap<String, (u64, u64)>,
+    /// Operation kind -> the await points cancellation hit.
+    points: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+impl Coverage {
+    fn add(&mut self, r: &RunReport) {
+        for (k, v) in &r.stats.sometimes {
+            let e = self.counters.entry(k.clone()).or_default();
+            e.0 += v;
+            e.1 += u64::from(*v > 0);
+        }
+        for (k, v) in &r.stats.cancel_points {
+            self.points
+                .entry(k.clone())
+                .or_default()
+                .extend(v.iter().cloned());
+        }
+    }
+
+    /// Print the counters (zeros flagged) and, with `--coverage`, the
+    /// cancellation-point coverage of core's default methods.
+    fn print(&self, full: bool) {
+        if self.counters.is_empty() {
+            return;
+        }
+        println!("sometimes counters (total, seeds):");
+        for (k, (n, seeds)) in &self.counters {
+            let flag = if *n == 0 { "   <-- never reached" } else { "" };
+            println!("  {k:<44} {n:>9} {seeds:>7}{flag}");
+        }
+        if !full || self.points.is_empty() {
+            return;
+        }
+        println!("cancellation points of core default methods (hit / expected):");
+        let mut missed_total = 0;
+        for (kind, hit, missed) in fsfast_sim::cover::default_coverage(&self.points) {
+            missed_total += missed.len();
+            println!(
+                "  {kind:<12} {}/{}  hit {:?}{}",
+                hit.len(),
+                hit.len() + missed.len(),
+                hit,
+                if missed.is_empty() {
+                    String::new()
+                } else {
+                    format!("  MISSED {missed:?}")
+                }
+            );
+        }
+        println!("  {missed_total} expected await points never cancelled");
+        println!("cancellation points by operation kind (all labels seen):");
+        for (k, v) in &self.points {
+            println!("  {k:<24} {v:?}");
         }
     }
 }

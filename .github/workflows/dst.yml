@@ -78,7 +78,7 @@ jobs:
           # (not only on the self-check's fixed seeds). It halves the seeds
           # explored per budget.
           status=0
-          for w in memory net; do
+          for w in memory net core engine testkit; do
             target/sim/release/dst run --world "$w" --time-budget "${budget}s" \
               --seed-base "$base" --jobs 2 --check-determinism || status=1
           done
@@ -107,3 +107,35 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p fsfast-sim
+
+  # `dst-models` (docs/DST_PLAN.md section 10): the loom and shuttle models of
+  # the engine's extracted state machines and their planted concurrency
+  # mutants (docs/dst/concurrency.md). ci.yml's plain `cargo test --workspace`
+  # already runs them with loom's preemption bound at 3; here loom is
+  # exhaustive (bound 0, about 40 s in debug) and shuttle runs 1,000 random
+  # and 1,000 PCT schedules per scenario, as the plan budgets. Each mutant is
+  # hunted for up to 20,000 schedules and must be caught. A shuttle failure
+  # prints a seed and schedule that replay it. No `tokio_unstable` and no
+  # simulator build: the models are plain test code.
+  models:
+    name: dst-models (warn-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    continue-on-error: true
+    env:
+      FSFAST_LOOM_PREEMPTIONS: "0"
+      FSFAST_SHUTTLE_ITERS: "1000"
+      FSFAST_SHUTTLE_MUTANT_ITERS: "20000"
+      PROPTEST_CASES: "4096"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dst-models
+      - name: loom and shuttle models, and their mutants
+        run: cargo test -p fsfast-models --locked -- --nocapture
+      - name: Extraction equivalence (old against new) and state-machine unit tests
+        run: cargo test -p fsfast-engine --locked --lib "sm::"

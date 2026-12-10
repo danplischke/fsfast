@@ -2,20 +2,40 @@
 //! `WorldSpec` and list it in [`ALL`] (docs/dst/simulator.md).
 
 pub mod canary;
+pub mod core;
+pub mod engine;
 pub mod memory;
 pub mod net;
+pub mod testkit;
 
 use crate::world::WorldSpec;
 
 /// Every world, canaries last.
 pub fn all() -> Vec<WorldSpec> {
-    let mut v = vec![memory::WORLD, net::WORLD];
+    let mut v = vec![
+        memory::WORLD,
+        net::WORLD,
+        core::WORLD,
+        core::WORLD_STRICT,
+        engine::WORLD,
+        engine::WORLD_STRICT,
+        testkit::WORLD,
+        testkit::WORLD_STRICT,
+    ];
     v.extend(canary::ALL);
     v
 }
 
 /// The worlds that test fsfast (not the canaries).
-pub const ALL: [WorldSpec; 2] = [memory::WORLD, net::WORLD];
+/// The `-strict` variants are left out: they run the same seeds and fail
+/// on known findings (docs/dst/phase1-candidates.md).
+pub const ALL: [WorldSpec; 5] = [
+    memory::WORLD,
+    net::WORLD,
+    core::WORLD,
+    engine::WORLD,
+    testkit::WORLD,
+];
 
 /// Look a world up by name.
 pub fn find(name: &str) -> Option<WorldSpec> {

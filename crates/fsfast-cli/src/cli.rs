@@ -27,6 +27,8 @@ pub struct Cli {
     pub quiet: bool,
     /// `-v` count.
     pub verbose: u8,
+    /// `--record PATH`: write a workload trace (ADR-0004 step 8).
+    pub record: Option<std::path::PathBuf>,
     /// The command.
     pub command: Cmd,
 }
@@ -170,6 +172,13 @@ pub fn command() -> Command {
         .arg(flag("json", None, "Machine-readable JSON output").global(true))
         .arg(flag("stats", None, "Print engine request counters to stderr when done").global(true))
         .arg(flag("quiet", Some('q'), "Suppress progress and summary lines on stderr").global(true))
+        .arg(
+            Arg::new("record")
+                .long("record")
+                .value_name("PATH")
+                .global(true)
+                .help("Write a workload trace (JSON lines, paths as ordinals) of every backend call to PATH; a second filesystem writes PATH.2, ..."),
+        )
         .arg(
             Arg::new("verbose")
                 .short('v')
@@ -379,6 +388,7 @@ fn from_matches(m: &ArgMatches) -> Result<Cli> {
         stats: m.get_flag("stats"),
         quiet: m.get_flag("quiet"),
         verbose: m.get_count("verbose"),
+        record: m.get_one::<String>("record").map(std::path::PathBuf::from),
         command,
     })
 }
@@ -401,7 +411,10 @@ fn init_logging(verbose: u8) {
 /// Run a parsed command. Returns the process exit code.
 pub async fn run(cli: Cli) -> Result<i32> {
     let env = |k: &str| std::env::var(k).ok();
-    let session = Session::new(OptionSet::new(cli.opts.clone(), cli.test_services, &env)?);
+    let mut session = Session::new(OptionSet::new(cli.opts.clone(), cli.test_services, &env)?);
+    if let Some(p) = &cli.record {
+        session.record_to(p.clone());
+    }
     let res = dispatch(&cli, &session).await;
     if cli.stats {
         let mut err = std::io::stderr().lock();

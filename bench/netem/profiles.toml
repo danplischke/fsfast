@@ -1,0 +1,68 @@
+# Network emulation profiles for the benchmarks (bench/netem/netem.py).
+#
+# A profile shapes the path between a benchmark client and the shared test
+# services (scripts/test-services.sh) WITHOUT touching the services or the
+# host's loopback: the client runs in a private network namespace, every
+# service is reached through a veth pair and a toxiproxy forwarder, and the
+# delay and rate are applied on that path only (docs/BENCHMARKS.md,
+# "Network emulation profiles").
+#
+#   rtt_ms        round-trip time added to every request/response exchange
+#                 (half in each direction). Integer and even under the
+#                 toxiproxy delay backend (its latency toxic takes whole ms).
+#   rate_mbit     bottleneck rate server -> client (download), in Mbit/s of
+#                 IP packets, shared by all connections (one kernel qdisc on
+#                 the veth). Omit for no cap.
+#   rate_up_mbit  client -> server (upload) rate; defaults to rate_mbit.
+#   jitter_ms     +- uniform jitter on each direction's delay (default 0).
+#   queue_ms      bottleneck queue depth in ms at the capped rate (default
+#                 25); bounds the extra latency a saturated link adds.
+#
+# The four rtt/rate combinations are the ones the autotuner acceptance runs
+# use (docs/PLAN.md §4.9 "Testing", §9.1 A0a): 20 ms at 1 Gbit/s and 80 ms
+# at 100 Mbit/s are the fault-proxy reference points, the other two complete
+# the grid. The latency-only profiles isolate RTT effects from bandwidth.
+
+[path]
+# Addresses of slot 0; slot N uses base + 4*N (+1 host side, +2 namespace).
+subnet_base = "10.213.77.0"
+# Validation helper listener port on the host side of the veth.
+validate_port = 39090
+
+# name = [upstream port on the host's 127.0.0.1, listener port on the veth].
+# Inside the namespace the client keeps using 127.0.0.1:<upstream port>
+# (DNAT), so `scripts/test-services.sh env` works unchanged.
+[services]
+s3 = [9000, 39000]
+smb = [445, 30445]
+sftp = [2222, 32222]
+gcs = [4443, 34443]
+azure = [10000, 40000]
+
+[profile.rtt20]
+description = "20 ms RTT, no rate cap"
+rtt_ms = 20
+
+[profile.rtt80]
+description = "80 ms RTT, no rate cap"
+rtt_ms = 80
+
+[profile.rtt20-1g]
+description = "20 ms RTT, 1 Gbit/s (fault-proxy reference point)"
+rtt_ms = 20
+rate_mbit = 1000
+
+[profile.rtt20-100m]
+description = "20 ms RTT, 100 Mbit/s"
+rtt_ms = 20
+rate_mbit = 100
+
+[profile.rtt80-1g]
+description = "80 ms RTT, 1 Gbit/s"
+rtt_ms = 80
+rate_mbit = 1000
+
+[profile.rtt80-100m]
+description = "80 ms RTT, 100 Mbit/s (fault-proxy reference point)"
+rtt_ms = 80
+rate_mbit = 100

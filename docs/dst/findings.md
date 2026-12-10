@@ -300,3 +300,486 @@ Entries are verified and fixed in a later stage.
   fix. The input was removed from `known-failures.txt`;
   `cargo test -p fsfast-fuzz-targets --test replay http_headers` passes with it as an ordinary
   regression.
+
+## Phase 1 findings (core, engine, testkit, memory)
+
+Found by the Phase 1 worlds (`core`, `engine`, `testkit`; see
+`docs/dst/phase1-candidates.md` for the full candidate list and the not-bug
+verdicts). Every finding has a tag. The base world counts it
+(`finding:<tag>`), and the `-strict` world fails on it, which is the
+reproducer. Replay lines assume
+`export RUSTFLAGS="--cfg tokio_unstable" CARGO_TARGET_DIR=target/sim;
+cargo build -p fsfast-sim --bin dst; D=target/sim/debug/dst`. When a finding
+is fixed, remove its tag from the world's `KNOWN` list
+(`crates/fsfast-sim/src/worlds/{core,engine,testkit}.rs`) so the base world
+guards against regressions. Fixed so far: F-p1-004, F-p1-003 (copies only; its tag
+stays known, see the entry).
+
+**Production reachability of the core-default findings (review).** The core world drives
+core's default bodies over memory through `DefaultsFs`. Which in-tree backends keep each
+default (no override, checked by `grep 'async fn <name>' crates/fsfast-<backend>/src`):
+`makedirs` and `touch` (F-p1-006, F-p1-007): `fsfast-azure` only. `get_file` (F-p1-002 to
+F-p1-005): `fsfast-azure` and `fsfast-smb`. `copy_via_stream` (F-p1-002, F-p1-003,
+F-p1-011): `fsfast-smb`'s cross-share copy. `cat_file`: every backend overrides it.
+`cat_ranges`: every backend except memory and gcs keeps the default (over its own
+`read_ranges`). Memory and local override all of them. Third-party backends get
+every default.
+
+## F-p1-001: `FileReader::close` returns Ok after a failed or cancelled close without closing
+
+- **Component:** `crates/fsfast-engine/src/reader/mod.rs:782-789`. `closed = true` is set
+  before `self.ctx.handle.close().await`.
+- **Symptom:** the first `close()` fails (or is cancelled while it waits). The second
+  `close()` returns Ok immediately, and the underlying handle's close never completes: the
+  handle leaks (a server-side handle stays open on SMB/SFTP).
+- **Reproducer:** `$D replay --world engine-strict --seed 0x1` (`[reader-close-after-failure]
+  reader 0: an earlier close() failed or was cancelled; a second close() returned Ok without
+  closing the handle`). Counted in 1441 of 10k `engine` seeds.
+- **Why it is a bug:** callers (`fsfast-py` file objects, `with` blocks) retry or rely on a
+  successful `close()` to mean released. DST_PLAN 8.1 candidate 1.
+- **Severity guess:** medium (resource leak on flaky networks).
+- **Status:** open.
+
+## F-p1-002: core defaults accept a short `read_at` from a pinned handle
+
+- **Component:** `crates/fsfast-core/src/fs.rs` `get_file` (`:401-425`), `copy_via_stream`
+  (`:580-604`), `cat_file`/`cat_ranges` (`:267-290`). None of them checks that `read_at`
+  returned the requested length.
+- **Symptom:** a handle returns fewer bytes than asked inside the file (a contract
+  violation the backend must not commit, but which a buggy backend or a proxy can). The
+  default writes a shifted/short copy and returns Ok. `get_file` produces a local file that is
+  not a copy of any version, and `cp_file` a short target.
+- **Reproducer:** `$D replay --world core-strict --seed 0x5c` (`get_file(...) returned Ok
+  but the local file (Some(108) bytes) is not a full copy of any version (a read_at returned
+  short)`). 1445 of 30k `core` seeds.
+- **Why it is a bug:** silent data corruption. A length check costs nothing and turns it into an
+  error. DST_PLAN 8.1 candidate 2.
+- **Severity guess:** low to medium (review): silent corruption, but reachable only through a
+  backend that breaks the `read_at` exact-length contract of `fs.rs:165-171` on a pinned
+  handle; no in-tree backend is known to. Defence in depth (a length check is free). Was
+  "high" in the build report.
+- **Status:** open.
+
+## F-p1-003: core defaults accept a short read from an unpinned handle racing a truncate
+
+- **Component:** as F-p1-002. The trigger is a legitimate one: an unpinned handle (no
+  snapshot) on a file truncated during the copy returns a short middle chunk.
+- **Symptom:** `cp_file`/`get_file` return Ok with a copy that has a hole shifted out of it
+  (later chunks are appended right after the short one).
+- **Reproducer:** `$D replay --world core-strict --seed 0x24c` (`[unpinned-short-read-accepted]
+  op 13: cp_file(...)`). 81 of 30k `core` seeds.
+- **Why it is a bug:** the result matches no version of the source, and no prefix of any
+  version either. fsspec's sequential reads would get a short final read, not a shifted
+  middle. Expected: an error, or a copy of a consistent prefix.
+- **Severity guess:** medium.
+- **Status:** fixed (for `cp_file`/`copy_via_stream` and `get_file`, the scope of this
+  finding). Fix: "fsfast-core: end or fail a chunked copy when an unpinned source shrinks"
+  -- both defaults in `crates/fsfast-core/src/fs.rs` now pass every chunk through
+  `short_chunk_ends_copy`. A chunk shorter than asked on a handle whose
+  `current_size()` is `Some` ends the copy after that chunk when it is non-empty (the
+  copy so far is a consistent, possibly torn, prefix ending at the file's new end, like
+  fsspec's sequential `get_file`), or when it is empty and the file now ends exactly at
+  its offset; otherwise the call fails with `PreconditionFailed` (the file is shorter than
+  the bytes already copied). Later in-flight chunks are dropped. `current_size` is only
+  called on a short chunk. Pinned handles are unchanged (F-p1-002). Tests:
+  `crates/fsfast-core/tests/unpinned_short_read.rs` `cp_file_never_commits_a_shifted_copy`,
+  `get_file_never_writes_a_shifted_copy` and `cp_file_ends_at_the_new_end_of_file` (all
+  three failed before the fix: e.g. `ABCDefIJKLMNOP`, 14 bytes, for a 16-byte source cut to
+  6). `$D replay --world core-strict --seed 0x24c` now PASSes. In 30k `core-strict` seeds
+  the tag dropped from 81 to 2 hits, neither a copy: `cat_ranges` (`0x51e`: pieces of
+  `[0, 0, 4]` bytes for three ranges read at different times) and `cat_file` (`0x4903`:
+  `Suffix(7)` resolved against the size at open returned 0 bytes after a shrink). Those
+  are the `cat_file`/`cat_ranges` defaults over an unpinned handle, not fixed here and
+  still to be triaged (fsspec's `cat_ranges` reads each range independently, so results
+  from different versions may be acceptable and the oracle too strict), so
+  `unpinned-short-read-accepted` stays in the `core` world's `KNOWN` list.
+
+## F-p1-004: a cancelled core `get_file` leaves a truncated local file
+
+- **Component:** `crates/fsfast-core/src/fs.rs:401-425`. `remove_file(local)` runs only when
+  the download completes with `Err`. Dropping the future skips it.
+- **Symptom:** after a Python `KeyboardInterrupt`, an asyncio cancellation or a timeout,
+  the destination exists with 0..N bytes.
+- **Reproducer:** `$D replay --world core-strict --seed 0x160` (`get_file("/d0/b3/",
+  "/local/c1/f2") was cancelled and left 0 bytes in the local file`). 89 of 30k `core` seeds.
+- **Why it is a bug:** the doc comment promises "a partially written local file is removed
+  on failure". A truncated file looks like a complete download to `make`-style tools. DST_PLAN
+  8.1 candidate 3. (Truncation *before* the first byte on an error is fsspec behaviour and
+  not a bug.)
+- **Severity guess:** medium (triage: low to medium, since fsspec itself leaves partial files
+  on error and interrupt; fsfast's own doc comment is what it breaks).
+- **Status:** fixed. Fix: "fsfast-core: remove a cancelled get_file's partial local file" --
+  `get_file` (`crates/fsfast-core/src/fs.rs`) arms a `RemoveOnDrop` guard once
+  `localio::create` has returned and disarms it after the call's own error-path cleanup, so
+  dropping the future after the local file was created removes it with a synchronous unlink.
+  New additive seam API for that: `localio::sync::remove_file` and
+  `LocalIo::remove_file_sync` (provided method, default `block_on(remove_file)`;
+  `MemLocalIo` overrides it). Cancelling before `create` returns leaves an existing file
+  untouched (the sim never truncated it). Residual gap on a real disk: a cancel while
+  tokio's blocking `open` is still in flight can still leave the empty file it creates.
+  Tests: `crates/fsfast-core/tests/get_file_cancel.rs`
+  `cancelled_get_file_removes_partial_local_file` (failed before the fix) and
+  `get_file_cancelled_before_create_keeps_existing_file`; the tag
+  `get-file-cancel-leaves-partial` is removed from the core world's `KNOWN` list, so the
+  base `core` world now fails on a regression (`$D replay --world core --seed 0x160`).
+  `$D replay --world core-strict --seed 0x160` passes; 0 of 30k `core-strict` seeds hit the
+  tag (was 89), with `get-file:cancelled` reached in 930 seeds.
+
+## F-p1-005: core `get_file` buffers outside any memory budget
+
+- **Component:** `crates/fsfast-core/src/fs.rs:408-412`: `buffered(max_concurrency)` over
+  `request_size` chunks.
+- **Symptom:** up to `request_size x max_concurrency` bytes in flight per call (16 x 8 MiB =
+  128 MiB with default hints), unaccounted. Many parallel `get` calls multiply it.
+- **Reproducer:** `$D replay --world core-strict --seed 0x52` (`get_file had 28 bytes of
+  reads in flight outside any memory budget (world budget 8 = 2 x request_size ...)`).
+- **Why it is a bug:** PLAN's memory budget is meant to bound buffered data. Backends that
+  rely on the default `get_file` bypass it. DST_PLAN 8.1 candidate 3.
+- **Severity guess:** low to medium (memory spikes, not wrong results).
+- **Status:** open.
+
+## F-p1-006: core `makedirs(exist_ok=True)` fails with AlreadyExists under a concurrent mkdir
+
+- **Component:** `crates/fsfast-core/src/fs.rs:322-335` (check `info`, then `mkdir`).
+- **Symptom:** a concurrent creator wins between the two calls, and `makedirs` returns
+  `AlreadyExists` although the directory exists and `exist_ok` is set.
+- **Reproducer:** `$D replay --world core-strict --seed 0x49d`. 65 of 30k `core` seeds.
+- **Why it is a bug:** `exist_ok=True` must be idempotent under races (fsspec local uses
+  `os.makedirs(exist_ok=True)`, which handles `EEXIST`). Fix: treat `AlreadyExists` from
+  `mkdir` as success when a re-check finds a directory. DST_PLAN 8.1 candidate 4.
+- **Severity guess:** medium (spurious failures in parallel pipelines). Triage: medium for
+  the core default. In-tree it is latent: `fsfast-azure`'s `mkdir` maps an existing container
+  to Ok, so no in-tree backend reaches the race. Third-party backends whose `mkdir` reports
+  an existing directory as `AlreadyExists` (the fsspec memory behaviour) do.
+- **Status:** fixed. Fix: "fsfast-core: makedirs(exist_ok) tolerates a concurrent mkdir".
+  The default `makedirs` (`crates/fsfast-core/src/fs.rs`) now handles `AlreadyExists` from
+  `mkdir` with `exist_ok` by re-checking with `info`. If a directory is there, the call
+  returns Ok. If a file is there, or the path vanished again, the call returns the original
+  `AlreadyExists`. If the re-check itself fails, the call returns that error rather than
+  `AlreadyExists`, because nothing established that a non-directory is in the way. This
+  deviates from CPython, whose `os.makedirs` re-checks with `path.isdir`, which swallows the
+  error. `exist_ok=False` behaviour is unchanged. Regression tests are in
+  `crates/fsfast-core/tests/makedirs_race.rs`:
+  `makedirs_exist_ok_tolerates_concurrent_directory_creation` (fails before the fix),
+  `makedirs_exist_ok_reports_recheck_failure_not_already_exists` (DST seed `core-strict
+  0x655`: an injected `Io` on the re-check), `makedirs_without_exist_ok_still_reports_concurrent_directory`
+  and `makedirs_exist_ok_still_fails_when_a_concurrent_file_wins`.
+  `$D replay --world core-strict --seed 0x49d` and `--seed 0x655` both PASS. In
+  `dst run --world core-strict --seeds 10000`, no `makedirs-*` violation remains. The
+  `makedirs-race` tag is still in `worlds/core.rs` `KNOWN`, which the non-strict world
+  tolerates. It can be removed once the sim owner agrees.
+
+## F-p1-007: core `touch(truncate=False)` truncates a file created concurrently
+
+- **Component:** `crates/fsfast-core/src/fs.rs:430-438` (check `exists`, then `pipe_file`
+  with empty data).
+- **Symptom:** a file created between the check and the write is replaced by an empty
+  file, and `touch` returns Ok.
+- **Reproducer:** `$D replay --world core-strict --seed 0x16c` (`touch("/x_y1/café",
+  truncate=False) returned Ok and replaced an existing 5-byte file with an empty one`). 61 of
+  30k `core` seeds.
+- **Why it is a bug:** data loss contrary to `truncate=False`. Fix: create with
+  `WriteMode::CreateNew` (conditional create) where the backend supports it, and treat
+  `AlreadyExists` as the "existing file" path. DST_PLAN 8.1 candidate 4.
+- **Severity guess:** medium (data loss, narrow window).
+- **Status:** open.
+
+## F-p1-008: memory: one of two concurrent appenders loses its data while `close()` returns Ok
+
+- **Component:** `crates/fsfast-memory/src/store.rs:583-593` (`Inner::commit` returns `None`
+  when the entry's generation changed since the handle opened). The write handle
+  (`src/handles.rs`, publish) ignores the `None`.
+- **Symptom:** two append handles on one file; both `close()` return Ok; the second
+  committer's bytes appear nowhere in the final content.
+- **Reproducer:** `$D replay --world core-strict --seed 0x4` (`an appender's close() returned
+  Ok but its 5 bytes [a1, ...] appear 0 times in the final content`). In 7838 of 30k `core`
+  seeds (every seed with the append race).
+- **Why it is a bug:** silent loss that the caller has no way to see, and an fsspec parity
+  divergence. Review correction: fsspec does **not** lose either append here. Its
+  `MemoryFileSystem._open(path, "ab")` returns the stored `MemoryFile` itself, positioned at
+  its end, so both handles append to one buffer. Checked with the installed fsspec:
+  `pipe("/x", b"base")`, open two `"ab"` handles, write `b"A"` and `b"B"`, close both in
+  order: fsspec `cat("/x") == b"baseAB"`, `fsfast.MemoryFileSystem` gives `b"baseA"`.
+  Whether to merge appends (fsspec parity) or report an error is an owner decision, left
+  open. DST_PLAN 8.1 candidate 5.
+- **Severity guess:** medium (silent data loss, parity break; memory is a test/cache backend).
+- **Status:** fixed (merge, for fsspec parity; the owner question "merge or error" was settled
+  by CLAUDE.md's parity rule, since fsspec keeps every append). Fix: "fsfast-memory: append a
+  write handle's new chunks when another handle wrote to its file". `MemFile` gains an
+  `identity` (the generation it was created with; kept across commits/appends, new on
+  replace). When `Inner::commit` sees a changed generation, the handle calls the new
+  `Inner::commit_append`: if the entry is still the same file object, its unpublished chunks
+  are appended at the current end (O_APPEND-like; order is publish order, the documented
+  "visible on flush/close" difference) and the handle continues from the merged content.
+  A replaced or deleted file still orphans the handle (fsspec parity, unchanged). After a
+  merge, the handle's abort point becomes the pre-merge entry, so `abort` never rolls back or
+  deletes other handles' published data. Tests: `crates/fsfast-memory/tests/concurrent_append.rs`
+  (`concurrent_appenders_keep_every_append` = the triage reproduction, `baseABBCCC`;
+  `interleaved_flushing_appenders_keep_every_append`; `appender_and_creator_share_the_file`;
+  `appender_to_replaced_file_is_orphaned`; `abort_after_merge_keeps_other_handles_data`). The
+  first three failed before the fix (`baseA`, `basea1a2`, `A`). `$D replay --world core-strict
+  --seed 0x4` passes; 300 `core-strict` seeds (76 with the append race) show no
+  `memory-append-lost`. The tag is still listed in `KNOWN` in
+  `crates/fsfast-sim/src/worlds/core.rs` (not edited by this fix).
+
+## F-p1-009: `PartUploader::bytes_written` counts the bytes of a failed write
+
+- **Component:** `crates/fsfast-engine/src/upload.rs:388`: `self.accepted +=
+  data.len()` before `dispatch(part).await?` can fail.
+- **Symptom:** after a write fails, `bytes_written()` includes the failed write's bytes.
+  Python's `f.tell()` (and `WriteHandle::bytes_written`) over-reports.
+- **Reproducer:** `$D replay --world engine-strict --seed 0xd` (`bytes_written() is 18 after a
+  failed write of 2 bytes; only 16 bytes were accepted`). 1461 of 10k `engine` seeds.
+- **Why it is a bug:** callers resuming an upload after an error trust the count.
+  DST_PLAN 8.1 candidate 8.
+- **Severity guess:** low (the uploader is sticky-failed anyway; only the count is wrong).
+- **Status:** open.
+
+## F-p1-010: FileReader block cache returns a stale error after a failed prefetch or a cancelled read
+
+- **Component:** `crates/fsfast-engine/src/reader/blocks.rs:148` (`forget_failed` runs only
+  when a read returns `Err`). A failed *prefetch* (readahead of blocks no read has asked for
+  yet), or a read that is cancelled while its fetch fails, leaves the failed entry cached.
+- **Symptom:** after the backend has recovered, the next read of that block fails with the old
+  error. A retry of the same read then succeeds (the failing read ran `forget_failed`).
+- **Reproducer:** `$D replay --world engine-strict --seed 0x26f5` (cancelled read) and
+  `--seed 0x170c` (prefetch failure surfaced to a later read). The engine world turns faults
+  off (`SimCtx::set_quiet`) for a heal phase and reads every reader again: the first read must
+  succeed. 2 of 10k `engine` seeds.
+- **Why it is a bug:** an error from a fetch that nobody awaited is reported to a later,
+  unrelated read, after the fault has gone. Python callers see a spurious `OSError` once.
+- **Severity guess:** low.
+- **Status:** open.
+
+## F-p1-011: a cancelled default `cp_file` publishes a truncated target on memory
+
+- **Review note on reachability:** `MemoryFileSystem` overrides `cp_file`/`mv_file` with
+  atomic store operations, so production memory never runs this default. The world runs the
+  core default over memory handles through `DefaultsFs`. In production the
+  mechanism (`copy_via_stream` not aborting its write handle when dropped) is reached by
+  `fsfast-smb`'s cross-share copy fallback (`crates/fsfast-smb/src/lib.rs:585`) and by any
+  backend that keeps the default `cp_file`. Whether the partial target becomes visible there
+  depends on that backend's write handle (SMB writes in place).
+
+- **Component:** `crates/fsfast-core/src/fs.rs:580-604` (`copy_via_stream` aborts the
+  write handle only on `Err`, not on drop), with `crates/fsfast-memory/src/handles.rs:401-408`
+  (`MemoryWriteHandle::drop` publishes pending data "like Python GC").
+- **Symptom:** cancelling `cp_file` (or `mv_file`, before its delete) mid-copy leaves the
+  target holding a prefix of the source.
+- **Reproducer:** `$D replay --world core-strict --seed 0xbaf` (`after cancellation "/b0/space "
+  held a truncated copy (6 bytes) of its source (source versions of [29] bytes)`). 32 of 30k
+  `core` seeds.
+- **Why it is a bug:** a copy must be all or nothing, or at least must not look complete. The
+  default could abort on drop (a guard). Memory's drop-publish matches fsspec for user file
+  objects, but internal copies should not rely on it. Which of the two to change is left to the
+  fix stage; the world accepts either fix.
+- **Severity guess:** low to medium (review; was medium): see the reachability note.
+- **Status:** open.
+
+## F-p1-012: testkit passes a backend whose `mkdir(create_parents=false)` creates missing parents
+
+- **Component:** `crates/fsfast-testkit/src/checks/` (`mkdir_rmdir`); no check calls
+  `mkdir(path, create_parents=false)` with a missing parent.
+- **Symptom:** the `testkit` world's `Broken` wrapper with fault `MkdirAlwaysParents` passes
+  the whole suite.
+- **Reproducer:** `$D replay --world testkit-strict --seed 0x19`
+  (`[testkit-misses:MkdirAlwaysParents]`).
+- **Why it is a bug:** this is the "testkit check that passes broken backends" class. fsspec's
+  local `mkdir(create_parents=False)` raises `FileNotFoundError` for a missing parent.
+- **Severity guess:** low (test gap).
+- **Status:** fixed. `mkdir_rmdir` now ends with a missing-parent case
+  (`mkdir_missing_parent` in `crates/fsfast-testkit/src/checks/dirs.rs`): `mkdir(d/p/c,
+  create_parents=false)` with `d` missing must either fail with `NotFound` and create nothing
+  (fsspec local, `os.mkdir`), or succeed without creating the parent, i.e. after `rmdir(d/p/c)`
+  neither `d/p` nor `d` exists (fsspec memory records only the leaf; the parent is implied).
+  Any other error kind fails. Regression tests: `mkdir_without_parents_must_not_create_them`
+  (`crates/fsfast-memory/tests/testkit_detects_faults.rs`, fails before the check) and the
+  pinned seed `f_p1_012_mkdir_always_parents_is_caught`
+  (`crates/fsfast-sim/tests/testkit_regressions.rs`, `testkit-strict` seed 0x19).
+  `MkdirAlwaysParents` was removed from `KNOWN_MISSES` in `crates/fsfast-sim/src/worlds/testkit.rs`.
+
+## F-p1-013: testkit never calls `info` on paths deeper than four components
+
+- **Component:** `crates/fsfast-testkit/src/checks/` (`info`, `find`).
+- **Symptom:** fault `InfoDeepPathsMissing` (info returns NotFound for paths with more than four
+  components) passes the suite.
+- **Reproducer:** `$D replay --world testkit-strict --seed 0x3`.
+- **Why it is a bug:** a test gap. Backends with prefix-depth bugs (S3 delimiter handling, SMB
+  path length) would pass.
+- **Severity guess:** low.
+- **Status:** open.
+
+## F-p1-014: memory `clear()` reset the generation counter; a stale write handle then clobbered a new file (fixed in review)
+
+- **Component:** `crates/fsfast-memory/src/store.rs` `Inner::clear`. This was a regression
+  introduced by this track's determinism seam (per-store generation counter instead of
+  the process-global `AtomicU64`), uncommitted, not in HEAD.
+- **Symptom:** `clear()` replaced the whole `Inner`, generation counter included, so
+  generations restarted at 1. A write handle opened before the clear matched a file created
+  after it with the same path and generation. Its `abort()` deleted that unrelated new file
+  (or its `close()` overwrote it).
+- **Reproducer:** `cargo test -p fsfast-memory --test clear_generation` (new). It fails with
+  the track's seam (`cat_file` of the new file: NotFound) and passes on HEAD and after the fix.
+- **Fix (review):** `clear()` keeps the counter. The seam is again behaviour-preserving.
+- **Severity:** medium (silent deletion), test-only API (`clear`, `clear_global`) but exposed
+  to Python.
+- **Status:** fixed.
+
+## Phase 1 findings (Python bridge and CLI)
+
+Found by the Python/CLI cheap tier (DST_PLAN 8.7-8.9): `SimFileSystem` /
+`SimObjectStoreFileSystem` (tests/python/dst_sim.py) over the host-mode
+simulated store `fsfast_sim::hostfs`, named failpoints in the bridge
+(`py.*`) and in the store (`sim.<op>.before|after`), and the `fsf`
+blast-radius property (crates/fsfast-cli/tests/blast_radius.rs). Python
+reproducers are expected failures (`known_finding`, strict xfail): they run
+in every `scripts/dst/py-sim.sh test`, fail the run if the bug is fixed
+without removing the marker, and fail outright under `FSFAST_DST_STRICT=1`.
+Python replay: `scripts/dst/py-sim.sh build && FSFAST_DST_STRICT=1
+scripts/dst/py-sim.sh test -k <test>`. Failpoints pin each interleaving,
+so the reproductions are deterministic (no seed needed).
+
+## F-p1-015: a forked child deadlocks on a file object another parent thread was using at fork (C1)
+
+- **Component:** `crates/fsfast-py/src/file.rs:432-470` (`RustReader::run`; the same
+  shape in `RustWriter::run`, `:925`) with the fork gate
+  (`crates/fsfast-py/src/gate.rs:172`). The gate drains *polls*; the file object's state
+  lock (`OwnedMutex`, `crates/fsfast-py/src/owned.rs`) is held across awaits for the whole
+  read, so `fork()` proceeds while another thread holds it.
+- **Symptom:** thread T is inside `f.read()` (parked at its first store call); the main thread
+  forks. In the child, `f.seek(0); f.read(10)` waits forever for the lock owned by a thread
+  that does not exist in the child (killed after 10 s).
+- **Reproducer:** `tests/python/test_dst_candidates.py::test_c1_fork_child_uses_busy_file_object`
+  (failpoint `sim.read_at.before=1*pause`). With the lock checker on
+  (`_sim_lockcheck("report")`) the hang becomes an immediate `inherited-across-fork` report
+  naming `py.file.state`: `test_c1_lockcheck_names_the_inherited_lock` (passes, guards the
+  instrumentation).
+- **Why it is a bug:** DST_PLAN candidate C1; fork-based multiprocessing (default on Linux
+  before 3.14) with a file object shared by threads hangs the worker. CPython's own
+  `BufferedReader` resets its lock in the child.
+- **Severity guess:** medium (hang, needs fork while another thread is mid-operation on the
+  same file object).
+- **Status:** open.
+
+## F-p1-016: a cancelled async `open_write` whose result arrives anyway replaces the existing object with an empty one (C3)
+
+- **Component:** `crates/fsfast-py/src/runtime.rs:895-910` (`Task::resolve` drops a finished
+  result when the asyncio future is already done) and `crates/fsfast-py/src/file.rs:1088`
+  (`impl Drop for RustWriter`: a dropped, unclosed writer commits in the background).
+- **Symptom:** `fs._rfs.open_write_async("/c3")` finishes on its tokio task (parked at
+  `py.async.done`), the caller cancels the asyncio future, the result (an open writer) is then
+  discarded on the loop thread and its Drop closes it: ground-truth log
+  `{'op': 'close', 'paths': ['/c3'], 'applied': True, 'reported': 'ok'}`, and `cat_file("/c3")`
+  is `b''` instead of `b'old'`, although the caller was told "cancelled".
+- **Reproducer:** `tests/python/test_dst_candidates.py::test_c3_cancelled_open_write_keeps_existing_data`
+  (failpoints `sim.open_write.before=1*pause`, `py.async.done=1*pause`);
+  `test_c3_cancelled_result_is_discarded` (passes) asserts the interleaving is reached
+  (`py.async.resolve.discarded` hit).
+- **Why it is a bug:** cancellation must not have a visible effect; here it destroys data
+  (truncate-on-cancel). Affects `asyncio.wait_for(fs._open_async(...), t)` timeouts and task
+  group cancellation.
+- **Severity guess:** high (silent data loss), narrow window (cancel between task completion
+  and loop resolution).
+- **Status:** open.
+
+## F-p1-017: an `ls` in flight across a concurrent mutation caches the pre-mutation listing (C4)
+
+- **Component:** `python/fsfast/_objstore.py:194-212` (`_ls_entries` / `_ls_entries_async`
+  store their result with `_store_listing`, `:133`, unconditionally, after the mutation's
+  `invalidate_cache` already ran).
+- **Symptom:** thread A's `ls("bkt/d")` has its store answer (`[bkt/d/a]`) but has not stored
+  it; thread B's `pipe_file("bkt/d/b")` invalidates `bkt/d`; A then stores the stale listing.
+  Every later cached `ls`/`info`/`exists` misses `bkt/d/b` until expiry or `refresh=True`.
+  Same in the async API.
+- **Reproducer:** `test_dst_candidates.py::test_c4_sync_ls_across_mutation` and
+  `::test_c4_async_ls_across_mutation` (failpoint `sim.ls.after=1*pause`).
+- **Why it is a bug / open decision:** s3fs/gcsfs/adlfs have the same race (their `_ls` also
+  stores after the await), so this is **open decision 6** (reference parity vs correctness).
+  The fix either way is cheap (a per-path invalidation generation checked before storing).
+  Sequential call shapes are all correct: `test_dst_listings.py` (19 call shapes, sync and
+  async, plus a hypothesis state machine) passes.
+- **Severity guess:** low-medium (stale reads under concurrency, self-healing on refresh).
+- **Status:** open (decision 6).
+
+## F-p1-018: a spooled commit retried after a failed upload returns silently with the data gone (C6)
+
+- **Component:** `python/fsfast/_file.py:501-525` (`FsfastFile.commit`: `self._spool` is set to
+  `None` before the upload; when `put_file` raises, the spool file is unlinked in `finally`,
+  `_committed` stays False, and the next `commit()` falls through to the
+  `self._target == self.path` early return).
+- **Symptom:** `open(p, "wb", autocommit=False)` (spooled transactions: memory-like and object
+  stores), write, close, `commit()` raises (injected `sim.open_write.before=1*error(io)`); the
+  caller retries `commit()`: it returns None and the object still holds the old content.
+- **Reproducer:** `test_dst_candidates.py::test_c6_failed_commit_then_retry`.
+- **Why it is a bug:** DST_PLAN candidate C6; a retry loop around `commit()` (or a
+  transaction's `complete()` retried) reports success for lost data. The neighbour
+  (`discard()` then `commit()` raises, s3fs parity) is correct:
+  `test_c6_discard_then_commit_raises`.
+- **Severity guess:** medium (silent data loss after a transient failure, needs a retry).
+- **Status:** fixed. `commit()` now keeps `self._spool` (and the spool file) until `put_file`
+  returns, as s3fs keeps its buffer until the upload succeeded; a failed commit leaves the data
+  spooled, so a retry uploads it again, and `discard()` after a failed commit removes the spool
+  and makes a later `commit()` raise. The spool is deleted after the successful upload; a spool
+  left by a failed commit that is never retried or discarded is deleted by `__del__` (only in
+  the creating process, so a forked child cannot delete the parent's spool). Tests (they fail
+  on the old code under `FSFAST_DST_STRICT=1`):
+  `test_dst_candidates.py::test_c6_failed_commit_then_retry` (`known_finding` marker removed),
+  `::test_c6_failed_commit_keeps_spool_until_retry_succeeds`,
+  `::test_c6_failed_commit_then_discard_removes_spool`.
+
+## F-p1-019: `fsf cp -r` with a source ending in `..` writes next to the destination, outside it
+
+- **Component:** `crates/fsfast-cli/src/commands.rs:258-262`: with an existing destination
+  directory and no trailing slash the destination root is `into(base_name)`, and the base name
+  of `src/a/..` is `..` (unnormalised), so the root becomes `dst/..`.
+- **Symptom:** `fsf cp -r src/a/.. x/y/dst` (dst exists) writes `x/y/f` and `x/y/a/` (the
+  contents of `src`) next to `dst` instead of inside it (GNU `cp` writes `x/y/dst/f`, `x/y/dst/a`); existing files there are
+  overwritten. `src/a/b/../..` behaves the same. Exit status 0.
+- **Reproducer:** `cargo test -p fsfast-cli --test blast_radius` runs the fixed case
+  `cp -r {s}/cwd/a/.. {a}/d2` and reports it as `known finding F-p1-019` (it fails with
+  `FSFAST_DST_STRICT=1`, and fails if it stops reproducing so the filter is removed with the
+  fix). Random cases hit it too, e.g. `FSFAST_BLAST_SEED=4 FSFAST_BLAST_CASES=300`
+  (`cp -q -r local:<s>/arena/.. local:<s>/arena/d2`).
+- **Why it is a bug:** the blast-radius property (DST_PLAN 8.9): a command may only touch
+  paths under its argument roots. GNU `cp -r src/a/.. x/y/dst` writes `x/y/dst/f` and
+  `x/y/dst/a` (checked); it never writes beside `dst`. Note: fsspec's own
+  `LocalFileSystem().copy("src/a/..", "x/y/dst", recursive=True)` behaves like fsf
+  (writes `x/y/f`, `x/y/a`; checked against the installed fsspec), so for the Python API
+  this would be reference parity (open decision 6); for the CLI there is no reference
+  to match.
+- **Severity guess:** high for a CLI (writes and overwrites outside the named destination),
+  needs a `..`-terminated source. The simulated multi-root store treats `..` as a literal
+  key name (object-store semantics), so only the local test sees it.
+- **Status:** open.
+
+## F-p1-020: `fsf rm -r X/link/..` deletes the contents of the symlink target's parent
+
+- **Component:** `crates/fsfast-cli/src/ops.rs:195-260` (`remove`) over `fsfast-local`, whose
+  `strip_protocol` keeps `..` components as given (`crates/fsfast-local/src/paths.rs:197-217`):
+  `info`/`find` of `arena/dlink/..` are resolved by the kernel *physically* (through the link,
+  to the link target's parent), and every entry found there is removed. Nothing refuses an
+  operand whose last component is `..`.
+- **Symptom:** with `arena/dlink -> ../trip/tdir`, `fsf rm -r arena/dlink/..` prints
+  `removed .../arena/dlink/..: 3 file(s), 2 director(y/ies)`, exit 0, and deletes
+  `trip/tfile`, `trip/tdir/` (the link target, with its contents) and `trip/tdir2/f1`; `arena`
+  (what the operand names lexically) is untouched. The command line never names `trip`.
+- **Reproducer:** `cargo test -p fsfast-cli --test blast_radius` runs the fixed case
+  `rm -r -q {a}/dlink/..` and reports it as `known finding F-p1-020` (it fails with
+  `FSFAST_DST_STRICT=1`, and fails once it stops reproducing). Random hit:
+  `FSFAST_BLAST_CASES=400 cargo test -p fsfast-cli --test blast_radius` (seed 1, case 375:
+  `rm -q -r <s>/arena/dlink/.. local:<s>/arena/up/dlink/f2/`) failed before the filter was
+  added. Manual: `mkdir -p arena trip/tdir/sub trip/tdir2; echo > trip/tfile; echo >
+  trip/tdir/f1; echo > trip/tdir2/f1; ln -s ../trip/tdir arena/dlink; fsf rm -r
+  $PWD/arena/dlink/..`.
+- **Why it is a bug:** the blast-radius property (DST_PLAN 8.9), and POSIX `rm` ("if either of
+  the files dot or dot-dot are specified as the basename portion of an operand, rm shall write
+  a diagnostic message to standard error and do nothing more with such operands"); GNU `rm`
+  refuses. fsspec's `LocalFileSystem().rm(".../arena/dlink/..", recursive=True)` raises
+  `FileNotFoundError` and deletes nothing (checked against the installed fsspec), so this is
+  not reference parity either. Same family as the fixed critical "`rm -r` on a symlink deleted
+  the link target's contents".
+- **Severity guess:** high (silent recursive deletion outside the named tree; needs a
+  `..`-terminated operand through a symlink).
+- **Found by:** independent review of track p1-python-cli (the builder's runs used seeds 2-9
+  at 300 cases and seed 1 at the default 120; seed 1 at 400 cases hits it).
+- **Status:** open.

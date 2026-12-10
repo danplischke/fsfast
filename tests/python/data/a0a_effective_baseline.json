@@ -1,0 +1,734 @@
+{
+ "azure+opts/rb/block_size=0": {
+  "block_size": 4194304,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "azure+opts/rb/block_size=7MiB": {
+  "block_size": 7340032,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "azure+opts/rb/block_size=None": {
+  "block_size": 4194304,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "azure+opts/rb/cache_options": {
+  "block_size": 4194304,
+  "cache_type": "readahead",
+  "concurrency": 4,
+  "max_blocks": 3,
+  "request_size": 2097152
+ },
+ "azure+opts/rb/cache_options={}": {
+  "block_size": 4194304,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "azure+opts/rb/cache_type=blockcache": {
+  "block_size": 4194304,
+  "cache_type": "blockcache",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "azure+opts/rb/default": {
+  "block_size": 4194304,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "azure+opts/wb/block_size=7MiB": {
+  "block_size": 7340032,
+  "buffer_size": null
+ },
+ "azure+opts/wb/block_size=None": {
+  "block_size": 4194304,
+  "buffer_size": null
+ },
+ "azure+opts/wb/default": {
+  "block_size": 4194304,
+  "buffer_size": null
+ },
+ "azure/rb/block_size=0": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "azure/rb/block_size=7MiB": {
+  "block_size": 7340032,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "azure/rb/block_size=None": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "azure/rb/cache_options": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": 4,
+  "max_blocks": 3,
+  "request_size": 2097152
+ },
+ "azure/rb/cache_options={}": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "azure/rb/cache_type=blockcache": {
+  "block_size": null,
+  "cache_type": "blockcache",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "azure/rb/default": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "azure/wb/block_size=7MiB": {
+  "block_size": 7340032,
+  "buffer_size": null
+ },
+ "azure/wb/block_size=None": {
+  "block_size": null,
+  "buffer_size": null
+ },
+ "azure/wb/default": {
+  "block_size": null,
+  "buffer_size": null
+ },
+ "gcs+opts/rb/block_size=0": {
+  "block_size": 2097152,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "gcs+opts/rb/block_size=7MiB": {
+  "block_size": 7340032,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "gcs+opts/rb/block_size=None": {
+  "block_size": 2097152,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "gcs+opts/rb/cache_options": {
+  "block_size": 2097152,
+  "cache_type": "readahead",
+  "concurrency": 4,
+  "max_blocks": 3,
+  "request_size": 2097152
+ },
+ "gcs+opts/rb/cache_options={}": {
+  "block_size": 2097152,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "gcs+opts/rb/cache_type=blockcache": {
+  "block_size": 2097152,
+  "cache_type": "blockcache",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "gcs+opts/rb/default": {
+  "block_size": 2097152,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "gcs+opts/wb/block_size=7MiB": {
+  "block_size": 7340032,
+  "buffer_size": null
+ },
+ "gcs+opts/wb/block_size=None": {
+  "block_size": 2097152,
+  "buffer_size": null
+ },
+ "gcs+opts/wb/default": {
+  "block_size": 2097152,
+  "buffer_size": null
+ },
+ "gcs/rb/block_size=0": {
+  "block_size": 16777216,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "gcs/rb/block_size=7MiB": {
+  "block_size": 7340032,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "gcs/rb/block_size=None": {
+  "block_size": 16777216,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "gcs/rb/cache_options": {
+  "block_size": 16777216,
+  "cache_type": "readahead",
+  "concurrency": 4,
+  "max_blocks": 3,
+  "request_size": 2097152
+ },
+ "gcs/rb/cache_options={}": {
+  "block_size": 16777216,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "gcs/rb/cache_type=blockcache": {
+  "block_size": 16777216,
+  "cache_type": "blockcache",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "gcs/rb/default": {
+  "block_size": 16777216,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "gcs/wb/block_size=7MiB": {
+  "block_size": 7340032,
+  "buffer_size": null
+ },
+ "gcs/wb/block_size=None": {
+  "block_size": 16777216,
+  "buffer_size": null
+ },
+ "gcs/wb/default": {
+  "block_size": 16777216,
+  "buffer_size": null
+ },
+ "http+opts/rb/block_size=0": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": 3145728
+ },
+ "http+opts/rb/block_size=7MiB": {
+  "block_size": 7340032,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": 3145728
+ },
+ "http+opts/rb/block_size=None": {
+  "block_size": 1048576,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": 3145728
+ },
+ "http+opts/rb/cache_options": {
+  "block_size": 1048576,
+  "cache_type": "readahead",
+  "concurrency": 4,
+  "max_blocks": 3,
+  "request_size": 2097152
+ },
+ "http+opts/rb/cache_options={}": {
+  "block_size": 1048576,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": 3145728
+ },
+ "http+opts/rb/cache_type=blockcache": {
+  "block_size": 1048576,
+  "cache_type": "blockcache",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": 3145728
+ },
+ "http+opts/rb/default": {
+  "block_size": 1048576,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": 3145728
+ },
+ "http+opts/wb/block_size=7MiB": {
+  "block_size": 7340032,
+  "buffer_size": null
+ },
+ "http+opts/wb/block_size=None": {
+  "block_size": null,
+  "buffer_size": null
+ },
+ "http+opts/wb/default": {
+  "block_size": null,
+  "buffer_size": null
+ },
+ "http/rb/block_size=0": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "http/rb/block_size=7MiB": {
+  "block_size": 7340032,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "http/rb/block_size=None": {
+  "block_size": 5242880,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "http/rb/cache_options": {
+  "block_size": 5242880,
+  "cache_type": "readahead",
+  "concurrency": 4,
+  "max_blocks": 3,
+  "request_size": 2097152
+ },
+ "http/rb/cache_options={}": {
+  "block_size": 5242880,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "http/rb/cache_type=blockcache": {
+  "block_size": 5242880,
+  "cache_type": "blockcache",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "http/rb/default": {
+  "block_size": 5242880,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "http/wb/block_size=7MiB": {
+  "block_size": 7340032,
+  "buffer_size": null
+ },
+ "http/wb/block_size=None": {
+  "block_size": null,
+  "buffer_size": null
+ },
+ "http/wb/default": {
+  "block_size": null,
+  "buffer_size": null
+ },
+ "local/rb/block_size=0": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "local/rb/block_size=7MiB": {
+  "block_size": 7340032,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "local/rb/block_size=None": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "local/rb/cache_options": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": 4,
+  "max_blocks": 3,
+  "request_size": 2097152
+ },
+ "local/rb/cache_options={}": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "local/rb/cache_type=blockcache": {
+  "block_size": null,
+  "cache_type": "blockcache",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "local/rb/default": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "local/wb/block_size=7MiB": {
+  "block_size": 7340032,
+  "buffer_size": null
+ },
+ "local/wb/block_size=None": {
+  "block_size": null,
+  "buffer_size": null
+ },
+ "local/wb/default": {
+  "block_size": null,
+  "buffer_size": null
+ },
+ "memory/rb/block_size=0": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "memory/rb/block_size=7MiB": {
+  "block_size": 7340032,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "memory/rb/block_size=None": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "memory/rb/cache_options": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": 4,
+  "max_blocks": 3,
+  "request_size": 2097152
+ },
+ "memory/rb/cache_options={}": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "memory/rb/cache_type=blockcache": {
+  "block_size": null,
+  "cache_type": "blockcache",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "memory/rb/default": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "memory/wb/block_size=7MiB": {
+  "block_size": 7340032,
+  "buffer_size": null
+ },
+ "memory/wb/block_size=None": {
+  "block_size": null,
+  "buffer_size": null
+ },
+ "memory/wb/default": {
+  "block_size": null,
+  "buffer_size": null
+ },
+ "s3+opts/rb/block_size=0": {
+  "block_size": 8388608,
+  "cache_type": "none",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "s3+opts/rb/block_size=7MiB": {
+  "block_size": 7340032,
+  "cache_type": "none",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "s3+opts/rb/block_size=None": {
+  "block_size": 8388608,
+  "cache_type": "none",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "s3+opts/rb/cache_options": {
+  "block_size": 8388608,
+  "cache_type": "none",
+  "concurrency": 4,
+  "max_blocks": 3,
+  "request_size": 2097152
+ },
+ "s3+opts/rb/cache_options={}": {
+  "block_size": 8388608,
+  "cache_type": "none",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "s3+opts/rb/cache_type=blockcache": {
+  "block_size": 8388608,
+  "cache_type": "blockcache",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "s3+opts/rb/default": {
+  "block_size": 8388608,
+  "cache_type": "none",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "s3+opts/wb/block_size=7MiB": {
+  "block_size": 7340032,
+  "buffer_size": null
+ },
+ "s3+opts/wb/block_size=None": {
+  "block_size": 8388608,
+  "buffer_size": null
+ },
+ "s3+opts/wb/default": {
+  "block_size": 8388608,
+  "buffer_size": null
+ },
+ "s3/rb/block_size=0": {
+  "block_size": 52428800,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "s3/rb/block_size=7MiB": {
+  "block_size": 7340032,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "s3/rb/block_size=None": {
+  "block_size": 52428800,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "s3/rb/cache_options": {
+  "block_size": 52428800,
+  "cache_type": "readahead",
+  "concurrency": 4,
+  "max_blocks": 3,
+  "request_size": 2097152
+ },
+ "s3/rb/cache_options={}": {
+  "block_size": 52428800,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "s3/rb/cache_type=blockcache": {
+  "block_size": 52428800,
+  "cache_type": "blockcache",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "s3/rb/default": {
+  "block_size": 52428800,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "s3/wb/block_size=7MiB": {
+  "block_size": 7340032,
+  "buffer_size": null
+ },
+ "s3/wb/block_size=None": {
+  "block_size": 52428800,
+  "buffer_size": null
+ },
+ "s3/wb/default": {
+  "block_size": 52428800,
+  "buffer_size": null
+ },
+ "sftp/rb/block_size=0": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "sftp/rb/block_size=7MiB": {
+  "block_size": 7340032,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "sftp/rb/block_size=None": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "sftp/rb/cache_options": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": 4,
+  "max_blocks": 3,
+  "request_size": 2097152
+ },
+ "sftp/rb/cache_options={}": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "sftp/rb/cache_type=blockcache": {
+  "block_size": null,
+  "cache_type": "blockcache",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "sftp/rb/default": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "sftp/wb/block_size=7MiB": {
+  "block_size": 7340032,
+  "buffer_size": null
+ },
+ "sftp/wb/block_size=None": {
+  "block_size": null,
+  "buffer_size": null
+ },
+ "sftp/wb/default": {
+  "block_size": null,
+  "buffer_size": null
+ },
+ "smb/rb/block_size=0": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "smb/rb/block_size=7MiB": {
+  "block_size": 7340032,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "smb/rb/block_size=None": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "smb/rb/cache_options": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": 4,
+  "max_blocks": 3,
+  "request_size": 2097152
+ },
+ "smb/rb/cache_options={}": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "smb/rb/cache_type=blockcache": {
+  "block_size": null,
+  "cache_type": "blockcache",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "smb/rb/default": {
+  "block_size": null,
+  "cache_type": "readahead",
+  "concurrency": null,
+  "max_blocks": null,
+  "request_size": null
+ },
+ "smb/wb/block_size=7MiB": {
+  "block_size": 7340032,
+  "buffer_size": null
+ },
+ "smb/wb/block_size=None": {
+  "block_size": null,
+  "buffer_size": null
+ },
+ "smb/wb/default": {
+  "block_size": null,
+  "buffer_size": null
+ }
+}

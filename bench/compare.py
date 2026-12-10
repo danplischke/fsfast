@@ -58,6 +58,13 @@ def load(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text())
 
 
+def net_profile(doc: dict[str, Any]) -> str | None:
+    """Name of the bench/netem network profile a document was measured
+    under (``bench/run.py --net-profile``), or None for plain loopback."""
+    net = (doc.get("meta") or {}).get("net_profile") or {}
+    return (net.get("profile") or {}).get("name")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -82,7 +89,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     a = ap.parse_args(argv)
 
-    cur = values(load(a.current))
+    cur_doc = load(a.current)
+    cur = values(cur_doc)
+    cur_net = net_profile(cur_doc)
     refs: dict[Key, list[float]] = {}
     units: dict[Key, str] = {}
     if a.baseline:
@@ -99,7 +108,20 @@ def main(argv: list[str] | None = None) -> int:
         )
     for p in docs:
         try:
-            for k, (unit, v) in values(load(p)).items():
+            doc = load(p)
+            # Numbers measured under different network profiles (or one
+            # under a profile and one on loopback) are not comparable.
+            if net_profile(doc) != cur_net:
+                msg = (
+                    f"{p}: network profile {net_profile(doc)} != current "
+                    f"{cur_net} (bench/netem)"
+                )
+                if a.baseline:
+                    print(f"cannot compare {msg}", file=sys.stderr)
+                    return 2
+                print(f"ignoring {msg}", file=sys.stderr)
+                continue
+            for k, (unit, v) in values(doc).items():
                 refs.setdefault(k, []).append(v)
                 units[k] = unit
         except (OSError, json.JSONDecodeError) as e:

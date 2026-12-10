@@ -15,6 +15,10 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyString;
 
+use fsfast_engine::tune::pins::KnobReport;
+use fsfast_engine::tune::registry::RegistrySnapshot;
+use fsfast_engine::tune::signals::{SftpSignals, SmbSignals};
+
 use crate::out::PyOut;
 
 /// The concrete backend object behind a [`DynFileSystem`], for
@@ -30,6 +34,89 @@ pub(crate) struct Built {
     /// The backend's own wire-request counters, for backends that keep
     /// them (network backends); `None` for in-process ones.
     pub wire: Option<Arc<fsfast_engine::Stats>>,
+    /// The backend's knob report and hidden signals (`stats()`), for
+    /// backends that have them.
+    pub tune: Option<Arc<dyn BackendTune>>,
+}
+
+/// What a backend reports to `stats()` beyond its counters (ADR-0004 step
+/// 7): its knobs with sources and its protocol-specific signals.
+pub(crate) trait BackendTune: Send + Sync {
+    /// Effective knob values with their sources.
+    fn knobs(&self) -> KnobReport;
+    /// The endpoint registry of an HTTP backend.
+    fn endpoints(&self) -> Option<RegistrySnapshot> {
+        None
+    }
+    /// SMB credit signals.
+    fn smb(&self) -> Option<SmbSignals> {
+        None
+    }
+    /// SFTP window signals.
+    fn sftp(&self) -> Option<SftpSignals> {
+        None
+    }
+}
+
+#[cfg(feature = "s3")]
+impl BackendTune for fsfast_s3::S3FileSystem {
+    fn knobs(&self) -> KnobReport {
+        fsfast_s3::S3FileSystem::knobs(self)
+    }
+    fn endpoints(&self) -> Option<RegistrySnapshot> {
+        // `None` until the lazily built client exists: report it empty.
+        Some(self.registry_snapshot().unwrap_or_default())
+    }
+}
+
+#[cfg(feature = "gcs")]
+impl BackendTune for fsfast_gcs::GCSFileSystem {
+    fn knobs(&self) -> KnobReport {
+        fsfast_gcs::GCSFileSystem::knobs(self)
+    }
+    fn endpoints(&self) -> Option<RegistrySnapshot> {
+        Some(self.http_client().registry().snapshot())
+    }
+}
+
+#[cfg(feature = "azure")]
+impl BackendTune for fsfast_azure::AzureBlobFileSystem {
+    fn knobs(&self) -> KnobReport {
+        fsfast_azure::AzureBlobFileSystem::knobs(self)
+    }
+    fn endpoints(&self) -> Option<RegistrySnapshot> {
+        Some(self.http_client().registry().snapshot())
+    }
+}
+
+#[cfg(feature = "http")]
+impl BackendTune for fsfast_http::HttpFileSystem {
+    fn knobs(&self) -> KnobReport {
+        fsfast_http::HttpFileSystem::knobs(self)
+    }
+    fn endpoints(&self) -> Option<RegistrySnapshot> {
+        Some(self.client().registry().snapshot())
+    }
+}
+
+#[cfg(feature = "smb")]
+impl BackendTune for fsfast_smb::SmbFileSystem {
+    fn knobs(&self) -> KnobReport {
+        fsfast_smb::SmbFileSystem::knobs(self)
+    }
+    fn smb(&self) -> Option<SmbSignals> {
+        Some(self.signals())
+    }
+}
+
+#[cfg(feature = "sftp")]
+impl BackendTune for fsfast_sftp::SftpFileSystem {
+    fn knobs(&self) -> KnobReport {
+        fsfast_sftp::SftpFileSystem::knobs(self)
+    }
+    fn sftp(&self) -> Option<SftpSignals> {
+        Some(self.signals())
+    }
 }
 
 impl Built {
@@ -41,6 +128,19 @@ impl Built {
             fs: fs.clone(),
             any: fs,
             wire: None,
+            tune: None,
+        }
+    }
+
+    /// Wrap a concrete backend that reports knobs and signals.
+    #[allow(dead_code)] // unused only in a build without a network backend
+    fn tuned<T: fsfast_core::FileSystem + BackendTune + 'static>(fs: T) -> Built {
+        let fs = Arc::new(fs);
+        Built {
+            fs: fs.clone(),
+            any: fs.clone(),
+            wire: None,
+            tune: Some(fs),
         }
     }
 
@@ -164,42 +264,47 @@ fn build_memory(opts: Options) -> Result<Built> {
 fn build_http(opts: Options) -> Result<Built> {
     let fs = fsfast_http::HttpFileSystem::from_options(opts)?;
     let wire = fs.client().stats().clone();
-    Ok(Built::new(fs).with_wire(wire))
+    Ok(Built::tuned(fs).with_wire(wire))
 }
 
 #[cfg(feature = "s3")]
 fn build_s3(opts: Options) -> Result<Built> {
     let fs = fsfast_s3::S3FileSystem::from_options(opts)?;
     let wire = fs.stats().clone();
-    Ok(Built::new(fs).with_wire(wire))
+    Ok(Built::tuned(fs).with_wire(wire))
 }
 
 #[cfg(feature = "smb")]
 fn build_smb(opts: Options) -> Result<Built> {
     let fs = fsfast_smb::SmbFileSystem::from_options(opts)?;
     let wire = fs.stats().clone();
-    Ok(Built::new(fs).with_wire(wire))
+    Ok(Built::tuned(fs).with_wire(wire))
 }
 
 #[cfg(feature = "sftp")]
 fn build_sftp(opts: Options) -> Result<Built> {
     let fs = fsfast_sftp::SftpFileSystem::from_options(opts)?;
     let wire = fs.stats().clone();
-    Ok(Built::new(fs).with_wire(wire))
+    Ok(Built::tuned(fs).with_wire(wire))
 }
 
 #[cfg(feature = "gcs")]
 fn build_gcs(opts: Options) -> Result<Built> {
     let fs = fsfast_gcs::GCSFileSystem::from_options(opts)?;
     let wire = fs.stats().clone();
-    Ok(Built::new(fs).with_wire(wire))
+    Ok(Built::tuned(fs).with_wire(wire))
 }
 
 #[cfg(feature = "azure")]
 fn build_azure(opts: Options) -> Result<Built> {
     let fs = fsfast_azure::AzureBlobFileSystem::from_options(opts)?;
     let wire = fs.stats().clone();
-    Ok(Built::new(fs).with_wire(wire))
+    Ok(Built::tuned(fs).with_wire(wire))
+}
+
+#[cfg(feature = "sim")]
+fn build_sim(opts: Options) -> Result<Built> {
+    Ok(Built::new(fsfast_sim::hostfs::HostFs::from_options(opts)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -226,6 +331,17 @@ static LOCAL: Backend = Backend::new(
 
 #[cfg(feature = "memory")]
 static MEMORY: Backend = Backend::new(&["memory"], build_memory, false, &[&["created"]]);
+
+/// Test-only simulated backend (`sim` feature; docs/DST_PLAN.md 8.7).
+/// Its entries come from the memory substrate.
+#[cfg(feature = "sim")]
+static SIM: Backend = Backend::new(
+    fsfast_sim::hostfs::PROTOCOLS,
+    build_sim,
+    false,
+    &[&["created"]],
+)
+.with_ext(crate::sim::ext);
 
 #[cfg(feature = "http")]
 static HTTP: Backend = Backend::new(
@@ -475,6 +591,8 @@ pub(crate) static BACKENDS: &[&Backend] = &[
     &GCS,
     #[cfg(feature = "azure")]
     &AZURE,
+    #[cfg(feature = "sim")]
+    &SIM,
 ];
 
 /// The backend serving `protocol`.

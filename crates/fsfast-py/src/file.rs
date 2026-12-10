@@ -13,7 +13,10 @@
 //! some parent thread held at the fork. In the child, a reader therefore
 //! abandons (leaks) that state and continues on a fresh reader over the same
 //! handle at the same position; a writer belongs to the parent, so writing
-//! to it raises and closing it abandons it without committing.
+//! to it raises and closing it abandons it without committing. The state
+//! lock itself may have been held at the fork by a parent thread parked in
+//! an operation; the child takes it over instead of waiting for a thread
+//! that does not exist there ([`crate::owned`], finding F-p1-015).
 
 use std::io::SeekFrom;
 use std::sync::Arc;
@@ -28,6 +31,7 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 use crate::buffer::{ReadSource, WriteTarget};
 use crate::convert::{bytes_from_py, bytes_to_py, info_to_py, zeroed_bytes};
 use crate::errors::to_pyerr;
+use crate::knobs::{ReadKnobs, WriteKnobs};
 use crate::ops::seek_target;
 use crate::owned::OwnedMutex;
 use crate::registry::Backend;
@@ -359,6 +363,8 @@ pub struct RustReader {
     cache_mode: CacheMode,
     backend: &'static Backend,
     stats: Arc<Stats>,
+    /// The per-open values the reader was opened with, and their sources.
+    knobs: ReadKnobs,
 }
 
 impl RustReader {
@@ -369,8 +375,10 @@ impl RustReader {
         path: String,
         backend: &'static Backend,
         stats: Arc<Stats>,
+        knobs: ReadKnobs,
     ) -> Self {
         RustReader {
+            knobs,
             size: reader.size(),
             cache_mode: reader.cache_mode(),
             state: OwnedMutex::new(Some(ReaderState::new(reader, cfg))),
@@ -399,6 +407,17 @@ impl RustReader {
         Ok(st)
     }
 
+    /// [`RustReader::open_state`] for a detached caller holding the state
+    /// lock: inside the fork gate, so that a fork never happens while the
+    /// state is half-updated (a forked child takes the lock over from a
+    /// parent thread, see [`crate::owned`]). The gate is entered after the
+    /// lock: a thread waiting in the gate for a pending fork must not block
+    /// the lock holder's next poll, which needs the gate too.
+    fn open_state_gated<'a>(&self, g: &'a mut Option<ReaderState>) -> Result<&'a mut ReaderState> {
+        let _gate = crate::gate::enter();
+        self.open_state(g)
+    }
+
     /// Run the cheap synchronous `f` on the open reader state: inline when
     /// the state is free (no detach), otherwise after waiting for it with
     /// the interpreter released.
@@ -414,6 +433,8 @@ impl RustReader {
         self.check_reentry()?;
         let r = py.detach(|| {
             let mut g = self.state.lock();
+            // State changes run in the fork gate (see `open_state_gated`).
+            let _gate = crate::gate::enter();
             self.open_state(&mut g).and_then(f)
         });
         raise(py, r)
@@ -439,13 +460,18 @@ impl RustReader {
             // Pending: finish detached, still holding the state (other
             // threads only ever wait for it detached). The next poll
             // registers the real waker.
-            let r = py.detach(move || drive(&slot, fut));
+            let r = py.detach(move || {
+                // Tier C (C1): the state lock is held, detached.
+                crate::failpoint("py.reader.run.locked");
+                drive(&slot, fut)
+            });
             return raise(py, r?);
         }
         self.check_reentry()?;
         let r: PyResult<Result<T>> = py.detach(|| {
             let mut g = self.state.lock();
-            match self.open_state(&mut g) {
+            crate::failpoint("py.reader.run.locked");
+            match self.open_state_gated(&mut g) {
                 Ok(st) => drive(&slot, f(st)),
                 Err(e) => Ok(Err(e)),
             }
@@ -475,7 +501,7 @@ impl RustReader {
         let dst = buf.as_mut_slice();
         let r: PyResult<Result<usize>> = py.detach(|| {
             let mut g = self.state.lock();
-            match self.open_state(&mut g) {
+            match self.open_state_gated(&mut g) {
                 Ok(st) => drive(&slot, st.read_into(dst)),
                 Err(e) => Ok(Err(e)),
             }
@@ -576,7 +602,7 @@ impl RustReader {
         let dst = target.as_mut_slice();
         let r: PyResult<Result<usize>> = py.detach(|| {
             let mut g = self.state.lock();
-            match self.open_state(&mut g) {
+            match self.open_state_gated(&mut g) {
                 Ok(st) => drive(&slot, st.read_into(dst)),
                 Err(e) => Ok(Err(e)),
             }
@@ -688,7 +714,12 @@ impl RustReader {
         let slot = runtime();
         let r: PyResult<Result<()>> = py.detach(|| {
             let mut g = self.state.lock();
-            match g.take() {
+            // State changes run in the fork gate (see `open_state_gated`).
+            let taken = {
+                let _gate = crate::gate::enter();
+                g.take()
+            };
+            match taken {
                 Some(st) if st.generation != fork_generation() => {
                     // Opened before a fork: never touch the parent's tasks
                     // (or a handle bound to its runtime) here.
@@ -735,6 +766,17 @@ impl RustReader {
             CacheMode::Blocks(_) => "blockcache",
             CacheMode::Whole => "all",
         }
+    }
+
+    /// The per-open values the file was opened with: `{name: {"value": v,
+    /// "source": "explicit" | "default"}}` for `cache_type`, `block_size`,
+    /// `max_blocks`, `request_size` and `concurrency`. `source` is
+    /// `explicit` when the caller of `open()` gave the value, `default`
+    /// when a class or filesystem default applied (`value` set) or the
+    /// backend's own default does (`value` is `None`).
+    #[getter]
+    fn knobs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.knobs.to_py(py)
     }
 
     /// The info dict observed when the file was opened.
@@ -868,6 +910,8 @@ pub struct RustWriter {
     state: OwnedMutex<WriterState>,
     path: String,
     stats: Arc<Stats>,
+    /// The per-open values the writer was opened with, and their sources.
+    knobs: WriteKnobs,
 }
 
 impl RustWriter {
@@ -876,8 +920,10 @@ impl RustWriter {
         path: String,
         buffer_size: usize,
         stats: Arc<Stats>,
+        knobs: WriteKnobs,
     ) -> Self {
         RustWriter {
+            knobs,
             state: OwnedMutex::new(WriterState {
                 handle: Some(handle),
                 buf: BytesMut::new(),
@@ -917,7 +963,13 @@ impl RustWriter {
         }
         let r: PyResult<Result<T>> = py.detach(|| {
             let mut g = self.state.lock();
-            g.check_fork();
+            {
+                // State changes run in the fork gate (see
+                // `RustReader::open_state_gated`).
+                let _gate = crate::gate::enter();
+                g.check_fork();
+            }
+            crate::failpoint("py.writer.run.locked");
             drive(&slot, f(&mut g))
         });
         raise(py, r?)
@@ -1044,6 +1096,14 @@ impl RustWriter {
     #[getter]
     fn path(&self) -> &str {
         &self.path
+    }
+
+    /// The per-open values the file was opened with: `{name: {"value": v,
+    /// "source": "explicit" | "default"}}` for `block_size` (part-size
+    /// hint) and `buffer_size` (see `RustReader.knobs`).
+    #[getter]
+    fn knobs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.knobs.to_py(py)
     }
 
     fn __repr__(&self) -> String {

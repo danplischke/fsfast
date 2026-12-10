@@ -39,6 +39,9 @@ pub(crate) struct Credits {
     next_mid: AtomicU64,
     /// Credits the client tries to hold (available + outstanding).
     target: u32,
+    /// Requests that found too few credits and had to wait (a tuner
+    /// signal; counting does not change how credits are granted).
+    waits: AtomicU64,
 }
 
 impl Credits {
@@ -49,7 +52,13 @@ impl Credits {
             outstanding: AtomicI64::new(0),
             next_mid: AtomicU64::new(0),
             target: u32::from(target.max(1)),
+            waits: AtomicU64::new(0),
         }
+    }
+
+    /// Requests that had to wait for credits so far.
+    pub fn waits(&self) -> u64 {
+        self.waits.load(Ordering::Relaxed)
     }
 
     /// Credits available right now.
@@ -88,6 +97,9 @@ impl Credits {
     /// otherwise wait forever).
     pub async fn acquire(&self, n: u32) -> Result<SemaphorePermit<'_>> {
         let n = n.max(1);
+        if self.available() < n as usize {
+            self.waits.fetch_add(1, Ordering::Relaxed);
+        }
         let acquire = self.sem.acquire_many(n);
         tokio::pin!(acquire);
         loop {

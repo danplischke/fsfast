@@ -13,12 +13,14 @@ use fsfast_core::{
     ByteRange, Capabilities, Error, ErrorKind, FileInfo, FileSystem, IoHints, Options, ReadHandle,
     ReadOptions, Result, WriteHandle, WriteMode, WriteOptions, async_trait, path,
 };
-use fsfast_engine::stats::{OpKind, Stats};
+use fsfast_engine::stats::{OpKind, RequestRecord, Stats};
+use fsfast_engine::tune::pins::{DEFAULT_CONCURRENCY_PINS, Knob, KnobReport};
+use fsfast_engine::tune::signals::SftpSignals;
 
 use crate::error::{refine, sftp_code};
-use crate::handle::{SftpReadHandle, SftpWriteHandle, Undo};
+use crate::handle::{SftpReadHandle, SftpWriteHandle, Undo, WindowStats};
 use crate::info::file_info;
-use crate::options::SftpConfig;
+use crate::options::{self, SftpConfig};
 use crate::pool::{Lease, Pool};
 use crate::proto::{FileAttributes, Limits, NameEntry, Request, Statvfs, open_flags, status};
 use crate::session::{
@@ -51,6 +53,7 @@ struct FsInner {
     cfg: Arc<SftpConfig>,
     pool: Pool,
     stats: Arc<Stats>,
+    windows: Arc<WindowStats>,
 }
 
 /// fsspec-compatible SFTP filesystem (`sftp://`, `ssh://`).
@@ -110,6 +113,7 @@ impl SftpFileSystem {
                 pool: Pool::new(cfg.clone()),
                 cfg,
                 stats: Arc::new(Stats::new()),
+                windows: Arc::default(),
             }),
         }
     }
@@ -122,6 +126,48 @@ impl SftpFileSystem {
     /// The configuration.
     pub fn config(&self) -> &SftpConfig {
         &self.inner.cfg
+    }
+
+    /// The effective knob values with their sources (ADR-0004 §6). In A0b
+    /// every value is the one the options give; only sources are new. A
+    /// chunk size of 0 means "negotiated with the server" (the default).
+    pub fn knobs(&self) -> KnobReport {
+        let c = &self.inner.cfg;
+        let d = SftpConfig::new(String::new());
+        KnobReport::build(
+            options::PINS,
+            &c.sources,
+            DEFAULT_CONCURRENCY_PINS,
+            &[
+                (
+                    Knob::SftpChunk,
+                    c.read_chunk_size.unwrap_or(0) as u64,
+                    d.read_chunk_size.unwrap_or(0) as u64,
+                ),
+                (
+                    Knob::SftpMaxInflight,
+                    c.max_inflight as u64,
+                    d.max_inflight as u64,
+                ),
+                (
+                    Knob::Connections,
+                    c.connections as u64,
+                    d.connections as u64,
+                ),
+                (Knob::CoalesceGap, 256 << 10, 256 << 10),
+                (Knob::MaxCoalesced, 8 << 20, 8 << 20),
+            ],
+        )
+    }
+
+    /// The READ-window signals over this filesystem's handles.
+    pub fn signals(&self) -> SftpSignals {
+        let (window_max, window_last) = self.inner.windows.get();
+        SftpSignals {
+            window_max,
+            window_last,
+            inflight_max: self.inner.cfg.max_inflight as u64,
+        }
     }
 
     /// fsspec's `temppath` (where transactions stage files).
@@ -166,6 +212,22 @@ impl SftpFileSystem {
         F: Fn(Lease) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
+        self.run_sized(op, idempotent, f, |_| 0).await
+    }
+
+    /// [`Self::run`] whose recorded request carries `payload(&result)` bytes
+    /// received (F-a0-004: `ops[kind].bytes` and the size buckets).
+    async fn run_sized<T, F, Fut>(
+        &self,
+        op: OpKind,
+        idempotent: bool,
+        f: F,
+        payload: impl Fn(&T) -> u64,
+    ) -> Result<T>
+    where
+        F: Fn(Lease) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
         let start = Instant::now();
         let mut retried = false;
         let r = loop {
@@ -188,9 +250,10 @@ impl SftpFileSystem {
                 r => break r,
             }
         };
-        self.inner
-            .stats
-            .record_request(op, start.elapsed(), r.is_ok());
+        self.inner.stats.record(&RequestRecord {
+            bytes_in: r.as_ref().map_or(0, &payload),
+            ..RequestRecord::new(op, start.elapsed(), r.is_ok())
+        });
         if r.is_err() {
             self.inner.stats.add_error();
         }
@@ -480,7 +543,8 @@ impl SftpFileSystem {
             file_info(name, &attrs),
             self.inner.cfg.max_inflight,
             self.inner.stats.clone(),
-        ))
+        )
+        .with_window_stats(self.inner.windows.clone()))
     }
 
     async fn copy_between(
@@ -623,34 +687,39 @@ impl FileSystem for SftpFileSystem {
 
     async fn cat_file(&self, p: &str, range: ByteRange) -> Result<Bytes> {
         let p = p.to_owned();
-        self.run(OpKind::Read, true, move |s| {
-            let p = p.clone();
-            async move {
-                let h = self.open_read_on(s, &p, &ReadOptions::default()).await?;
-                // Read to the server's EOF, not to the size STAT reported
-                // (paramiko does): /proc-style files report size 0, and the
-                // file may grow or shrink after the STAT. Only a suffix
-                // range needs the size to know where to start.
-                let (start, end) = match range {
-                    ByteRange::Full => (0, None),
-                    ByteRange::From(s) => (s, None),
-                    ByteRange::Bounded { start, end } => (start, Some(end.max(start))),
-                    ByteRange::Suffix(_) => {
-                        let r = range.resolve(h.size());
-                        (r.start, None)
-                    }
-                };
-                let out = if end.is_none_or(|e| e > start) {
-                    h.pipeline_to_eof(start, end).collect().await?
-                } else {
-                    Bytes::new()
-                };
-                self.inner.stats.add_bytes_read(out.len() as u64);
-                // Dropping the handle sends CLOSE without waiting for it.
-                drop(h);
-                Ok(out)
-            }
-        })
+        self.run_sized(
+            OpKind::Read,
+            true,
+            move |s| {
+                let p = p.clone();
+                async move {
+                    let h = self.open_read_on(s, &p, &ReadOptions::default()).await?;
+                    // Read to the server's EOF, not to the size STAT reported
+                    // (paramiko does): /proc-style files report size 0, and the
+                    // file may grow or shrink after the STAT. Only a suffix
+                    // range needs the size to know where to start.
+                    let (start, end) = match range {
+                        ByteRange::Full => (0, None),
+                        ByteRange::From(s) => (s, None),
+                        ByteRange::Bounded { start, end } => (start, Some(end.max(start))),
+                        ByteRange::Suffix(_) => {
+                            let r = range.resolve(h.size());
+                            (r.start, None)
+                        }
+                    };
+                    let out = if end.is_none_or(|e| e > start) {
+                        h.pipeline_to_eof(start, end).collect().await?
+                    } else {
+                        Bytes::new()
+                    };
+                    self.inner.stats.add_bytes_read(out.len() as u64);
+                    // Dropping the handle sends CLOSE without waiting for it.
+                    drop(h);
+                    Ok(out)
+                }
+            },
+            |b: &Bytes| b.len() as u64,
+        )
         .await
     }
 
@@ -1032,11 +1101,13 @@ impl FileSystem for SftpFileSystem {
             f.flush()
         });
         let start = Instant::now();
+        let mut got = 0u64;
         let read = async {
             // To the server's EOF, not the STAT size (see cat_file).
             let mut p = h.pipeline_to_eof(0, None);
             while let Some(c) = p.next_chunk().await? {
                 self.inner.stats.add_bytes_read(c.len() as u64);
+                got += c.len() as u64;
                 if tx.send(c.chunks().to_vec()).await.is_err() {
                     break;
                 }
@@ -1051,9 +1122,12 @@ impl FileSystem for SftpFileSystem {
             .map_err(|e| Error::from(e).with_path(local.display().to_string()));
         let _ = h.close().await;
         let res = read.and(written);
-        self.inner
-            .stats
-            .record_request(OpKind::Read, start.elapsed(), res.is_ok());
+        // F-a0-004: one record for the whole pipelined download, with its
+        // payload (no TTFB: the latency covers the whole transfer).
+        self.inner.stats.record(&RequestRecord {
+            bytes_in: if res.is_ok() { got } else { 0 },
+            ..RequestRecord::new(OpKind::Read, start.elapsed(), res.is_ok())
+        });
         if res.is_err() {
             let _ = tokio::fs::remove_file(local).await;
         }

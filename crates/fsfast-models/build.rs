@@ -1,0 +1,278 @@
+//! Generate the model sources (docs/dst/concurrency.md).
+//!
+//! For each checker (`loom`, `shuttle`) and each variant (`base` plus one
+//! per planted mutant), copy the production sources of fsfast-engine's pure
+//! state machines into `OUT_DIR`:
+//!
+//! * `src/elastic.rs` (debt accounting over a semaphore),
+//! * `src/sm/window.rs` (AIMD limit/epoch/success CAS loops),
+//! * `src/sm/budget.rs` (memory budget accounting, resize, resize-aware wait),
+//! * `src/sm/upload.rs` (part-uploader scheduling policy),
+//!
+//! with their `use` lines pointed at the checker's primitives
+//! (`crate::<checker>_rt`), the production tests cut off, inner doc comments
+//! turned into plain comments (not allowed in an `include!`d file) and
+//! `pub(crate)` widened to `pub` (the model tests are integration tests).
+//! A mutant variant additionally applies one textual change to one file.
+//!
+//! Every rewrite and every mutant must match exactly once. Otherwise the
+//! generated file is a `compile_error!` naming the rule, so a production
+//! change breaks the models loudly instead of silently testing stale code:
+//! update the rule here (and the mutant table in docs/dst/concurrency.md).
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+/// One production file and the imports to rewrite (`{rt}` = checker).
+struct Source {
+    module: &'static str,
+    path: &'static str,
+    imports: &'static [(&'static str, &'static str)],
+}
+
+const SOURCES: &[Source] = &[
+    Source {
+        module: "elastic",
+        path: "elastic.rs",
+        imports: &[
+            (
+                "use std::sync::atomic::{AtomicUsize, Ordering};",
+                "use crate::{rt}_rt::atomic::{AtomicUsize, Ordering};",
+            ),
+            (
+                "use tokio::sync::Semaphore;",
+                "use crate::{rt}_rt::Semaphore;",
+            ),
+        ],
+    },
+    Source {
+        module: "window",
+        path: "sm/window.rs",
+        imports: &[(
+            "use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};",
+            "use crate::{rt}_rt::atomic::{AtomicU64, AtomicUsize, Ordering};",
+        )],
+    },
+    Source {
+        module: "budget",
+        path: "sm/budget.rs",
+        imports: &[
+            (
+                "use std::sync::atomic::{AtomicUsize, Ordering};",
+                "use crate::{rt}_rt::atomic::{AtomicUsize, Ordering};",
+            ),
+            ("use parking_lot::Mutex;", "use crate::{rt}_rt::Mutex;"),
+            ("use tokio::sync::Notify;", "use crate::{rt}_rt::Notify;"),
+            (
+                "use crate::elastic::{ElasticSemaphore, MAX_PERMITS};",
+                "use super::elastic::{ElasticSemaphore, MAX_PERMITS};",
+            ),
+        ],
+    },
+    Source {
+        module: "upload",
+        path: "sm/upload.rs",
+        imports: &[],
+    },
+];
+
+/// A planted bug: in `module`, `from` (exactly once) becomes `to`.
+struct Mutant {
+    id: &'static str,
+    module: &'static str,
+    class: &'static str,
+    what: &'static str,
+    from: &'static str,
+    to: &'static str,
+}
+
+const MUTANTS: &[Mutant] = &[
+    Mutant {
+        id: "lost_wakeup_resize",
+        module: "budget",
+        class: "lost wake-up",
+        what: "resize wakes the waiters before it stores the new capacity: a waiter re-reads the old capacity, keeps its stale clamp and is never woken again",
+        from: "            self.capacity.store(new, Ordering::Release);\n        }\n        self.resized.notify_waiters();",
+        to: "            self.resized.notify_waiters(); // MUTANT: wake before the store\n            self.capacity.store(new, Ordering::Release);\n        }",
+    },
+    Mutant {
+        id: "lost_wakeup_arm",
+        module: "budget",
+        class: "lost wake-up",
+        what: "the waiter reads the capacity before it registers for resize notifications: a resize in between is missed",
+        from: "            let resized = self.resized.notified();\n            tokio::pin!(resized);\n            resized.as_mut().enable();\n            let want = bytes.min(self.capacity());",
+        to: "            let want = bytes.min(self.capacity()); // MUTANT: read before arming\n            let resized = self.resized.notified();\n            tokio::pin!(resized);\n            resized.as_mut().enable();",
+    },
+    Mutant {
+        id: "permit_leak",
+        module: "elastic",
+        class: "permit leak",
+        what: "try_acquire keeps the excess of a grant when debt appeared concurrently (between reconcile and repay) instead of handing it back",
+        from: "                // Debt appeared concurrently: it takes precedence.\n                self.give(n as usize - paid);",
+        to: "                // MUTANT: the excess is not handed back\n                let _ = paid;",
+    },
+    Mutant {
+        id: "double_release",
+        module: "elastic",
+        class: "double release",
+        what: "reconcile returns every forgotten permit when another thread repaid part of the debt concurrently, although part of them already repaid debt",
+        from: "                self.sem.add_permits(got - paid);",
+        to: "                self.sem.add_permits(got); // MUTANT: the repaid part released again",
+    },
+    Mutant {
+        id: "budget_underflow",
+        module: "elastic",
+        class: "budget underflow",
+        what: "repay reads the debt and subtracts it non-atomically (check-then-act): two concurrent releases both repay the same debt and the counter wraps below zero",
+        from: "            match self.debt.compare_exchange_weak(\n                debt,\n                debt - pay,\n                Ordering::AcqRel,\n                Ordering::Acquire,\n            ) {\n                Ok(_) => return pay,\n                Err(actual) => debt = actual,\n            }",
+        to: "            // MUTANT: check-then-act instead of a CAS\n            self.debt.fetch_sub(pay, Ordering::AcqRel);\n            if pay > 0 { return pay; }\n            debt = 0;",
+    },
+    Mutant {
+        id: "resize_race",
+        module: "budget",
+        class: "budget underflow",
+        what: "resize runs without its lock: two concurrent resizes read the same old capacity and the semaphore's permits no longer match the stored capacity",
+        from: "            let _l = self.resize_lock.lock();",
+        to: "            let _l = (); // MUTANT: no resize lock",
+    },
+    Mutant {
+        id: "aimd_lost_update",
+        module: "window",
+        class: "permit leak (lost update)",
+        what: "the decrease writes the new limit with a plain store instead of a CAS: an increase between the load and the store is lost while its permit stays in the semaphore",
+        from: "            match self\n                .limit\n                .compare_exchange_weak(cur, new, Ordering::AcqRel, Ordering::Acquire)\n            {",
+        to: "            // MUTANT: store instead of CAS\n            match {\n                self.limit.store(new, Ordering::Release);\n                Ok::<usize, usize>(cur)\n            } {",
+    },
+    Mutant {
+        id: "aimd_double_grow",
+        module: "window",
+        class: "lost update (double increase)",
+        what: "count_success resets the success counter with an unconditional swap instead of a CAS from the value it counted: two threads that both counted `s >= limit` both grow the limit (two increases for one window)",
+        from: "                .compare_exchange(s, 0, Ordering::AcqRel, Ordering::Acquire)\n                .is_ok()",
+        to: "                .swap(0, Ordering::AcqRel) // MUTANT: no CAS\n                < usize::MAX",
+    },
+    Mutant {
+        id: "upload_slot",
+        module: "upload",
+        class: "scheduling bound",
+        what: "the uploader admits one part more than its concurrency (off by one in the slot check)",
+        from: "    in_flight >= concurrency",
+        to: "    in_flight > concurrency // MUTANT: off by one",
+    },
+];
+
+const CHECKERS: [&str; 2] = ["loom", "shuttle"];
+
+fn transform(
+    src: &str,
+    rt: &str,
+    src_rules: &Source,
+    mutant: Option<&Mutant>,
+) -> Result<String, String> {
+    let body = match src.find("\n#[cfg(test)]\nmod tests") {
+        Some(i) => &src[..i + 1],
+        None => src,
+    };
+    let mut out = body.replace("//!", "//").replace("pub(crate) ", "pub ");
+    for (from, to) in src_rules.imports {
+        let to = to.replace("{rt}", rt);
+        match out.matches(from).count() {
+            1 => out = out.replace(from, &to),
+            n => {
+                return Err(format!(
+                    "import `{from}` found {n} times in {}",
+                    src_rules.path
+                ));
+            }
+        }
+    }
+    if let Some(m) = mutant {
+        match out.matches(m.from).count() {
+            1 => out = out.replace(m.from, m.to),
+            n => {
+                return Err(format!(
+                    "mutant `{}`: its text was found {n} times in {}",
+                    m.id, src_rules.path
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn write_if_changed(path: &Path, text: &str) {
+    if std::fs::read_to_string(path).ok().as_deref() != Some(text) {
+        std::fs::write(path, text).expect("write a generated model file");
+    }
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    let engine = manifest.join("../fsfast-engine/src");
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+
+    let sources: Vec<(&Source, Result<String, String>)> = SOURCES
+        .iter()
+        .map(|s| {
+            let p = engine.join(s.path);
+            println!("cargo:rerun-if-changed={}", p.display());
+            let text = std::fs::read_to_string(&p)
+                .map_err(|e| format!("cannot read {}: {e}", p.display()));
+            (s, text)
+        })
+        .collect();
+
+    let mut tree = String::from("// Generated by crates/fsfast-models/build.rs.\n\n");
+    let variants: Vec<Option<&Mutant>> = std::iter::once(None)
+        .chain(MUTANTS.iter().map(Some))
+        .collect();
+    for rt in CHECKERS {
+        let _ = writeln!(tree, "/// The models under {rt}.\npub mod under_{rt} {{");
+        for v in &variants {
+            let vname = v.map_or("base", |m| m.id);
+            let doc = v.map_or_else(
+                || "The production sources, unchanged.".to_string(),
+                |m| format!("Mutant `{}` ({}): {}.", m.id, m.class, m.what),
+            );
+            let _ = writeln!(tree, "    #[doc = {doc:?}]\n    pub mod {vname} {{");
+            for (s, text) in &sources {
+                let m = v.filter(|m| m.module == s.module);
+                let generated = text
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|t| transform(t, rt, s, m))
+                    .unwrap_or_else(|e| {
+                        format!(
+                            "compile_error!({:?});\n",
+                            format!("fsfast-models: {e} (update crates/fsfast-models/build.rs)")
+                        )
+                    });
+                let file = format!("{rt}_{vname}_{}.rs", s.module);
+                write_if_changed(&out_dir.join(&file), &generated);
+                let _ = writeln!(
+                    tree,
+                    "        #[allow(dead_code, unused, clippy::all, clippy::pedantic)]\n        pub mod {} {{\n            include!(concat!(env!(\"OUT_DIR\"), \"/{file}\"));\n        }}",
+                    s.module
+                );
+            }
+            tree.push_str("    }\n");
+        }
+        tree.push_str("}\n\n");
+    }
+    // The mutant table, for the tests and the report.
+    tree.push_str("/// Every planted mutant: `(id, file, class, what)`.\npub const MUTANTS: &[(&str, &str, &str, &str)] = &[\n");
+    for m in MUTANTS {
+        let path = SOURCES
+            .iter()
+            .find(|s| s.module == m.module)
+            .map_or("?", |s| s.path);
+        let _ = writeln!(
+            tree,
+            "    ({:?}, {:?}, {:?}, {:?}),",
+            m.id, path, m.class, m.what
+        );
+    }
+    tree.push_str("];\n");
+    write_if_changed(&out_dir.join("models.rs"), &tree);
+}

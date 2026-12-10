@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use fsfast_core::{ErrorKind, path};
 
-use crate::ctx::{CheckResult, Context, Ctx, expect_err};
+use crate::ctx::{CheckError, CheckResult, Context, Ctx, expect_err};
 
 pub(crate) async fn mkdir_rmdir(ctx: &Ctx) -> CheckResult {
     let d = ctx.path("m");
@@ -84,12 +84,55 @@ pub(crate) async fn mkdir_rmdir(ctx: &Ctx) -> CheckResult {
     ctx.fs.rmdir(&d).await.ctx(format_args!("rmdir({d:?})"))?;
     ctx.expect_missing(&d).await?;
 
+    mkdir_missing_parent(ctx, &d).await?;
+
     let missing = ctx.path("missing");
     expect_err(
         format!("rmdir({missing:?}) of a missing directory"),
         ctx.fs.rmdir(&missing).await,
         &[ErrorKind::NotFound],
     )
+}
+
+/// `mkdir(create_parents=false)` below a missing parent must not create the
+/// parent (F-p1-012). `d` must not exist. The reference implementations
+/// differ, so both answers are accepted:
+/// * fsspec local (`os.mkdir`) raises `FileNotFoundError`: `NotFound`, and
+///   nothing is created;
+/// * fsspec memory records only the leaf; the parent is implied by it and
+///   disappears with it once the leaf is removed.
+async fn mkdir_missing_parent(ctx: &Ctx, d: &str) -> CheckResult {
+    let parent = path::join(d, "p");
+    let leaf = path::join(&parent, "c");
+    match ctx.fs.mkdir(&leaf, false).await {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            ctx.expect_missing(&leaf).await?;
+            ctx.expect_missing(&parent).await?;
+            ctx.expect_missing(d).await
+        }
+        Ok(()) => {
+            ctx.expect_dir(&leaf).await?;
+            ctx.fs
+                .rmdir(&leaf)
+                .await
+                .ctx(format_args!("rmdir({leaf:?})"))?;
+            for p in [leaf.as_str(), parent.as_str(), d] {
+                ctx.expect_missing(p).await.map_err(|e| match e {
+                    CheckError::Failed(m) => CheckError::Failed(format!(
+                        "mkdir({leaf:?}, create_parents=false) with a missing parent \
+                         created the parent: after rmdir({leaf:?}): {m}"
+                    )),
+                    other => other,
+                })?;
+            }
+            Ok(())
+        }
+        Err(e) => fail!(
+            "mkdir({leaf:?}, create_parents=false) with a missing parent: expected \
+             NotFound (or success without creating the parent), got {:?}: {e}",
+            e.kind()
+        ),
+    }
 }
 
 pub(crate) async fn makedirs(ctx: &Ctx) -> CheckResult {

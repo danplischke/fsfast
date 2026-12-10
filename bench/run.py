@@ -1317,6 +1317,14 @@ def report(doc: dict[str, Any]) -> str:
                 f"{run.get('impl')}: run with {run['params_override']} (too slow for the profile's sizes)"
             )
     lines: list[str] = []
+    net = doc.get("meta", {}).get("net_profile")
+    if net:
+        np_ = net["profile"]
+        rate = f"{np_['rate_mbit']:g} Mbit/s" if np_.get("rate_mbit") else "no rate cap"
+        lines.append(
+            f"Network profile `{np_['name']}`: RTT {np_['rtt_ms']:g} ms, {rate} "
+            f"(delay backend {net.get('backend')}, bench/netem)\n"
+        )
     for target, impls in by.items():
         cols = [i for i in IMPLS if i in impls]
         lines.append(f"### {target}\n")
@@ -1400,6 +1408,47 @@ def parse_set(items: list[str]) -> dict[str, int]:
     return out
 
 
+#: Targets a network emulation profile applies to (bench/netem): the ones
+#: that reach a shared test service over TCP. local, memory, the private
+#: nginx of ``http`` and URL targets are not shaped.
+NET_TARGETS = ["s3", "gcs", "azure", "smb", "smb-enc", "sftp"]
+
+
+def net_profile_wrap(a: argparse.Namespace, argv: list[str]) -> int | None:
+    """``--net-profile``: apply the profile, re-run this command inside its
+    network namespace and remove the profile afterwards (unless
+    ``--net-keep``). Returns the inner run's exit status, or ``None`` in the
+    inner run itself (which then proceeds normally)."""
+    sys.path.insert(0, str(HERE / "netem"))
+    import netem
+
+    inner = netem.current_profile()
+    if inner is not None:
+        if inner["profile"]["name"] != a.net_profile:
+            sys.exit(
+                f"--net-profile {a.net_profile} inside profile {inner['profile']['name']}"
+            )
+        return None
+    bad = [t for t in a.targets if t != "all" and t not in NET_TARGETS]
+    if bad:
+        sys.exit(
+            f"--net-profile shapes only {', '.join(NET_TARGETS)} (not {', '.join(bad)})"
+        )
+    cfg = netem.load_config()
+    applied = netem.apply(cfg, a.net_profile, a.net_slot)
+    log(
+        f"net profile {a.net_profile}: {applied.netns}, delay backend {applied.backend}"
+    )
+    try:
+        return subprocess.call(
+            [*netem.exec_prefix(applied.netns), sys.executable, __file__, *argv],
+            env=netem.inner_env(applied),
+        )
+    finally:
+        if not a.net_keep:
+            netem.remove(cfg, a.net_slot)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -1467,8 +1516,25 @@ def main(argv: list[str] | None = None) -> int:
         "implementation replace earlier ones)",
     )
     ap.add_argument(
+        "--net-profile",
+        metavar="NAME",
+        help="run under a network emulation profile of bench/netem/profiles.toml "
+        "(root; network targets only; see docs/BENCHMARKS.md). Default: none, "
+        "plain loopback",
+    )
+    ap.add_argument(
+        "--net-slot", type=int, default=0, help="emulation slot for --net-profile"
+    )
+    ap.add_argument(
+        "--net-keep",
+        action="store_true",
+        help="leave the --net-profile applied after the run",
+    )
+    ap.add_argument(
         "extra", nargs=argparse.REMAINDER, help="arguments after -- go to fsf bench"
     )
+    if argv is None:
+        argv = sys.argv[1:]
     a = ap.parse_args(argv)
 
     if a.report:
@@ -1478,6 +1544,16 @@ def main(argv: list[str] | None = None) -> int:
             print("### fsfast / reference (medians)\n\n" + table)
         print(report(merged))
         return 0
+
+    net: dict[str, Any] | None = None
+    if a.net_profile:
+        rc = net_profile_wrap(a, argv)
+        if rc is not None:
+            return rc
+        sys.path.insert(0, str(HERE / "netem"))
+        import netem
+
+        net = netem.current_profile()
 
     extra = a.extra[1:] if a.extra[:1] == ["--"] else a.extra
     impls = (
@@ -1497,7 +1573,10 @@ def main(argv: list[str] | None = None) -> int:
     fsf = find_fsf(a.fsf)
     if "fsf" in impls and not fsf:
         log("fsf not found (cargo build --release -p fsfast-cli): skipping fsf runs")
-    targets = TARGETS if a.targets == ["all"] else a.targets
+    if a.targets == ["all"]:
+        targets = NET_TARGETS if net else TARGETS
+    else:
+        targets = a.targets
     stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     unique = f"fsbench-{stamp.lower()}-{os.getpid()}"
     local_dir = Path(a.local_dir)
@@ -1525,6 +1604,7 @@ def main(argv: list[str] | None = None) -> int:
             "services": service_versions(nginx_bin),
             "fsf_extra_args": extra,
             "local_dir": str(local_dir),
+            **({"net_profile": net} if net else {}),
         },
         "params": p.to_json(),
         "runs": [],
@@ -1532,7 +1612,10 @@ def main(argv: list[str] | None = None) -> int:
     failed = False
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"bench-{stamp}{'-' + a.label if a.label else ''}.json"
+    stem = f"bench-{stamp}{'-' + a.label if a.label else ''}"
+    if net:
+        stem += f"-net-{net['profile']['name']}"
+    path = out / f"{stem}.json"
     partial = path.with_suffix(".partial.json")
     try:
         for name in targets:

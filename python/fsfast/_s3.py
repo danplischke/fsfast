@@ -609,18 +609,30 @@ class S3FileSystem(ObjectStoreFileSystem):
         bucket, key, path_version = self.split_path(p)
         if not key:
             raise ValueError("Attempt to open non key-like path: %s" % path)
-        if mode != "rb":
-            block_size = block_size or self.default_block_size
-            if block_size < 5 * 2**20:
-                raise ValueError("Block size must be >=5MB")
+        if mode != "rb" and (block_size or self.default_block_size) < 5 * 2**20:
+            raise ValueError("Block size must be >=5MB")
+        # The caller's values travel as given (``None``: not supplied) and
+        # the class/instance defaults separately, exactly where the older
+        # ``block_size or self.default_block_size`` /
+        # ``cache_type or self.default_cache_type`` used them, so the
+        # effective values are unchanged (autotuner phase A0a).
+        cls = type(self)
+        instance = set()
+        if self.default_block_size != cls.default_block_size:
+            instance.add("block_size")
+        if self.default_cache_type != "readahead":
+            instance.add("cache_type")
         return FsfastFile(
             self,
             p,
             mode,
-            block_size=block_size or self.default_block_size,
+            block_size=block_size,
+            default_block_size=None if block_size else self.default_block_size,
             autocommit=autocommit,
-            cache_type=cache_type or self.default_cache_type,
+            cache_type=cache_type or None,
+            default_cache_type=self.default_cache_type,
             cache_options=cache_options,
+            instance_defaults=frozenset(instance),
             version=version_id,
             extra=kwargs or None,
         )

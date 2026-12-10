@@ -8,20 +8,32 @@ crates/fsfast-cli/src/target.rs::Session | - | parking_lot::Mutex | todo
 crates/fsfast-core/src/clock.rs::VirtualWallClock | - | atomic::AtomicI64 | waiver: simulation-only (feature sim), a relaxed atomic read by one world
 crates/fsfast-core/src/entropy.rs::SeededEntropy | - | atomic::AtomicU64 | waiver: simulation-only (feature sim); draws are per world thread
 crates/fsfast-core/src/localio/mem.rs::Shared | arc | atomic::AtomicBool,atomic::AtomicU64,atomic::AtomicUsize,std::sync::Mutex | waiver: simulation-only (feature sim) in-memory disk
-crates/fsfast-engine/src/aimd.rs::Inner | arc | atomic::AtomicU32,atomic::AtomicU64,atomic::AtomicUsize | planned: DST_PLAN 4.6 (AIMD window CAS loops, shuttle)
+crates/fsfast-engine/src/aimd.rs::Inner | arc | atomic::AtomicU32,atomic::AtomicU64,atomic::AtomicUsize | model: crates/fsfast-models/tests/loom_models.rs (aimd_*), crates/fsfast-models/tests/shuttle_models.rs (aimd_*); window state in sm/window.rs::Window
 crates/fsfast-engine/src/budget.rs::GLOBAL | static | std::sync::OnceLock | planned: DST_PLAN 4.2 (MemoryBudget::global becomes per-instance, Phase 1)
-crates/fsfast-engine/src/budget.rs::Inner | arc | atomic::AtomicUsize,parking_lot::Mutex,tokio::sync::Notify | planned: DST_PLAN 4.6 (budget resize, shuttle)
-crates/fsfast-engine/src/elastic.rs::ElasticSemaphore | - | atomic::AtomicUsize,tokio::sync::Semaphore | planned: DST_PLAN 4.6 (elastic debt accounting, shuttle)
+crates/fsfast-engine/src/budget.rs::Inner | arc | atomic::AtomicUsize | model: crates/fsfast-models/tests/loom_models.rs (budget_*), crates/fsfast-models/tests/shuttle_models.rs (budget_*, upload_*); state in sm/budget.rs::BudgetCore, `peak` is a reporting gauge
+crates/fsfast-engine/src/elastic.rs::ElasticSemaphore | - | atomic::AtomicUsize,tokio::sync::Semaphore | model: crates/fsfast-models/tests/loom_models.rs (elastic_*), crates/fsfast-models/tests/shuttle_models.rs (elastic_*)
+crates/fsfast-engine/src/sm/budget.rs::BudgetCore | - | atomic::AtomicUsize,parking_lot::Mutex,tokio::sync::Notify | model: crates/fsfast-models/tests/loom_models.rs (budget_*), crates/fsfast-models/tests/shuttle_models.rs (budget_*, upload_*)
+crates/fsfast-engine/src/sm/equivalence.rs::Inner | arc | atomic::AtomicUsize,parking_lot::Mutex | waiver: frozen pre-extraction copy inside `#[cfg(test)] mod equivalence` (sm/mod.rs); never built into production
+crates/fsfast-engine/src/sm/window.rs::Window | - | atomic::AtomicU64,atomic::AtomicUsize | model: crates/fsfast-models/tests/loom_models.rs (aimd_*), crates/fsfast-models/tests/shuttle_models.rs (aimd_*)
+crates/fsfast-engine/src/stats.rs::BucketStats | - | atomic::AtomicU64 | waiver: monotonic counters and histograms read for reporting only (same as Stats)
 crates/fsfast-engine/src/stats.rs::LatencyHistogram | - | atomic::AtomicU64 | todo
 crates/fsfast-engine/src/stats.rs::Stats | arc | atomic::AtomicU64 | planned: DST_PLAN 4.6 (stats.rs:151-198)
 crates/fsfast-engine/src/testing.rs::Gauge | - | atomic::AtomicUsize | waiver: test mock (feature testing)
 crates/fsfast-engine/src/testing.rs::MemPartSink | - | atomic::AtomicU32,atomic::AtomicU64,atomic::AtomicUsize,parking_lot::Mutex | waiver: test mock (feature testing)
 crates/fsfast-engine/src/testing.rs::MemReadHandle | - | atomic::AtomicU64,atomic::AtomicUsize,parking_lot::Mutex | waiver: test mock (feature testing)
+crates/fsfast-engine/src/tune/registry.rs::DEFAULT | static | std::sync::OnceLock | planned: ADR-0004 §4 (process-default registry; unused until A2b, sim panics if a world reaches it)
+crates/fsfast-engine/src/tune/registry.rs::EndpointEntry | - | atomic::AtomicU8 | planned: shuttle model (lookup/evict/restore)
+crates/fsfast-engine/src/tune/registry.rs::EndpointRegistry | arc | parking_lot::Mutex | planned: shuttle model (lookup/evict/restore)
+crates/fsfast-engine/src/tune/registry.rs::HostHandle | - | atomic::AtomicU8 | planned: shuttle model (lookup/evict/restore)
+crates/fsfast-engine/src/tune/registry.rs::Hot | - | atomic::AtomicU8 | planned: shuttle model (lookup/evict/restore)
+crates/fsfast-engine/src/tune/signals.rs::CoalescingStats | arc | atomic::AtomicU64 | waiver: monotonic counters read for reporting only
+crates/fsfast-engine/src/tune/signals.rs::OpenSources | arc | atomic::AtomicU64 | waiver: monotonic counters read for reporting only
+crates/fsfast-engine/src/tune/signals.rs::ReadaheadStats | arc | atomic::AtomicU64 | waiver: monotonic counters and a fetch_max read for reporting only
+crates/fsfast-engine/src/tune/trace.rs::Recorder | arc | atomic::AtomicBool,atomic::AtomicU64,parking_lot::Mutex | waiver: diagnostic trace writer; one mutex orders lines, ordinals are per recorder
 crates/fsfast-gcs/src/auth/metadata.rs::CACHE | static | parking_lot::Mutex,tokio::sync::OnceCell | planned: DST_PLAN 4.2 (GCE detection cache)
 crates/fsfast-gcs/src/auth/mod.rs::Credentials | arc | tokio::sync::OnceCell | todo
 crates/fsfast-gcs/src/auth/mod.rs::TokenCache | arc | parking_lot::Mutex,tokio::sync::Mutex | todo
 crates/fsfast-gcs/src/lib.rs::Inner | arc | atomic::AtomicBool | todo
-crates/fsfast-http-transport/src/client.rs::Inner | arc | parking_lot::Mutex | todo
 crates/fsfast-http-transport/src/idle.rs::Activity | - | atomic::AtomicBool,atomic::AtomicU64 | planned: DST_PLAN 4.6 (idle.rs:42-97)
 crates/fsfast-http-transport/src/resolver.rs::RotatingResolver | - | atomic::AtomicUsize | todo
 crates/fsfast-http/src/handle.rs::HttpReadHandle | - | atomic::AtomicBool,tokio::sync::OnceCell | todo
@@ -31,6 +43,11 @@ crates/fsfast-local/src/ops.rs::COUNTER | static | atomic::AtomicU64 | planned: 
 crates/fsfast-memory/src/lib.rs::GLOBAL_STORE | static | std::sync::LazyLock | planned: DST_PLAN 4.2 (isolated stores in every world)
 crates/fsfast-memory/src/lib.rs::Store | arc | parking_lot::RwLock | todo
 crates/fsfast-memory/src/store.rs::GENERATION | static | atomic::AtomicU64 | planned: DST_PLAN 4.2 (static generation counter)
+crates/fsfast-models/src/lib.rs::Mutex | arc | ?::Mutex | waiver: test-only checker runtime (loom/shuttle mutex wrapper), not production
+crates/fsfast-models/src/notify.rs::Notified | - | ?::Notify | waiver: test-only checker runtime (Notify model), not production
+crates/fsfast-models/src/notify.rs::Notify | - | ?::Notify,atomic::AtomicU64,std::sync::Mutex | waiver: test-only checker runtime (Notify model), not production
+crates/fsfast-models/src/semaphore.rs::Acquire | - | ?::Semaphore | waiver: test-only checker runtime (semaphore model), not production
+crates/fsfast-models/src/semaphore.rs::Semaphore | - | ?::Mutex,?::Semaphore | waiver: test-only checker runtime (semaphore model), not production
 crates/fsfast-py/src/buffer.rs::API | static | std::sync::OnceLock | todo
 crates/fsfast-py/src/errors.rs::ERRNOS | static | std::sync::OnceLock | todo
 crates/fsfast-py/src/gate.rs::ACTIVE | static | atomic::AtomicUsize | todo
@@ -59,6 +76,7 @@ crates/fsfast-s3/src/sigv4.rs::Signer | - | parking_lot::Mutex | todo
 crates/fsfast-s3/src/write.rs::S3PartSink | arc | tokio::sync::OnceCell | todo
 crates/fsfast-sftp/src/handle.rs::ReadPipeline | - | atomic::AtomicUsize | todo
 crates/fsfast-sftp/src/handle.rs::SftpReadHandle | - | atomic::AtomicBool,atomic::AtomicU64,atomic::AtomicUsize | todo
+crates/fsfast-sftp/src/handle.rs::WindowStats | arc | atomic::AtomicU64 | waiver: fetch_max/store of an observed window, read for reporting only
 crates/fsfast-sftp/src/pool.rs::PoolInner | arc | atomic::AtomicBool,atomic::AtomicU64,atomic::AtomicU8,parking_lot::Mutex,tokio::sync::Mutex,tokio::sync::OnceCell | todo
 crates/fsfast-sftp/src/session.rs::Inner | arc | atomic::AtomicUsize | todo
 crates/fsfast-sftp/src/session.rs::Shared | arc | atomic::AtomicBool,atomic::AtomicU32,parking_lot::Mutex | planned: DST_PLAN 4.6 (SFTP submit/fail/dispatch)

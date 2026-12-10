@@ -32,7 +32,8 @@
 
 use std::time::Duration;
 
-use fsfast_core::{Error, OptionReader, Options, Result};
+use fsfast_core::{Error, OptionReader, OptionSources, Options, Result};
+use fsfast_engine::tune::pins::{Knob, PinRule};
 use fsfast_http_transport::HttpConfig;
 
 use crate::auth::TokenSpec;
@@ -136,7 +137,21 @@ pub struct GcsOptions {
     pub http: HttpConfig,
     /// The environment captured at construction.
     pub env: GcsEnv,
+    /// Where each supplied option came from (dotted paths for nested
+    /// maps). Feeds [`PINS`].
+    pub sources: OptionSources,
 }
+
+/// The pin table (ADR-0004 §6): which gcsfs/fsfast options set which knob.
+/// Only the reported source depends on it; no value changes in A0b.
+pub const PINS: &[PinRule] = &[
+    PinRule::wire("request_size", Knob::RequestSize),
+    PinRule::wire("upload_chunk_size", Knob::UploadChunkSize),
+    PinRule::wire("block_size", Knob::UploadChunkSize),
+    PinRule::concurrency("max_concurrency", Knob::StreamsPerRead),
+    PinRule::concurrency("max_concurrency", Knob::UploadConcurrency),
+    PinRule::concurrency("limit_per_host", Knob::EndpointConcurrency),
+];
 
 /// Round `n` down to a multiple of 256 KiB within GCS's chunk limits.
 pub fn round_chunk(n: usize) -> usize {
@@ -227,7 +242,9 @@ impl GcsOptions {
         let verify_crc32c = r.bool("verify_crc32c")?.unwrap_or(true);
 
         let mut http = gcs_http_defaults();
+        let mut sources = OptionSources::default();
         if let Some(mut sk) = r.nested("session_kwargs")? {
+            sources.merge(sk.sources());
             http.apply_client_kwargs(&mut sk)?;
             sk.finish()
                 .map_err(|e| Error::invalid_input(format!("session_kwargs: {}", e.message())))?;
@@ -239,7 +256,7 @@ impl GcsOptions {
         if let Some(t) = requests_timeout {
             http.total_timeout = Some(t);
         }
-        r.finish()?;
+        sources.merge(r.finish_with_sources()?);
         Ok(GcsOptions {
             project,
             access,
@@ -257,6 +274,7 @@ impl GcsOptions {
             verify_crc32c,
             http,
             env,
+            sources,
         })
     }
 
