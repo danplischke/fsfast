@@ -42,8 +42,36 @@ impl std::fmt::Debug for Live {
 }
 
 impl Live {
+    /// A `Live` over an already established connection (unit tests against
+    /// the fake server).
+    #[cfg(test)]
+    pub fn for_test(conn: Connection, crypto: Arc<SessionCrypto>) -> Live {
+        Live {
+            conn,
+            crypto,
+            trees: Mutex::new(HashMap::new()),
+            vni: OnceCell::new(),
+        }
+    }
+
     /// The tree for `share`, connecting it on first use.
+    ///
+    /// A session expiry reported here (by TREE_CONNECT or the VNI ioctl, the
+    /// first requests on a share) kills the connection, as `Client::run` does
+    /// for later requests: the slot then reconnects with a new session
+    /// instead of failing every tree connect on the dead one (V-TLA-002).
     pub async fn tree(&self, cfg: &SmbConfig, share: &str) -> Result<Arc<Tree>> {
+        let r = self.tree_inner(cfg, share).await;
+        if let Err(e) = &r
+            && session_gone(e)
+        {
+            crate::conn::tla_event!(ev = "session_gone", conn = self.conn.shared.id);
+            self.conn.kill("session expired");
+        }
+        r
+    }
+
+    async fn tree_inner(&self, cfg: &SmbConfig, share: &str) -> Result<Arc<Tree>> {
         let cell = self
             .trees
             .lock()
@@ -68,9 +96,22 @@ impl Live {
         Ok(tree)
     }
 
-    /// Forget the tree of `share` (the server disconnected it).
-    pub fn drop_tree(&self, share: &str) {
-        self.trees.lock().remove(&share.to_ascii_lowercase());
+    /// Forget `tree`, the tree of `share` the server disconnected.
+    ///
+    /// Only removes the map entry while it still holds that very tree: a
+    /// `NETWORK_NAME_DELETED` answering a request sent on an older TreeId
+    /// must not forget a newer tree another caller already connected (or is
+    /// connecting), which would leak it on the server (V-TLA-003).
+    pub fn drop_tree(&self, share: &str, tree: &Arc<Tree>) {
+        let mut trees = self.trees.lock();
+        let key = share.to_ascii_lowercase();
+        let current = trees
+            .get(&key)
+            .and_then(|cell| cell.get())
+            .is_some_and(|t| Arc::ptr_eq(t, tree));
+        if current {
+            trees.remove(&key);
+        }
     }
 }
 
@@ -199,6 +240,14 @@ impl Chain {
     }
 }
 
+/// Whether `e` says the server deleted or expired the session.
+fn session_gone(e: &Error) -> bool {
+    matches!(
+        status_of(e),
+        Some(NtStatus::USER_SESSION_DELETED | NtStatus::NETWORK_SESSION_EXPIRED)
+    )
+}
+
 /// NTSTATUS attached to an error.
 pub(crate) fn status_of(e: &Error) -> Option<NtStatus> {
     e.details().iter().find_map(|d| match d {
@@ -216,6 +265,12 @@ impl Client {
             slots: (0..n).map(|_| Slot::default()).collect(),
             stats: Arc::new(Stats::new()),
         }
+    }
+
+    /// Put `live` in the first slot (unit tests against the fake server).
+    #[cfg(test)]
+    pub fn install_for_test(&self, live: Arc<Live>) {
+        *self.slots[0].current.write() = Some(live);
     }
 
     /// Establish (or reuse) the connection of the first slot.
@@ -259,6 +314,7 @@ impl Client {
             return Ok(l);
         }
         let live = Arc::new(self.establish_with_retries().await?);
+        crate::conn::tla_event!(ev = "connect", conn = live.conn.shared.id);
         *slot.current.write() = Some(live.clone());
         Ok(live)
     }
@@ -367,22 +423,33 @@ impl Client {
         const ATTEMPTS: u32 = 3;
         let mut attempt = 1;
         loop {
-            let ctx = self.ctx(p).await?;
+            let ctx = match self.ctx(p).await {
+                Ok(ctx) => ctx,
+                // The session expired before the tree connect: `Live::tree`
+                // killed the connection, so the next attempt reconnects.
+                Err(e) if session_gone(&e) && attempt < ATTEMPTS => {
+                    tracing::debug!(path = p.name, attempt, error = %e, "retrying SMB operation");
+                    self.stats.add_retry();
+                    attempt += 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let live = ctx.live.clone();
+            let tree = ctx.tree.clone();
             let err = match f(ctx).await {
                 Ok(v) => return Ok(v),
                 Err(e) => e,
             };
             let status = status_of(&err);
             let tree_gone = status == Some(NtStatus::NETWORK_NAME_DELETED);
-            let session_gone = matches!(
-                status,
-                Some(NtStatus::USER_SESSION_DELETED | NtStatus::NETWORK_SESSION_EXPIRED)
-            );
+            let session_gone = session_gone(&err);
             if tree_gone {
-                live.drop_tree(&p.share);
+                crate::conn::tla_event!(ev = "drop_tree", conn = live.conn.shared.id);
+                live.drop_tree(&p.share, &tree);
             }
             if session_gone {
+                crate::conn::tla_event!(ev = "session_gone", conn = live.conn.shared.id);
                 live.conn.kill("session expired");
             }
             let retry = was_not_sent(&err)

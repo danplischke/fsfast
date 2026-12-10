@@ -57,6 +57,36 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::credits::Credits;
 
+/// `tracing` target of the trace-validation events checked against the TLA+
+/// model (`specs/tla/`, docs/verification/tla.md). The events are emitted
+/// at `TRACE` level with structured fields only; with no subscriber
+/// interested in this target they cost one cached callsite check and their
+/// fields are never evaluated. Every event carries `conn` (the connection
+/// id) and `ev`; credit-changing events also carry the credit state right
+/// after the change (`avail`, `outstanding`, `next_mid`).
+macro_rules! tla_event {
+    ($($fields:tt)*) => {
+        tracing::trace!(target: "fsfast_smb::tla", $($fields)*)
+    };
+}
+pub(crate) use tla_event;
+
+/// Comma-separated list for a trace field (formatted only when the event is
+/// enabled).
+struct TraceList<'a, T>(&'a [T]);
+
+impl<T: std::fmt::Display> std::fmt::Display for TraceList<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, x) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            x.fmt(f)?;
+        }
+        Ok(())
+    }
+}
+
 /// Offset of `CreditCharge` in the SMB2 header.
 const CREDIT_CHARGE_OFFSET: usize = 6;
 /// Offset of `CreditRequest` in the SMB2 header.
@@ -208,6 +238,10 @@ struct Pending {
     cancelled: bool,
     /// Set for a CREATE whose chain does not CLOSE the handle itself.
     orphan: Option<Orphan>,
+    /// Never CANCEL this request, even when nobody waits for its answer: a
+    /// CLOSE must take effect (background CLOSEs drop their `Response` at
+    /// once), and a cancelled CLOSE would leave the handle open (V-TLA-004).
+    no_cancel: bool,
 }
 
 /// Where to CLOSE the handle of a CREATE whose caller went away.
@@ -362,6 +396,13 @@ impl Connection {
             )));
         }
         tracing::debug!(conn = shared.id, peer = %shared.peer, "SMB connection started");
+        tla_event!(
+            ev = "start",
+            conn = shared.id,
+            avail = shared.credits.available(),
+            outstanding = shared.credits.outstanding(),
+            next_mid = shared.credits.next_mid()
+        );
         Connection {
             shared,
             negotiated: OnceLock::new(),
@@ -427,6 +468,7 @@ impl Shared {
             return;
         }
         tracing::debug!(conn = self.id, peer = %self.peer, why, "SMB connection failed");
+        tla_event!(ev = "fail", conn = self.id, why);
         *self.death.lock() = Some(why.to_owned());
         self.credits.close();
         let _ = self.shutdown.send(true);
@@ -548,9 +590,28 @@ impl Shared {
             mids.push((mid, charge));
             mid += u64::from(charge);
         }
+        tla_event!(
+            ev = "send",
+            conn = self.id,
+            mid = base,
+            charges = %TraceList(&charges),
+            cmds = %TraceList(
+                &msgs
+                    .iter()
+                    .map(|m| m.header().command.0)
+                    .collect::<Vec<_>>()
+            ),
+            avail = self.credits.available(),
+            outstanding = self.credits.outstanding(),
+            next_mid = self.credits.next_mid()
+        );
         let session_id = session.map_or(0, |s| s.session_id);
         let orphans: Vec<Option<Orphan>> = (0..msgs.len())
             .map(|i| orphan_of(&msgs, i, session_id, encrypt))
+            .collect();
+        let no_cancel: Vec<bool> = msgs
+            .iter()
+            .map(|m| m.header().command == Command::CLOSE)
             .collect();
         let mut sign_err = None;
         if !encrypt
@@ -606,6 +667,7 @@ impl Shared {
             let mut pending = self.pending.lock();
             for (i, &(mid, charge)) in mids.iter().enumerate() {
                 let orphan = orphans[i];
+                let no_cancel = no_cancel[i];
                 let (tx, rx) = oneshot::channel();
                 pending.insert(
                     mid,
@@ -621,6 +683,7 @@ impl Shared {
                         session: sec.session.clone(),
                         cancelled: false,
                         orphan,
+                        no_cancel,
                     },
                 );
                 responses.push(Response {
@@ -712,6 +775,16 @@ impl Shared {
             // Oplock/lease break notification: we never request oplocks or
             // leases, so there is nothing to acknowledge.
             self.credits.on_response(h.credits, 0);
+            tla_event!(
+                ev = "recv",
+                conn = self.id,
+                unsolicited = true,
+                grant = h.credits,
+                interim = false,
+                known = false,
+                avail = self.credits.available(),
+                outstanding = self.credits.outstanding()
+            );
             tracing::debug!(conn = self.id, command = ?h.command, "ignoring unsolicited message");
             return;
         }
@@ -719,6 +792,16 @@ impl Shared {
         let Some(p) = pending.get_mut(&h.message_id) else {
             drop(pending);
             self.credits.on_response(h.credits, 0);
+            tla_event!(
+                ev = "recv",
+                conn = self.id,
+                mid = h.message_id,
+                grant = h.credits,
+                interim = h.is_interim(),
+                known = false,
+                avail = self.credits.available(),
+                outstanding = self.credits.outstanding()
+            );
             tracing::debug!(
                 conn = self.id,
                 mid = h.message_id,
@@ -733,12 +816,23 @@ impl Shared {
             p.charge
         };
         self.credits.on_response(h.credits, settle);
+        tla_event!(
+            ev = "recv",
+            conn = self.id,
+            mid = h.message_id,
+            grant = h.credits,
+            settle,
+            interim = h.is_interim(),
+            known = true,
+            avail = self.credits.available(),
+            outstanding = self.credits.outstanding()
+        );
         if h.is_interim() {
             p.async_id = h.async_id();
             // The caller left before the server turned the request async
             // (`abandon` could not CANCEL it then): cancel it now instead of
             // letting it run to completion for nobody.
-            let cancel = match (p.tx.is_none() && !p.cancelled, p.async_id) {
+            let cancel = match (p.tx.is_none() && !p.cancelled && !p.no_cancel, p.async_id) {
                 (true, Some(a)) => {
                     p.cancelled = true;
                     Some((a, p.session_id, p.encrypted, p.session.clone()))
@@ -810,6 +904,7 @@ impl Shared {
             file_id = ?c.file_id,
             "closing the handle of an abandoned CREATE"
         );
+        tla_event!(ev = "close_orphan", conn = self.id, tree = o.tree_id);
         let sec = Security {
             session,
             encrypt: o.encrypted,
@@ -913,6 +1008,17 @@ impl Shared {
         let settle = if e.settled { 0 } else { e.charge };
         e.settled = true;
         self.credits.on_response(credits, settle);
+        tla_event!(
+            ev = "recv",
+            conn = self.id,
+            mid,
+            grant = credits,
+            settle,
+            interim = false,
+            known = true,
+            avail = self.credits.available(),
+            outstanding = self.credits.outstanding()
+        );
         self.direct_reads.fetch_add(1, Ordering::Relaxed);
         if let Some(tx) = e.tx
             && let Some(dest) = e.dest
@@ -951,6 +1057,16 @@ impl Shared {
         let Some(mut p) = pending.remove(&h.message_id) else {
             drop(pending);
             self.credits.on_response(h.credits, 0);
+            tla_event!(
+                ev = "recv",
+                conn = self.id,
+                mid = h.message_id,
+                grant = h.credits,
+                interim = false,
+                known = false,
+                avail = self.credits.available(),
+                outstanding = self.credits.outstanding()
+            );
             return;
         };
         drop(pending);
@@ -958,6 +1074,17 @@ impl Shared {
         let settle = if p.settled { 0 } else { p.charge };
         p.settled = true;
         self.credits.on_response(h.credits, settle);
+        tla_event!(
+            ev = "recv",
+            conn = self.id,
+            mid = h.message_id,
+            grant = h.credits,
+            settle,
+            interim = false,
+            known = true,
+            avail = self.credits.available(),
+            outstanding = self.credits.outstanding()
+        );
         if let Some(tx) = p.tx {
             let _ = tx.send(Ok(Delivered::Direct {
                 head: msg,
@@ -970,18 +1097,28 @@ impl Shared {
     /// Forget the caller of `mid` (its future was dropped); CANCEL it if the
     /// server turned it into an async operation.
     fn abandon(&self, mid: u64, session: Option<&Arc<SessionCrypto>>) {
-        let cancel = {
+        let (cancel, known) = {
             let mut pending = self.pending.lock();
             match pending.get_mut(&mid) {
                 Some(p) => {
                     p.tx = None;
-                    let c = p.async_id.map(|a| (a, p.session_id, p.encrypted));
+                    let c = p
+                        .async_id
+                        .filter(|_| !p.no_cancel)
+                        .map(|a| (a, p.session_id, p.encrypted));
                     p.cancelled |= c.is_some();
-                    c
+                    (c, true)
                 }
-                None => None,
+                None => (None, false),
             }
         };
+        tla_event!(
+            ev = "abandon",
+            conn = self.id,
+            mid,
+            known,
+            cancel = cancel.is_some() && !self.is_dead()
+        );
         if let Some((async_id, session_id, encrypted)) = cancel
             && !self.is_dead()
         {
@@ -1028,6 +1165,7 @@ impl Shared {
                 async_id,
                 "cancelling abandoned async request"
             );
+            tla_event!(ev = "cancel", conn = self.id, mid, async_id);
             let _ = self.tx.send(f);
         }
     }

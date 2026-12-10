@@ -121,9 +121,11 @@ fn bytes_clone_stub(b: &Bytes) -> Bytes {
 /// a count taken from an unchecked length field (up to `u32::MAX`) does.
 const MAX_ALLOC_ELEMS: usize = 96;
 
-/// Stub for `Vec::with_capacity` (also behind `BytesMut::with_capacity`
-/// and `<[T]>::to_vec`): **asserts the allocation bound** (property (b))
-/// and allocates a fixed capacity of [`MAX_ALLOC_ELEMS`].
+/// Stub for `Vec::with_capacity` (also behind `BytesMut::with_capacity`;
+/// `<[T]>::to_vec` goes through `with_capacity_in` and is not stubbed, but
+/// it only copies bytes that are already present): **asserts the
+/// allocation bound** (property (b)) and allocates a fixed capacity of
+/// [`MAX_ALLOC_ELEMS`].
 ///
 /// The assertion turns "no over-allocation" into a checked property: if a
 /// decoder ever passed an input-controlled count to `with_capacity` before
@@ -139,8 +141,30 @@ fn vec_with_capacity_stub<T>(n: usize) -> Vec<T> {
         "allocation sized beyond the input (over-allocation)"
     );
     let mut v = Vec::new();
-    v.reserve_exact(MAX_ALLOC_ELEMS);
+    // `reserve`, not `reserve_exact`: the latter is stubbed by
+    // [`vec_reserve_exact_stub`]. From an empty `Vec` both allocate exactly
+    // the requested capacity.
+    v.reserve(MAX_ALLOC_ELEMS);
     v
+}
+
+/// Stub for `Vec::reserve_exact`: **asserts the allocation bound** like
+/// [`vec_with_capacity_stub`], then reserves through `Vec::reserve`.
+///
+/// The ATTRS decoder sizes its extended-pair vector with
+/// `reserve_exact(count)`, not `with_capacity`, so without this stub
+/// property (b) was not checked for it: with the `count > remaining / 8`
+/// guard deleted, `attrs_extended_count_bounded` still verified (the
+/// oversized reservation succeeds in CBMC and the pair loop then fails on
+/// the short input, so the functional assertions still held). With this
+/// stub that mutation fails on the assertion below.
+#[allow(dead_code)] // Used only through `#[kani::stub]`.
+fn vec_reserve_exact_stub<T, A: std::alloc::Allocator>(v: &mut Vec<T, A>, additional: usize) {
+    assert!(
+        additional <= MAX_ALLOC_ELEMS,
+        "reservation sized beyond the input (over-allocation)"
+    );
+    v.reserve(additional);
 }
 
 /// Stub for the private `BytesMut::reserve_inner` (the slow path of
@@ -230,6 +254,7 @@ fn any_fixed_attrs() -> FileAttributes {
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_any_stub)]
@@ -273,6 +298,7 @@ fn cursor_primitives_total() {
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_any_stub)]
@@ -302,6 +328,7 @@ fn cursor_string_hostile_length() {
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_any_stub)]
@@ -349,6 +376,7 @@ fn cursor_string_utf8_total() {
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_any_stub)]
@@ -376,6 +404,7 @@ fn reply_decode_dispatch() {
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_any_stub)]
@@ -412,6 +441,7 @@ fn reply_decode_string_bodies() {
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_any_stub)]
@@ -440,6 +470,7 @@ fn status_decode_total() {
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_any_stub)]
@@ -478,6 +509,7 @@ fn name_decode_bounded() {
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_any_stub)]
@@ -498,6 +530,7 @@ fn name_huge_count_short_packet() {
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_any_stub)]
@@ -533,11 +566,12 @@ fn attrs_decode_bounded() {
 
 /// ATTRS with only the EXTENDED flag and a fully symbolic pair count over a
 /// short tail: counts the bytes cannot hold are refused before
-/// `reserve_exact`.
+/// `reserve_exact` (checked by [`vec_reserve_exact_stub`]).
 #[kani::proof]
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_any_stub)]
@@ -569,6 +603,7 @@ fn attrs_extended_count_bounded() {
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_any_stub)]
@@ -592,6 +627,7 @@ fn version_decode_bounded() {
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_any_stub)]
@@ -638,6 +674,7 @@ fn check_attrs_roundtrip(a: &FileAttributes) {
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_ascii_stub)]
@@ -655,6 +692,7 @@ fn attrs_roundtrip() {
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_ascii_stub)]
@@ -711,6 +749,7 @@ macro_rules! roundtrip {
         #[kani::stub(std::fmt::format, fmt_stub)]
         #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
         #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+        #[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
         #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
         #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
         #[kani::stub(std::str::from_utf8, from_utf8_ascii_stub)]
@@ -769,6 +808,7 @@ roundtrip!(
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_ascii_stub)]
@@ -805,6 +845,7 @@ fn ext_reply_roundtrip() {
 #[kani::stub(std::fmt::format, fmt_stub)]
 #[kani::stub(bytes::BytesMut::reserve_inner, bytes_mut_reserve_inner_stub)]
 #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+#[kani::stub(std::vec::Vec::reserve_exact, vec_reserve_exact_stub)]
 #[kani::stub(<Bytes as std::ops::Drop>::drop, bytes_drop_stub)]
 #[kani::stub(<Bytes as std::clone::Clone>::clone, bytes_clone_stub)]
 #[kani::stub(std::str::from_utf8, from_utf8_ascii_stub)]

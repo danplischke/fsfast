@@ -29,6 +29,11 @@ use tokio::sync::mpsc;
 
 use crate::conn::{Connection, Negotiated, Security, SessionCrypto, recv_all, was_not_sent};
 
+/// JSON-lines subscriber for the TLA+ trace checker (active only when
+/// `FSFAST_TLA_TRACE` is set; see specs/tla/trace/check_traces.py).
+#[path = "../tests/common/tla_trace.rs"]
+mod tla_trace;
+
 /// One request frame as the server saw it.
 struct Incoming {
     msgs: Vec<RawMessage>,
@@ -101,6 +106,7 @@ async fn pair(
     request_timeout: Option<Duration>,
     keepalive: Option<Duration>,
 ) -> (Connection, Server) {
+    tla_trace::install_from_env();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (in_tx, in_rx) = mpsc::unbounded_channel();
@@ -1097,6 +1103,96 @@ async fn abandoned_request_is_cancelled_when_the_interim_arrives_later() {
     assert!(!conn.is_dead());
 }
 
+fn close_msg(fid: FileId) -> EncodedMessage {
+    let body = fsfast_smb_proto::msg::CloseRequest {
+        flags: fsfast_smb_proto::msg::CloseFlags::empty(),
+        file_id: fid,
+    };
+    let h = crate::session::header_for(&body, 0, 7, true);
+    encode_message(&h, &body).unwrap()
+}
+
+/// V-TLA-004: a CLOSE must complete even when nobody waits for its answer
+/// (background CLOSEs from `close_detached`/`close_orphan` drop their
+/// `Response` at once). Neither the interim of an already-abandoned CLOSE
+/// nor dropping the caller after the interim may CANCEL it: a cancelled
+/// CLOSE leaves the handle open on the server.
+#[tokio::test]
+async fn abandoned_async_close_is_never_cancelled() {
+    let (conn, mut server) = pair(None, None, None).await;
+    handshake(&conn, &mut server, 10).await;
+    // 1. The caller leaves before the interim (the background-CLOSE case).
+    let r = conn
+        .shared
+        .send(vec![close_msg(FileId::new(1, 2))], &Security::none())
+        .await
+        .unwrap();
+    let inc = server.next().await;
+    let req = *inc.msgs[0].header();
+    assert_eq!(req.command, Command::CLOSE);
+    drop(r);
+    let mut ih = resp(&req, NtStatus::PENDING, 1);
+    ih.id = HeaderId::Async { async_id: 77 };
+    server.send(
+        vec![encode_error_message(&ih, &ErrorResponse::default()).unwrap()],
+        false,
+        false,
+    );
+    assert!(
+        next_within(&mut server, 200).await.is_none(),
+        "an orphaned async CLOSE must not be CANCELled"
+    );
+    let mut fh = resp(&req, NtStatus::SUCCESS, 0);
+    fh.id = HeaderId::Async { async_id: 77 };
+    server.send(
+        vec![encode_message(&fh, &fsfast_smb_proto::msg::CloseResponse::default()).unwrap()],
+        false,
+        false,
+    );
+    // 2. The caller leaves after the interim.
+    let r = conn
+        .shared
+        .send(vec![close_msg(FileId::new(3, 4))], &Security::none())
+        .await
+        .unwrap();
+    let inc = server.next().await;
+    let req = *inc.msgs[0].header();
+    let mut ih = resp(&req, NtStatus::PENDING, 1);
+    ih.id = HeaderId::Async { async_id: 78 };
+    server.send(
+        vec![encode_error_message(&ih, &ErrorResponse::default()).unwrap()],
+        false,
+        false,
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(r);
+    assert!(
+        next_within(&mut server, 200).await.is_none(),
+        "dropping the caller of an async CLOSE must not CANCEL it"
+    );
+    let mut fh = resp(&req, NtStatus::SUCCESS, 0);
+    fh.id = HeaderId::Async { async_id: 78 };
+    server.send(
+        vec![encode_message(&fh, &fsfast_smb_proto::msg::CloseResponse::default()).unwrap()],
+        false,
+        false,
+    );
+    // The connection still works and no credit was lost.
+    let shared = conn.shared.clone();
+    let t = tokio::spawn(async move {
+        let r = shared
+            .send(vec![echo_msg(1)], &Security::none())
+            .await
+            .unwrap();
+        recv_all(r).await.unwrap()
+    });
+    let inc = server.next().await;
+    server.send(vec![echo_resp(inc.msgs[0].header(), 1)], false, false);
+    t.await.unwrap();
+    assert!(!conn.is_dead());
+    assert_eq!(conn.shared.credits.window(), 10);
+}
+
 #[tokio::test]
 async fn multi_credit_requires_the_servers_large_mtu_capability() {
     let (conn, _server) = pair(None, None, None).await;
@@ -1111,4 +1207,317 @@ async fn multi_credit_requires_the_servers_large_mtu_capability() {
         !conn2.shared.multi_credit(),
         "a 3.1.1 server without SMB2_GLOBAL_CAP_LARGE_MTU"
     );
+}
+
+/// A handle context on the fake server: tree 7, session 0x55 without signing
+/// or encryption, after a handshake granting `credits`.
+async fn handle_ctx(credits: u16) -> (crate::client::Ctx, Server) {
+    let (conn, mut server) = pair(None, None, None).await;
+    handshake(&conn, &mut server, credits).await;
+    let live = Arc::new(crate::client::Live::for_test(
+        conn,
+        crypto(&keys(), false, false),
+    ));
+    let tree = Arc::new(crate::session::Tree {
+        tree_id: 7,
+        encrypt: false,
+        share: "data".into(),
+        flags: fsfast_smb_proto::msg::ShareFlags::empty(),
+        maximal_access: fsfast_smb_proto::fscc::AccessMask::empty(),
+    });
+    (crate::client::Ctx { live, tree }, server)
+}
+
+fn shape() -> crate::handle::IoShape {
+    crate::handle::IoShape {
+        chunk: 64 << 10,
+        inflight: 4,
+    }
+}
+
+fn write_handle(
+    ctx: &crate::client::Ctx,
+    fid: FileId,
+    undo: crate::handle::Undo,
+) -> crate::handle::SmbWriteHandle {
+    crate::handle::SmbWriteHandle::new(
+        ctx.clone(),
+        fid,
+        "f.bin".into(),
+        shape(),
+        0,
+        undo,
+        Arc::new(fsfast_engine::stats::Stats::new()),
+        Box::new(|| Box::pin(async { Ok(()) })),
+    )
+}
+
+/// Use up the whole credit window with an ECHO the server has not answered.
+async fn occupy_window(
+    ctx: &crate::client::Ctx,
+    server: &mut Server,
+) -> (Header, Vec<crate::conn::Response>) {
+    let r = ctx
+        .live
+        .conn
+        .shared
+        .send(vec![echo_msg(1)], &Security::none())
+        .await
+        .unwrap();
+    let inc = server.next().await;
+    (*inc.msgs[0].header(), r)
+}
+
+/// V-TLA-001: a read handle's `close()` cancelled while it waits for credits
+/// (nothing sent yet) must leave the CLOSE to `Drop`, not leak the FileId.
+#[tokio::test]
+async fn cancelled_read_handle_close_before_send_still_closes_the_file() {
+    use fsfast_core::ReadHandle;
+    let (ctx, mut server) = handle_ctx(1).await;
+    let (echo, _r) = occupy_window(&ctx, &mut server).await;
+    let fid = FileId::new(0xF2, 0xF2);
+    let h = crate::handle::SmbReadHandle::new(
+        ctx.clone(),
+        fid,
+        fsfast_core::FileInfo::file("f.bin", 5),
+        shape(),
+        Arc::new(fsfast_engine::stats::Stats::new()),
+    );
+    // The window is in use: close() suspends in the credit acquire and is
+    // cancelled there.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), h.close())
+            .await
+            .is_err()
+    );
+    drop(h);
+    // Credits come back: the CLOSE must now go out.
+    server.send(vec![echo_resp(&echo, 1)], false, false);
+    let close = next_within(&mut server, 1000)
+        .await
+        .expect("the cancelled close() leaked the server handle");
+    assert_close_of(&close, fid);
+}
+
+/// V-TLA-001: the same for a write handle's `close()`.
+#[tokio::test]
+async fn cancelled_write_handle_close_before_send_still_closes_the_file() {
+    use fsfast_core::WriteHandle;
+    let (ctx, mut server) = handle_ctx(1).await;
+    let (echo, _r) = occupy_window(&ctx, &mut server).await;
+    let fid = FileId::new(0xF3, 0xF3);
+    let mut h = write_handle(&ctx, fid, crate::handle::Undo::Delete);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), h.close())
+            .await
+            .is_err()
+    );
+    drop(h);
+    server.send(vec![echo_resp(&echo, 1)], false, false);
+    let close = next_within(&mut server, 1000)
+        .await
+        .expect("the cancelled close() leaked the server handle");
+    assert_close_of(&close, fid);
+}
+
+/// V-TLA-001: a write handle's `abort()` cancelled during its SET_INFO
+/// (truncate) round trip must not leak the FileId either.
+#[tokio::test]
+async fn cancelled_write_handle_abort_during_truncate_still_closes_the_file() {
+    use fsfast_core::WriteHandle;
+    let (ctx, mut server) = handle_ctx(1).await;
+    let fid = FileId::new(0xF4, 0xF4);
+    let mut h = write_handle(&ctx, fid, crate::handle::Undo::Truncate(0));
+    let mut abort = Box::pin(h.abort());
+    let set_info = tokio::select! {
+        _ = &mut abort => panic!("abort finished without a SET_INFO reply"),
+        inc = server.next() => inc,
+    };
+    let sh = *set_info.msgs[0].header();
+    assert_eq!(sh.command, Command::SET_INFO);
+    // The caller gives up while the truncate is in flight.
+    drop(abort);
+    drop(h);
+    server.send(
+        vec![
+            encode_error_message(
+                &resp(&sh, NtStatus::ACCESS_DENIED, 1),
+                &ErrorResponse::default(),
+            )
+            .unwrap(),
+        ],
+        false,
+        false,
+    );
+    let close = next_within(&mut server, 1000)
+        .await
+        .expect("the cancelled abort() leaked the server handle");
+    assert_close_of(&close, fid);
+}
+
+/// V-TLA-002: a session expiry reported to TREE_CONNECT (the first request
+/// on a share after the server expired the session) must kill the connection
+/// carrying the dead session and retry on a fresh one, exactly like an expiry
+/// reported to any later request. Before the fix `Client::run` returned the
+/// TREE_CONNECT error before its session checks, so the expired session
+/// stayed in the slot and every later tree connect on it failed the same way.
+#[tokio::test]
+async fn session_expiry_at_tree_connect_kills_the_connection_and_retries() {
+    let (conn, mut server) = pair(None, None, None).await;
+    handshake(&conn, &mut server, 8).await;
+    let live = Arc::new(crate::client::Live::for_test(
+        conn,
+        crypto(&keys(), false, false),
+    ));
+    // Reconnects go to a closed port, so the retry fails fast and visibly.
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut opts = fsfast_core::Options::new();
+    opts.insert("host".into(), fsfast_core::Value::Str("127.0.0.1".into()));
+    opts.insert("port".into(), fsfast_core::Value::Int(closed.into()));
+    opts.insert("connections".into(), fsfast_core::Value::Int(1));
+    opts.insert(
+        "register_session_retries".into(),
+        fsfast_core::Value::Int(0),
+    );
+    let cfg = crate::config::SmbConfig::from_options(opts).unwrap();
+    let client = Arc::new(crate::client::Client::new(cfg));
+    client.install_for_test(live.clone());
+
+    let c = client.clone();
+    let op = tokio::spawn(async move {
+        let p = crate::config::SmbPath::parse("/data/f").unwrap();
+        c.run(&p, true, |_ctx| async { Ok(()) }).await
+    });
+    let inc = server.next().await;
+    let h = inc.msgs[0].header();
+    assert_eq!(h.command, Command::TREE_CONNECT);
+    server.send(
+        vec![
+            encode_error_message(
+                &resp(h, NtStatus::NETWORK_SESSION_EXPIRED, 1),
+                &ErrorResponse::default(),
+            )
+            .unwrap(),
+        ],
+        false,
+        false,
+    );
+    let err = tokio::time::timeout(Duration::from_secs(10), op)
+        .await
+        .expect("run did not finish")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        live.conn.is_dead(),
+        "the connection with the expired session must be killed (error: {err})"
+    );
+    // NETWORK_SESSION_EXPIRED itself maps to ConnectionFailed, so the kind
+    // alone does not show the retry: the error must come from the reconnect
+    // (TCP refused, no NTSTATUS), not be the raw expiry.
+    assert_eq!(
+        err.kind(),
+        ErrorKind::ConnectionFailed,
+        "run must retry on a fresh connection, got: {err}"
+    );
+    assert_ne!(
+        crate::client::status_of(&err),
+        Some(NtStatus::NETWORK_SESSION_EXPIRED),
+        "run must retry on a fresh connection instead of returning the expiry, got: {err}"
+    );
+}
+
+/// Answer the TREE_CONNECT in `inc` with a disk share on `tree_id`.
+fn tree_connect_ok(server: &Server, inc: &Incoming, tree_id: u32) {
+    let h = inc.msgs[0].header();
+    assert_eq!(h.command, Command::TREE_CONNECT);
+    let mut rh = resp(h, NtStatus::SUCCESS, 1);
+    rh.set_tree_id(tree_id);
+    let body = fsfast_smb_proto::msg::tree::TreeConnectResponse {
+        share_type: fsfast_smb_proto::msg::tree::ShareType::DISK,
+        ..Default::default()
+    };
+    server.send(vec![encode_message(&rh, &body).unwrap()], false, false);
+}
+
+/// V-TLA-003: a `NETWORK_NAME_DELETED` answering a request sent on an old
+/// TreeId must not forget the newer tree another caller already connected.
+/// Two operations run on tree 1 when the server disconnects it. The first
+/// fails, reconnects the share (tree 2) and succeeds. The second then gets
+/// its own, stale, `NETWORK_NAME_DELETED` for tree 1: it must retry on tree
+/// 2. Before the fix it removed tree 2 from the map and sent a third
+/// TREE_CONNECT, leaking tree 2 on the server (`Client::close` only
+/// disconnects the trees in the map).
+#[tokio::test]
+async fn stale_name_deleted_keeps_the_newer_tree() {
+    let (conn, mut server) = pair(None, None, None).await;
+    handshake(&conn, &mut server, 8).await;
+    let live = Arc::new(crate::client::Live::for_test(
+        conn,
+        crypto(&keys(), false, false),
+    ));
+    let mut opts = fsfast_core::Options::new();
+    opts.insert("host".into(), fsfast_core::Value::Str("127.0.0.1".into()));
+    opts.insert("connections".into(), fsfast_core::Value::Int(1));
+    let cfg = crate::config::SmbConfig::from_options(opts).unwrap();
+    let client = Arc::new(crate::client::Client::new(cfg));
+    client.install_for_test(live.clone());
+
+    let name_deleted = || Err::<u32, _>(NtStatus::NETWORK_NAME_DELETED.to_error(Some("/data/f")));
+
+    // B: holds its request on tree 1 until released, then gets the
+    // (by then stale) NETWORK_NAME_DELETED.
+    let (in_flight_tx, mut in_flight_rx) = mpsc::unbounded_channel::<()>();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (c, rel) = (client.clone(), release.clone());
+    let b = tokio::spawn(async move {
+        let p = crate::config::SmbPath::parse("/data/f").unwrap();
+        c.run(&p, true, |ctx| {
+            let (tx, rel) = (in_flight_tx.clone(), rel.clone());
+            async move {
+                if ctx.tree.tree_id != 1 {
+                    return Ok(ctx.tree.tree_id);
+                }
+                let _ = tx.send(());
+                rel.notified().await;
+                name_deleted()
+            }
+        })
+        .await
+    });
+    let inc = server.next().await;
+    tree_connect_ok(&server, &inc, 1);
+    in_flight_rx.recv().await.unwrap();
+
+    // A: on tree 1 too, fails first and reconnects the share as tree 2.
+    let c = client.clone();
+    let a = tokio::spawn(async move {
+        let p = crate::config::SmbPath::parse("/data/f").unwrap();
+        c.run(&p, true, |ctx| async move {
+            if ctx.tree.tree_id == 1 {
+                name_deleted()
+            } else {
+                Ok(ctx.tree.tree_id)
+            }
+        })
+        .await
+    });
+    let inc = server.next().await;
+    tree_connect_ok(&server, &inc, 2);
+    assert_eq!(a.await.unwrap().unwrap(), 2);
+
+    // B's stale error arrives now.
+    release.notify_one();
+    let mut b = b;
+    tokio::select! {
+        r = &mut b => assert_eq!(r.unwrap().unwrap(), 2, "B must retry on tree 2"),
+        inc = server.next() => panic!(
+            "the stale NETWORK_NAME_DELETED dropped tree 2 and sent {:?} (tree 2 leaks)",
+            inc.msgs[0].header().command
+        ),
+    }
 }

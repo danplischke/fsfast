@@ -1,0 +1,108 @@
+# Supply-chain checks (formal + quality wave; docs/verification/supply-chain.md).
+#
+# - cargo deny: licenses, bans, sources and RustSec advisories against
+#   deny.toml, for the main workspace and the cargo-fuzz workspace in fuzz/.
+# - cargo audit: RustSec advisories for Cargo.lock, configured by
+#   .cargo/audit.toml (vulnerabilities, unmaintained, unsound and yanked fail).
+#
+# Runs on push/PR when dependencies or the policy change, and daily, because a
+# new advisory can turn an unchanged Cargo.lock red overnight.
+#
+# Local equivalent:
+#   cargo deny check && cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml check
+#   cargo audit && cargo audit --file fuzz/Cargo.lock
+#   .github/scripts/no-registry-wildcards.sh
+name: Supply chain
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - ".cargo/audit.toml"
+      - ".github/scripts/no-registry-wildcards.sh"
+      - ".github/workflows/supply-chain.yml"
+  pull_request:
+    paths:
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - ".cargo/audit.toml"
+      - ".github/scripts/no-registry-wildcards.sh"
+      - ".github/workflows/supply-chain.yml"
+  schedule:
+    # Daily, 05:17 UTC (off the hour to avoid the scheduler's peak).
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The pinned Rust toolchain. Must equal `channel` in rust-toolchain.toml;
+  # see docs/dev/ci.md for how to bump it.
+  RUST_TOOLCHAIN: "1.100.0"
+  CARGO_DENY_VERSION: "0.22.3"
+  CARGO_AUDIT_VERSION: "0.23.0"
+
+jobs:
+  deny:
+    name: cargo deny (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: workspace
+            manifest: Cargo.toml
+          # fuzz/ is a separate cargo workspace (libfuzzer-sys on top of the
+          # same fsfast crates). Its Cargo.lock is not committed, so this
+          # checks a fresh resolution: it flags advisories in the newest
+          # semver-compatible versions too.
+          - name: fuzz
+            manifest: fuzz/Cargo.toml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@${{ env.CARGO_DENY_VERSION }}
+      - name: cargo deny check
+        # --config: fuzz/ has no deny.toml of its own; one policy for both.
+        # It is a global cargo-deny option and must come before `check`
+        # (`check --config` is rejected with "unexpected argument").
+        run: cargo deny --manifest-path "${{ matrix.manifest }}" --config deny.toml check
+      - name: no wildcard registry/git dependencies
+        run: .github/scripts/no-registry-wildcards.sh --manifest-path "${{ matrix.manifest }}"
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@${{ env.CARGO_AUDIT_VERSION }}
+      # Reads .cargo/audit.toml (ignore list + denied warning kinds).
+      - name: cargo audit (workspace Cargo.lock)
+        run: cargo audit
+      # Run from the repo root so .cargo/audit.toml applies (cargo-audit only
+      # looks in the current directory's .cargo/).
+      - name: cargo audit (fuzz workspace, fresh resolution)
+        run: |
+          cargo generate-lockfile --manifest-path fuzz/Cargo.toml
+          cargo audit --file fuzz/Cargo.lock

@@ -1,0 +1,15 @@
+# Coverage baseline for the floor check in .github/workflows/coverage.yml
+# (docs/verification/coverage.md). The job fails when total LINE coverage is
+# more than 2.0 points below `line`. `region` is recorded for reference only.
+#
+# Scope: `cargo llvm-cov --workspace --exclude fsfast-sim` with no live
+# services (every FSFAST_TEST_* unset), reported with
+#   --ignore-filename-regex '(crates/fsfast-(sim|chaos|testkit)/|fuzz/|fsfast-core/src/sim\.rs)'
+# i.e. production crates only (test infrastructure excluded).
+#
+# Measured 2026-12-10 locally (cargo-llvm-cov 0.9.4, rustc 1.100.0):
+# 56,721 lines, 71,545 regions.
+# Raise these numbers when coverage improves; lower them only with a reason
+# in the commit message.
+line = 77.32
+region = 76.01

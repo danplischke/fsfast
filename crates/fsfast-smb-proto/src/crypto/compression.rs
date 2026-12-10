@@ -128,6 +128,40 @@ impl CompressionTransform {
         }
     }
 
+    /// Bytes to reserve up front for the decompressed output: the announced
+    /// size, capped by what the payloads can produce (their length for
+    /// `NONE` and unsupported algorithms, the repetition count for
+    /// `Pattern_V1`). A valid message still gets exactly one allocation of
+    /// the full size, while a tiny frame announcing a huge size cannot make
+    /// the client reserve memory it never fills (V-KANI-SMB-001).
+    pub(crate) fn initial_capacity(&self) -> usize {
+        fn produced(alg: CompressionAlgorithm, data: &[u8]) -> usize {
+            if alg == CompressionAlgorithm::PATTERN_V1 {
+                // Malformed payloads fail in `decompress`; count nothing.
+                data.get(4..8)
+                    .map_or(0, |r| u32::from_le_bytes([r[0], r[1], r[2], r[3]]) as usize)
+            } else {
+                data.len()
+            }
+        }
+        let bound = match self {
+            CompressionTransform::Unchained {
+                algorithm,
+                uncompressed,
+                compressed,
+                ..
+            } => uncompressed
+                .len()
+                .saturating_add(produced(*algorithm, compressed)),
+            CompressionTransform::Chained { payloads, .. } => {
+                payloads.iter().fold(0usize, |acc, p| {
+                    acc.saturating_add(produced(p.algorithm, &p.data))
+                })
+            }
+        };
+        (self.original_size() as usize).min(bound)
+    }
+
     /// Decompress into a new buffer. Supports `NONE` and `Pattern_V1`;
     /// other algorithms fail with [`ProtoError::Unsupported`].
     pub fn decompress(&self) -> Result<BytesMut> {
@@ -140,7 +174,7 @@ impl CompressionTransform {
                 "decompressed size exceeds the frame limit",
             ));
         }
-        let mut out = BytesMut::with_capacity(size);
+        let mut out = BytesMut::with_capacity(self.initial_capacity());
         let append = |alg: CompressionAlgorithm, data: &[u8], out: &mut BytesMut| -> Result<()> {
             match alg {
                 CompressionAlgorithm::NONE => out.put_slice(data),
@@ -346,5 +380,60 @@ mod tests {
             }],
         };
         assert!(bomb.decompress().is_err());
+    }
+
+    /// V-KANI-SMB-001: the up-front reservation must be bounded by what the
+    /// payloads can actually produce, not by the header's announced size.
+    #[test]
+    fn decompress_reservation_bounded_by_input() {
+        let size = crate::framing::MAX_TRANSPORT_FRAME_LEN as u32;
+        // A 24-byte unchained frame announcing 16 MiB.
+        let unchained = CompressionTransform::Unchained {
+            original_compressed_segment_size: size,
+            algorithm: CompressionAlgorithm::NONE,
+            uncompressed: Bytes::from_static(b"abcd"),
+            compressed: Bytes::from_static(b"efgh"),
+        };
+        let mut frame = BytesMut::new();
+        unchained.encode(&mut frame).unwrap();
+        assert_eq!(frame.len(), 24);
+        let t = CompressionTransform::parse(&frame.freeze()).unwrap();
+        assert!(t.initial_capacity() <= 8, "{}", t.initial_capacity());
+        assert!(t.decompress().is_err());
+
+        // Chained NONE payloads: bounded by their total length.
+        let chained = CompressionTransform::Chained {
+            original_compressed_segment_size: size,
+            payloads: vec![CompressedPayload {
+                algorithm: CompressionAlgorithm::NONE,
+                flags: 0,
+                original_payload_size: None,
+                data: Bytes::from_static(b"xyz"),
+            }],
+        };
+        assert!(chained.initial_capacity() <= 3);
+        assert!(chained.decompress().is_err());
+
+        // Valid messages still reserve exactly once: a pattern expanding to
+        // the announced size reserves the full size.
+        let pattern = CompressionTransform::Chained {
+            original_compressed_segment_size: 2 + 1000,
+            payloads: vec![
+                CompressedPayload {
+                    algorithm: CompressionAlgorithm::NONE,
+                    flags: 0,
+                    original_payload_size: None,
+                    data: Bytes::from_static(b"hd"),
+                },
+                CompressedPayload {
+                    algorithm: CompressionAlgorithm::PATTERN_V1,
+                    flags: 0,
+                    original_payload_size: None,
+                    data: pattern_v1_payload(7, 1000),
+                },
+            ],
+        };
+        assert_eq!(pattern.initial_capacity(), 1002);
+        assert_eq!(pattern.decompress().unwrap().len(), 1002);
     }
 }

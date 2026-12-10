@@ -1,0 +1,150 @@
+# Weekly mutation testing with cargo-mutants (formal + quality wave;
+# docs/verification/mutants.md). Configuration: .cargo/mutants.toml.
+#
+# Non-blocking by design: it never runs on pull requests or pushes, only on a
+# weekly schedule and by hand, and its result is a report (mutants.out
+# artifacts + a job summary of MISSED mutants), not a gate.
+#
+# Time box: the workspace has ~12,000 mutants, more than one week's budget.
+# The mutant list is split into ROTATION x SHARDS slices (`--shard k/N`,
+# N = 4 x 16 = 64). Each weekly run executes the 16 slices of one rotation
+# (picked from the ISO week number), so the whole workspace is covered every
+# four weeks with ~190 mutants per job. Every job is capped twice: cargo
+# mutants is stopped after MUTANTS_MINUTES (results so far are kept and
+# uploaded) and the job after timeout-minutes.
+#
+# Local equivalent of one slice:
+#   cargo mutants -j 2 --shard 5/64 --no-shuffle
+name: Mutants
+
+on:
+  schedule:
+    # Sundays 02:23 UTC (off the hour to avoid the scheduler's peak).
+    - cron: "23 2 * * 0"
+  workflow_dispatch:
+    inputs:
+      rotation:
+        description: "Rotation 0-3 to run (empty: from the ISO week number)"
+        required: false
+        default: ""
+      package:
+        description: "Only mutate this package (e.g. fsfast-core); empty: all"
+        required: false
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  # Smaller, faster builds of every mutated copy (no custom profile: the root
+  # Cargo.toml is not touched for tooling).
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUST_BACKTRACE: "0"
+  PYTHON_VERSION: "3.13"
+  # The pinned Rust toolchain. Must equal `channel` in rust-toolchain.toml;
+  # see docs/dev/ci.md for how to bump it.
+  RUST_TOOLCHAIN: "1.100.0"
+  CARGO_MUTANTS_VERSION: "27.1.0"
+  ROTATIONS: "4"
+  SHARDS: "16"
+  # cargo mutants is interrupted after this long so the job still has time
+  # to upload what it found.
+  MUTANTS_MINUTES: "300"
+
+jobs:
+  mutants:
+    name: mutants shard ${{ matrix.shard }}/16
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - uses: actions/checkout@v4
+      # fsfast-cli/fsfast-s3 test helpers and PyO3's build script look for an
+      # interpreter even though fsfast-py itself is excluded from mutation.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@${{ env.CARGO_MUTANTS_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mutants
+          save-if: ${{ matrix.shard == 0 }}
+      - name: Pick the slice
+        id: slice
+        env:
+          ROTATION_INPUT: ${{ inputs.rotation }}
+        run: |
+          if [ -n "$ROTATION_INPUT" ]; then
+            rotation="$ROTATION_INPUT"
+          else
+            rotation=$(( 10#$(date -u +%V) % ROTATIONS ))
+          fi
+          total=$(( ROTATIONS * SHARDS ))
+          k=$(( rotation * SHARDS + ${{ matrix.shard }} ))
+          echo "rotation=$rotation shard=$k/$total"
+          echo "shard=$k/$total" >> "$GITHUB_OUTPUT"
+      - name: cargo mutants --shard ${{ steps.slice.outputs.shard }}
+        env:
+          PACKAGE_INPUT: ${{ inputs.package }}
+        run: |
+          pkg=()
+          if [ -n "$PACKAGE_INPUT" ]; then pkg=(-p "$PACKAGE_INPUT"); fi
+          # Exit codes: 0 all caught, 2 missed mutants, 3 timeouts, 4 the
+          # unmutated baseline failed. Only 4 (and other tool errors) fail the
+          # step; 2/3 are the findings this job reports.
+          set +e
+          timeout -s INT "${MUTANTS_MINUTES}m" \
+            cargo mutants --no-shuffle -j 2 --shard "${{ steps.slice.outputs.shard }}" \
+              "${pkg[@]}" --output mutants-shard
+          rc=$?
+          set -e
+          echo "cargo mutants exit code: $rc"
+          case "$rc" in
+            0|2|3) exit 0 ;;
+            124|130) echo "::warning::time box reached; partial results uploaded"; exit 0 ;;
+            *) exit "$rc" ;;
+          esac
+      - name: Summary
+        if: always()
+        run: |
+          out=mutants-shard/mutants.out
+          {
+            echo "### cargo mutants shard ${{ steps.slice.outputs.shard }}"
+            for f in caught missed timeout unviable; do
+              n=0; [ -f "$out/$f.txt" ] && n=$(wc -l < "$out/$f.txt")
+              echo "- $f: $n"
+            done
+            if [ -s "$out/missed.txt" ]; then
+              echo ""
+              echo "<details><summary>MISSED mutants</summary>"
+              echo ""
+              echo '```'
+              cat "$out/missed.txt"
+              echo '```'
+              echo "</details>"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-out-shard-${{ matrix.shard }}
+          path: mutants-shard/mutants.out
+          if-no-files-found: ignore
+          retention-days: 30

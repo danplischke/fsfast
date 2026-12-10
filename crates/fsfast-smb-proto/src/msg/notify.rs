@@ -9,7 +9,9 @@ use super::{Message, body_reader};
 use crate::error::{ProtoError, Result};
 use crate::header::{Command, credit_charge_for};
 use crate::types::FileId;
-use crate::wire::{Reader, decode_utf16le, len_u32, padding, patch_u32, put_utf16le, utf16le_len};
+use crate::wire::{
+    Reader, decode_utf16le, len_u32, next_entry_pos, padding, patch_u32, put_utf16le, utf16le_len,
+};
 
 /// `SMB2_WATCH_TREE`: watch the whole subtree.
 pub const WATCH_TREE: u16 = 0x0001;
@@ -150,7 +152,7 @@ pub fn decode_notify_information(buf: &[u8]) -> Result<Vec<FileNotifyInformation
         if next < 12 {
             return Err(ProtoError::malformed(W, "NextEntryOffset too small"));
         }
-        pos += next;
+        pos = next_entry_pos(pos, next, W)?;
     }
 }
 

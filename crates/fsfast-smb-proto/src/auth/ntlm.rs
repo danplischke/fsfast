@@ -1662,3 +1662,32 @@ mod tests {
         assert_eq!(a.nt_hash().unwrap().to_vec(), nt_hash("p").to_vec());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_proofs::any_slice;
+
+    /// `read_field` (every NTLM offset/length field descriptor): for any
+    /// descriptor bytes (wire `u16` length, `u32` offset) and any message
+    /// up to 72 bytes, it never panics or overflows, and on success returns
+    /// exactly `len` bytes taken from inside the message. The callers'
+    /// `to_vec` copies of the returned slice are therefore in bounds.
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn read_field_in_bounds() {
+        let desc = any_slice::<8>();
+        let msg = any_slice::<72>();
+        let mut r = Reader::new(desc, "test");
+        if let Ok(f) = read_field(&mut r, msg, "test") {
+            let len = usize::from(u16::from_le_bytes([desc[0], desc[1]]));
+            assert_eq!(f.len(), len);
+            if len > 0 {
+                let off = u32::from_le_bytes([desc[4], desc[5], desc[6], desc[7]]) as usize;
+                assert!(off + len <= msg.len());
+                assert_eq!(f.as_ptr(), msg[off..].as_ptr());
+            }
+            kani::cover!(len > 0);
+        }
+    }
+}

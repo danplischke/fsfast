@@ -1,0 +1,179 @@
+# Source-based code coverage with cargo-llvm-cov (formal + quality wave;
+# docs/verification/coverage.md).
+#
+# coverage (blocking): the same tests as ci.yml's `test` job (no live
+#   services: every service-backed test prints a skip message), instrumented.
+#   Produces lcov + HTML artifacts, writes a per-crate line/region table to
+#   the job summary and fails if total line coverage drops more than 2 points
+#   below .github/coverage-baseline.txt.
+#
+# coverage-services (informational): the same, plus the live-service
+#   integration tests, reusing ci.yml's service setup
+#   (.github/scripts/ci-services.sh). It shows what the integration tests add
+#   (backend request paths, auth, error mapping) but has no floor: service
+#   availability on a runner is not something a PR should be gated on, and it
+#   costs a second instrumented build plus the containers. Runs on main and by
+#   hand only.
+#
+# Local equivalent of the gated number:
+#   cargo llvm-cov clean --workspace
+#   cargo llvm-cov --workspace --exclude fsfast-sim --locked --no-report
+#   cargo llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE" \
+#     --json --summary-only --output-path cov.json
+#   .github/scripts/coverage-report.py cov.json --baseline .github/coverage-baseline.txt
+name: Coverage
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Coverage maps do not need DWARF; no debug info keeps the instrumented
+  # build small and its links fast.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+  PYTHON_VERSION: "3.13"
+  # The pinned Rust toolchain. Must equal `channel` in rust-toolchain.toml;
+  # see docs/dev/ci.md for how to bump it.
+  RUST_TOOLCHAIN: "1.100.0"
+  CARGO_LLVM_COV_VERSION: "0.9.4"
+  # Test infrastructure is left out of every report and of the floor: the
+  # simulator (its own tests run in ci.yml with feature `sim`), the fault
+  # proxy, the conformance suite, the fuzz targets and fsfast-core's
+  # simulation seam. Must match the scope in .github/coverage-baseline.txt.
+  COVERAGE_IGNORE: '(crates/fsfast-(sim|chaos|testkit)/|fuzz/|fsfast-core/src/sim\.rs)'
+
+jobs:
+  coverage:
+    name: coverage (no services)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Let fsfast-py's tests find libpython
+        run: |
+          echo "PYO3_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=${pythonLocation}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@${{ env.CARGO_LLVM_COV_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: coverage
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The production configuration of ci.yml's test job: fsfast-sim would
+      # turn on fsfast-core's test-only `sim` feature for everything in the
+      # same invocation (feature unification), so it is excluded, and the
+      # simulator is test infrastructure outside the measured scope anyway.
+      - name: Instrumented tests (production features, without fsfast-sim)
+        run: |
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --workspace --exclude fsfast-sim --locked --no-report
+      - name: Reports (lcov, HTML, JSON summary)
+        run: |
+          mkdir -p coverage
+          cargo llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE" --lcov --output-path coverage/lcov.info
+          cargo llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE" --html --output-dir coverage
+          cargo llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE" --json --summary-only --output-path coverage/summary.json
+          cargo llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE" --summary-only | tee coverage/summary.txt
+      - name: Per-crate table and coverage floor
+        run: |
+          {
+            echo "## Coverage (no services)"
+            echo
+            python3 .github/scripts/coverage-report.py coverage/summary.json \
+              --lowest 10 --baseline .github/coverage-baseline.txt
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          test "${PIPESTATUS[0]}" -eq 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: coverage/
+          if-no-files-found: ignore
+
+  coverage-services:
+    name: coverage with live services (informational)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Python test environment (.venv, as in ci.yml's services job)
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r .github/requirements-test.txt
+          {
+            echo "PYO3_PYTHON=$PWD/.venv/bin/python"
+            echo "LD_LIBRARY_PATH=${pythonLocation}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            echo "FSFAST_TEST_FSSPEC_PYTHON=$PWD/.venv/bin/python"
+            echo "FSFAST_TEST_MOTO=1"
+          } >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@${{ env.CARGO_LLVM_COV_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: coverage-services
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Instrumented environment for plain cargo commands (the documented
+      # cargo-llvm-cov pattern), so the tests can be built before the
+      # services start (as ci.yml does: the containers then do not compete
+      # with the compiler) and run afterwards.
+      - name: Instrumentation environment
+        run: |
+          cargo llvm-cov show-env --sh | sed -e 's/^export //' -e "s/'//g" >> "$GITHUB_ENV"
+      - name: Build instrumented tests
+        run: |
+          cargo llvm-cov clean --workspace
+          cargo test --workspace --exclude fsfast-sim --locked --no-run
+      - name: Start test services (RustFS, Samba, OpenSSH, fake-gcs-server, Azurite)
+        run: .github/scripts/ci-services.sh
+      - name: Instrumented tests with live services
+        run: cargo test --workspace --exclude fsfast-sim --locked --no-fail-fast
+      - name: Reports
+        if: always()
+        run: |
+          mkdir -p coverage-services
+          cargo llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE" --lcov --output-path coverage-services/lcov.info
+          cargo llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE" --html --output-dir coverage-services
+          cargo llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE" --json --summary-only --output-path coverage-services/summary.json
+          {
+            echo "## Coverage with live services (informational, no floor)"
+            echo
+            python3 .github/scripts/coverage-report.py coverage-services/summary.json --lowest 10
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-services
+          path: coverage-services/
+          if-no-files-found: ignore

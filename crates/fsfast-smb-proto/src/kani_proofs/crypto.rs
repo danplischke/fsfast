@@ -1,7 +1,7 @@
 //! SMB 3.x TRANSFORM_HEADER (encryption) and COMPRESSION_TRANSFORM_HEADER
 //! (unchained and chained) parsing, plus Pattern_V1 / NONE decompression.
 
-use super::{any_slice, grown_cap_bound, static_bytes};
+use super::{any_slice, grown_cap_bound};
 use crate::crypto::compression::{COMPRESSION_FLAG_CHAINED, CompressionTransform};
 use crate::crypto::transform::{TRANSFORM_HEADER_LEN, TransformHeader, check_transform_header};
 use crate::framing::MAX_TRANSPORT_FRAME_LEN;
@@ -58,13 +58,16 @@ fn transform_header_roundtrip() {
 
 /// A symbolic compression frame of up to `N` bytes whose Flags field
 /// (bytes 10..12, when present) has the CHAINED bit set or clear as asked.
+///
+/// The frame borrows the leaked array behind `any_slice`: copying it to the
+/// heap again (`static_bytes`) passed 6.5 GB here.
 fn compression_frame<const N: usize>(chained: bool) -> bytes::Bytes {
     let f = any_slice::<N>();
     if f.len() >= 12 {
         let flags = u16::from_le_bytes([f[10], f[11]]);
         kani::assume((flags & COMPRESSION_FLAG_CHAINED != 0) == chained);
     }
-    static_bytes(f)
+    bytes::Bytes::from_static(f)
 }
 
 /// Unchained COMPRESSION_TRANSFORM_HEADER parsing never panics, and the
@@ -74,6 +77,7 @@ fn compression_frame<const N: usize>(chained: bool) -> bytes::Bytes {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 fn compression_parse_unchained() {
     let frame = compression_frame::<24>(false);
     match CompressionTransform::parse(&frame) {
@@ -97,12 +101,14 @@ fn compression_parse_unchained() {
 /// frame.
 ///
 /// Bound: 24 bytes, which holds the 8-byte header and two chained payload
-/// headers (three loop iterations, unwind 4). With both forms in one
+/// headers (at most three loop iterations; unwind 6 for the 4-byte
+/// protocol-id comparison). With both forms in one
 /// harness, 24 bytes exceeded 6.5 GB (the `Vec` of payloads, each holding
 /// a `Bytes`), so the forms are split.
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 fn compression_parse_chained() {
     let frame = compression_frame::<24>(true);
     match CompressionTransform::parse(&frame) {
@@ -124,39 +130,68 @@ fn compression_parse_chained() {
 /// checked against the remaining space before `put_bytes`, and the output
 /// is exactly `OriginalCompressedSegmentSize` bytes on success.
 ///
-/// Bound: 24-byte frames, with the segment size at most 8, split into the
-/// unchained and chained forms (a 28-byte frame with both forms exceeded
-/// 6.5 GB). 24 bytes hold one chained Pattern_V1 payload (8-byte payload
-/// header plus 8 pattern bytes). The size guard itself is proven by
+/// Bound: the transform is built directly (parsing is proven by
+/// `compression_parse_*`): segment size at most 8, unchained with an
+/// uncompressed prefix of up to 4 bytes and a compressed blob of up to 8
+/// bytes, or chained with two payloads of up to 8 bytes each (enough for
+/// a Pattern_V1 payload, which is 8 bytes). Decompressing parsed 24-byte
+/// frames passed 6.5 GB. The size guard itself is proven by
 /// `compression_size_guard`.
 fn compression_decompress_with(chained: bool) {
-    let frame = compression_frame::<24>(chained);
-    if let Ok(t) = CompressionTransform::parse(&frame) {
-        kani::assume(t.original_size() <= 8);
-        if let Ok(out) = t.decompress() {
-            assert_eq!(out.len(), t.original_size() as usize);
-            kani::cover!(match &t {
-                CompressionTransform::Chained { payloads, .. } => payloads
-                    .iter()
-                    .any(|p| p.algorithm == CompressionAlgorithm::PATTERN_V1),
-                CompressionTransform::Unchained { compressed, .. } => !compressed.is_empty(),
-            });
+    let size: u32 = kani::any_where(|s: &u32| *s <= 8);
+    let alg = || CompressionAlgorithm(kani::any());
+    let t = if chained {
+        let payload = || crate::crypto::compression::CompressedPayload {
+            algorithm: alg(),
+            flags: kani::any(),
+            original_payload_size: None,
+            data: super::any_bytes::<8>(),
+        };
+        CompressionTransform::Chained {
+            original_compressed_segment_size: size,
+            payloads: vec![payload(), payload()],
         }
+    } else {
+        CompressionTransform::Unchained {
+            original_compressed_segment_size: size,
+            algorithm: alg(),
+            uncompressed: super::any_bytes::<4>(),
+            compressed: super::any_bytes::<8>(),
+        }
+    };
+    if let Ok(out) = t.decompress() {
+        assert_eq!(out.len(), size as usize);
+        kani::cover!(match &t {
+            CompressionTransform::Chained { payloads, .. } => payloads
+                .iter()
+                .all(|p| p.algorithm == CompressionAlgorithm::PATTERN_V1),
+            CompressionTransform::Unchained { compressed, .. } => !compressed.is_empty(),
+        });
     }
 }
 
-/// `compression_decompress_with` for unchained frames.
+/// `compression_decompress_with` for unchained transforms.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(10)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
+#[kani::stub(
+    <bytes::BytesMut as std::ops::Drop>::drop,
+    crate::kani_proofs::bytes_mut_drop_model
+)]
 fn compression_decompress_unchained() {
     compression_decompress_with(false);
 }
 
-/// `compression_decompress_with` for chained frames.
+/// `compression_decompress_with` for chained transforms.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(10)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
+#[kani::stub(
+    <bytes::BytesMut as std::ops::Drop>::drop,
+    crate::kani_proofs::bytes_mut_drop_model
+)]
 fn compression_decompress_chained() {
     compression_decompress_with(true);
 }
@@ -171,10 +206,12 @@ fn compression_decompress_chained() {
 /// allocation and the `put_bytes` loop (timeout at 7 minutes without an
 /// unwind bound, 6.5 GB with one). The guard is a single `>` comparison,
 /// so these two endpoints exercise both of its sides' boundary values;
-/// the accepted side is covered by `compression_decompress_*`.
+/// the accepted side is covered by `compression_decompress_*`. Unwind 6:
+/// the 4-byte protocol id `memcmp` needs 5.
 #[kani::proof]
-#[kani::unwind(3)]
+#[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 fn compression_size_guard() {
     let chained: bool = kani::any();
     for size in [MAX_TRANSPORT_FRAME_LEN as u32 + 1, u32::MAX] {
@@ -188,4 +225,61 @@ fn compression_size_guard() {
         assert!(t.decompress().is_err());
     }
     kani::cover!(chained);
+}
+
+/// V-KANI-SMB-001: the up-front output reservation in `decompress` never
+/// exceeds the announced size, and unless a payload is Pattern_V1 (whose
+/// output is its repetition count) it never exceeds the bytes actually on
+/// the wire, for any `OriginalCompressedSegmentSize` (fully symbolic: the
+/// reservation is computed without allocating, so no size bound is needed).
+#[kani::proof]
+#[kani::unwind(4)]
+#[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
+fn compression_reservation_bounded() {
+    let size: u32 = kani::any();
+    let alg = || CompressionAlgorithm(kani::any());
+    let chained: bool = kani::any();
+    let t = if chained {
+        let payload = || crate::crypto::compression::CompressedPayload {
+            algorithm: alg(),
+            flags: kani::any(),
+            original_payload_size: None,
+            data: super::any_bytes::<8>(),
+        };
+        CompressionTransform::Chained {
+            original_compressed_segment_size: size,
+            payloads: vec![payload(), payload()],
+        }
+    } else {
+        CompressionTransform::Unchained {
+            original_compressed_segment_size: size,
+            algorithm: alg(),
+            uncompressed: super::any_bytes::<4>(),
+            compressed: super::any_bytes::<8>(),
+        }
+    };
+    let cap = t.initial_capacity();
+    assert!(cap <= size as usize);
+    let (has_pattern, wire_len) = match &t {
+        CompressionTransform::Chained { payloads, .. } => (
+            payloads
+                .iter()
+                .any(|p| p.algorithm == CompressionAlgorithm::PATTERN_V1),
+            payloads.iter().map(|p| p.data.len()).sum::<usize>(),
+        ),
+        CompressionTransform::Unchained {
+            algorithm,
+            uncompressed,
+            compressed,
+            ..
+        } => (
+            *algorithm == CompressionAlgorithm::PATTERN_V1,
+            uncompressed.len() + compressed.len(),
+        ),
+    };
+    if !has_pattern {
+        assert!(cap <= wire_len);
+    }
+    kani::cover!(size as usize > MAX_TRANSPORT_FRAME_LEN && cap < 16);
 }

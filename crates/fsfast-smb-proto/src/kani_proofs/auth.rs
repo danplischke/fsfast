@@ -70,59 +70,16 @@ fn ntlm_negotiate() {
     kani::cover!(r.as_ref().is_ok_and(|n| n.version.is_some()));
 }
 
-/// AUTHENTICATE_MESSAGE decoding (server side / test servers): six
-/// independent offset/length fields, each bounds-checked against the
-/// message, with Unicode or OEM text (both through stub models).
+/// AUTHENTICATE_MESSAGE decoding is only used by test servers (the client
+/// sends this message, it never decodes it). Its six offset/length fields
+/// go through `read_field`, whose bounds check (`offset + len <=
+/// msg.len()` for any wire `u16` length and `u32` offset) is proven by
+/// `auth::ntlm::kani_proofs::read_field_in_bounds`. A whole-message
+/// harness with a symbolic length up to 72 bytes, or exactly 72 bytes with
+/// one 4-byte field, passed 6.5 GB (each field is copied with `to_vec` at a
+/// symbolic size), so only the fixed 88-byte Version/MIC layout below is
+/// proven end to end.
 ///
-/// Bound: a symbolic length up to 72 bytes (the 64-byte fixed part plus 8
-/// payload bytes), so truncation at every offset is covered. The length
-/// fields of LM, domain, user, workstation and session key are concrete
-/// zeros and the NtChallengeResponse length is at most 8: all six fields go
-/// through the same `field` closure and `to_vec`, and six symbolic copies
-/// exceeded 6.5 GB even at 68 bytes with lengths up to 4.
-/// `ntlm_authenticate_fields` makes all six symbolic at a concrete length.
-/// The Version/MIC branch needs at least 88 bytes, so
-/// `ntlm_authenticate_mic` proves it.
-#[kani::proof]
-#[kani::unwind(9)]
-#[kani::stub(crate::wire::decode_utf16le, crate::kani_proofs::decode_utf16le_model)]
-#[kani::stub(
-    std::string::String::from_utf8_lossy,
-    crate::kani_proofs::from_utf8_lossy_model
-)]
-fn ntlm_authenticate() {
-    let buf: &'static mut [u8; 72] = Box::leak(Box::new(kani::any()));
-    for at in [12, 28, 36, 44, 52] {
-        buf[at] = 0;
-        buf[at + 1] = 0;
-    }
-    kani::assume(buf[20] <= 8 && buf[21] == 0);
-    let len: usize = kani::any_where(|l: &usize| *l <= 72);
-    let r = AuthenticateMessage::decode(&buf[..len]);
-    kani::cover!(r.as_ref().is_ok_and(|a| !a.nt_response.is_empty()));
-}
-
-/// The AUTHENTICATE_MESSAGE field copies at a larger payload: exactly 72
-/// bytes (a concrete length), every field length at most 8 and every offset
-/// symbolic, so the fields may overlap, run past the end or start inside the
-/// fixed part.
-#[kani::proof]
-#[kani::unwind(9)]
-#[kani::stub(crate::wire::decode_utf16le, crate::kani_proofs::decode_utf16le_model)]
-#[kani::stub(
-    std::string::String::from_utf8_lossy,
-    crate::kani_proofs::from_utf8_lossy_model
-)]
-fn ntlm_authenticate_fields() {
-    let msg: [u8; 72] = kani::any();
-    for f in 0..6 {
-        let at = 12 + 8 * f;
-        kani::assume(msg[at] <= 8 && msg[at + 1] == 0);
-    }
-    let r = AuthenticateMessage::decode(&msg);
-    kani::cover!(r.as_ref().is_ok_and(|a| !a.nt_response.is_empty()));
-}
-
 /// The AUTHENTICATE_MESSAGE Version/MIC branch: when the payload starts at
 /// or after offset 88, the Version (if flagged) and the 16-byte MIC are read
 /// with bounds-checked reads. The message is exactly 88 symbolic bytes (the
@@ -175,10 +132,9 @@ fn der_small_uint_and_oid() {
     kani::cover!(arcs.is_some_and(|a| a.len() >= 3));
 }
 
-/// `spnego_token_*`: SPNEGO NegotiationToken ([RFC 4178]), bare form (no GSS-API
-/// wrapper): NegTokenInit (including NegTokenInit2 hints) and NegTokenResp
-/// parse without panics on arbitrary input, and nested readers are always
-/// bounded by their parent TLV.
+/// SPNEGO NegotiationToken ([RFC 4178]), bare form (no GSS-API wrapper):
+/// the choice dispatch never panics, and every token that does not start
+/// with a choice tag is rejected.
 ///
 /// The first byte is assumed not to be the APPLICATION 0 tag, because the
 /// wrapped form is proven by `spnego_gss_token`. Without that assumption,
@@ -186,36 +142,31 @@ fn der_small_uint_and_oid() {
 /// CBMC past 7 GB. That path's arithmetic (`Oid::arcs`) is
 /// proven by `der_small_uint_and_oid`.
 ///
-/// Bound: 14 bytes, split by the first byte into three harnesses
-/// (`spnego_token_init`, `spnego_token_resp`, `spnego_token_other`) that
-/// together cover every first byte except APPLICATION 0. Every
-/// `NegTokenInit`/`NegTokenResp` field is copied into its own `Vec`; with
-/// both choices in one harness, 14 symbolic bytes exceeded 6.5 GB.
-fn spnego_token_with_first(first: impl Fn(u8) -> bool) {
-    let buf = any_slice::<14>();
-    kani::assume(buf.first().is_some_and(|&b| first(b)));
-    let r = NegotiationToken::decode(buf);
-    kani::cover!(r.is_ok());
-}
-
-/// `spnego_token` for a `negTokenInit` choice (first byte `0xA0`).
+/// Bound: up to 14 bytes, any first byte other than APPLICATION 0,
+/// `[0]` (negTokenInit) and `[1]` (negTokenResp), with both choice
+/// decoders replaced by the models in `kani_proofs` (unreachable for these
+/// first bytes, but CBMC still unrolled them on infeasible paths), and
+/// `format!` (the APPLICATION 0 mismatch error, likewise unreachable) by
+/// `fmt_format_model`.
+///
+/// The two choices themselves (`NegTokenInit::decode_seq`,
+/// `NegTokenResp::decode_seq`) have no harness: split by first byte, with
+/// the other choice modelled and `to_vec` replaced by an empty `Vec`, even
+/// 6 symbolic bytes passed 6.5 GB (14, 10 and 8 did too), and so did the
+/// NegTokenResp round trip with fixed 1- and 2-byte fields. Their TLV
+/// reads go through `DerReader`, proven by `der_read`; the gap is
+/// V-KANI-SMB-006 in docs/verification/findings.md.
 #[kani::proof]
 #[kani::unwind(8)]
-fn spnego_token_init() {
-    spnego_token_with_first(|b| b == 0xA0);
-}
-
-/// `spnego_token` for a `negTokenResp` choice (first byte `0xA1`).
-#[kani::proof]
-#[kani::unwind(8)]
-fn spnego_token_resp() {
-    spnego_token_with_first(|b| b == 0xA1);
-}
-
-/// `spnego_token` for every other first byte (never a valid token; the
-/// empty input is covered too).
-#[kani::proof]
-#[kani::unwind(8)]
+#[kani::stub(std::fmt::format, crate::kani_proofs::fmt_format_model)]
+#[kani::stub(
+    crate::auth::spnego::NegTokenInit::decode_seq,
+    crate::kani_proofs::neg_token_init_model
+)]
+#[kani::stub(
+    crate::auth::spnego::NegTokenResp::decode_seq,
+    crate::kani_proofs::neg_token_resp_model
+)]
 fn spnego_token_other() {
     let buf = any_slice::<14>();
     kani::assume(
@@ -230,13 +181,25 @@ fn spnego_token_other() {
 /// (`[APPLICATION 0] { OID 1.3.6.1.5.5.2, NegotiationToken }`): the outer
 /// length is symbolic, and up to 4 symbolic bytes follow the SPNEGO OID.
 ///
-/// Bound: a fixed 14-byte array sliced at a symbolic length; the inner
-/// NegotiationToken is proved by `spnego_token_*`. The OID-mismatch error
-/// path formats the OID; `format!` is replaced by
-/// [`super::fmt_format_model`] (without it, 6.5 GB).
+/// Bound: a fixed 14-byte array sliced at a symbolic length (up to 4 bytes
+/// after the OID). The OID-mismatch error path formats the OID; `format!`
+/// is replaced by [`super::fmt_format_model`]. The inner `NegTokenInit` /
+/// `NegTokenResp` SEQUENCE decoders are replaced by models (any error, or
+/// an empty token; they have no harness of their own, V-KANI-SMB-006), and
+/// CBMC otherwise unrolled their field loops
+/// on infeasible paths (unwind 8 is needed for the OID `memcmp`) and
+/// passed 6.5 GB even with 2 tail bytes.
 #[kani::proof]
 #[kani::unwind(8)]
 #[kani::stub(std::fmt::format, crate::kani_proofs::fmt_format_model)]
+#[kani::stub(
+    crate::auth::spnego::NegTokenInit::decode_seq,
+    crate::kani_proofs::neg_token_init_model
+)]
+#[kani::stub(
+    crate::auth::spnego::NegTokenResp::decode_seq,
+    crate::kani_proofs::neg_token_resp_model
+)]
 fn spnego_gss_token() {
     let mut buf: [u8; 14] = kani::any();
     buf[0] = 0x60;

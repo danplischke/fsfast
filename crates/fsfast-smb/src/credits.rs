@@ -68,6 +68,11 @@ impl Credits {
         self.available() + self.outstanding()
     }
 
+    /// The next MessageId [`Credits::commit`] will hand out (trace events).
+    pub fn next_mid(&self) -> u64 {
+        self.next_mid.load(Ordering::Acquire)
+    }
+
     /// The largest charge one request should use so that it can always be
     /// granted: half the current window (at least 1), so several large
     /// requests fit in flight at once.

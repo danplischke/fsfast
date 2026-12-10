@@ -125,13 +125,17 @@ fn transport_header_roundtrip() {
 #[kani::proof]
 #[kani::unwind(5)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 #[kani::stub(
     <bytes::BytesMut as std::ops::Drop>::drop,
     crate::kani_proofs::bytes_mut_drop_model
 )]
 fn frame_decoder_decode() {
-    const N: usize = 6;
-    let input = any_slice::<N>();
+    // Concrete length 6 (symbolic contents): with a symbolic length up to 6
+    // the `BytesMut` model passed 6.5 GB. Inputs shorter than the 4-byte
+    // header are `frame_decoder_short`; the length field still makes the
+    // announced frame shorter than, equal to or longer than the data.
+    let input: [u8; 6] = kani::any();
     let max: usize = kani::any_where(|m: &usize| *m <= 2);
     let mut d = FrameDecoder::with_max_frame_len(max);
     let mut buf = BytesMut::from(&input[..]);
@@ -152,6 +156,24 @@ fn frame_decoder_decode() {
     }
 }
 
+/// `FrameDecoder::decode` on fewer than 4 bytes (no complete transport
+/// header): never panics, consumes nothing and asks for more data.
+#[kani::proof]
+#[kani::unwind(5)]
+#[kani::stub(
+    <bytes::BytesMut as std::ops::Drop>::drop,
+    crate::kani_proofs::bytes_mut_drop_model
+)]
+fn frame_decoder_short() {
+    let input = any_slice::<3>();
+    let mut d = FrameDecoder::new();
+    let mut buf = BytesMut::from(input);
+    let r = d.decode(&mut buf);
+    assert!(matches!(r, Ok(None)));
+    assert_eq!(buf.len(), input.len());
+    kani::cover!(input.len() == 3);
+}
+
 /// Compound splitting (`NextCommand` chain) never panics, always makes
 /// progress (every member is at least one header long), terminates within
 /// `len / 64 + 1` steps, and every member is a sub-slice of the frame.
@@ -161,11 +183,11 @@ fn frame_decoder_decode() {
 /// `NextCommand`, or a truncated second header. (72 bytes passed 6.5 GB.) Decoding a header at the
 /// symbolic offset `NextCommand` is translation-invariant: `next` decodes
 /// `frame[pos..]` and checks `NextCommand` against `rest.len()`. With a
-/// 128-byte frame and two full members, CBMC passed 6.5 GB. Splitting a
-/// two-member chain is shown by `roundtrip::rt_compound_chain`.
+/// 128-byte frame and two full members, CBMC passed 6.5 GB.
 #[kani::proof]
 #[kani::unwind(5)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 fn compound_split() {
     const N: usize = HEADER_LEN + 4;
     let frame = any_bytes::<N>();

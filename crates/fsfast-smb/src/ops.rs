@@ -304,6 +304,7 @@ pub(crate) fn close_detached(ctx: &Ctx, fid: FileId) {
         return;
     }
     let shared = ctx.live.conn.shared.clone();
+    crate::conn::tla_event!(ev = "close_detached", conn = shared.id);
     let sec = ctx.sec();
     let msgs = chain.into_messages();
     let mut fut = Box::pin(async move {

@@ -1,0 +1,101 @@
+# cargo-deny policy for fsfast (supply-chain track, formal + quality wave).
+# See docs/verification/supply-chain.md for the rationale, the triage of every
+# accepted advisory and how to run the checks locally:
+#
+#   cargo deny check                                   # main workspace
+#   cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml check
+#
+# CI: .github/workflows/supply-chain.yml (push, pull_request, daily schedule).
+
+[graph]
+# No `targets` list: cargo-deny then checks the dependency graph for every
+# platform (Linux, macOS, Windows, wasm, ...), not only the host, so a
+# Windows-only dependency with a bad license or advisory is still caught.
+# Default features of every workspace crate, as the wheel and fsf ship.
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+# --- Security advisories (RustSec) ------------------------------------------
+[advisories]
+# Vulnerabilities are always errors (cargo-deny 0.18+ has no level for them).
+# Unmaintained crates: an error for every crate in the graph, direct or
+# transitive, unless listed in `ignore` below with a justification.
+unmaintained = "all"
+# Yanked versions in Cargo.lock are errors: a yanked crate is usually a
+# broken or unsound release, and `cargo update` within semver fixes it.
+yanked = "deny"
+# Each entry must say why it is accepted, what would remove it and where the
+# triage is written down (docs/verification/supply-chain.md). Re-review on
+# every dependency bump; cargo-deny warns when an entry no longer matches.
+ignore = [
+    # chrono is flagged unmaintained (no fixed release exists). It is only a
+    # transitive dependency of russh -> russh-util (SFTP backend); fsfast does
+    # not call it. No vulnerability is reported against it. Drop this entry
+    # when russh replaces chrono or a maintained fork is published.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; transitive via russh-util only, no fix available; see docs/verification/supply-chain.md" },
+]
+
+# --- Licenses ----------------------------------------------------------------
+[licenses]
+# fsfast is Apache-2.0 OR MIT. The allow list is exactly the set of licenses
+# that the current dependency graph needs (computed with `cargo deny list`;
+# for `A OR B` expressions only one side needs to be allowed). Adding a
+# license here is a reviewed decision: keep it permissive and compatible with
+# Apache-2.0/MIT distribution of the wheel.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0", # webpki-root-certs (Mozilla root store data)
+    "ISC",
+    "MIT",
+    "Unicode-3.0",         # ICU4X crates (idna -> url)
+    "Zlib",
+]
+# Flag allowed licenses that no crate uses any more, so the list stays tight.
+unused-allowed-license = "warn"
+confidence-threshold = 0.93
+
+[[licenses.exceptions]]
+# libfuzzer-sys bundles LLVM's libFuzzer (NCSA). Only the cargo-fuzz
+# workspace in fuzz/ uses it; fuzz binaries are never distributed.
+crate = "libfuzzer-sys"
+allow = ["NCSA"]
+
+[licenses.private]
+# Skip the license check for our own unpublishable crates (`publish = false`:
+# fsfast-sim, fsfast-chaos, fsfast-fuzz-targets and fuzz/'s fsfast-fuzz, which
+# has no license field). They are fsfast code, never distributed on their own.
+# Publishable workspace crates are still checked via `license.workspace`.
+ignore = true
+
+# --- Bans --------------------------------------------------------------------
+[bans]
+# Two versions of one crate in the graph cost build time and binary size but
+# are often unavoidable during ecosystem migrations: warn, do not fail.
+multiple-versions = "warn"
+# Wildcard (`*`) version requirements: the rule is "no `*` on any registry or
+# git dependency", enforced as an error by
+# .github/scripts/no-registry-wildcards.sh in the supply-chain workflow.
+# cargo-deny only warns here because it also counts the workspace's own
+# versionless path dependencies (`fsfast-core = { path = ... }` in the root
+# [workspace.dependencies]) as wildcards for every crate without
+# `publish = false`; those can never reach crates.io (`cargo publish` refuses
+# a versionless path dependency). Adding `version = "0.1.0"` to those
+# workspace path dependencies would let this become "deny"
+# (docs/verification/supply-chain.md, follow-ups).
+wildcards = "warn"
+allow-wildcard-paths = true
+highlight = "all"
+
+# --- Sources -----------------------------------------------------------------
+[sources]
+# Only crates.io. There are no git dependencies today; adding one is a
+# reviewed decision that must extend `allow-git` explicitly.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

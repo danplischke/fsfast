@@ -1,0 +1,77 @@
+# cargo-mutants configuration (formal + quality wave;
+# docs/verification/mutants.md). Read automatically by `cargo mutants` from
+# the workspace root's .cargo/ directory.
+#
+# Weekly CI: .github/workflows/mutants.yml (sharded, time-boxed, non-blocking).
+# Local baseline (default copy mode, never --in-place in a shared tree):
+#   cargo mutants -j 2 -p fsfast-core -p fsfast-engine
+
+# Files that are not production logic, or whose mutants no in-process test can
+# observe. Each glob says why; everything else in the workspace is mutated.
+exclude_globs = [
+    # PyO3 glue: its tests are the Python suite (pytest against a maturin
+    # build), which cargo-mutants cannot drive; `cargo test -p fsfast-py`
+    # covers almost none of it, so every mutant would be a false MISSED.
+    "crates/fsfast-py/**",
+    # Test-only crates: the simulator, the fault proxy and the conformance
+    # suite are test infrastructure, not shipped code. Their mutants say
+    # nothing about the product (testkit's own "tests" are the backends).
+    "crates/fsfast-sim/**",
+    "crates/fsfast-chaos/**",
+    "crates/fsfast-testkit/**",
+    "fuzz/**",
+    # Simulation seam (feature `sim`, test-only, off in every release build).
+    "crates/fsfast-core/src/sim.rs",
+    # In-crate test modules and test helpers.
+    "**/tests.rs",
+    "**/tests/**",
+    "**/reference_tests.rs",
+    "**/proptests.rs",
+    "crates/fsfast-engine/src/testing.rs",
+    # Kani harnesses: compiled only under cfg(kani).
+    "**/kani_proofs/**",
+    "**/kani_proofs.rs",
+    # Benchmarks and the fsf benchmark subcommand (timing/reporting only).
+    "**/benches/**",
+    "crates/fsfast-cli/src/bench.rs",
+]
+
+# Mutants that cannot change observable behaviour by construction.
+exclude_re = [
+    # Log/trace formatting and Debug impls: not part of any contract.
+    "impl Debug for",
+    "impl fmt::Debug for",
+    "impl std::fmt::Debug for",
+    # Inline `#[cfg(kani)] mod kani_proofs { ... }` blocks inside production
+    # files (smb-proto msg/*.rs, auth/ntlm.rs, sftp ssh/config.rs): the
+    # exclude_globs above only catch kani_proofs files. cfg(kani) code is
+    # never compiled by `cargo test`, so every mutant in it would be a false
+    # MISSED (81 of them when this was added).
+    "kani_proofs::",
+]
+
+# Several suites are timing-sensitive (retry/backoff with paused tokio time,
+# readahead, AIMD); a mutant that turns a bounded loop into an endless one
+# must time out quickly, while a slow but correct build of the copy must not.
+# Timeout per mutant = max(minimum_test_timeout, multiplier x baseline test
+# time).
+timeout_multiplier = 3.0
+minimum_test_timeout = 60
+# Builds of a mutated tree can be slow on a loaded runner (aws-lc-sys etc. are
+# cached after the baseline build, so this only matters for the first one).
+build_timeout_multiplier = 3.0
+
+# Only test the package that owns the mutated file (stated explicitly so a
+# change of the tool's default cannot silently switch to whole-workspace
+# testing, which is far slower and adds little: a mutant in fsfast-core that
+# only the S3 crate's tests catch is still a gap in fsfast-core's own tests).
+test_workspace = false
+
+# Unit and integration tests only: doctests and criterion benches (run once
+# in test mode by `--all-targets`) add build/link time per mutant and catch
+# nothing the tests do not. Every mutated crate has a library target.
+additional_cargo_test_args = ["--lib", "--bins", "--tests"]
+
+# Smaller, faster dev builds of the mutated copies come from the environment
+# (CARGO_PROFILE_DEV_DEBUG=0, CARGO_INCREMENTAL=0; see mutants.yml), not a
+# custom profile, so that the root Cargo.toml stays untouched.

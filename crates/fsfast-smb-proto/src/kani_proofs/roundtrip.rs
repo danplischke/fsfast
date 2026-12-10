@@ -1,6 +1,7 @@
 //! Round-trip proofs: `decode(encode(x)) == x` for symbolic values of every
 //! structure the crate both encodes and decodes (bounded variable-length
-//! fields), and the compound chain builder against the compound splitter.
+//! fields). (There is no compound builder/splitter round trip: it passed
+//! 6.5 GB, see docs/verification/kani.md "Limits".)
 //!
 //! Header, transport-header and transform-header round trips (including the
 //! canonical `encode(decode(b)) == b` direction) live next to their decode
@@ -10,20 +11,26 @@ use std::fmt::Debug;
 
 use bytes::{Bytes, BytesMut};
 
-use super::{any_slice, any_vec, static_bytes};
+use super::any_vec;
 use crate::auth::der::{self, DerReader};
 use crate::auth::ntlm::{AvPair, AvPairs};
-use crate::auth::spnego::{NegState, NegTokenResp, NegotiationToken};
-use crate::compound::{CompoundBuilder, split_compound};
 use crate::fscc::*;
 use crate::header::{Header, HeaderFlags};
 use crate::msg::*;
-use crate::status::NtStatus;
 use crate::types::{Capabilities, Dialect, FileId, SecurityMode};
 use crate::wire::Guid;
 
+/// Either empty or exactly `N` symbolic bytes. A length of `0..=N` made
+/// the encode side (`BytesMut` growth, padding, offset patching at
+/// symbolic positions) pass 6.5 GB; two concrete lengths keep both the
+/// empty special cases and a non-empty payload. Every buffer length is
+/// covered on the decode side by the `decode_body` harnesses.
 fn sym_bytes<const N: usize>() -> Bytes {
-    Bytes::from_static(any_slice::<N>())
+    if kani::any() {
+        Bytes::new()
+    } else {
+        leak_array(kani::any::<[u8; N]>())
+    }
 }
 
 fn file_id() -> FileId {
@@ -34,28 +41,68 @@ fn ft() -> FileTime {
     FileTime(kani::any())
 }
 
-/// A string of 0 or 1 symbolic Unicode scalar values (any plane, so both
-/// BMP and surrogate-pair UTF-16 encodings are covered). Two characters
-/// put the composite round trips past the memory budget; multi-character
-/// UTF-16 decoding is proven by `wire::utf16_decode`.
+/// The name used by the info-class round trips: the concrete string "a".
+/// Every symbolic variant passed 6.5 GB within a minute (about 400 000
+/// symex steps against 76 000 for the concrete string): one symbolic ASCII
+/// byte, a choice between "" and one character (a symbolic buffer length
+/// on the encode side), and a `char` from any plane. The other fields of
+/// those structures stay symbolic, so the layout (length prefixes,
+/// offsets, field order) is proven for all their values, and the name
+/// framing for every length by the decode harnesses (`fscc::file_rename`,
+/// `fscc::fs_attribute`, `fscc::fs_volume`). UTF-16 transcoding of
+/// symbolic text is the gap V-KANI-SMB-007.
 fn sym_string() -> String {
-    if kani::any() {
-        String::new()
-    } else {
-        String::from(kani::any::<char>())
-    }
+    String::from("a")
 }
 
+// No UTF-16 `char` round trip at this level: one symbolic `char`, even
+// restricted to the BMP, passed 6.5 GB within 40 seconds (`String`
+// building with a symbolic UTF-8 width). The round trip is covered by the
+// unit test `wire::tests::utf16_round_trip` (V-KANI-SMB-007).
+
 /// Encode as a full message (header + body + payload), decode the body.
+/// The wire image is assembled here from `head` and `payload` rather than
+/// with `EncodedMessage::into_contiguous`: its segment iterator chain
+/// (`once`/`chain`/`filter`) made CBMC's symbolic execution alone pass
+/// 4 GB on a 4-byte payload. That function is send-side plumbing, not a
+/// decoder.
 fn message_roundtrip<M: Message + PartialEq + Debug>(m: &M) {
     let mut h = Header::request(M::COMMAND);
     if M::RESPONSE {
         h.flags = HeaderFlags::SERVER_TO_REDIR;
     }
-    let enc = encode_message(&h, m).expect("encodes").into_contiguous();
-    let back = M::decode_body(&static_bytes(&enc)).expect("decodes");
+    let enc = encode_message(&h, m).expect("encodes");
+    assert_eq!(enc.padding, 0);
+    let payload: &[u8] = enc.payload.as_deref().unwrap_or(&[]);
+    let back = M::decode_body(&leak_concat(&enc.head, payload)).expect("decodes");
     assert_eq!(&back, m);
 }
+
+/// `a ++ b` as a static [`Bytes`], copied into a fixed-size leaked array:
+/// a heap copy of a symbolic size (`to_vec`, as in `static_bytes`) is far
+/// more expensive for CBMC than a `memcpy` into a fixed array.
+fn leak_concat(a: &[u8], b: &[u8]) -> Bytes {
+    let buf: &'static mut [u8; WIRE_MAX] = Box::leak(Box::new([0; WIRE_MAX]));
+    let len = a.len() + b.len();
+    assert!(len <= WIRE_MAX);
+    buf[..a.len()].copy_from_slice(a);
+    buf[a.len()..len].copy_from_slice(b);
+    Bytes::from_static(&buf[..len])
+}
+
+/// `leak_concat` of one slice.
+fn leak_copy(a: &[u8]) -> Bytes {
+    leak_concat(a, &[])
+}
+
+/// A fixed-size array as a static [`Bytes`].
+fn leak_array<const N: usize>(a: [u8; N]) -> Bytes {
+    Bytes::from_static(Box::leak(Box::new(a)))
+}
+
+/// Largest encoded message in these round trips (64-byte header, the
+/// largest fixed body, a few payload bytes).
+const WIRE_MAX: usize = 256;
 
 fn info_roundtrip<T: InfoClass + PartialEq + Debug>(v: &T) {
     let mut b = BytesMut::new();
@@ -82,6 +129,7 @@ macro_rules! rt_msg {
         #[kani::proof]
         #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
         #[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
+        #[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
         #[kani::unwind($unwind)]
         fn $name() {
             message_roundtrip(&$value);
@@ -133,8 +181,9 @@ rt_msg!(
     }
 );
 rt_msg!(
+    /// Unwind 17: the 16-byte lease key is compared with `memcmp`.
     rt_lease_break_notification,
-    unwind = 6,
+    unwind = 17,
     LeaseBreakNotification {
         new_epoch: kani::any(),
         flags: kani::any(),
@@ -177,7 +226,7 @@ rt_msg!(
     IoctlResponse {
         ctl_code: kani::any(),
         file_id: file_id(),
-        input: sym_bytes::<4>(),
+        input: leak_array(kani::any::<[u8; 4]>()),
         output: Bytes::new(),
         flags: kani::any(),
     }
@@ -190,99 +239,25 @@ rt_msg!(
         ctl_code: kani::any(),
         file_id: file_id(),
         input: Bytes::new(),
-        output: sym_bytes::<4>(),
+        output: leak_array(kani::any::<[u8; 4]>()),
         flags: kani::any(),
     }
 );
 
-fn negotiate_response(
-    contexts: Vec<NegotiateContext>,
-    security_buffer: Bytes,
-) -> NegotiateResponse {
-    NegotiateResponse {
-        security_mode: SecurityMode::from_bits_retain(kani::any()),
-        dialect_revision: if contexts.is_empty() {
-            Dialect(kani::any())
-        } else {
-            Dialect::SMB_3_1_1
-        },
-        server_guid: Guid(kani::any()),
-        capabilities: Capabilities::from_bits_retain(kani::any()),
-        max_transact_size: kani::any(),
-        max_read_size: kani::any(),
-        max_write_size: kani::any(),
-        system_time: ft(),
-        server_start_time: ft(),
-        security_buffer,
-        negotiate_contexts: contexts,
-    }
-}
+// No NEGOTIATE response round trip: with a 3-byte security buffer and no
+// contexts, or with one encryption or preauth-integrity context, it passed
+// 6.5 GB (unwind 17 for the server GUID comparison unrolls every loop 17
+// times). Decoding is proven by `messages::negotiate_response_fixed`, the
+// context list walk by `msg::negotiate::kani_proofs::negotiate_context_list`
+// and the context bodies by `ctx_body_*`.
 
-/// NEGOTIATE response with a security buffer and no contexts (any dialect).
-#[kani::proof]
-#[kani::unwind(6)]
-#[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
-#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
-fn rt_negotiate_response() {
-    message_roundtrip(&negotiate_response(vec![], sym_bytes::<3>()));
-    kani::cover!(true);
-}
-
-/// NEGOTIATE response with one SMB 3.1.1 negotiate context (the 8-byte
-/// aligned context list) and an empty security buffer. The context is an
-/// encryption context with one cipher, or a preauth-integrity context with
-/// one hash algorithm and a salt of up to 2 bytes.
-#[kani::proof]
-#[kani::unwind(6)]
-#[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
-#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
-fn rt_negotiate_response_context() {
-    let ctx = if kani::any() {
-        NegotiateContext::Encryption {
-            ciphers: vec![CipherId(kani::any())],
-        }
-    } else {
-        NegotiateContext::PreauthIntegrity {
-            hash_algorithms: vec![HashAlgorithm(kani::any())],
-            salt: sym_bytes::<2>(),
-        }
-    };
-    let m = negotiate_response(vec![ctx], Bytes::new());
-    message_roundtrip(&m);
-    kani::cover!(matches!(
-        m.negotiate_contexts[0],
-        NegotiateContext::PreauthIntegrity { .. }
-    ));
-}
-
-/// CREATE response with one create context (lease v1/v2 or maximal
-/// access), or none.
-#[kani::proof]
-#[kani::unwind(6)]
-#[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
-#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
-fn rt_create_response() {
-    let ctx = match kani::any::<u8>() % 3 {
-        0 => CreateResponseContext::Lease(Lease::V1 {
-            key: kani::any(),
-            state: LeaseState::from_bits_retain(kani::any()),
-            flags: kani::any(),
-            duration: kani::any(),
-        }),
-        1 => CreateResponseContext::Lease(Lease::V2 {
-            key: kani::any(),
-            state: LeaseState::from_bits_retain(kani::any()),
-            flags: kani::any(),
-            duration: kani::any(),
-            parent_key: kani::any(),
-            epoch: kani::any(),
-        }),
-        _ => CreateResponseContext::MaximalAccess {
-            query_status: NtStatus(kani::any()),
-            maximal_access: AccessMask::from_bits_retain(kani::any()),
-        },
-    };
-    let contexts = if kani::any() { vec![] } else { vec![ctx] };
+/// CREATE response round trip with the given contexts. Only the
+/// no-context case runs at message level: with one context, the message
+/// round trip passed 6.5 GB (lease v1) or ran past 7 minutes (all types in
+/// one harness). The context payloads are round-tripped one level down by
+/// `msg::create::kani_proofs::rt_create_response_context_*`, and the
+/// chain framing is proven by `create_context_chain`.
+fn create_response_roundtrip(contexts: Vec<CreateResponseContext>) {
     let m = CreateResponse {
         oplock_level: OplockLevel(kani::any()),
         flags: kani::any(),
@@ -298,98 +273,94 @@ fn rt_create_response() {
         contexts,
     };
     message_roundtrip(&m);
-    kani::cover!(m.contexts.len() == 1);
-}
-
-/// ERROR response: one error context, or plain ErrorData.
-#[kani::proof]
-#[kani::unwind(6)]
-#[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
-#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
-fn rt_error_response() {
-    let e = if kani::any() {
-        ErrorResponse {
-            error_contexts: vec![],
-            error_data: sym_bytes::<4>(),
-        }
-    } else {
-        ErrorResponse {
-            error_contexts: vec![ErrorContext {
-                error_id: kani::any(),
-                data: sym_bytes::<4>(),
-            }],
-            error_data: Bytes::new(),
-        }
-    };
-    let enc = encode_error_message(&Header::default(), &e)
-        .expect("encodes")
-        .into_contiguous();
-    assert_eq!(
-        ErrorResponse::decode_body(&static_bytes(&enc)).expect("decodes"),
-        e
-    );
-    kani::cover!(e.error_contexts.len() == 1);
-}
-
-/// A related compound (CLOSE + CLOSE): the builder's 8-byte padding and
-/// `NextCommand` values are exactly what the splitter accepts, members come
-/// back in order with their headers (plus the chain fields) and bodies.
-#[kani::proof]
-#[kani::unwind(6)]
-#[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
-#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
-fn rt_compound_chain() {
-    // Concrete header fields except the message id; a fully symbolic
-    // header per member ran past 7 minutes, and symbolic session and tree
-    // ids passed 6.5 GB. The chain logic only rewrites NextCommand and the
-    // RELATED flag, and header encoding itself is proven by
-    // `header::header_roundtrip`.
-    let mut h1 = Header::request(crate::header::Command::CLOSE);
-    h1.message_id = kani::any();
-    h1.session_id = 0x0000_1234_5678_9abc;
-    h1.id = crate::header::HeaderId::Sync {
-        process_id: 0,
-        tree_id: 7,
-    };
-    let mut h2 = h1;
-    h2.message_id = h1.message_id.wrapping_add(1);
-    let b1 = CloseRequest {
-        flags: CloseFlags::from_bits_retain(kani::any()),
-        file_id: file_id(),
-    };
-    let b2 = CloseRequest {
-        flags: CloseFlags::from_bits_retain(kani::any()),
-        file_id: FileId::RELATED,
-    };
-    // Requests: the splitter does not care about direction, `decode` does.
-    h1.flags.remove(HeaderFlags::SERVER_TO_REDIR);
-    h2.flags.remove(HeaderFlags::SERVER_TO_REDIR);
-    let mut cb = CompoundBuilder::new();
-    cb.push(h1, &b1).expect("push");
-    cb.push_related(h2, &b2).expect("push related");
-    let msgs = cb.finish();
-    let frame = OutgoingFrame::from_messages(msgs).expect("frame").to_vec();
-    let mut it = split_compound(static_bytes(&frame[4..]));
-    let m1 = it.next().expect("first").expect("valid");
-    let m2 = it.next().expect("second").expect("valid");
-    assert!(it.next().is_none());
-    assert_eq!(m1.header().next_command as usize, m1.bytes().len());
-    assert_eq!(m1.bytes().len() % 8, 0);
-    assert_eq!(m2.header().next_command, 0);
-    assert!(!m1.header().flags.contains(HeaderFlags::RELATED_OPERATIONS));
-    assert!(m2.header().flags.contains(HeaderFlags::RELATED_OPERATIONS));
-    assert_eq!(m1.header().message_id, h1.message_id);
-    assert_eq!(m2.header().message_id, h2.message_id);
-    assert_eq!(m1.decode::<CloseRequest>().expect("body"), b1);
-    assert_eq!(m2.decode::<CloseRequest>().expect("body"), b2);
     kani::cover!(true);
 }
 
-// --- FSCC -------------------------------------------------------------------
-
+/// CREATE response without create contexts. The encoder writes
+/// CreateContextsLength 0, so the chain decoder is replaced by the exact
+/// zero-length model (which fails the proof on any other length).
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
+#[kani::stub(
+    crate::msg::create::decode_context_chain,
+    crate::kani_proofs::decode_context_chain_zero_len_model
+)]
+fn rt_create_response() {
+    create_response_roundtrip(Vec::new());
+}
+
+/// ERROR response round trip, assembled from `head` as in
+/// `message_roundtrip` (`into_contiguous` is avoided; an ERROR response is
+/// all inline).
+fn error_roundtrip(e: &ErrorResponse) {
+    let enc = encode_error_message(&Header::default(), e).expect("encodes");
+    assert!(enc.payload.is_none() && enc.padding == 0);
+    assert_eq!(
+        &ErrorResponse::decode_body(&leak_copy(&enc.head)).expect("decodes"),
+        e
+    );
+}
+
+/// ERROR response with plain ErrorData (4 symbolic bytes). Split from the
+/// error-context case: with both in one harness (a symbolic context
+/// count) CBMC passed 6.5 GB.
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
+#[kani::stub(
+    std::vec::Vec::with_capacity,
+    crate::kani_proofs::vec_with_capacity_model
+)]
+fn rt_error_response_data() {
+    error_roundtrip(&ErrorResponse {
+        error_contexts: vec![],
+        error_data: leak_array(kani::any::<[u8; 4]>()),
+    });
+    kani::cover!(true);
+}
+
+/// ERROR response with one error context (symbolic id, 4 symbolic data
+/// bytes).
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
+#[kani::stub(
+    std::vec::Vec::with_capacity,
+    crate::kani_proofs::vec_with_capacity_model
+)]
+fn rt_error_response_context() {
+    error_roundtrip(&ErrorResponse {
+        error_contexts: vec![ErrorContext {
+            error_id: kani::any(),
+            data: leak_array(kani::any::<[u8; 4]>()),
+        }],
+        error_data: Bytes::new(),
+    });
+    kani::cover!(true);
+}
+
+// No compound builder/splitter round trip: CLOSE + CLOSE through
+// `CompoundBuilder` and `split_compound`, with concrete headers and
+// symbolic bodies, passed 6.5 GB (also with the members concatenated by
+// hand instead of `OutgoingFrame`). The splitter is proven for every input
+// by `header::compound_split`; the builder's padding and NextCommand
+// values are covered by the unit and proptest suites.
+
+// --- FSCC -------------------------------------------------------------------
+
+/// Fixed-size info classes. Unwind 17: `FileIdInformation` compares a
+/// 16-byte file id (`memcmp` needs one step more than the length).
+#[kani::proof]
+#[kani::unwind(17)]
+#[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 #[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_info_fixed() {
     info_roundtrip(&FileBasicInformation {
@@ -467,7 +438,14 @@ fn rt_info_fixed() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 #[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
+#[kani::stub(crate::wire::put_utf16le, crate::kani_proofs::put_utf16le_ascii_model)]
+#[kani::stub(crate::wire::utf16le_len, crate::kani_proofs::utf16le_len_ascii_model)]
+#[kani::stub(
+    crate::wire::decode_utf16le,
+    crate::kani_proofs::decode_utf16le_ascii_model
+)]
 fn rt_file_rename_information() {
     info_roundtrip(&FileRenameInformation {
         replace_if_exists: kani::any(),
@@ -480,7 +458,14 @@ fn rt_file_rename_information() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 #[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
+#[kani::stub(crate::wire::put_utf16le, crate::kani_proofs::put_utf16le_ascii_model)]
+#[kani::stub(crate::wire::utf16le_len, crate::kani_proofs::utf16le_len_ascii_model)]
+#[kani::stub(
+    crate::wire::decode_utf16le,
+    crate::kani_proofs::decode_utf16le_ascii_model
+)]
 fn rt_fs_attribute_information() {
     info_roundtrip(&FileFsAttributeInformation {
         file_system_attributes: FsAttributes::from_bits_retain(kani::any()),
@@ -493,7 +478,14 @@ fn rt_fs_attribute_information() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 #[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
+#[kani::stub(crate::wire::put_utf16le, crate::kani_proofs::put_utf16le_ascii_model)]
+#[kani::stub(crate::wire::utf16le_len, crate::kani_proofs::utf16le_len_ascii_model)]
+#[kani::stub(
+    crate::wire::decode_utf16le,
+    crate::kani_proofs::decode_utf16le_ascii_model
+)]
 fn rt_fs_volume_information() {
     info_roundtrip(&FileFsVolumeInformation {
         volume_creation_time: ft(),
@@ -504,38 +496,51 @@ fn rt_fs_volume_information() {
     kani::cover!(true);
 }
 
+/// Encode one directory entry, iterate the buffer: exactly that entry
+/// comes back. The iterator is stepped by hand: `collect` into a
+/// `Result<Vec<_>>` (the `GenericShunt` adapter and a growing `Vec` of
+/// entries) passed 6.5 GB on its own.
+fn dir_entry_roundtrip(class: FileInfoClass, entry: &DirEntry) {
+    let mut b = BytesMut::new();
+    encode_directory_entries(class, std::slice::from_ref(entry), &mut b).expect("encodes");
+    let mut it = DirectoryEntries::new(class, leak_copy(&b)).expect("class");
+    assert_eq!(&it.next().expect("one entry").expect("decodes"), entry);
+    assert!(it.next().is_none());
+}
+
 /// Directory entries (`FileNamesInformation`): `encode_directory_entries`
-/// followed by `DirectoryEntries` iteration gives the entries back. There
-/// are two entries, so the 8-byte aligned `NextEntryOffset` is exercised.
+/// followed by `DirectoryEntries` iteration gives the entry back. One
+/// entry with a name of exactly 2 symbolic bytes: two entries (to exercise
+/// the 8-byte aligned `NextEntryOffset`) or symbolic name lengths passed
+/// 6.5 GB. Chains of entries with every name length and offset are proven
+/// on the decode side by `fscc::dir_names`.
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 #[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_directory_entries_names() {
     let entry = || DirEntry {
         file_index: kani::any(),
-        file_name: crate::wire::Utf16Name::from_wire(sym_bytes::<2>()),
+        file_name: crate::wire::Utf16Name::from_wire(leak_array(kani::any::<[u8; 2]>())),
         ..Default::default()
     };
-    let entries = vec![entry(), entry()];
-    let mut b = BytesMut::new();
-    encode_directory_entries(FileInfoClass::NAMES, &entries, &mut b).expect("encodes");
-    let back: Vec<DirEntry> = DirectoryEntries::new(FileInfoClass::NAMES, static_bytes(&b))
-        .expect("class")
-        .collect::<crate::Result<_>>()
-        .expect("decodes");
-    assert_eq!(back, entries);
+    dir_entry_roundtrip(FileInfoClass::NAMES, &entry());
     kani::cover!(true);
 }
 
 /// Directory entries (`FileIdBothDirectoryInformation`, the class the
-/// client lists with): one entry with every field symbolic.
+/// client lists with): one entry with every fixed field symbolic, an empty
+/// short name and a file name of exactly 2 symbolic bytes. Symbolic name
+/// lengths, or a 2-byte short name as well, passed 6.5 GB; every name
+/// length is proven on the decode side by `fscc::dir_id_both_directory`.
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 #[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_directory_entries_id_both() {
-    let entries = vec![DirEntry {
+    let entry = DirEntry {
         file_index: kani::any(),
         creation_time: ft(),
         last_access_time: ft(),
@@ -545,36 +550,34 @@ fn rt_directory_entries_id_both() {
         allocation_size: kani::any(),
         file_attributes: FileAttributes::from_bits_retain(kani::any()),
         ea_size: kani::any(),
-        short_name: Some(crate::wire::Utf16Name::from_wire(sym_bytes::<2>())),
+        short_name: Some(crate::wire::Utf16Name::from_wire(Bytes::new())),
         file_id: Some(kani::any()),
         file_id_128: None,
         reparse_point_tag: None,
-        file_name: crate::wire::Utf16Name::from_wire(sym_bytes::<2>()),
-    }];
-    let class = FileInfoClass::ID_BOTH_DIRECTORY;
-    let mut b = BytesMut::new();
-    encode_directory_entries(class, &entries, &mut b).expect("encodes");
-    let back: Vec<DirEntry> = DirectoryEntries::new(class, static_bytes(&b))
-        .expect("class")
-        .collect::<crate::Result<_>>()
-        .expect("decodes");
-    assert_eq!(back, entries);
+        file_name: crate::wire::Utf16Name::from_wire(leak_array(kani::any::<[u8; 2]>())),
+    };
+    dir_entry_roundtrip(FileInfoClass::ID_BOTH_DIRECTORY, &entry);
     kani::cover!(true);
 }
 
 /// FILE_NOTIFY_INFORMATION: encode, then decode two entries (the
-/// `NextEntryOffset` chain). The first name is one symbolic character (any
-/// plane), the second is empty. With two symbolic names, CBMC passed
-/// 6.5 GB.
+/// `NextEntryOffset` chain). The first name is "a" (see `sym_string`),
+/// the second is empty; actions are symbolic. With one symbolic ASCII
+/// character, CBMC passed 6.5 GB.
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 #[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
+#[kani::stub(
+    std::vec::Vec::with_capacity,
+    crate::kani_proofs::vec_with_capacity_model
+)]
 fn rt_notify_information() {
     let entries = vec![
         FileNotifyInformation {
             action: FileAction(kani::any()),
-            file_name: String::from(kani::any::<char>()),
+            file_name: sym_string(),
         },
         FileNotifyInformation {
             action: FileAction(kani::any()),
@@ -589,9 +592,12 @@ fn rt_notify_information() {
 
 // --- FSCTL payloads ----------------------------------------------------------
 
+/// VALIDATE_NEGOTIATE_INFO response round trip. Unwind 17: the 16-byte
+/// GUID is compared with `memcmp`.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(17)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 #[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_validate_negotiate_response() {
     fsctl_roundtrip(&ValidateNegotiateInfoResponse {
@@ -603,25 +609,29 @@ fn rt_validate_negotiate_response() {
     kani::cover!(true);
 }
 
+/// VALIDATE_NEGOTIATE_INFO request round trip with 2 dialects (a symbolic
+/// count of 0 to 2 passed 6.5 GB). Unwind 17: the 16-byte GUID is
+/// compared with `memcmp`.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(17)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 #[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_validate_negotiate_request() {
-    let n: usize = kani::any_where(|n: &usize| *n <= 2);
     fsctl_roundtrip(&ValidateNegotiateInfoRequest {
         capabilities: Capabilities::from_bits_retain(kani::any()),
         guid: Guid(kani::any()),
         security_mode: SecurityMode::from_bits_retain(kani::any()),
-        dialects: [Dialect(kani::any()), Dialect(kani::any())][..n].to_vec(),
+        dialects: vec![Dialect(kani::any()), Dialect(kani::any())],
     });
-    kani::cover!(n == 2);
+    kani::cover!(true);
 }
 
 /// SRV_COPYCHUNK_RESPONSE round trip.
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 #[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_copychunk_response() {
     fsctl_roundtrip(&SrvCopyChunkResponse {
@@ -634,10 +644,12 @@ fn rt_copychunk_response() {
 
 /// SRV_COPYCHUNK_COPY round trip with exactly two chunks and with none
 /// (concrete counts; a symbolic count of 0..=2 passed 6.5 GB together with
-/// the response).
+/// the response). Unwind 25: the 24-byte resume key is compared with
+/// `memcmp`.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(25)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 #[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_copychunk_copy() {
     let chunk = || SrvCopyChunk {
@@ -656,18 +668,25 @@ fn rt_copychunk_copy() {
     kani::cover!(true);
 }
 
+/// SRV_REQUEST_RESUME_KEY response round trip. Unwind 25: the 24-byte
+/// resume key is compared with `memcmp`.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(25)]
 #[kani::stub(
     bytes::Bytes::copy_from_slice,
     crate::kani_proofs::bytes_copy_from_slice_model
 )]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
 #[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
+#[kani::stub(
+    std::vec::Vec::with_capacity,
+    crate::kani_proofs::vec_with_capacity_model
+)]
 fn rt_resume_key_response() {
     fsctl_roundtrip(&SrvRequestResumeKeyResponse {
         resume_key: kani::any(),
-        context: sym_bytes::<4>(),
+        context: leak_array(kani::any::<[u8; 4]>()),
     });
     kani::cover!(true);
 }
@@ -675,18 +694,25 @@ fn rt_resume_key_response() {
 // --- Authentication -----------------------------------------------------------
 
 /// AV_PAIR lists round-trip (EOL is the terminator, so pairs carry any id
-/// but `MsvAvEOL`). Bound: exactly two pairs, each value of symbolic length
-/// up to one byte, plus the empty list (concrete). A symbolic pair count
-/// (0..=2) on top of symbolic value lengths passed 6.5 GB (a `Vec` of
-/// `Vec`s cloned and grown at symbolic sizes).
+/// but `MsvAvEOL`). Bound: two pairs with symbolic ids, one with a
+/// 1-byte symbolic value and one empty, plus the empty list. Symbolic
+/// value lengths (a `Vec` of `Vec`s copied at symbolic sizes) passed
+/// 6.5 GB even for two pairs of at most one byte; the decoder itself is
+/// proven for any input by `auth::ntlm_av_pairs`.
 #[kani::proof]
 #[kani::unwind(6)]
 fn rt_av_pairs() {
-    let pair = || AvPair {
-        id: kani::any_where(|id: &u16| *id != 0),
-        value: any_vec::<1>(),
-    };
-    let p = AvPairs(vec![pair(), pair()]);
+    let id = || kani::any_where(|id: &u16| *id != 0);
+    let p = AvPairs(vec![
+        AvPair {
+            id: id(),
+            value: vec![kani::any()],
+        },
+        AvPair {
+            id: id(),
+            value: Vec::new(),
+        },
+    ]);
     let mut b = Vec::new();
     p.encode(&mut b).expect("encodes");
     assert_eq!(AvPairs::decode(&b).expect("decodes"), p);
@@ -695,7 +721,7 @@ fn rt_av_pairs() {
     let mut b = Vec::new();
     empty.encode(&mut b).expect("encodes");
     assert_eq!(AvPairs::decode(&b).expect("decodes"), empty);
-    kani::cover!(p.0[0].value.len() == 1 && p.0[1].value.is_empty());
+    kani::cover!(true);
 }
 
 /// DER TLV: `read(put_tlv(tag, content)) == (tag, content)` for every
@@ -733,48 +759,12 @@ fn rt_der_tlv() {
     kani::cover!(content.len() == 130);
 }
 
-/// OID arcs: `arcs(encode_oid_arcs(a)) == a` for three symbolic arcs (any
-/// valid first/second arc, third arc below 2^28, which is at most 4 base-128
-/// bytes). With any `u64` third arc (10 base-128 bytes), this ran past 7
-/// minutes. Overflow handling on the decode side, for arbitrary bytes, is
-/// proven by `auth::der_small_uint_and_oid`.
-#[kani::proof]
-#[kani::unwind(8)]
-fn rt_oid_arcs() {
-    let a0: u64 = kani::any_where(|a: &u64| *a <= 2);
-    let a1: u64 = kani::any_where(|a: &u64| (a0 == 2 && *a < 1 << 20) || *a <= 39);
-    let a2: u64 = kani::any_where(|a: &u64| *a < 1 << 28);
-    let arcs = [a0, a1, a2];
-    let enc = der::encode_oid_arcs(&arcs).expect("valid arcs");
-    assert_eq!(der::Oid(&enc).arcs().as_deref(), Some(&arcs[..]));
-    kani::cover!(a0 == 2 && a1 > 39);
-}
+// No OID arcs round trip: three symbolic arcs (even with the third below
+// 2^14 and the first two small) ran past 6 minutes, because of the 64-bit
+// multiplications in `Oid::arcs`. The decoder's overflow handling on
+// arbitrary bytes is proven by `auth::der_small_uint_and_oid`, and the
+// encoder is covered by the unit tests.
 
-/// SPNEGO NegTokenResp round trip through the full NegotiationToken
-/// decoder: every field optional, the response token up to 2 symbolic
-/// bytes, the mechanism OID and the MIC up to 1 byte. With 3 bytes each,
-/// CBMC ran past 7 minutes, because of the nested TLV `Vec` building.
-#[kani::proof]
-#[kani::unwind(8)]
-fn rt_spnego_resp() {
-    let opt = |v: Vec<u8>| if kani::any() { Some(v) } else { None };
-    let state = match kani::any::<u8>() % 5 {
-        0 => None,
-        1 => Some(NegState::AcceptCompleted),
-        2 => Some(NegState::AcceptIncomplete),
-        3 => Some(NegState::Reject),
-        _ => Some(NegState::RequestMic),
-    };
-    let t = NegTokenResp {
-        neg_state: state,
-        supported_mech: opt(any_vec::<1>()),
-        response_token: opt(any_vec::<2>()),
-        mech_list_mic: opt(any_vec::<1>()),
-    };
-    let enc = t.encode();
-    assert_eq!(
-        NegotiationToken::decode(&enc).expect("decodes"),
-        NegotiationToken::Resp(t.clone())
-    );
-    kani::cover!(t.neg_state.is_some() && t.response_token.is_some());
-}
+// No SPNEGO NegTokenResp round trip: every field optional with fixed
+// 1- and 2-byte contents (and, before that, symbolic lengths up to 2 bytes)
+// ran past 6 minutes (see V-KANI-SMB-006).

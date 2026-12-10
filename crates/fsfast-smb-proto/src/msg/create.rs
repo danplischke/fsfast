@@ -14,8 +14,8 @@ use crate::header::{Command, HEADER_LEN};
 use crate::status::NtStatus;
 use crate::types::FileId;
 use crate::wire::{
-    Guid, Reader, decode_utf16le, len_u16, len_u32, patch_u16, patch_u32, put_utf16le, slice_bytes,
-    slice_ref, utf16le_len,
+    Guid, Reader, decode_utf16le, len_u16, len_u32, next_entry_pos, patch_u16, patch_u32,
+    put_utf16le, slice_bytes, slice_ref, utf16le_len,
 };
 
 /// Well-known create context names.
@@ -519,7 +519,7 @@ fn decode_context_chain(msg: &Bytes, offset: usize, len: usize) -> Result<Vec<(B
         if next < 16 {
             return Err(ProtoError::malformed(W, "Next too small"));
         }
-        pos += next;
+        pos = next_entry_pos(pos, next, W)?;
     }
 }
 
@@ -913,12 +913,15 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(6)]
     #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+    #[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
     fn create_context_chain() {
         let msg = any_bytes::<24>();
         let offset: usize = kani::any_where(|o: &usize| *o <= 32);
         let len: usize = kani::any_where(|l: &usize| *l <= 32);
         if let Ok(v) = decode_context_chain(&msg, offset, len) {
-            assert!(!v.is_empty());
+            // An empty region (`len == 0`) is the only way to get no
+            // contexts.
+            assert_eq!(v.is_empty(), len == 0);
             assert!(v.len() <= len / 16 + 1);
             assert!(v.capacity() <= grown_cap_bound(0, v.len()));
             kani::cover!(v.len() == 1);
@@ -931,6 +934,7 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(5)]
     #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+    #[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
     fn create_request_context_bodies() {
         let name = any_bytes::<4>();
         let data = any_bytes::<52>();
@@ -947,6 +951,7 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(5)]
     #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+    #[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
     fn create_response_context_bodies() {
         let name = any_bytes::<4>();
         let data = any_bytes::<52>();
@@ -966,6 +971,11 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(6)]
     #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+    #[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
+    #[kani::stub(
+        decode_context_chain,
+        crate::kani_proofs::decode_context_chain_zero_len_model
+    )]
     fn create_response_fixed() {
         let r = crate::kani_proofs::decode_zeroed::<CreateResponse, { HEADER_LEN + 88 }>(84);
         kani::cover!(r.is_ok());
@@ -978,8 +988,90 @@ mod kani_proofs {
     #[kani::unwind(6)]
     #[kani::stub(crate::wire::decode_utf16le, crate::kani_proofs::decode_utf16le_model)]
     #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+    #[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
+    #[kani::stub(
+        decode_context_chain,
+        crate::kani_proofs::decode_context_chain_zero_len_model
+    )]
     fn create_request_name() {
         let r = crate::kani_proofs::decode_zeroed::<CreateRequest, { HEADER_LEN + 56 + 8 }>(52);
         kani::cover!(r.is_ok());
+    }
+
+    /// `bytes` as a static [`Bytes`] in a fixed-size leaked array (cheaper
+    /// for CBMC than a heap copy).
+    fn leak_copy(bytes: &[u8]) -> Bytes {
+        let buf: &'static mut [u8; 64] = Box::leak(Box::new([0; 64]));
+        assert!(bytes.len() <= 64);
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Bytes::from_static(&buf[..bytes.len()])
+    }
+
+    /// Create response context round trip: `decode(name, encode_data(c))`
+    /// gives `c` back.
+    fn response_context_roundtrip(c: CreateResponseContext) {
+        let mut data = BytesMut::new();
+        c.encode_data(&mut data);
+        let back = CreateResponseContext::decode(leak_copy(c.name()), leak_copy(&data));
+        assert_eq!(back.expect("decodes"), c);
+    }
+
+    /// `response_context_roundtrip` for a lease v1 context. Unwind 17: the
+    /// 16-byte lease key is compared with `memcmp`.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+    #[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
+    #[kani::stub(
+        <bytes::BytesMut as std::ops::Drop>::drop,
+        crate::kani_proofs::bytes_mut_drop_model
+    )]
+    fn rt_create_response_context_lease_v1() {
+        response_context_roundtrip(CreateResponseContext::Lease(Lease::V1 {
+            key: kani::any(),
+            state: LeaseState::from_bits_retain(kani::any()),
+            flags: kani::any(),
+            duration: kani::any(),
+        }));
+        kani::cover!(true);
+    }
+
+    /// `response_context_roundtrip` for a lease v2 context (unwind 17 for
+    /// the 16-byte keys).
+    #[kani::proof]
+    #[kani::unwind(17)]
+    #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+    #[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
+    #[kani::stub(
+        <bytes::BytesMut as std::ops::Drop>::drop,
+        crate::kani_proofs::bytes_mut_drop_model
+    )]
+    fn rt_create_response_context_lease_v2() {
+        response_context_roundtrip(CreateResponseContext::Lease(Lease::V2 {
+            key: kani::any(),
+            state: LeaseState::from_bits_retain(kani::any()),
+            flags: kani::any(),
+            duration: kani::any(),
+            parent_key: kani::any(),
+            epoch: kani::any(),
+        }));
+        kani::cover!(true);
+    }
+
+    /// `response_context_roundtrip` for a maximal-access context.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+    #[kani::stub(<bytes::Bytes as std::clone::Clone>::clone, crate::kani_proofs::bytes_clone_model)]
+    #[kani::stub(
+        <bytes::BytesMut as std::ops::Drop>::drop,
+        crate::kani_proofs::bytes_mut_drop_model
+    )]
+    fn rt_create_response_context_maximal_access() {
+        response_context_roundtrip(CreateResponseContext::MaximalAccess {
+            query_status: crate::status::NtStatus(kani::any()),
+            maximal_access: AccessMask::from_bits_retain(kani::any()),
+        });
+        kani::cover!(true);
     }
 }

@@ -79,8 +79,8 @@ pub(crate) fn grown_cap_bound(initial: usize, len: usize) -> usize {
 /// odd lengths fail exactly like the real function, even lengths may fail
 /// or succeed (with an empty string). The callers never index by the decoded
 /// string, so panic-freedom proven against the stub carries over. The real
-/// function is verified on its own by `wire::utf16_decode`, and the
-/// round-trip proofs use it unstubbed.
+/// function has no harness of its own (V-KANI-SMB-007: any symbolic
+/// non-empty result passed 6.5 GB).
 pub(crate) fn decode_utf16le_model(b: &[u8], what: &'static str) -> Result<String> {
     if !b.len().is_multiple_of(2) || kani::any() {
         return Err(ProtoError::InvalidUtf16 { what });
@@ -132,6 +132,25 @@ pub(crate) fn bytes_copy_from_slice_model(data: &[u8]) -> Bytes {
 /// fields (dropped on each error path) passed 6.5 GB in 30 seconds.
 pub(crate) fn bytes_drop_model(_b: &mut Bytes) {}
 
+/// Stub model for `<Bytes as Clone>::clone`: a `Bytes` over the same
+/// memory, built with `Bytes::from_static`. The real `clone` calls through
+/// the `bytes` vtable's function pointer, which CBMC resolves to every
+/// vtable `clone` in the crate (shared, promotable, `BytesMut`), and the
+/// message round trips (`encode_message` clones the payload) passed 6.5 GB.
+///
+/// Used only together with the `Drop` stubs above, so no buffer referenced
+/// by a `Bytes` is ever freed during the harness.
+pub(crate) fn bytes_clone_model(b: &Bytes) -> Bytes {
+    // SAFETY: harness-only model. In the harnesses that use it, every
+    // `Bytes` is backed by leaked memory (`Bytes::from_static`,
+    // `static_bytes`, `Bytes::new`) or by a buffer that is never freed,
+    // because the `Drop` impls of `Bytes` and `BytesMut` are stubbed to
+    // no-ops. So `b.as_ptr()..b.as_ptr() + b.len()` stays valid and
+    // unmodified through such a buffer for the rest of the harness.
+    let s: &'static [u8] = unsafe { std::slice::from_raw_parts(b.as_ptr(), b.len()) };
+    Bytes::from_static(s)
+}
+
 /// Stub model for `<BytesMut as Drop>::drop`: a no-op, so the buffer is
 /// leaked instead of freed. Leaking cannot hide a panic, overflow or
 /// out-of-bounds access in the code under proof; it only removes CBMC's
@@ -163,6 +182,43 @@ pub(crate) fn decode_contexts_unreachable_model(
     panic!("decode_contexts reached although the context count is zero")
 }
 
+/// Stub model for `NegTokenInit::decode_seq`: any error or an empty token
+/// (an over-approximation of its results as seen by the caller, which only
+/// wraps the value). The real function has no harness (V-KANI-SMB-006).
+pub(crate) fn neg_token_init_model(_content: &[u8]) -> Result<crate::auth::spnego::NegTokenInit> {
+    if kani::any() {
+        Err(ProtoError::malformed("SPNEGO", "model"))
+    } else {
+        Ok(Default::default())
+    }
+}
+
+/// Stub model for `NegTokenResp::decode_seq`, as [`neg_token_init_model`]
+/// (no harness for the real function, V-KANI-SMB-006).
+pub(crate) fn neg_token_resp_model(_content: &[u8]) -> Result<crate::auth::spnego::NegTokenResp> {
+    if kani::any() {
+        Err(ProtoError::malformed("SPNEGO", "model"))
+    } else {
+        Ok(Default::default())
+    }
+}
+
+/// Stub for `msg::create::decode_context_chain` where
+/// CreateContextsLength is 0 (forced by the harness, or written by the
+/// encoder in a round trip without contexts): the real function returns an
+/// empty list for a zero length, which is what this model returns, and the
+/// model fails the proof if it is ever called with another length. CBMC
+/// does not propagate such zero bytes as constants through the reader, so
+/// without it the (dead) chain walk is executed symbolically.
+pub(crate) fn decode_context_chain_zero_len_model(
+    _msg: &Bytes,
+    _offset: usize,
+    len: usize,
+) -> Result<Vec<(Bytes, Bytes)>> {
+    assert!(len == 0, "context chain reached with a non-zero length");
+    Ok(Vec::new())
+}
+
 /// Decode a symbolic message of up to `N` bytes whose 4 bytes at body
 /// offset `zero_count_at` are zero: a count or length field forced to 0, so
 /// that one optional part of a message is skipped. Composite messages with
@@ -176,4 +232,74 @@ pub(crate) fn decode_zeroed<M: Message, const N: usize>(zero_count_at: usize) ->
     let len: usize = kani::any_where(|l: &usize| *l <= N);
     let msg = Bytes::from_static(&b[..len]);
     M::decode_body(&msg)
+}
+
+/// Exact model of [`crate::wire::put_utf16le`] for ASCII strings (asserted):
+/// each ASCII byte `b` encodes as the UTF-16LE code unit `b, 0`. Used by the
+/// round trips of info classes with a name field, whose strings are ASCII
+/// (`roundtrip::sym_string`); the real encoder's `encode_utf16` iterator put
+/// them past the memory budget (V-KANI-SMB-007).
+pub(crate) fn put_utf16le_ascii_model(dst: &mut bytes::BytesMut, s: &str) {
+    use bytes::BufMut;
+    for &b in s.as_bytes() {
+        assert!(b.is_ascii(), "model only covers ASCII");
+        dst.put_u8(b);
+        dst.put_u8(0);
+    }
+}
+
+/// Exact model of [`crate::wire::utf16le_len`] for ASCII strings (asserted).
+pub(crate) fn utf16le_len_ascii_model(s: &str) -> usize {
+    assert!(s.is_ascii(), "model only covers ASCII");
+    s.len() * 2
+}
+
+/// Model of [`crate::wire::decode_utf16le`] that is exact on encodings of
+/// ASCII strings (the only inputs the round trips feed it): odd lengths
+/// fail like the real function, ASCII code units decode to their byte, and
+/// any other code unit fails (the real function would decode it; the round
+/// trip then fails the proof instead of passing vacuously, so this is
+/// conservative).
+pub(crate) fn decode_utf16le_ascii_model(b: &[u8], what: &'static str) -> Result<String> {
+    if !b.len().is_multiple_of(2) {
+        return Err(ProtoError::InvalidUtf16 { what });
+    }
+    let mut s = String::new();
+    for c in b.chunks_exact(2) {
+        if c[1] != 0 || !c[0].is_ascii() {
+            return Err(ProtoError::InvalidUtf16 { what });
+        }
+        s.push(char::from(c[0]));
+    }
+    Ok(s)
+}
+
+/// Largest `Vec::with_capacity` request [`vec_with_capacity_model`]
+/// accepts: the largest wire-derived pre-allocation in the decoders it is
+/// used with (ErrorContextCount is a `u8`; the negotiate-context list
+/// clamps to 16).
+pub(crate) const VEC_CAPACITY_BOUND: usize = 255;
+
+/// Stub model for `Vec::<T>::with_capacity`. It **asserts** that the
+/// request is at most [`VEC_CAPACITY_BOUND`], which makes "no
+/// over-allocation from wire values" (property (b)) a checked assertion: a
+/// wire count reaching `with_capacity` unclamped fails it. It then returns
+/// `Vec::new()`: CBMC models a heap object of symbolic size
+/// (`with_capacity(n)` with `n` from the wire) very expensively (that alone
+/// passed 6.5 GB in the ERROR-response and negotiate-context harnesses),
+/// and so is a fixed reservation of `VEC_CAPACITY_BOUND` elements (tried;
+/// the same harnesses passed 6.5 GB again). For code that fills the vector
+/// with `push` (every decoder it is used with) contents and length do not
+/// depend on the initial capacity. Code that writes into reserved capacity
+/// directly (std's `TrustedLen` `extend`/`collect` paths) would write
+/// through the empty vector's dangling pointer, which Kani reports as a
+/// pointer-dereference failure, so a passing harness also shows that no
+/// such write happens (the VALIDATE_NEGOTIATE request round trip hit
+/// exactly that and does not use the model).
+pub(crate) fn vec_with_capacity_model<T>(capacity: usize) -> Vec<T> {
+    assert!(
+        capacity <= VEC_CAPACITY_BOUND,
+        "allocation sized beyond the documented bound"
+    );
+    Vec::new()
 }

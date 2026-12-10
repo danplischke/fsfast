@@ -24,7 +24,7 @@ use fsfast_core::{
 use fsfast_engine::budget::{BudgetGuard, MemoryBudget};
 use fsfast_engine::stats::{OpKind, Stats};
 use fsfast_smb_proto::FileId;
-use fsfast_smb_proto::msg::{CloseFlags, CloseRequest, ReadRequest, WriteRequest};
+use fsfast_smb_proto::msg::{CloseFlags, CloseRequest, CloseResponse, ReadRequest, WriteRequest};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 
@@ -60,7 +60,13 @@ pub struct SmbReadHandle {
     fid: FileId,
     info: FileInfo,
     shape: IoShape,
+    /// `close` was called: reads fail and further `close` calls are no-ops.
     closed: AtomicBool,
+    /// The server handle is open: no CLOSE has been committed yet. Cleared
+    /// only once a CLOSE is actually queued for sending, so a `close` that
+    /// is cancelled (or fails) before that still leaves the CLOSE to `Drop`
+    /// (V-TLA-001).
+    server_open: AtomicBool,
     stats: Arc<Stats>,
 }
 
@@ -89,8 +95,18 @@ impl SmbReadHandle {
             info,
             shape,
             closed: AtomicBool::new(false),
+            server_open: AtomicBool::new(true),
             stats,
         }
+    }
+
+    /// Commit the CLOSE, then wait for its response.
+    async fn close_inner(&self) -> Result<()> {
+        let r = send_close(&self.ctx, self.fid).await?;
+        self.server_open.store(false, Ordering::Release);
+        let raw = recv_all(r).await?;
+        let _: CloseResponse = ops::decode(&raw[0], &self.info.name)?;
+        Ok(())
     }
 
     /// Queue one READ of up to `len` bytes at `offset` (clamped to what the
@@ -207,12 +223,7 @@ impl ReadHandle for SmbReadHandle {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        self.stats
-            .measure(
-                OpKind::Close,
-                ops::close(&self.ctx, self.fid, &self.info.name),
-            )
-            .await
+        self.stats.measure(OpKind::Close, self.close_inner()).await
     }
 }
 
@@ -319,7 +330,7 @@ impl SmbReadHandle {
 
 impl Drop for SmbReadHandle {
     fn drop(&mut self) {
-        if !self.closed.swap(true, Ordering::AcqRel) && !self.ctx.live.conn.is_dead() {
+        if *self.server_open.get_mut() && !self.ctx.live.conn.is_dead() {
             ops::close_detached(&self.ctx, self.fid);
         }
     }
@@ -353,7 +364,13 @@ pub struct SmbWriteHandle {
     buf: BytesMut,
     inflight: VecDeque<InFlight>,
     written: u64,
+    /// `close` or `abort` was called: writes fail.
     closed: bool,
+    /// The server handle is open: no CLOSE has been committed yet. Cleared
+    /// only once a CLOSE is actually queued for sending, so a `close` or
+    /// `abort` that is cancelled (or fails) before that still leaves the
+    /// CLOSE to `Drop` (V-TLA-001).
+    server_open: bool,
     /// `close` succeeded: the data is committed and `abort` is a no-op.
     committed: bool,
     error: Option<Error>,
@@ -400,6 +417,7 @@ impl SmbWriteHandle {
             inflight: VecDeque::new(),
             written: 0,
             closed: false,
+            server_open: true,
             committed: false,
             error: None,
             budget: MemoryBudget::global().clone(),
@@ -523,6 +541,20 @@ impl SmbWriteHandle {
         Ok(())
     }
 
+    /// Commit the CLOSE, then wait for its response (`decode`: require a
+    /// well-formed CLOSE response rather than only a success status).
+    async fn close_server_handle(&mut self, decode: bool) -> Result<()> {
+        let r = send_close(&self.ctx, self.fid).await?;
+        self.server_open = false;
+        let raw = recv_all(r).await?;
+        if decode {
+            let _: CloseResponse = ops::decode(&raw[0], &self.path)?;
+            Ok(())
+        } else {
+            ops::check(&raw[0], &self.path)
+        }
+    }
+
     fn fail(&mut self, e: Error) -> Error {
         let copy = Error::new(e.kind(), e.message().to_owned())
             .with_path(self.path.as_str())
@@ -574,7 +606,7 @@ impl WriteHandle for SmbWriteHandle {
         }
         let flushed = self.flush_inner().await;
         self.closed = true;
-        let closed = close_handle(&self.ctx, self.fid, &self.path).await;
+        let closed = self.close_server_handle(false).await;
         match flushed.and(closed) {
             Ok(()) => {
                 self.committed = true;
@@ -594,14 +626,16 @@ impl WriteHandle for SmbWriteHandle {
         while !self.inflight.is_empty() {
             let _ = self.complete_one().await;
         }
-        let was_open = !self.closed;
+        // Whether the server handle still needs its undo and CLOSE: also
+        // after a `close` that failed or was cancelled before sending.
+        let was_open = self.server_open;
         self.closed = true;
         let mut res = Ok(());
         if was_open {
             if let Undo::Truncate(eof) = self.undo {
                 res = ops::set_end_of_file(&self.ctx, self.fid, eof, &self.path).await;
             }
-            let c = ops::close(&self.ctx, self.fid, &self.path).await;
+            let c = self.close_server_handle(true).await;
             res = res.and(c);
         }
         if self.undo == Undo::Delete
@@ -624,7 +658,13 @@ impl WriteHandle for SmbWriteHandle {
 
 impl Drop for SmbWriteHandle {
     fn drop(&mut self) {
-        if self.closed || self.ctx.live.conn.is_dead() {
+        if !self.server_open || self.ctx.live.conn.is_dead() {
+            return;
+        }
+        if self.closed {
+            // `close`/`abort` was called but cancelled (or failed) before
+            // its CLOSE was committed: only the CLOSE is still owed.
+            ops::close_detached(&self.ctx, self.fid);
             return;
         }
         // Dropped without close/abort: push the buffered tail, wait for the
@@ -657,12 +697,20 @@ impl Drop for SmbWriteHandle {
     }
 }
 
-async fn close_handle(ctx: &Ctx, fid: FileId, path: &str) -> Result<()> {
+/// Queue a CLOSE of `fid` and return its pending response. Once this
+/// returns `Ok` the CLOSE is committed: it goes out even if the caller stops
+/// waiting, so the server handle is released. Until then (credit wait,
+/// `Throttled`, cancellation) nothing has been sent and the handle's `Drop`
+/// must still close it.
+async fn send_close(ctx: &Ctx, fid: FileId) -> Result<Vec<Response>> {
     let mut chain = ctx.chain();
     chain.push(&CloseRequest {
         flags: CloseFlags::empty(),
         file_id: fid,
     })?;
-    let r = ctx.exec(chain).await?;
-    ops::check(&r[0], path)
+    ctx.live
+        .conn
+        .shared
+        .send(chain.into_messages(), &ctx.sec())
+        .await
 }

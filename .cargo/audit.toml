@@ -1,0 +1,24 @@
+# cargo-audit configuration (supply-chain track). cargo-audit reads this file
+# automatically from the workspace's .cargo/ directory. Keep the ignore list
+# identical to `advisories.ignore` in deny.toml; every entry is triaged in
+# docs/verification/supply-chain.md.
+
+[advisories]
+ignore = [
+    # chrono unmaintained: transitive via russh -> russh-util, no fixed
+    # release, no vulnerability. Same entry as deny.toml.
+    "RUSTSEC-2026-0543",
+]
+# Report unmaintained/unsound crates, not only vulnerabilities.
+informational_warnings = ["unmaintained", "unsound", "notice"]
+
+[output]
+# Vulnerabilities always fail; these warning kinds fail too, so a newly
+# unmaintained, unsound or yanked dependency breaks the daily job instead of
+# scrolling past as a warning.
+deny = ["unmaintained", "unsound", "yanked"]
+quiet = false
+
+[yanked]
+enabled = true
+update_index = true

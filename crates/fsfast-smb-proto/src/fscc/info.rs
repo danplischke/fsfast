@@ -6,7 +6,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 use super::{AccessMask, FileAttributes, FileInfoClass, FileTime, FsInfoClass, InfoType};
 use crate::error::{ProtoError, Result};
-use crate::wire::{Reader, decode_utf16le, len_u32, put_utf16le, utf16le_len};
+use crate::wire::{Reader, decode_utf16le, len_u32, next_entry_pos, put_utf16le, utf16le_len};
 
 /// An information class that can be queried or set.
 pub trait InfoClass: Sized {
@@ -664,7 +664,7 @@ impl InfoClass for FileStreamInformation {
             if next < 24 {
                 return Err(ProtoError::malformed(W, "NextEntryOffset too small"));
             }
-            pos += next;
+            pos = next_entry_pos(pos, next, W)?;
         }
         Ok(FileStreamInformation { entries })
     }

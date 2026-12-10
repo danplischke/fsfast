@@ -98,6 +98,10 @@
 //! * `put_file` creates missing parent directories, as fsspec does, but
 //!   only after the upload found them missing (no extra round trip).
 
+// Kani harnesses only (src/proto/kani_proofs.rs): a stub for the generic
+// `Vec<T, A>::reserve_exact` must name the `Allocator` parameter. Kani builds
+// with its own nightly; normal builds never see this attribute.
+#![cfg_attr(kani, feature(allocator_api))]
 #![warn(missing_docs)]
 
 pub mod error;

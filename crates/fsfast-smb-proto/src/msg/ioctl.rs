@@ -12,8 +12,8 @@ use crate::error::{ProtoError, Result};
 use crate::header::{Command, HEADER_LEN, credit_charge_for};
 use crate::types::{Capabilities, Dialect, FileId, SecurityMode};
 use crate::wire::{
-    Guid, Reader, decode_utf16z, len_u16, len_u32, padding, patch_u16, patch_u32, put_utf16le,
-    slice_bytes,
+    Guid, Reader, decode_utf16z, len_u16, len_u32, next_entry_pos, padding, patch_u16, patch_u32,
+    put_utf16le, slice_bytes,
 };
 
 /// IOCTL/FSCTL control codes.
@@ -833,7 +833,7 @@ pub fn decode_network_interfaces(buf: &[u8]) -> Result<Vec<NetworkInterfaceInfo>
         if next < NETWORK_INTERFACE_INFO_LEN {
             return Err(ProtoError::malformed(W, "Next too small"));
         }
-        pos += next;
+        pos = next_entry_pos(pos, next, W)?;
     }
 }
 

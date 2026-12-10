@@ -383,7 +383,9 @@ pub fn parse_size(s: &str) -> Result<usize> {
     let bytes = if num.contains('.') {
         let v: f64 = num.parse().map_err(|_| err())?;
         let b = v * mult as f64;
-        if !b.is_finite() || b < 0.0 || b > u64::MAX as f64 {
+        // `u64::MAX as f64` rounds up to 2^64, which does not fit in u64:
+        // reject it (`>=`) rather than let `as u64` saturate it.
+        if !b.is_finite() || b < 0.0 || b >= u64::MAX as f64 {
             return Err(err());
         }
         b as u64
@@ -661,6 +663,26 @@ mod tests {
         assert_eq!(parse_size("1tb").unwrap(), 1 << 40);
         for bad in ["", "abc", "12x", "-5", "1.2.3m", "99999999999999999999t"] {
             assert!(parse_size(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// V-MUT-001: 2^64 bytes does not fit in `u64`, so the fractional form
+    /// must be rejected just like the integer form instead of saturating.
+    #[test]
+    fn parse_size_rejects_two_pow_64_in_every_spelling() {
+        for bad in [
+            "18446744073709551616",
+            "18446744073709551616.0",
+            "16777216t",
+            "16777216.0t",
+        ] {
+            assert!(parse_size(bad).is_err(), "{bad} = {:?}", parse_size(bad));
+        }
+        // The largest values below 2^64 that both paths can express still parse
+        // (on 64-bit targets, where usize is u64).
+        if usize::BITS == 64 {
+            assert_eq!(parse_size("16777215t").unwrap(), 16_777_215usize << 40);
+            assert_eq!(parse_size("16777215.0t").unwrap(), 16_777_215usize << 40);
         }
     }
 

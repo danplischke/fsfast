@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Check fsfast-smb connection traces against the TLA+ model.
+
+fsfast-smb emits `tracing` events at target ``fsfast_smb::tla`` (see
+``tla_event!`` in crates/fsfast-smb/src/conn.rs). With ``FSFAST_TLA_TRACE``
+set, the test subscriber (crates/fsfast-smb/tests/common/tla_trace.rs) writes
+them as JSON lines. This script
+
+1. optionally produces such a log by running the mock-server unit tests
+   (``--mock``) and/or the live Samba trace test (``--live``, needs the
+   ``FSFAST_TEST_SMB_*`` variables from ``scripts/test-services.sh env``),
+2. groups the events per connection (process id + connection id),
+3. writes them as a TLA+ module ``TraceLog`` (a sequence of traces, each a
+   sequence of event records), and
+4. runs TLC on ``TraceSmbConnection.tla``: a trace is accepted iff the model
+   can take one step per event with the logged parameters and reach the
+   logged credit state after each one. A rejected trace shows up as a TLC
+   deadlock; the script reports the trace and the offending event, drops the
+   trace and re-checks the rest, so every rejection is listed.
+
+Exit status: 0 if every trace was accepted, 1 otherwise.
+
+Usage:
+    specs/tla/trace/check_traces.py --mock [--live] [LOG.jsonl ...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import collections
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SPECS = HERE.parent
+REPO = SPECS.parent.parent
+DEFAULT_JAR = Path.home() / ".local/share/tla/tla2tools.jar"
+TLC_INT_MAX = 2**31 - 1
+
+# Constants of SmbConnection that the trace checker does not use.
+CFG = """\
+CONSTANTS
+    Callers = {}
+    InitCredits = 1
+    Grants = {1}
+    ReadWant = 1
+    InterimCmds = {}
+    MaxInc = 1
+    MaxDisc = 0
+    MaxExp = 0
+    MaxTreeDel = 0
+    MaxDrops = 0
+    MaxAttempts = 1
+    DoRead = FALSE
+    StrictAvail = {strict}
+INIT TraceInit
+NEXT TraceNext
+INVARIANT CoreOK
+CHECK_DEADLOCK TRUE
+"""
+
+
+def run_cargo(test_args: list[str], log: Path, env_extra: dict[str, str]) -> None:
+    env = dict(os.environ)
+    env.update(env_extra)
+    env["FSFAST_TLA_TRACE"] = str(log)
+    cmd = ["cargo", "test", "-p", "fsfast-smb", "-j", "2", *test_args]
+    print("+", " ".join(cmd), file=sys.stderr)
+    r = subprocess.run(cmd, cwd=REPO, env=env)
+    if r.returncode != 0:
+        sys.exit(f"cargo test failed ({r.returncode})")
+
+
+def tla_int(v: int) -> str:
+    if not -TLC_INT_MAX <= v <= TLC_INT_MAX:
+        raise ValueError(f"value {v} does not fit TLC's 32-bit integers")
+    return str(v)
+
+
+def tla_seq(s: str) -> str:
+    items = [x for x in str(s).split(",") if x != ""]
+    return "<<" + ", ".join(tla_int(int(x)) for x in items) + ">>"
+
+
+def tla_bool(v) -> str:
+    return "TRUE" if v else "FALSE"
+
+
+def record(e: dict) -> str:
+    """One event as a TLA+ record with every field present."""
+    mid = -1 if e.get("unsolicited") else int(e.get("mid", -1))
+    fields = [
+        ("ev", '"%s"' % e["ev"]),
+        ("mid", tla_int(mid)),
+        ("charges", tla_seq(e.get("charges", ""))),
+        ("cmds", tla_seq(e.get("cmds", ""))),
+        ("grant", tla_int(int(e.get("grant", 0)))),
+        ("settle", tla_int(int(e.get("settle", -1)))),
+        ("interim", tla_bool(e.get("interim", False))),
+        ("known", tla_bool(e.get("known", False))),
+        ("cancel", tla_bool(e.get("cancel", False))),
+        ("avail", tla_int(int(e.get("avail", -1)))),
+        ("outstanding", tla_int(int(e.get("outstanding", -1)))),
+        ("next_mid", tla_int(int(e.get("next_mid", -1)))),
+    ]
+    return "[" + ", ".join(f"{k} |-> {v}" for k, v in fields) + "]"
+
+
+def load(paths: list[Path]) -> dict[str, list[dict]]:
+    traces: dict[str, list[dict]] = collections.OrderedDict()
+    for p in paths:
+        for n, line in enumerate(p.read_text().splitlines(), 1):
+            if not line.strip():
+                continue
+            e = json.loads(line)
+            key = f"{p.name}:pid{e['pid']}:conn{e['conn']}"
+            traces.setdefault(key, []).append(e)
+    # Only traces from the connection's start (the subscriber may have been
+    # installed after a connection of the same process started). Say how
+    # many were skipped, so a broken hook cannot silently shrink the check.
+    kept = {k: v for k, v in traces.items() if v and v[0]["ev"] == "start"}
+    if len(kept) != len(traces):
+        print(f"note: skipped {len(traces) - len(kept)} trace(s) without a start event",
+              file=sys.stderr)
+    return kept
+
+
+def write_log(dirpath: Path, traces: dict[str, list[dict]]) -> list[str]:
+    names = list(traces)
+    body = ",\n".join(
+        "  << " + ",\n     ".join(record(e) for e in traces[k]) + " >>" for k in names
+    )
+    names_tla = ", ".join('"%s"' % k for k in names)
+    (dirpath / "TraceLog.tla").write_text(
+        "----------------------------- MODULE TraceLog -----------------------------\n"
+        "\\* Generated by specs/tla/trace/check_traces.py; do not edit.\n"
+        "EXTENDS Integers, Sequences\n"
+        f"TraceNames == << {names_tla} >>\n"
+        f"Traces == <<\n{body}\n>>\n"
+        "=============================================================================\n"
+    )
+    return names
+
+
+def tlc(jar: Path, workdir: Path) -> tuple[bool, str]:
+    cmd = [
+        "java", "-XX:+UseParallelGC", "-cp", str(jar), "tlc2.TLC",
+        "-workers", "1", "-cleanup", "-noGenerateSpecTE",
+        "-metadir", str(workdir / "states"),
+        "-config", "TraceSmbConnection.cfg", "TraceSmbConnection.tla",
+    ]
+    r = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True)
+    out = r.stdout + r.stderr
+    ok = "Model checking completed. No error has been found." in out
+    return ok, out
+
+
+def last_state_value(out: str, var: str) -> int | None:
+    vals = re.findall(rf"^/\\ {var} = (\d+)$", out, re.M)
+    return int(vals[-1]) if vals else None
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("logs", nargs="*", type=Path, help="existing JSON-lines trace logs")
+    ap.add_argument("--mock", action="store_true", help="run the mock-server unit tests to record traces")
+    ap.add_argument("--live", action="store_true", help="run tests/tla_trace.rs against the live Samba")
+    ap.add_argument("--jar", type=Path, default=Path(os.environ.get("TLA2TOOLS_JAR", DEFAULT_JAR)))
+    ap.add_argument("--keep", type=Path, help="keep the generated TLA+ files in this directory")
+    ap.add_argument(
+        "--strict-avail",
+        action="store_true",
+        help="require the logged credit avail to equal the model's (catches lost credits; "
+        "only valid for traces where no request waited for credits)",
+    )
+    args = ap.parse_args()
+
+    if args.keep:
+        # Recorded logs and generated TLA+ files all stay in the --keep dir.
+        tmp = args.keep
+        tmp.mkdir(parents=True, exist_ok=True)
+    else:
+        tmp = Path(tempfile.mkdtemp(prefix="smb-tla-trace-"))
+        # Also on sys.exit() (failed cargo run, TLC error).
+        atexit.register(shutil.rmtree, tmp, ignore_errors=True)
+    logs = list(args.logs)
+    if args.mock:
+        log = tmp / "mock.jsonl"
+        run_cargo(["--lib", "--", "tests::"], log, {})
+        logs.append(log)
+    if args.live:
+        if not os.environ.get("FSFAST_TEST_SMB_HOST"):
+            sys.exit("--live needs FSFAST_TEST_SMB_HOST (eval \"$(scripts/test-services.sh env)\")")
+        log = tmp / "live.jsonl"
+        run_cargo(["--test", "tla_trace", "--", "--nocapture"], log, {})
+        logs.append(log)
+    if not logs:
+        ap.error("give trace logs, --mock or --live")
+
+    traces = load(logs)
+    if not traces:
+        sys.exit("no traces recorded")
+    work = args.keep or (tmp / "tla")
+    work.mkdir(parents=True, exist_ok=True)
+    for f in ("SmbConnection.tla", "TraceSmbConnection.tla"):
+        shutil.copy(SPECS / f, work / f)
+    (work / "TraceSmbConnection.cfg").write_text(
+        CFG.replace("{strict}", tla_bool(args.strict_avail))
+    )
+
+    rejected: list[tuple[str, int, dict]] = []
+    remaining = dict(traces)
+    while remaining:
+        names = write_log(work, remaining)
+        ok, out = tlc(args.jar, work)
+        if ok:
+            states = re.search(r"(\d[\d,]*) distinct states found", out)
+            print(f"TLC: {len(names)} trace(s) accepted"
+                  + (f" ({states.group(1)} distinct states)" if states else ""))
+            break
+        if "Deadlock reached" not in out:
+            print(out)
+            sys.exit("TLC failed (not a trace rejection; see output above)")
+        t = last_state_value(out, "t")
+        l = last_state_value(out, "l")
+        if t is None or l is None:
+            print(out)
+            sys.exit("could not locate the rejected event")
+        name = names[t - 1]
+        ev = remaining[name][l - 1] if l - 1 < len(remaining[name]) else {}
+        rejected.append((name, l, ev))
+        print(f"REJECTED {name}: event #{l}: {json.dumps(ev)}")
+        del remaining[name]
+
+    total = len(traces)
+    events = sum(len(v) for v in traces.values())
+    print(f"{total} connection trace(s), {events} events; "
+          f"{total - len(rejected)} accepted, {len(rejected)} rejected")
+    return 1 if rejected else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

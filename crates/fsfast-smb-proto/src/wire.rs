@@ -201,6 +201,19 @@ pub(crate) fn len_u32(len: usize, what: &'static str) -> Result<u32> {
     u32::try_from(len).map_err(|_| ProtoError::InvalidInput(what))
 }
 
+/// Advance a chain walker from the entry at `pos` by its wire `NextEntryOffset`
+/// (`next`), failing with a malformed error instead of wrapping.
+///
+/// `next` comes straight from the wire (a `u32`), so on a 32-bit target
+/// `pos + next` can overflow `usize`; a wrapped offset would point back into
+/// the buffer and let a hostile reply make the walk cycle forever (finding
+/// V-KANI-SMB-004). On 64-bit it cannot overflow, but the check is free.
+#[inline]
+pub(crate) fn next_entry_pos(pos: usize, next: usize, what: &'static str) -> Result<usize> {
+    pos.checked_add(next)
+        .ok_or(ProtoError::malformed(what, "NextEntryOffset out of range"))
+}
+
 /// Number of bytes `s` occupies when encoded as UTF-16LE.
 #[inline]
 pub fn utf16le_len(s: &str) -> usize {
@@ -388,9 +401,57 @@ impl fmt::Display for Guid {
     }
 }
 
+/// Kani harness for [`next_entry_pos`] (finding V-KANI-SMB-004). It covers
+/// the full `usize` range, so it also stands for 32-bit targets, where a wire
+/// `u32` offset can overflow the walker position.
+#[cfg(kani)]
+mod kani_next_entry_pos {
+    use super::*;
+
+    /// For every `pos` and `next`: no panic or overflow; `Ok` means the exact
+    /// sum, which is strictly past `pos` whenever `next > 0`; overflow is a
+    /// malformed error.
+    #[kani::proof]
+    fn next_entry_pos_never_wraps() {
+        let pos: usize = kani::any();
+        let next: usize = kani::any();
+        match next_entry_pos(pos, next, "t") {
+            Ok(n) => {
+                assert!(usize::MAX - pos >= next);
+                assert_eq!(n - pos, next);
+                kani::cover!(n > pos);
+            }
+            Err(e) => {
+                assert!(usize::MAX - pos < next);
+                assert!(matches!(e, ProtoError::Malformed { .. }));
+                kani::cover!(true);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// V-KANI-SMB-004: a `NextEntryOffset` that would carry `pos` past
+    /// `usize::MAX` is a malformed error, not a wrapped (cycling) offset.
+    #[test]
+    fn next_entry_pos_rejects_overflow() {
+        assert!(matches!(
+            next_entry_pos(usize::MAX - 23, 24, "t"),
+            Err(ProtoError::Malformed { .. })
+        ));
+        assert!(matches!(
+            next_entry_pos(24, usize::MAX - 23, "t"),
+            Err(ProtoError::Malformed { .. })
+        ));
+        assert_eq!(next_entry_pos(24, 24, "t").unwrap(), 48);
+        assert_eq!(
+            next_entry_pos(usize::MAX - 24, 24, "t").unwrap(),
+            usize::MAX
+        );
+    }
 
     #[test]
     fn reader_bounds() {
