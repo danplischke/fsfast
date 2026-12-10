@@ -663,3 +663,107 @@ Host *
         assert_eq!(expand_hostname("%h.%%.x%", "a"), "a.%.x%");
     }
 }
+
+/// Kani proof harnesses for the `Host`/`Match` pattern matcher (see
+/// `docs/verification/kani.md`, section "SFTP").
+#[cfg(kani)]
+mod kani_proofs {
+    use super::wildcard_match;
+
+    /// The alphabet of the symbolic globs: the two metacharacters plus two
+    /// literals are enough to exercise every branch (match, mismatch, star
+    /// backtracking, a literal `*` in the subject facing a pattern `*`,
+    /// F-fuzz-005).
+    const ALPHABET: [u8; 4] = *b"*?ab";
+
+    /// `Vec::with_capacity` with a fixed capacity of 32, above the
+    /// harness's unwinding bound: `collect` sizes the `Vec<char>` from the
+    /// iterator's symbolic size hint and then pushes in a loop that CBMC
+    /// unrolls to the unwinding bound. With a capacity above that bound the
+    /// "full, grow" branch is constant-false in every unrolled iteration
+    /// instead of a symbolic-size reallocation in each. Every request in
+    /// this harness is at most 4 elements, which the assertion checks.
+    #[allow(dead_code)] // Used only through `#[kani::stub]`.
+    fn vec_with_capacity_stub<T>(n: usize) -> Vec<T> {
+        assert!(n <= 4);
+        let mut v = Vec::new();
+        v.reserve_exact(32);
+        v
+    }
+
+    /// A symbolic glob of at most `N` bytes over [`ALPHABET`].
+    fn any_glob<const N: usize>() -> ([u8; N], usize) {
+        let mut g = [0u8; N];
+        for c in g.iter_mut() {
+            *c = ALPHABET[kani::any::<usize>() % 4];
+        }
+        (g, kani::any_where(|l: &usize| *l <= N))
+    }
+
+    /// Reference semantics of OpenSSH `match_pattern`, as the textbook
+    /// dynamic program over (pattern prefix, subject prefix): `*` matches
+    /// any run (including empty), `?` any one character, anything else
+    /// itself. No backtracking, so it is easy to trust.
+    fn spec<const P: usize, const T: usize>(p: &[u8], t: &[u8]) -> bool {
+        // dp[i][j]: p[..i] matches t[..j]. Sized for the harness bounds.
+        let mut dp = [[false; 5]; 5];
+        assert!(P < 5 && T < 5 && p.len() <= P && t.len() <= T);
+        dp[0][0] = true;
+        // The loops run to the constant bounds and break at the symbolic
+        // lengths, so CBMC unrolls them only P and T times (a loop up to a
+        // symbolic length is unrolled to the global unwinding bound).
+        for i in 1..=P {
+            if i > p.len() {
+                break;
+            }
+            dp[i][0] = dp[i - 1][0] && p[i - 1] == b'*';
+            for j in 1..=T {
+                if j > t.len() {
+                    break;
+                }
+                dp[i][j] = match p[i - 1] {
+                    b'*' => dp[i - 1][j] || dp[i][j - 1],
+                    b'?' => dp[i - 1][j - 1],
+                    c => dp[i - 1][j - 1] && c == t[j - 1],
+                };
+            }
+        }
+        dp[p.len()][t.len()]
+    }
+
+    /// Whether `s` (at most 4 bytes) contains `*`. A loop to a constant
+    /// bound: `<[u8]>::contains` is a word-at-a-time `memchr` whose pointer
+    /// casts cost CBMC gigabytes.
+    fn has_star(s: &[u8]) -> bool {
+        (0..4).any(|i| i < s.len() && s[i] == b'*')
+    }
+
+    /// `wildcard_match` terminates (Kani proves the unwinding bound is
+    /// sufficient: the iterative matcher runs at most about
+    /// `(len(p) + 1) * (len(t) + 1)` iterations), never panics or indexes
+    /// out of bounds, and agrees with the reference semantics on every
+    /// pattern of up to 3 and subject of up to 4 characters over
+    /// `{*, ?, a, b}`, including literal `*`/`?` in the subject (the
+    /// F-fuzz-005 class of bug).
+    #[kani::proof]
+    #[kani::stub(std::vec::Vec::with_capacity, vec_with_capacity_stub)]
+    #[kani::unwind(22)]
+    fn wildcard_match_terminates_and_is_correct() {
+        let (pb, pl) = any_glob::<3>();
+        let (tb, tl) = any_glob::<4>();
+        let (p, t) = (&pb[..pl], &tb[..tl]);
+        // SAFETY: every byte comes from `ALPHABET`, which is ASCII, so both
+        // slices are valid UTF-8 (the real validator is costly in CBMC).
+        let (ps, ts) = unsafe {
+            (
+                std::str::from_utf8_unchecked(p),
+                std::str::from_utf8_unchecked(t),
+            )
+        };
+        let got = wildcard_match(ps, ts, false);
+        assert_eq!(got, spec::<3, 4>(p, t));
+        kani::cover!(got && has_star(p) && has_star(t), "star vs star");
+        kani::cover!(!got && has_star(p), "star pattern mismatch");
+        kani::cover!(got && pl == 3 && tl == 4, "full length match");
+    }
+}

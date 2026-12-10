@@ -688,3 +688,111 @@ mod tests {
         assert!(p.ends_with(b"SMB 2.???\0"));
     }
 }
+
+/// Kani proofs for the private negotiate-context helpers (see
+/// `docs/verification/kani.md`, section "SMB2").
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_proofs::{any_bytes, grown_cap_bound};
+
+    /// Stub model for `NegotiateContext::decode` in the list-walking
+    /// harnesses: fails or yields a context nondeterministically. The real
+    /// body decoders are proven per context type by the `ctx_body_*`
+    /// harnesses below, and the list harness then only has to prove the
+    /// walk (offsets, lengths, padding, termination, allocation).
+    fn negotiate_context_decode_model(_ctype: u16, _data: Bytes) -> Result<NegotiateContext> {
+        if kani::any() {
+            return Err(crate::error::ProtoError::malformed(
+                "negotiate context",
+                "model",
+            ));
+        }
+        Ok(NegotiateContext::Transport { flags: kani::any() })
+    }
+
+    /// The negotiate-context list walker: offsets/lengths from the wire are
+    /// bounds-checked, every context consumes at least its 8-byte header,
+    /// and the pre-allocation is clamped to 16 entries.
+    ///
+    /// Bound: a 24-byte region (two contexts with empty data, 8-byte
+    /// aligned), count at most 4. Context bodies go through a model, as
+    /// described for `negotiate_context_decode_model`.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::stub(NegotiateContext::decode, negotiate_context_decode_model)]
+    #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+    fn negotiate_context_list() {
+        let msg = any_bytes::<24>();
+        let offset: usize = kani::any_where(|o: &usize| *o <= 32);
+        let count: usize = kani::any_where(|c: &usize| *c <= 4);
+        if let Ok(v) = decode_contexts(&msg, offset, count) {
+            assert!(v.len() == count);
+            assert!(v.len() * 8 <= msg.len());
+            assert!(v.capacity() <= grown_cap_bound(16, v.len()));
+            kani::cover!(v.len() == 2);
+        }
+    }
+
+    /// One harness per negotiate-context type: the body decoder never
+    /// panics on any data up to 12 bytes, and ID lists hold at most
+    /// `len / 2` entries (each ID is a bounds-checked 2-byte read, and
+    /// `collect` pre-allocates from the iterator's lower bound, not from
+    /// the wire count). One harness for all types passed 6.5 GB.
+    macro_rules! ctx_body {
+        ($name:ident, $ctype:expr) => {
+            #[kani::proof]
+            #[kani::unwind(8)]
+            #[kani::stub(crate::wire::decode_utf16le, crate::kani_proofs::decode_utf16le_model)]
+            fn $name() {
+                let data = any_bytes::<12>();
+                let len = data.len();
+                let r = NegotiateContext::decode($ctype, data);
+                match &r {
+                    Ok(NegotiateContext::PreauthIntegrity {
+                        hash_algorithms,
+                        salt,
+                    }) => assert!(4 + 2 * hash_algorithms.len() + salt.len() <= len),
+                    Ok(NegotiateContext::Encryption { ciphers }) => {
+                        assert!(2 + 2 * ciphers.len() <= len)
+                    }
+                    Ok(NegotiateContext::Signing { algorithms }) => {
+                        assert!(2 + 2 * algorithms.len() <= len)
+                    }
+                    _ => {}
+                }
+                kani::cover!(r.is_ok());
+            }
+        };
+    }
+
+    ctx_body!(
+        ctx_body_preauth,
+        context_type::PREAUTH_INTEGRITY_CAPABILITIES
+    );
+    ctx_body!(ctx_body_encryption, context_type::ENCRYPTION_CAPABILITIES);
+    ctx_body!(ctx_body_compression, context_type::COMPRESSION_CAPABILITIES);
+    ctx_body!(ctx_body_netname, context_type::NETNAME_NEGOTIATE_CONTEXT_ID);
+    ctx_body!(ctx_body_transport, context_type::TRANSPORT_CAPABILITIES);
+    ctx_body!(ctx_body_rdma, context_type::RDMA_TRANSFORM_CAPABILITIES);
+    ctx_body!(ctx_body_signing, context_type::SIGNING_CAPABILITIES);
+    ctx_body!(ctx_body_unknown, 0x0100);
+
+    /// NEGOTIATE response carrying SMB 3.1.1 contexts, end to end. The
+    /// security buffer is forced empty (4 zero bytes at body offset 56,
+    /// SecurityBufferOffset and SecurityBufferLength), because it is proven
+    /// by `kani_proofs::messages::negotiate_response_fixed`. Context bodies
+    /// go through the model.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::stub(NegotiateContext::decode, negotiate_context_decode_model)]
+    #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+    fn negotiate_response_with_contexts() {
+        let r =
+            crate::kani_proofs::decode_zeroed::<NegotiateResponse, { HEADER_LEN + 64 + 16 }>(56);
+        if let Ok(r) = r {
+            assert!(r.negotiate_contexts.len() * 8 <= HEADER_LEN + 64 + 16);
+            kani::cover!(!r.negotiate_contexts.is_empty());
+        }
+    }
+}

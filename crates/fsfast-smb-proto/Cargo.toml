@@ -33,3 +33,8 @@ getrandom = "0.4"
 hex = "0.4"
 proptest = "1.5"
 tokio = { workspace = true }
+
+# `cfg(kani)` gates the Kani proof harnesses (src/kani_proofs/, see
+# docs/verification/kani.md); declare it so normal builds do not warn.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

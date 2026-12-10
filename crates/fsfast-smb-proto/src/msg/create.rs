@@ -891,3 +891,95 @@ mod tests {
         assert_eq!(rt(&CreateResponse::default()), CreateResponse::default());
     }
 }
+
+/// Kani proofs for the private create-context helpers (see
+/// `docs/verification/kani.md`, section "SMB2").
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_proofs::{any_bytes, grown_cap_bound};
+
+    /// The create-context `Next` chain: the region is bounds-checked
+    /// against the message, `Next` must be 0 or at least 16 so the walk
+    /// always advances, and the number of contexts is at most
+    /// `len / 16 + 1`.
+    ///
+    /// Bound: a 24-byte message, which holds one context (16-byte header
+    /// plus 8 bytes of name and data) and the start of a second, so the
+    /// step after the first context is proven (a `Next` that is too small,
+    /// out of range, or points at a truncated header). With 40 bytes (two
+    /// contexts, each pushing two `Bytes` slices into a `Vec`), CBMC passed
+    /// 6.5 GB.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+    fn create_context_chain() {
+        let msg = any_bytes::<24>();
+        let offset: usize = kani::any_where(|o: &usize| *o <= 32);
+        let len: usize = kani::any_where(|l: &usize| *l <= 32);
+        if let Ok(v) = decode_context_chain(&msg, offset, len) {
+            assert!(!v.is_empty());
+            assert!(v.len() <= len / 16 + 1);
+            assert!(v.capacity() <= grown_cap_bound(0, v.len()));
+            kani::cover!(v.len() == 1);
+        }
+    }
+
+    /// Create request context bodies (durable handle request v1/v2,
+    /// lease v1/v2, allocation size, timewarp, maximal access, query
+    /// on-disk id, raw) never panic for any name and data.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+    fn create_request_context_bodies() {
+        let name = any_bytes::<4>();
+        let data = any_bytes::<52>();
+        let req = CreateRequestContext::decode(name, data);
+        kani::cover!(matches!(
+            req,
+            Ok(CreateRequestContext::RequestLease(Lease::V2 { .. }))
+        ));
+    }
+
+    /// Create response context bodies (durable handle responses, maximal
+    /// access, on-disk id, lease v1/v2, raw) never panic for any name and
+    /// data.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+    fn create_response_context_bodies() {
+        let name = any_bytes::<4>();
+        let data = any_bytes::<52>();
+        let resp = CreateResponseContext::decode(name, data);
+        kani::cover!(matches!(
+            resp,
+            Ok(CreateResponseContext::Lease(Lease::V1 { .. }))
+        ));
+    }
+
+    /// CREATE response, fixed part: CreateContextsLength is forced to 0 (4
+    /// zero bytes at body offset 84). The context chain is proven by
+    /// `create_context_chain` and the context bodies by
+    /// `create_response_context_bodies`; the glue between them is a
+    /// `map(..).collect::<Result<_>>()`. Composing the chain into the full
+    /// message passed 6.5 GB.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+    fn create_response_fixed() {
+        let r = crate::kani_proofs::decode_zeroed::<CreateResponse, { HEADER_LEN + 88 }>(84);
+        kani::cover!(r.is_ok());
+    }
+
+    /// CREATE request, fixed part and name (through the `decode_utf16le`
+    /// model): CreateContextsLength is forced to 0 (body offset 52). The
+    /// context chain and bodies are proven separately, as for the response.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::stub(crate::wire::decode_utf16le, crate::kani_proofs::decode_utf16le_model)]
+    #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+    fn create_request_name() {
+        let r = crate::kani_proofs::decode_zeroed::<CreateRequest, { HEADER_LEN + 56 + 8 }>(52);
+        kani::cover!(r.is_ok());
+    }
+}

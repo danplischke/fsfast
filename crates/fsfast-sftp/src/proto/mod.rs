@@ -13,6 +13,9 @@ pub mod wire;
 #[cfg(test)]
 mod proptests;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 use std::fmt;
 
 pub use attrs::{FileAttributes, Kind};

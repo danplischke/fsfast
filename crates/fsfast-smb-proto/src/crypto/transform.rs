@@ -407,21 +407,29 @@ impl SmbCipher {
     }
 
     fn check_header(&self, frame: &[u8]) -> Result<TransformHeader> {
-        let hdr = TransformHeader::decode(frame)?;
-        if hdr.flags != TRANSFORM_FLAG_ENCRYPTED {
-            return Err(ProtoError::malformed(
-                "TRANSFORM_HEADER",
-                "flags must be 0x0001",
-            ));
-        }
-        if hdr.original_message_size as usize != frame.len() - TRANSFORM_HEADER_LEN {
-            return Err(ProtoError::malformed(
-                "TRANSFORM_HEADER",
-                "OriginalMessageSize does not match the frame",
-            ));
-        }
-        Ok(hdr)
+        check_transform_header(frame)
     }
+}
+
+/// Decode and validate the TRANSFORM_HEADER of a received frame before
+/// decryption: the flags must say "encrypted" and `OriginalMessageSize` must
+/// equal the ciphertext length. A free function (it needs no key) so the
+/// Kani harness `transform_check_header` can verify it directly.
+pub(crate) fn check_transform_header(frame: &[u8]) -> Result<TransformHeader> {
+    let hdr = TransformHeader::decode(frame)?;
+    if hdr.flags != TRANSFORM_FLAG_ENCRYPTED {
+        return Err(ProtoError::malformed(
+            "TRANSFORM_HEADER",
+            "flags must be 0x0001",
+        ));
+    }
+    if hdr.original_message_size as usize != frame.len() - TRANSFORM_HEADER_LEN {
+        return Err(ProtoError::malformed(
+            "TRANSFORM_HEADER",
+            "OriginalMessageSize does not match the frame",
+        ));
+    }
+    Ok(hdr)
 }
 
 /// Copy `src` into consecutive output buffers.

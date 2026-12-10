@@ -39,3 +39,9 @@ proptest = "1.5"
 sha2 = "0.11"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints.rust]
+# `cfg(kani)` gates the Kani proof harnesses (src/proto/kani_proofs.rs and
+# src/ssh/config.rs, see docs/verification/kani.md); declare it so normal
+# builds do not warn.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

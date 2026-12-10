@@ -62,6 +62,8 @@ pub mod status;
 pub mod types;
 pub mod wire;
 
+#[cfg(kani)]
+mod kani_proofs;
 #[cfg(test)]
 mod reference_tests;
 #[cfg(test)]

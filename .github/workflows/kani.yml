@@ -1,0 +1,89 @@
+# Kani bounded model checking of the wire decoders (formal + quality wave;
+# docs/verification/kani.md). Every `#[kani::proof]` harness in each crate
+# of the matrix must verify, and every `kani::cover!` must be satisfiable;
+# a failing or vacuous harness fails the job. This is a real gate: no
+# continue-on-error.
+#
+# Run locally with the same command:
+#   cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
+#   cargo kani -p fsfast-smb-proto -Z stubbing
+#   cargo kani -p fsfast-sftp -Z stubbing
+name: Kani
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "crates/fsfast-smb-proto/**"
+      - "crates/fsfast-sftp/**"
+      - "crates/fsfast-core/**"
+      - "Cargo.lock"
+      - ".github/workflows/kani.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Pinned: Kani releases change the checks they emit, so bump deliberately.
+  KANI_VERSION: "0.68.0"
+
+jobs:
+  kani:
+    name: cargo kani (${{ matrix.crate }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [fsfast-smb-proto, fsfast-sftp]
+        include:
+          # The SMB2 harnesses stub the UTF-16 string decoder with an
+          # over-approximating model in composite decoders (#[kani::stub]):
+          # see kani.md "SMB2".
+          - crate: fsfast-smb-proto
+            kani_args: "-Z stubbing"
+          # The SFTP harnesses stub `format!` and the UTF-8 validator
+          # (#[kani::stub], unstable in Kani 0.68): see kani.md "SFTP".
+          # Some SFTP harnesses peak at ~8 GB, so they run one at a time.
+          - crate: fsfast-sftp
+            kani_args: "-Z stubbing"
+            jobs: 1
+    steps:
+      - uses: actions/checkout@v4
+      # Kani drives its own pinned nightly (installed by `cargo kani setup`);
+      # the repository's pinned toolchain (rust-toolchain.toml, also checked
+      # by ci.yml's fmt job) builds the kani-verifier binary.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - name: Cache Kani
+        id: cache-kani
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+            ~/.rustup/toolchains/nightly-*
+          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}
+      - name: Install Kani
+        if: steps.cache-kani.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+      - name: Kani version
+        run: cargo kani --version
+      # Two harnesses at a time: CBMC is single-threaded and some harnesses
+      # need several GB of memory, so more parallelism risks the runner's
+      # 16 GB. The terse format is required by --jobs and still prints every
+      # failed check and unsatisfied cover.
+      - name: cargo kani -p ${{ matrix.crate }}
+        run: cargo kani -p "${{ matrix.crate }}" ${{ matrix.kani_args }} --output-format terse --jobs ${{ matrix.jobs || 2 }}
