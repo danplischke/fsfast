@@ -2,4 +2,3 @@
 # tests/replay.rs requires every listed input to still FAIL; when a finding
 # is fixed, the replay test says so and the line is removed here (the input
 # stays in fuzz/regressions/ as a regression test). See docs/dst/findings.md.
-smb_transform/F-fuzz-004-decompress-prealloc F-fuzz-004
