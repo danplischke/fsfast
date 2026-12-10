@@ -163,7 +163,9 @@ counter feeds the trace hash, so that first world's hash differs. This is
 a false positive in the simulator, not an fsfast bug, but it would show up
 as an intermittent "nondeterministic" seed in every SFTP world.
 `spike_wire.rs` works around it by running one throwaway russh world
-before the checks. It was not fixed, per the findings rule.
+before the checks. It was not fixed, per the findings rule. (Since fixed:
+the interposer no longer counts zero-length requests, the warm-up world is
+gone, and `first_run` now fails if the first run of a process diverges.)
 
 ### What the plan must change
 

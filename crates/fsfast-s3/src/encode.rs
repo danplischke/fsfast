@@ -200,15 +200,25 @@ pub fn parse_iso8601(s: &str) -> Option<SystemTime> {
         None => 0,
         Some(b'Z' | b'z') if i + 1 == b.len() => 0,
         Some(&sign @ (b'+' | b'-')) => {
-            let rest = &s[i + 1..];
-            let (oh, om) = match rest.len() {
-                5 if rest.as_bytes()[2] == b':' => (&rest[..2], &rest[3..]),
+            // Work on bytes: the lengths below are byte counts, and slicing
+            // the `&str` would panic inside a multi-byte character
+            // (F-fuzz-001). RFC 3339 offsets are ASCII digits only.
+            let rest = &b[i + 1..];
+            let (oh, om): (&[u8], &[u8]) = match rest.len() {
+                5 if rest[2] == b':' => (&rest[..2], &rest[3..]),
                 4 => (&rest[..2], &rest[2..]),
-                2 => (rest, "00"),
+                2 => (rest, b"00"),
                 _ => return None,
             };
-            let v =
-                i64::from(oh.parse::<u32>().ok()?) * 3600 + i64::from(om.parse::<u32>().ok()?) * 60;
+            let two = |d: &[u8]| -> Option<i64> {
+                match *d {
+                    [a, b] if a.is_ascii_digit() && b.is_ascii_digit() => {
+                        Some(i64::from(a - b'0') * 10 + i64::from(b - b'0'))
+                    }
+                    _ => None,
+                }
+            };
+            let v = two(oh)? * 3600 + two(om)? * 60;
             if sign == b'+' { v } else { -v }
         }
         _ => return None,
@@ -279,6 +289,42 @@ mod tests {
         let h = parse_http_date("Tue, 24 Nov 2026 17:27:28 GMT").unwrap();
         assert_eq!(iso8601(h), "2026-11-24T17:27:28Z");
         assert_eq!(http_date(h), "Tue, 24 Nov 2026 17:27:28 GMT");
+    }
+
+    /// F-fuzz-001: a UTC offset whose byte length matches a valid form but
+    /// holds a multi-byte character (or non-digits) must yield `None`, not
+    /// panic on a char-boundary slice.
+    #[test]
+    fn iso8601_offset_non_ascii_is_rejected() {
+        for bad in [
+            "2024-01-01T00:00:00+1\u{e9}1",
+            "2024-01-01T00:00:00-\u{e9}12",
+            "2024-01-01T00:00:00+\u{e9}:12",
+            "2024-01-01T00:00:00+0\u{e9}",
+            "2024-01-01T00:00:00+\u{20ac}0",
+            "2024-01-01T00:00:00+1\u{e9}:1",
+            "2024-01-01T00:00:00+\u{1f600}",
+            "2024-01-01T00:00:00+\u{1f600}00",
+            "2024-01-01T00:00:00+\u{1f600}:",
+            "2024-01-01T00:00:00++1:+1",
+            "2024-01-01T00:00:00+0a00",
+        ] {
+            assert_eq!(parse_iso8601(bad), None, "{bad:?}");
+        }
+        // The valid offset forms keep working.
+        let utc = parse_iso8601("2024-01-01T00:00:00Z").unwrap();
+        for ok in [
+            "2024-01-01T01:30:00+01:30",
+            "2024-01-01T01:30:00+0130",
+            "2023-12-31T22:30:00-01:30",
+        ] {
+            assert_eq!(parse_iso8601(ok), Some(utc), "{ok:?}");
+        }
+        assert_eq!(
+            parse_iso8601("2024-01-01T02:00:00+02"),
+            Some(utc),
+            "hour-only offset"
+        );
     }
 
     #[test]

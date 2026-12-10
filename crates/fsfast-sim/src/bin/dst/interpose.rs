@@ -90,7 +90,10 @@ pub unsafe extern "C" fn getrandom(
         if interpose::fill_random(slice) {
             return len as libc::ssize_t;
         }
-    } else if interpose::fill_random(&mut []) {
+    } else if len == 0 && interpose::fill_random(&mut []) {
+        // A zero-length request (getrandom's availability probe) draws
+        // nothing and is not counted (findings.md F-spike-001). A null
+        // `buf` with `len > 0` goes to libc, which reports EFAULT.
         return 0;
     }
     let f = real(&REAL_GETRANDOM, c"getrandom");

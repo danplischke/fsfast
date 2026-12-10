@@ -64,6 +64,8 @@ Entries are verified and fixed in a later stage.
   list uploads for the key after a retried create and abort the extra ones.
 - **Severity guess:** low.
 
+**Status: not fixed, judged not a bug by the independent verifier.** The reproducer does fail as described. `cargo test -p fsfast-s3 --test requests -- --ignored lost_create_multipart_response_leaks_no_upload` reports, for all three Lost modes (BeforeResponse, MidBody, ServerError), that 2 CreateMultipartUpload requests were sent and 1 empty upload was left behind, and the write itself succeeds with the correct bytes. So the observation is accurate, but it is not a bug. 1. The reference implementation behaves the same way. s3fs `_call_s3` retries `create_multipart_upload` on S3_RETRYABLE_ERRORS (socket.timeout, HTTPClientError, IncompleteRead, ResponseParserError, ClientPayloadError). botocore's standard retry handler also retries 500 InternalError and connection errors for every operation, CreateMultipartUpload included. So s3fs and boto3 leave exactly the same orphan when this response is lost. Matching the reference is fsfast's stated contract. 2. The behaviour is a documented, deliberate trade-off. The code at crates/fsfast-s3/src/write.rs:113-133 says "An orphaned upload from a lost response is harmless; botocore retries this too". The finding entry itself admits it "may be closed as documented". 3. It cannot be avoided in general.
+
 ## F-mock-003: false `AlreadyExists` / `NotFound` after a lost response (known open issue, decision 3)
 
 - **Component:** create-only writes: `crates/fsfast-s3/src/write.rs:801-818` (small
@@ -97,6 +99,8 @@ Entries are verified and fixed in a later stage.
   a transport error for a stored file.
 - **Severity guess:** low to medium, pending decision 3.
 
+**Status: not fixed, judged not a bug by the independent verifier.** I reproduced the behaviour exactly as reported, but it is not a defect under the reference implementations or fsfast's documented contract. What the three reproducers showed (all tests pass): - S3 create-only PutObject: AlreadyExists (HTTP 412 PreconditionFailed) in all three fault modes (BeforeResponse, MidBody, ServerError). - GCS: create-only upload gives AlreadyExists (412) in all modes. Delete gives NotFound (404) for BeforeResponse and ServerError, and Ok for MidBody. Move without token support gives NotFound in all modes. Move with the idempotency token succeeds. - Azure: create-only Put Blob gives AlreadyExists (409 BlobAlreadyExists) and Delete Blob gives NotFound (404), both in all modes. In every case the stored state was correct: the operation was applied exactly once. Why I judge it not a bug: 1. Reference parity. The fsspec reference implementations behave the same way. - s3fs: put_object with IfNoneMatch='*' goes through botocore, whose default retries cover connection errors and 5xx. A retried 412 PreconditionFailed is mapped to FileExistsError (s3fs/errors.py:146-149). - gcsfs: retry_request retries transient errors and 5xx (gcsfs/retry.py:148-185).
+
 ## F-spike-001: the first world in a process that uses the getrandom crate hashes differently (simulator)
 
 - **Component:** `crates/fsfast-sim/src/bin/dst/interpose.rs:87-103` (the `getrandom`
@@ -127,6 +131,17 @@ Entries are verified and fixed in a later stage.
   throwaway russh world first.
 - **Severity guess:** low for fsfast, medium for the simulator: false nondeterminism reports
   (and false cross-process replay failures) in every SFTP Layer B world until fixed.
+- **Status:** fixed. Fix: "fsfast-sim: do not count zero-length random requests in the
+  interposer (F-spike-001)". `fsfast_sim::interpose::fill_random` returns early for an empty
+  buffer (still served or passed through as before) without touching `random_calls` or the
+  stream, so getrandom's once-per-process probe no longer reaches the hash; the `getrandom`
+  override only treats `len == 0` as such a probe (a null buffer with `len > 0` now goes to
+  libc, which reports `EFAULT`, instead of returning 0). The warm-up world in
+  `tests/spike_wire.rs` is removed. Tests: `interpose::tests::zero_length_random_is_not_counted`
+  (unit, fails without the fix with counters `(1, 0)` instead of `(0, 0)`) and the reproducer
+  `first_run` in `tests/spike_wire.rs`, which now asserts that the first and second runs of a
+  process hash the same (it failed at event 152 without the fix; passes for seeds 0, 1, 2, 7,
+  42). `sweep` with `SPIKE_SEEDS=300` and no warm-up: 0 of 300 russh seeds diverge.
 
 ## F-fuzz-001: S3 ISO 8601 parser panics on a non-ASCII character in a 4-byte UTC offset
 
@@ -153,6 +168,14 @@ Entries are verified and fixed in a later stage.
   `PanicException` instead of an `OSError`. RFC 3339 offsets are ASCII digits only.
 - **Severity guess:** medium (remote-triggerable panic from a hostile or broken endpoint;
   no memory unsafety).
+- **Status:** fixed. Fix: "fsfast-s3: parse ISO 8601 UTC offsets on bytes, ASCII digits only
+  (F-fuzz-001)". `parse_iso8601` now slices the offset as bytes and requires every offset
+  field to be exactly two ASCII digits, so any non-ASCII or non-digit offset (also `+1:+1`,
+  which `u32::from_str` used to accept) returns `None`. Regression tests:
+  `fsfast-s3` `encode::tests::iso8601_offset_non_ascii_is_rejected` and
+  `xml::tests::listing_with_non_ascii_last_modified_offset` (both panicked before the fix).
+  Both fuzz inputs stay in `fuzz/regressions/` and were removed from `known-failures.txt`;
+  `cargo test -p fsfast-fuzz-targets --test replay` passes with them as ordinary regressions.
 
 ## F-fuzz-002: Azure token response with a huge `expires_on` panics (SystemTime overflow)
 
@@ -169,6 +192,15 @@ Entries are verified and fixed in a later stage.
   proxy in front of it); out-of-range values must produce a `Protocol` error or be clamped,
   not panic. `checked_add` (or `SystemTime::checked_add`) fixes it.
 - **Severity guess:** low to medium (needs a broken or hostile token endpoint).
+- **Status:** fixed. Fix: "fsfast-azure: reject token expiries SystemTime cannot hold
+  instead of panicking (F-fuzz-002, F-fuzz-003)". A new helper `epoch_plus` uses
+  `SystemTime::checked_add` and returns `ErrorKind::Protocol` ("... out of range") when it
+  overflows. It covers both `expires_on` (epoch) and `expires_in` (relative to `now`), which
+  had the same unchecked add. Regression test: `fsfast-azure`
+  `auth::token::tests::token_response_expiry_overflow_is_an_error`, which panicked before the
+  fix. The fuzz input stays in `fuzz/regressions/` and was removed from `known-failures.txt`;
+  `cargo test -p fsfast-fuzz-targets --test replay gcs_json` passes with it as an ordinary
+  regression.
 
 ## F-fuzz-003: Azure CLI output with a huge `expires_on` panics (SystemTime overflow)
 
@@ -181,6 +213,12 @@ Entries are verified and fixed in a later stage.
 - **Why it is a bug:** as F-fuzz-002; the input is the output of the local `az` process, so
   the trigger is a broken or substituted CLI. Same fix.
 - **Severity guess:** low.
+- **Status:** fixed, by the same change as F-fuzz-002 ("fsfast-azure: reject token expiries
+  SystemTime cannot hold instead of panicking (F-fuzz-002, F-fuzz-003)").
+  `AzureCli::parse_output` now goes through `epoch_plus` and returns `ErrorKind::Protocol`.
+  Regression test: `fsfast-azure` `auth::token::tests::cli_output_expiry_overflow_is_an_error`,
+  which panicked before the fix. The input was removed from `known-failures.txt`, and the
+  `gcs_json` replay passes.
 
 ## F-fuzz-004: SMB compression transform pre-allocates the announced size (allocation amplification)
 
@@ -203,6 +241,8 @@ Entries are verified and fixed in a later stage.
   the `fsfast-smb-proto` API.
 - **Severity guess:** low (not reachable from the SMB backend today; bounded at 16 MiB).
 
+**Status: not fixed, judged not a bug by the independent verifier.** I reproduced the oracle trip but rejected the finding. The input is 16 bytes: fc 53 4d 42 ff ff 3d 00 followed by zeros. It is listed in fuzz/regressions/known-failures.txt, and `cargo test -p fsfast-fuzz-targets --test replay smb_transform` passes, which means the input still fails the bounded-allocation check in fuzz/targets/src/alloc.rs, called from fuzz/targets/src/smb.rs:524 with Budget::DEFAULT. The code does what the finding says: crates/fsfast-smb-proto/src/crypto/compression.rs:143 calls `BytesMut::with_capacity(size)`, where `size` is the header's OriginalCompressedSegmentSize, after checking it against MAX_TRANSPORT_FRAME_LEN (0xFFFFFF). I still judge it not a bug. The cause is the test's rule, not the decoder: (1) The rule "allocation bounded by input size" does not fit a decompressor. Under MS-SMB2 a valid compressed message of a few dozen bytes (Pattern_V1: one pattern byte plus a 32-bit repeat count) must expand to OriginalCompressedSegmentSize bytes, up to about 16 MiB. A correct decoder has to allocate that much for valid input this small, so how much it allocates for a malformed input of the same size shows no flaw.
+
 ## F-fuzz-005: ssh_config wildcard matcher treats `*` in the pattern as a literal when the subject has `*`
 
 - **Component:** `crates/fsfast-sftp/src/ssh/config.rs:428-437` (`wildcard_match`: the
@@ -222,6 +262,15 @@ Entries are verified and fixed in a later stage.
   unusual, so practical impact is small (an `Include` glob against a file name containing
   `*` is the more plausible case).
 - **Severity guess:** low.
+- **Status:** fixed. Fix: "fsfast-sftp: treat `*` in ssh_config patterns as a wildcard
+  even when the subject has a literal `*`" -- `wildcard_match`
+  (`crates/fsfast-sftp/src/ssh/config.rs`) now tests the `*` arm before the literal/`?` arm,
+  so a pattern `*` always records a backtrack point (as OpenSSH `match_pattern()` does).
+  Regression test: `ssh::config::tests::wildcard_star_facing_literal_star` (`cargo test -p
+  fsfast-sftp --lib wildcard_star_facing_literal_star`; fails without the fix). The fuzz input
+  `fuzz/regressions/ssh_config/F-fuzz-005-glob-literal-star` stays as a regression and now
+  passes (`cargo test -p fsfast-fuzz-targets --test replay ssh_config`); its line was
+  removed from `fuzz/regressions/known-failures.txt`.
 
 ## F-fuzz-006: Azure ISO 8601 parser panics on a non-ASCII character in the UTC offset
 
@@ -241,3 +290,11 @@ Entries are verified and fixed in a later stage.
 - **Why it is a bug:** as F-fuzz-001: malformed text must be rejected with `None`, not panic.
   The input is the local `az` CLI's output, so the trigger is a broken or substituted CLI.
 - **Severity guess:** low.
+- **Status:** fixed. Fix: "fsfast-azure: parse ISO 8601 UTC offsets on bytes, ASCII digits
+  only (F-fuzz-006)". `parse_iso8601` now matches the offset as the byte pattern
+  `[+-]DD:DD` and requires ASCII digits, so non-ASCII or non-digit offsets return `None`.
+  This also rejects `+01:+1`, which `i64::from_str` used to accept. Regression test:
+  `fsfast-azure` `time::tests::iso_offset_non_ascii_is_rejected`, which panicked before the
+  fix. The input was removed from `known-failures.txt`;
+  `cargo test -p fsfast-fuzz-targets --test replay http_headers` passes with it as an ordinary
+  regression.

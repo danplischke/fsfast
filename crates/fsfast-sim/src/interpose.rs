@@ -114,6 +114,12 @@ pub fn set_wall_skew_nanos(n: i64) {
 /// `(random calls, clock calls)` that reached the interposer on this
 /// thread, served or passed through (so the counts do not depend on the
 /// on/off switches); folded into the trace hash.
+///
+/// Zero-length random requests are not counted: they draw nothing, and
+/// libraries issue them as one-time, process-wide availability probes
+/// (getrandom 0.4's Linux backend calls `getrandom(NULL, 0, 0)` once per
+/// process), so counting them would make the hash depend on which world
+/// of the process ran first (docs/dst/findings.md F-spike-001).
 pub fn counters() -> (u64, u64) {
     current().map_or((0, 0), |c| (c.random_calls, c.clock_calls))
 }
@@ -157,7 +163,13 @@ pub fn clock_value(kind: ClockKind) -> Option<(u64, u32)> {
 
 /// Fill `buf` from this thread's world stream; `false` to fall through to
 /// libc.
+///
+/// An empty `buf` is answered (served when the world serves randomness)
+/// but not counted; see [`counters`].
 pub fn fill_random(buf: &mut [u8]) -> bool {
+    if buf.is_empty() {
+        return current().is_some_and(|c| c.random);
+    }
     let mut served = false;
     update(|c| {
         c.random_calls += 1;
@@ -201,5 +213,29 @@ mod tests {
         fill_random(&mut b);
         assert_eq!(a, b);
         leave();
+    }
+
+    /// F-spike-001: a zero-length request (getrandom's once-per-process
+    /// availability probe) must not change the counters, served or not,
+    /// nor advance the stream.
+    #[test]
+    fn zero_length_random_is_not_counted() {
+        for random in [true, false] {
+            enter(9, true, random);
+            assert_eq!(fill_random(&mut []), random);
+            assert_eq!(counters(), (0, 0));
+            let mut a = [0u8; 8];
+            assert_eq!(fill_random(&mut a), random);
+            assert_eq!(counters(), (1, 0));
+            leave();
+            if random {
+                enter(9, true, true);
+                let mut b = [0u8; 8];
+                fill_random(&mut b);
+                assert_eq!(a, b, "the probe must not advance the stream");
+                leave();
+            }
+        }
+        assert!(!fill_random(&mut []), "no context: fall through");
     }
 }

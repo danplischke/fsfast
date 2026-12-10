@@ -97,6 +97,14 @@ fn json_secs(v: &serde_json::Value) -> Option<u64> {
     }
 }
 
+/// `UNIX_EPOCH + secs`, or a protocol error when `SystemTime` cannot hold it
+/// (`json_secs` saturates huge and float values to `u64::MAX`; the unchecked
+/// `+` would panic, F-fuzz-002/F-fuzz-003).
+fn epoch_plus(base: SystemTime, secs: u64, what: &str) -> Result<SystemTime> {
+    base.checked_add(Duration::from_secs(secs))
+        .ok_or_else(|| Error::protocol(format!("{what} out of range: {secs}")))
+}
+
 /// Parse a token endpoint response (`access_token` with `expires_on`
 /// (epoch seconds) or `expires_in` (seconds from now)).
 pub fn parse_token_response(body: &[u8], now: SystemTime) -> Result<AccessToken> {
@@ -107,9 +115,9 @@ pub fn parse_token_response(body: &[u8], now: SystemTime) -> Result<AccessToken>
         .and_then(|t| t.as_str())
         .ok_or_else(|| Error::protocol("token response has no access_token"))?;
     let expires_on = if let Some(s) = v.get("expires_on").and_then(json_secs) {
-        UNIX_EPOCH + Duration::from_secs(s)
+        epoch_plus(UNIX_EPOCH, s, "token response expires_on")?
     } else if let Some(s) = v.get("expires_in").and_then(json_secs) {
-        now + Duration::from_secs(s)
+        epoch_plus(now, s, "token response expires_in")?
     } else {
         return Err(Error::protocol("token response has no expiry"));
     };
@@ -447,7 +455,7 @@ impl AzureCli {
             .and_then(|t| t.as_str())
             .ok_or_else(|| Error::protocol("Azure CLI output has no accessToken"))?;
         let expires_on = if let Some(s) = v.get("expires_on").and_then(json_secs) {
-            UNIX_EPOCH + Duration::from_secs(s)
+            epoch_plus(UNIX_EPOCH, s, "Azure CLI expires_on")?
         } else if let Some(t) = v
             .get("expiresOn")
             .and_then(|t| t.as_str())
@@ -844,6 +852,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t.expires_on, now + Duration::from_secs(1800));
+    }
+
+    /// F-fuzz-002: an expiry beyond what `SystemTime` can hold is a protocol
+    /// error, not a panic (`UNIX_EPOCH + Duration` used to overflow).
+    #[test]
+    fn token_response_expiry_overflow_is_an_error() {
+        let now = UNIX_EPOCH + Duration::from_secs(1000);
+        for body in [
+            &br#"{"access_token":"t","expires_on":1e30}"#[..],
+            br#"{"access_token":"t","expires_on":18446744073709551615}"#,
+            br#"{"access_token":"t","expires_on":"1e30"}"#,
+            br#"{"access_token":"t","expires_in":1e30}"#,
+            br#"{"access_token":"t","expires_in":18446744073709551615}"#,
+        ] {
+            let e = parse_token_response(body, now).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Protocol, "{e}");
+        }
+    }
+
+    /// F-fuzz-003: same for the Azure CLI's `expires_on`.
+    #[test]
+    fn cli_output_expiry_overflow_is_an_error() {
+        let now = UNIX_EPOCH + Duration::from_secs(1000);
+        for out in [
+            &br#"{"accessToken":"t","expires_on":18446744073709551615}"#[..],
+            br#"{"accessToken":"t","expires_on":1e30}"#,
+            br#"{"accessToken":"t","expires_on":"1e30"}"#,
+        ] {
+            let e = AzureCli::parse_output(out, now).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Protocol, "{e}");
+        }
     }
 
     #[test]

@@ -94,13 +94,17 @@ pub fn parse_iso8601(s: &str) -> Option<SystemTime> {
         nanos = digits.parse::<u32>().ok()? * 10u32.pow(9 - digits.len() as u32);
         rest = &f[n..];
     }
-    let offset: i64 = match rest {
-        "" | "Z" | "z" => 0,
-        o if (o.starts_with('+') || o.starts_with('-')) && o.len() == 6 && &o[3..4] == ":" => {
-            let hh: i64 = o[1..3].parse().ok()?;
-            let mm: i64 = o[4..6].parse().ok()?;
-            let v = hh * 3600 + mm * 60;
-            if o.starts_with('-') { -v } else { v }
+    // The offset is matched on bytes with ASCII digits only: slicing the
+    // `&str` by byte index panicked on non-ASCII text (F-fuzz-006), and
+    // `i64::from_str` accepted a sign inside a field (`+01:+1`).
+    let offset: i64 = match rest.as_bytes() {
+        b"" | b"Z" | b"z" => 0,
+        &[sign @ (b'+' | b'-'), h1, h2, b':', m1, m2]
+            if [h1, h2, m1, m2].iter().all(u8::is_ascii_digit) =>
+        {
+            let d = |c: u8| i64::from(c - b'0');
+            let v = (d(h1) * 10 + d(h2)) * 3600 + (d(m1) * 10 + d(m2)) * 60;
+            if sign == b'-' { -v } else { v }
         }
         _ => return None,
     };
@@ -141,6 +145,26 @@ mod tests {
         );
         assert_eq!(parse_iso8601("2026-13-25T06:30:34Z"), None);
         assert_eq!(parse_iso8601("garbage"), None);
+    }
+
+    /// F-fuzz-006: a non-ASCII or non-digit UTC offset is rejected, not a
+    /// panic (the offset used to be sliced by byte index).
+    #[test]
+    fn iso_offset_non_ascii_is_rejected() {
+        assert_eq!(parse_iso8601("2024-01-01T00:00:00+1\u{e9}:1"), None);
+        assert_eq!(parse_iso8601("2024-01-01T00:00:00+\u{e9}:00"), None);
+        assert_eq!(parse_iso8601("2024-01-01T00:00:00+01:\u{e9}"), None);
+        assert_eq!(parse_iso8601("2024-01-01T00:00:00+1:+1"), None);
+        assert_eq!(parse_iso8601("2024-01-01T00:00:00+01:+1"), None);
+        assert_eq!(parse_iso8601("2024-01-01T00:00:00+01-00"), None);
+        assert_eq!(
+            parse_iso8601("2024-01-01T01:30:00+01:30"),
+            parse_iso8601("2024-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            parse_iso8601("2023-12-31T22:30:00-01:30"),
+            parse_iso8601("2024-01-01T00:00:00Z")
+        );
     }
 
     proptest::proptest! {

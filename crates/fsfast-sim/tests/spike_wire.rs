@@ -781,20 +781,14 @@ const SEEDS: [u64; 4] = [1, 2, 3, 0x5eed_1234];
 
 /// Mark the interposer as linked (as the `dst` binary does at start-up).
 ///
-/// Then run one throwaway russh world. getrandom 0.4's Linux backend probes
-/// `getrandom(NULL, 0, 0)` once per *process* (a lazily cached function
-/// pointer, `linux_android_with_fallback.rs:35`); the interposer counts
-/// that call, and its count is hashed, so the first world in a process that
-/// uses the getrandom crate hashes differently from every later one
-/// (docs/dst/findings.md F-spike-001). The warm-up takes that first place.
+/// No warm-up world: getrandom 0.4's once-per-process zero-length probe
+/// used to make the first russh world of a process hash differently
+/// (docs/dst/findings.md F-spike-001, fixed: zero-length requests are not
+/// counted), so whichever seed runs first must now match every later run.
 fn setup() {
-    static WARM: std::sync::Once = std::sync::Once::new();
     if cfg!(target_os = "linux") {
         interpose::set_available();
     }
-    WARM.call_once(|| {
-        let _ = run_world(&RUSSH, RunConfig::new(0));
-    });
 }
 
 /// Every seed passes its oracle, the double run and position independence
@@ -976,8 +970,11 @@ fn sweep() {
 }
 
 /// The first world run in a process against the second (same seed), with
-/// the first divergent event (the reproducer of findings.md F-spike-001): `SPIKE_WORLD=spike-russh SPIKE_SEED=0 cargo
-/// test -p fsfast-sim --test spike_wire first_run -- --ignored --nocapture`.
+/// the first divergent event; fails if they differ (the reproducer and
+/// regression test of findings.md F-spike-001). Run it alone so that it
+/// really is the first world of the process: `SPIKE_WORLD=spike-russh
+/// SPIKE_SEED=0 cargo test -p fsfast-sim --test spike_wire first_run --
+/// --ignored --exact --nocapture`.
 #[test]
 #[ignore]
 fn first_run() {
@@ -1003,6 +1000,8 @@ fn first_run() {
             for k in i.saturating_sub(4)..(i + 2).min(a.text.len()).min(b.text.len()) {
                 eprintln!("  A {}\n  B {}", a.text[k], b.text[k]);
             }
+            panic!("{name} seed {seed}: the first run of the process diverges at event {i}");
         }
     }
+    assert_eq!(a.hash, b.hash);
 }

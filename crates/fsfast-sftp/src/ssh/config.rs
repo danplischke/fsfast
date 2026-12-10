@@ -426,12 +426,14 @@ pub fn wildcard_match(pattern: &str, s: &str, case_insensitive: bool) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        // `*` is tested first: it is always a wildcard, never a literal, even
+        // when the subject has a `*` at this position (F-fuzz-005).
+        if pi < p.len() && p[pi] == '*' {
             star = Some((pi, ti));
             pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
         } else if let Some((sp, st)) = star {
             pi = sp + 1;
             ti = st + 1;
@@ -628,6 +630,19 @@ Host *
         assert!(wildcard_match("*.Example.COM", "www.example.com", true));
         assert!(!wildcard_match("*.example.com", "example.com", true));
         assert!(wildcard_match("[h]:22*", "[h]:2222", false));
+    }
+
+    /// F-fuzz-005: a `*` in the pattern is always a wildcard, even when the
+    /// subject has a literal `*` at the same position (OpenSSH `match_pattern`).
+    #[test]
+    fn wildcard_star_facing_literal_star() {
+        assert!(wildcard_match("*", "*?", false));
+        assert!(wildcard_match("a*", "a*x", false));
+        assert!(wildcard_match("*x", "*yx", false));
+        assert!(wildcard_match("a*b", "a*cb", false));
+        assert!(wildcard_match("?*", "**", false));
+        assert!(!wildcard_match("a*b", "a*c", false));
+        assert!(host_matches("*?", &["*".to_owned()]));
     }
 
     #[test]

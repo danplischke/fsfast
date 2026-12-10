@@ -847,6 +847,22 @@ mod tests {
         assert_eq!(p.next_key_marker.as_deref(), Some("k 1"));
     }
 
+    /// F-fuzz-001: a `LastModified` with a non-ASCII byte in its UTC offset
+    /// (the `s3_xml` fuzz regression input) parses without a panic and
+    /// leaves the timestamp unset.
+    #[test]
+    fn listing_with_non_ascii_last_modified_offset() {
+        let p = ListPage::parse(
+            "<ListBucketResult><Contents><Key>k</Key><LastModified>2024-01-01T00:00:00+1\u{e9}1</LastModified><Size>1</Size></Contents></ListBucketResult>"
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(p.objects.len(), 1);
+        assert_eq!(p.objects[0].key, "k");
+        assert_eq!(p.objects[0].size, 1);
+        assert!(p.objects[0].last_modified.is_none());
+    }
+
     #[test]
     fn parses_errors_and_results() {
         let e = S3ErrorDoc::parse(

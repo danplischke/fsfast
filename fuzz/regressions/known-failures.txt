@@ -2,10 +2,4 @@
 # tests/replay.rs requires every listed input to still FAIL; when a finding
 # is fixed, the replay test says so and the line is removed here (the input
 # stays in fuzz/regressions/ as a regression test). See docs/dst/findings.md.
-http_headers/F-fuzz-001-iso8601-offset-char-boundary F-fuzz-001
-s3_xml/F-fuzz-001-lastmodified-offset-char-boundary F-fuzz-001
-gcs_json/F-fuzz-002-token-expires-on-overflow F-fuzz-002
-gcs_json/F-fuzz-003-azure-cli-expires-on-overflow F-fuzz-003
 smb_transform/F-fuzz-004-decompress-prealloc F-fuzz-004
-ssh_config/F-fuzz-005-glob-literal-star F-fuzz-005
-http_headers/F-fuzz-006-azure-iso8601-offset-char-boundary F-fuzz-006
