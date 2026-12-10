@@ -81,6 +81,7 @@ macro_rules! rt_msg {
         $(#[$doc])*
         #[kani::proof]
         #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+        #[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
         #[kani::unwind($unwind)]
         fn $name() {
             message_roundtrip(&$value);
@@ -221,6 +222,7 @@ fn negotiate_response(
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_negotiate_response() {
     message_roundtrip(&negotiate_response(vec![], sym_bytes::<3>()));
     kani::cover!(true);
@@ -233,6 +235,7 @@ fn rt_negotiate_response() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_negotiate_response_context() {
     let ctx = if kani::any() {
         NegotiateContext::Encryption {
@@ -257,6 +260,7 @@ fn rt_negotiate_response_context() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_create_response() {
     let ctx = match kani::any::<u8>() % 3 {
         0 => CreateResponseContext::Lease(Lease::V1 {
@@ -301,6 +305,7 @@ fn rt_create_response() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_error_response() {
     let e = if kani::any() {
         ErrorResponse {
@@ -332,17 +337,19 @@ fn rt_error_response() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_compound_chain() {
-    // Concrete header fields except the ones the chain logic touches or
-    // copies (message id, session id, tree id); a fully symbolic header
-    // per member ran past 7 minutes. Header encoding itself is proven by
+    // Concrete header fields except the message id; a fully symbolic
+    // header per member ran past 7 minutes, and symbolic session and tree
+    // ids passed 6.5 GB. The chain logic only rewrites NextCommand and the
+    // RELATED flag, and header encoding itself is proven by
     // `header::header_roundtrip`.
     let mut h1 = Header::request(crate::header::Command::CLOSE);
     h1.message_id = kani::any();
-    h1.session_id = kani::any();
+    h1.session_id = 0x0000_1234_5678_9abc;
     h1.id = crate::header::HeaderId::Sync {
         process_id: 0,
-        tree_id: kani::any(),
+        tree_id: 7,
     };
     let mut h2 = h1;
     h2.message_id = h1.message_id.wrapping_add(1);
@@ -383,6 +390,7 @@ fn rt_compound_chain() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_info_fixed() {
     info_roundtrip(&FileBasicInformation {
         creation_time: ft(),
@@ -459,6 +467,7 @@ fn rt_info_fixed() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_file_rename_information() {
     info_roundtrip(&FileRenameInformation {
         replace_if_exists: kani::any(),
@@ -471,6 +480,7 @@ fn rt_file_rename_information() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_fs_attribute_information() {
     info_roundtrip(&FileFsAttributeInformation {
         file_system_attributes: FsAttributes::from_bits_retain(kani::any()),
@@ -483,6 +493,7 @@ fn rt_fs_attribute_information() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_fs_volume_information() {
     info_roundtrip(&FileFsVolumeInformation {
         volume_creation_time: ft(),
@@ -499,6 +510,7 @@ fn rt_fs_volume_information() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_directory_entries_names() {
     let entry = || DirEntry {
         file_index: kani::any(),
@@ -521,6 +533,7 @@ fn rt_directory_entries_names() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_directory_entries_id_both() {
     let entries = vec![DirEntry {
         file_index: kani::any(),
@@ -556,6 +569,7 @@ fn rt_directory_entries_id_both() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_notify_information() {
     let entries = vec![
         FileNotifyInformation {
@@ -578,6 +592,7 @@ fn rt_notify_information() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_validate_negotiate_response() {
     fsctl_roundtrip(&ValidateNegotiateInfoResponse {
         capabilities: Capabilities::from_bits_retain(kani::any()),
@@ -591,6 +606,7 @@ fn rt_validate_negotiate_response() {
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_validate_negotiate_request() {
     let n: usize = kani::any_where(|n: &usize| *n <= 2);
     fsctl_roundtrip(&ValidateNegotiateInfoRequest {
@@ -602,16 +618,28 @@ fn rt_validate_negotiate_request() {
     kani::cover!(n == 2);
 }
 
+/// SRV_COPYCHUNK_RESPONSE round trip.
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
-fn rt_copychunk() {
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
+fn rt_copychunk_response() {
     fsctl_roundtrip(&SrvCopyChunkResponse {
         chunks_written: kani::any(),
         chunk_bytes_written: kani::any(),
         total_bytes_written: kani::any(),
     });
-    let n: usize = kani::any_where(|n: &usize| *n <= 2);
+    kani::cover!(true);
+}
+
+/// SRV_COPYCHUNK_COPY round trip with exactly two chunks and with none
+/// (concrete counts; a symbolic count of 0..=2 passed 6.5 GB together with
+/// the response).
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
+fn rt_copychunk_copy() {
     let chunk = || SrvCopyChunk {
         source_offset: kani::any(),
         target_offset: kani::any(),
@@ -619,9 +647,13 @@ fn rt_copychunk() {
     };
     fsctl_roundtrip(&SrvCopyChunkCopy {
         source_key: kani::any(),
-        chunks: [chunk(), chunk()][..n].to_vec(),
+        chunks: vec![chunk(), chunk()],
     });
-    kani::cover!(n == 2);
+    fsctl_roundtrip(&SrvCopyChunkCopy {
+        source_key: kani::any(),
+        chunks: Vec::new(),
+    });
+    kani::cover!(true);
 }
 
 #[kani::proof]
@@ -631,6 +663,7 @@ fn rt_copychunk() {
     crate::kani_proofs::bytes_copy_from_slice_model
 )]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(<bytes::BytesMut as std::ops::Drop>::drop, crate::kani_proofs::bytes_mut_drop_model)]
 fn rt_resume_key_response() {
     fsctl_roundtrip(&SrvRequestResumeKeyResponse {
         resume_key: kani::any(),
@@ -642,7 +675,10 @@ fn rt_resume_key_response() {
 // --- Authentication -----------------------------------------------------------
 
 /// AV_PAIR lists round-trip (EOL is the terminator, so pairs carry any id
-/// but `MsvAvEOL`). Bound: up to two pairs with values of up to one byte.
+/// but `MsvAvEOL`). Bound: exactly two pairs, each value of symbolic length
+/// up to one byte, plus the empty list (concrete). A symbolic pair count
+/// (0..=2) on top of symbolic value lengths passed 6.5 GB (a `Vec` of
+/// `Vec`s cloned and grown at symbolic sizes).
 #[kani::proof]
 #[kani::unwind(6)]
 fn rt_av_pairs() {
@@ -650,12 +686,16 @@ fn rt_av_pairs() {
         id: kani::any_where(|id: &u16| *id != 0),
         value: any_vec::<1>(),
     };
-    let n: usize = kani::any_where(|n: &usize| *n <= 2);
-    let p = AvPairs([pair(), pair()][..n].to_vec());
+    let p = AvPairs(vec![pair(), pair()]);
     let mut b = Vec::new();
     p.encode(&mut b).expect("encodes");
     assert_eq!(AvPairs::decode(&b).expect("decodes"), p);
-    kani::cover!(n == 2);
+
+    let empty = AvPairs(Vec::new());
+    let mut b = Vec::new();
+    empty.encode(&mut b).expect("encodes");
+    assert_eq!(AvPairs::decode(&b).expect("decodes"), empty);
+    kani::cover!(p.0[0].value.len() == 1 && p.0[1].value.is_empty());
 }
 
 /// DER TLV: `read(put_tlv(tag, content)) == (tag, content)` for every

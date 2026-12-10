@@ -206,18 +206,6 @@ fn fixed_field<const N: usize>() -> Bytes {
     Bytes::from_static(leak(kani::any::<[u8; N]>()))
 }
 
-/// A `String` of exactly `N` symbolic ASCII characters (valid UTF-8, so
-/// the strict file-name decoder accepts it), for the round-trip harnesses.
-fn fixed_ascii<const N: usize>() -> String {
-    let buf: [u8; N] = kani::any();
-    let mut s = String::with_capacity(N);
-    for b in buf {
-        kani::assume(b < 0x80);
-        s.push(b as char);
-    }
-    s
-}
-
 /// Symbolic attributes: every fixed field independently present or absent
 /// with symbolic values, no extended pairs (those are covered separately by
 /// [`attrs_roundtrip_extended`]; combining both in one symbolic structure
@@ -770,19 +758,11 @@ roundtrip!(
     check_reply_roundtrip,
     Reply::ExtendedReply(fixed_field::<4>())
 );
-roundtrip!(
-    /// NAME with one entry: a one-character name, an empty longname and a
-    /// size (the NAME decoder itself is covered for every shape by
-    /// `name_decode_bounded`).
-    rt_name,
-    6,
-    check_reply_roundtrip,
-    Reply::Name(vec![super::packet::NameEntry {
-        filename: fixed_ascii::<1>(),
-        longname: String::new(),
-        attrs: FileAttributes::with_size(kani::any()),
-    }])
-);
+// No NAME or ATTRS reply round trip: even one entry with a one-character
+// name exceeded CBMC's memory budget. `Reply::encode` is used only by the
+// test servers; the NAME and ATTRS decoders are proved by
+// `name_decode_bounded` and `attrs_decode_bounded`, the ATTRS encoder by
+// `attrs_roundtrip`.
 
 /// `limits@openssh.com` and `statvfs@openssh.com` replies round-trip.
 #[kani::proof]

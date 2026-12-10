@@ -230,11 +230,13 @@ fn spnego_token_other() {
 /// (`[APPLICATION 0] { OID 1.3.6.1.5.5.2, NegotiationToken }`): the outer
 /// length is symbolic, and up to 4 symbolic bytes follow the SPNEGO OID.
 ///
-/// Bound: a fixed 14-byte array sliced at a symbolic length. Building the
-/// buffer with a `Vec` and 6 tail bytes exceeded 6.5 GB (heap copies of a
-/// symbolic size); the inner NegotiationToken is proved by `spnego_token`.
+/// Bound: a fixed 14-byte array sliced at a symbolic length; the inner
+/// NegotiationToken is proved by `spnego_token_*`. The OID-mismatch error
+/// path formats the OID; `format!` is replaced by
+/// [`super::fmt_format_model`] (without it, 6.5 GB).
 #[kani::proof]
 #[kani::unwind(8)]
+#[kani::stub(std::fmt::format, crate::kani_proofs::fmt_format_model)]
 fn spnego_gss_token() {
     let mut buf: [u8; 14] = kani::any();
     buf[0] = 0x60;

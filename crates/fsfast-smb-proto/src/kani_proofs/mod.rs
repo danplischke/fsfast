@@ -132,6 +132,37 @@ pub(crate) fn bytes_copy_from_slice_model(data: &[u8]) -> Bytes {
 /// fields (dropped on each error path) passed 6.5 GB in 30 seconds.
 pub(crate) fn bytes_drop_model(_b: &mut Bytes) {}
 
+/// Stub model for `<BytesMut as Drop>::drop`: a no-op, so the buffer is
+/// leaked instead of freed. Leaking cannot hide a panic, overflow or
+/// out-of-bounds access in the code under proof; it only removes CBMC's
+/// model of the `bytes` crate's shared/vec representation switch on drop.
+pub(crate) fn bytes_mut_drop_model(_b: &mut bytes::BytesMut) {}
+
+/// Stub model for `std::fmt::format` (what `format!` expands to), used
+/// where a decoder formats an error message from wire data. Formatting
+/// cannot fail or panic except inside the `Display` impls it calls; the
+/// only such impl on these paths is `Oid`'s, whose arithmetic is proven by
+/// `auth::der_small_uint_and_oid`. CBMC cannot prune the error path when
+/// the comparison guarding it is over symbolic-length data, and the real
+/// `core::fmt` machinery passed 6.5 GB on a 14-byte SPNEGO token.
+pub(crate) fn fmt_format_model(_args: std::fmt::Arguments<'_>) -> String {
+    String::new()
+}
+
+/// Stub for `msg::negotiate::decode_contexts` in harnesses that force the
+/// context count to 0 (`decode_zeroed`): the real function is never called
+/// there, and this model fails the proof if it ever is. CBMC does not
+/// propagate the zeroed bytes through the `Bytes` reader as constants, so
+/// without the stub it symbolically executes the (unreachable) context
+/// loop, which passed 6.5 GB.
+pub(crate) fn decode_contexts_unreachable_model(
+    _msg: &Bytes,
+    _offset: usize,
+    _count: usize,
+) -> Result<Vec<crate::msg::NegotiateContext>> {
+    panic!("decode_contexts reached although the context count is zero")
+}
+
 /// Decode a symbolic message of up to `N` bytes whose 4 bytes at body
 /// offset `zero_count_at` are zero: a count or length field forced to 0, so
 /// that one optional part of a message is skipped. Composite messages with

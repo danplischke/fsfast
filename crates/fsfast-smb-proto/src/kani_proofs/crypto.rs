@@ -161,26 +161,31 @@ fn compression_decompress_chained() {
     compression_decompress_with(true);
 }
 
-/// The 16 MiB guard in `decompress`: any `OriginalCompressedSegmentSize`
+/// The 16 MiB guard in `decompress`: an `OriginalCompressedSegmentSize`
 /// above `MAX_TRANSPORT_FRAME_LEN` is rejected before anything is
-/// allocated, whatever the payloads.
+/// allocated, for both frame forms.
 ///
-/// Unwind 6: without a bound, CBMC kept unrolling the (unreachable)
-/// `put_bytes` loop with its symbolic repetition count and timed out.
+/// The size is concrete: the smallest rejected value (`MAX + 1`) and the
+/// largest (`u32::MAX`). With a symbolic size, CBMC cannot prune the
+/// infeasible path past the guard and symbolically executed the 16 MiB
+/// allocation and the `put_bytes` loop (timeout at 7 minutes without an
+/// unwind bound, 6.5 GB with one). The guard is a single `>` comparison,
+/// so these two endpoints exercise both of its sides' boundary values;
+/// the accepted side is covered by `compression_decompress_*`.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(3)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
 fn compression_size_guard() {
-    let size: u32 = kani::any_where(|s: &u32| *s as usize > MAX_TRANSPORT_FRAME_LEN);
     let chained: bool = kani::any();
-    let mut f = Vec::with_capacity(16);
-    f.extend_from_slice(&COMPRESSION_PROTOCOL_ID);
-    f.extend_from_slice(&size.to_le_bytes());
-    f.extend_from_slice(&0u16.to_le_bytes());
-    let flags = if chained { COMPRESSION_FLAG_CHAINED } else { 0 };
-    f.extend_from_slice(&flags.to_le_bytes());
-    f.extend_from_slice(&0u32.to_le_bytes());
-    let t = CompressionTransform::parse(&static_bytes(&f)).expect("parses");
-    assert!(t.decompress().is_err());
+    for size in [MAX_TRANSPORT_FRAME_LEN as u32 + 1, u32::MAX] {
+        let mut f = [0u8; 16];
+        f[..4].copy_from_slice(&COMPRESSION_PROTOCOL_ID);
+        f[4..8].copy_from_slice(&size.to_le_bytes());
+        let flags = if chained { COMPRESSION_FLAG_CHAINED } else { 0 };
+        f[10..12].copy_from_slice(&flags.to_le_bytes());
+        let t = CompressionTransform::parse(&bytes::Bytes::from_static(Box::leak(Box::new(f))))
+            .expect("parses");
+        assert!(t.decompress().is_err());
+    }
     kani::cover!(chained);
 }

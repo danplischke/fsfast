@@ -95,17 +95,84 @@ fn copychunk_copy() {
 /// steps of 2. `decode_utf16z` is proven panic-free for every offset
 /// (`wire::utf16z_decode`), so every offset the real decoder can reach is
 /// covered. With 38 bytes and the real UTF-16 decoder, CBMC passed 6.5 GB.
-#[kani::proof]
-#[kani::unwind(10)]
-#[kani::stub(crate::wire::decode_utf16le, crate::kani_proofs::decode_utf16le_model)]
-#[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
-fn dfs_referral_response() {
+///
+/// The harness is split by the first entry's version (and, for v3/v4, its
+/// NAME_LIST_REFERRAL flag), with NumberOfReferrals at most 1: one
+/// harness with every version exceeded 6.5 GB. Entries are decoded
+/// independently from `buf[pos..]`, and `pos` only grows by the entry's
+/// 16-bit size, which cannot overflow because `buf[pos..]` must exist for
+/// the next entry; so one entry at offset 8 covers the per-entry code for
+/// every later position (translation invariance, as for the FSCC chains).
+fn dfs_referral_response_with(version_ok: impl Fn(u16, u16) -> bool) {
     let buf = any_slice::<{ 8 + 16 }>();
-    if let Ok(r) = DfsReferralResponse::decode(&buf) {
+    if buf.len() >= 4 {
+        kani::assume(u16::from_le_bytes([buf[2], buf[3]]) <= 1);
+    }
+    if buf.len() >= 16 {
+        let version = u16::from_le_bytes([buf[8], buf[9]]);
+        let flags = u16::from_le_bytes([buf[14], buf[15]]);
+        kani::assume(version_ok(version, flags));
+    }
+    if let Ok(r) = DfsReferralResponse::decode(buf) {
         assert!(r.referrals.len() * 8 + 8 <= buf.len());
         assert!(r.referrals.capacity() <= 64);
         kani::cover!(!r.referrals.is_empty());
     }
+}
+
+/// `dfs_referral_response_with` for a v1 entry (or an input too short to
+/// hold an entry header).
+#[kani::proof]
+#[kani::unwind(10)]
+#[kani::stub(crate::wire::decode_utf16le, crate::kani_proofs::decode_utf16le_model)]
+#[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+fn dfs_referral_response_v1() {
+    dfs_referral_response_with(|v, _| v == 1);
+}
+
+/// `dfs_referral_response_with` for a v2 entry.
+#[kani::proof]
+#[kani::unwind(10)]
+#[kani::stub(crate::wire::decode_utf16le, crate::kani_proofs::decode_utf16le_model)]
+#[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+fn dfs_referral_response_v2() {
+    dfs_referral_response_with(|v, _| v == 2);
+}
+
+/// `dfs_referral_response_with` for a v3/v4 regular target entry.
+#[kani::proof]
+#[kani::unwind(10)]
+#[kani::stub(crate::wire::decode_utf16le, crate::kani_proofs::decode_utf16le_model)]
+#[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+fn dfs_referral_response_v34_target() {
+    dfs_referral_response_with(|v, f| {
+        (v == 3 || v == 4) && f & dfs_entry_flags::NAME_LIST_REFERRAL == 0
+    });
+}
+
+/// `dfs_referral_response_with` for a v3/v4 name-list entry.
+#[kani::proof]
+#[kani::unwind(10)]
+#[kani::stub(crate::wire::decode_utf16le, crate::kani_proofs::decode_utf16le_model)]
+#[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+fn dfs_referral_response_v34_name_list() {
+    dfs_referral_response_with(|v, f| {
+        (v == 3 || v == 4) && f & dfs_entry_flags::NAME_LIST_REFERRAL != 0
+    });
+}
+
+/// `dfs_referral_response_with` for every other version (rejected as
+/// unsupported, after the entry header is read).
+#[kani::proof]
+#[kani::unwind(10)]
+fn dfs_referral_response_other_version() {
+    let buf = any_slice::<{ 8 + 16 }>();
+    if buf.len() >= 10 {
+        let version = u16::from_le_bytes([buf[8], buf[9]]);
+        kani::assume(!(1..=4).contains(&version));
+    }
+    let r = DfsReferralResponse::decode(buf);
+    kani::cover!(r.is_ok());
 }
 
 /// NETWORK_INTERFACE_INFO chain (multichannel): `Next` must be at least

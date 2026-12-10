@@ -50,9 +50,10 @@ jobs:
           # see kani.md "SMB2".
           - crate: fsfast-smb-proto
             kani_args: "-Z stubbing"
-          # The SFTP harnesses stub `format!` and the UTF-8 validator
-          # (#[kani::stub], unstable in Kani 0.68): see kani.md "SFTP".
-          # Some SFTP harnesses peak at ~8 GB, so they run one at a time.
+          # The SFTP harnesses stub `format!`, the UTF-8 validator, `Bytes`
+          # drop/clone and `Vec::with_capacity` (#[kani::stub], unstable in
+          # Kani 0.68): see kani.md "SFTP". The largest SFTP harnesses peak
+          # at 6-8 GB, so they run one at a time (about 20 minutes in all).
           - crate: fsfast-sftp
             kani_args: "-Z stubbing"
             jobs: 1

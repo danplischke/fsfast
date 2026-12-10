@@ -125,6 +125,10 @@ fn transport_header_roundtrip() {
 #[kani::proof]
 #[kani::unwind(5)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(
+    <bytes::BytesMut as std::ops::Drop>::drop,
+    crate::kani_proofs::bytes_mut_drop_model
+)]
 fn frame_decoder_decode() {
     const N: usize = 6;
     let input = any_slice::<N>();

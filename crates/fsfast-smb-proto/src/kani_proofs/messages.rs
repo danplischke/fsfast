@@ -235,6 +235,10 @@ fn write_request_channel_info() {
 #[kani::proof]
 #[kani::unwind(3)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(
+    crate::msg::negotiate::decode_contexts,
+    crate::kani_proofs::decode_contexts_unreachable_model
+)]
 fn negotiate_response_fixed() {
     let r = super::decode_zeroed::<NegotiateResponse, { HEADER_LEN + 72 }>(6);
     kani::cover!(r.is_ok_and(|m| !m.security_buffer.is_empty()));
@@ -248,13 +252,18 @@ fn negotiate_response_fixed() {
 /// zeroes the reserved field). The context list is proven by
 /// `msg::negotiate::kani_proofs::negotiate_context_list` and
 /// `negotiate_response_with_contexts`. With both in one harness, CBMC
-/// passed 6.5 GB.
+/// passed 6.5 GB. Bound: room for 2 dialects (4 dialects passed 6.5 GB:
+/// the `collect::<Result<Vec<_>>>` adapter and `Vec` growth per element).
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(4)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
+#[kani::stub(
+    crate::msg::negotiate::decode_contexts,
+    crate::kani_proofs::decode_contexts_unreachable_model
+)]
 fn negotiate_request() {
-    let r = super::decode_zeroed::<NegotiateRequest, { HEADER_LEN + 36 + 8 }>(32);
-    kani::cover!(r.is_ok_and(|m| m.dialects.len() == 4));
+    let r = super::decode_zeroed::<NegotiateRequest, { HEADER_LEN + 36 + 4 }>(32);
+    kani::cover!(r.is_ok_and(|m| m.dialects.len() == 2));
 }
 
 /// ERROR response with error contexts ([MS-SMB2] §2.2.2.1). The context
@@ -265,9 +274,10 @@ fn negotiate_request() {
 ///
 /// Bound: 64 + 8 + 12 bytes (one context with up to 4 data bytes, or plain
 /// ErrorData). At 64 + 8 + 20 bytes (two contexts, each holding a `Bytes`
-/// in a `Vec`), CBMC passed 6.5 GB.
+/// in a `Vec`), CBMC passed 6.5 GB. Unwind 3: within 12 data bytes the
+/// context loop runs at most twice (the second context header never fits).
 #[kani::proof]
-#[kani::unwind(5)]
+#[kani::unwind(3)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
 fn error_response() {
     let msg = any_bytes::<{ HEADER_LEN + 8 + 12 }>();
