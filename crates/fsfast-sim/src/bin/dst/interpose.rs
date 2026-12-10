@@ -33,7 +33,8 @@ static REAL_GETRANDOM: AtomicUsize = AtomicUsize::new(0);
 static REAL_GETENTROPY: AtomicUsize = AtomicUsize::new(0);
 
 type ClockFn = unsafe extern "C" fn(libc::clockid_t, *mut libc::timespec) -> libc::c_int;
-type GetrandomFn = unsafe extern "C" fn(*mut libc::c_void, libc::size_t, libc::c_uint) -> libc::ssize_t;
+type GetrandomFn =
+    unsafe extern "C" fn(*mut libc::c_void, libc::size_t, libc::c_uint) -> libc::ssize_t;
 type GetentropyFn = unsafe extern "C" fn(*mut libc::c_void, libc::size_t) -> libc::c_int;
 
 /// `clock_gettime(3)`.
@@ -41,7 +42,10 @@ type GetentropyFn = unsafe extern "C" fn(*mut libc::c_void, libc::size_t) -> lib
 /// # Safety
 /// `tp` must be valid for writing a `timespec`, as for the libc function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn clock_gettime(clk: libc::clockid_t, tp: *mut libc::timespec) -> libc::c_int {
+pub unsafe extern "C" fn clock_gettime(
+    clk: libc::clockid_t,
+    tp: *mut libc::timespec,
+) -> libc::c_int {
     let kind = match clk {
         libc::CLOCK_REALTIME | libc::CLOCK_REALTIME_COARSE => Some(ClockKind::Realtime),
         libc::CLOCK_MONOTONIC

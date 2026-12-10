@@ -15,7 +15,7 @@
 //! the effect means it happened and its response was lost.
 
 use std::collections::HashSet;
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
 
 use fsfast_core::ErrorKind;
 
@@ -135,6 +135,8 @@ struct Search<'a> {
     seen: HashSet<(Vec<u64>, u64)>,
     best: (usize, Vec<usize>),
     budget: u64,
+    /// Partial-order reductions on (`DST_CHECK_NO_REDUCE` turns them off).
+    reduce: bool,
 }
 
 fn model_hash(m: &ModelFs) -> u64 {
@@ -148,7 +150,7 @@ fn model_hash(m: &ModelFs) -> u64 {
         }
     }
     let mut h = Fnv(FNV_OFFSET);
-    m.hash(&mut h);
+    m.state_hash(&mut h);
     h.finish()
 }
 
@@ -198,7 +200,26 @@ impl Search<'_> {
             return false;
         }
         self.budget -= 1;
-        if !self.seen.insert((done.clone(), model_hash(model))) {
+        let max_placed = order.iter().map(|&i| self.ops[i].invoke).max().unwrap_or(0);
+        let here = model_hash(model);
+        // Memo key: the placed set without the cancelled operations that
+        // can no longer be placed (dropped before something already placed
+        // was invoked). Whether such an op was placed or left out only
+        // shows in the model state, which is part of the key, and it
+        // cannot change `max_placed` (its own invocation precedes that).
+        // Without this, every cancelled op doubles the states for the
+        // rest of the search.
+        let mut key = done.clone();
+        if self.reduce {
+            for i in 0..n {
+                if self.roles[i] == Role::Optional
+                    && self.ops[i].ret.is_some_and(|r| max_placed > r)
+                {
+                    key[i / 64] &= !(1 << (i % 64));
+                }
+            }
+        }
+        if !self.seen.insert((key, here)) {
             return false;
         }
         if order.len() > self.best.0 || self.best.1.is_empty() {
@@ -211,24 +232,26 @@ impl Search<'_> {
             .filter_map(|i| self.ops[i].ret)
             .min()
             .unwrap_or(u64::MAX);
-        // A cancelled operation that takes effect does so before it was
-        // dropped: it cannot follow anything invoked after that.
-        let max_placed = order.iter().map(|&i| self.ops[i].invoke).max().unwrap_or(0);
-        let here = model_hash(model);
-        // Partial-order reduction 1: a required operation that can be
-        // placed now without changing the model (a read, or a failing
-        // call) dominates every later placement of it, as long as placing
-        // it now does not tighten the real-time constraint on cancelled
+        // (`max_placed` above: a cancelled operation that takes effect does
+        // so before it was dropped, so it cannot follow anything invoked
+        // after that.)
+        // Partial-order reduction 1: a required read-only operation (one
+        // that never changes the model, wherever it is placed) whose
+        // result matches the model now dominates every later placement of
+        // it, as long as placing it now does not tighten the real-time constraint on cancelled
         // operations (no pending optional op returned before it was
         // invoked). Place it and do not branch.
         let earliest_optional_ret = (0..n)
             .filter(|&i| !is_done(done, i) && self.roles[i] == Role::Optional)
             .filter_map(|i| self.ops[i].ret)
+            .filter(|&r| r >= max_placed)
             .min()
             .unwrap_or(u64::MAX);
         for i in 0..n {
-            if is_done(done, i)
+            if !self.reduce
+                || is_done(done, i)
                 || self.roles[i] != Role::Required
+                || !self.ops[i].call.is_read_only()
                 || self.ops[i].invoke > horizon
                 || (self.ops[i].invoke > max_placed && self.ops[i].invoke > earliest_optional_ret)
             {
@@ -261,7 +284,7 @@ impl Search<'_> {
             // Reduction 2: a cancelled operation that would leave the
             // model unchanged is equivalent to leaving it out, which is
             // never more constrained.
-            if self.roles[i] == Role::Optional && model_hash(&m) == here {
+            if self.reduce && self.roles[i] == Role::Optional && model_hash(&m) == here {
                 continue;
             }
             done[i / 64] |= 1 << (i % 64);
@@ -330,6 +353,7 @@ pub fn check(history: &History, initial: &ModelFs) -> Result<(), Violation> {
         seen: HashSet::new(),
         best: (0, Vec::new()),
         budget: search_budget(),
+        reduce: std::env::var_os("DST_CHECK_NO_REDUCE").is_none(),
     };
     let mut done = vec![0u64; n.div_ceil(64).max(1)];
     let mut order = Vec::new();
@@ -352,7 +376,10 @@ pub fn check(history: &History, initial: &ModelFs) -> Result<(), Violation> {
         let op = s.ops[i];
         let _ = step(&mut model, op, s.roles[i]);
         placed[i] = true;
-        report.push_str(&format!("  ok   op {} c{} {:?}\n", op.id, op.client, op.call));
+        report.push_str(&format!(
+            "  ok   op {} c{} {:?}\n",
+            op.id, op.client, op.call
+        ));
     }
     let horizon = (0..n)
         .filter(|&i| !placed[i] && s.roles[i] == Role::Required)
@@ -383,7 +410,7 @@ pub fn check(history: &History, initial: &ModelFs) -> Result<(), Violation> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Mode, Profile, RangeSpec};
+    use crate::model::{Entry, Mode, Profile, RangeSpec};
 
     fn pipe(p: &str, d: &[u8]) -> Call {
         Call::Pipe {
@@ -483,6 +510,45 @@ mod tests {
             };
             h.complete(2 + i as u64, Observed::Done(out));
         }
+        check(&h, &m).unwrap();
+    }
+
+    #[test]
+    fn an_op_that_is_a_no_op_now_may_still_have_an_effect_later() {
+        // makedirs(exist_ok) is a no-op while /d exists, but it recreates
+        // /d if it runs after the rmdir: the reduction must not place it
+        // first just because it changes nothing there.
+        let m = ModelFs::new(Profile::MEMORY);
+        let mut h = History::new();
+        h.invoke(
+            1,
+            0,
+            Call::Mkdir {
+                path: "/d".into(),
+                parents: true,
+            },
+        );
+        h.complete(1, Observed::Done(Outcome::Unit));
+        h.invoke(
+            2,
+            0,
+            Call::Makedirs {
+                path: "/d".into(),
+                exist_ok: true,
+            },
+        );
+        h.invoke(3, 1, Call::Rmdir("/d".into()));
+        h.complete(3, Observed::Done(Outcome::Unit));
+        h.invoke(4, 1, Call::Info("/d".into()));
+        h.complete(
+            4,
+            Observed::Done(Outcome::Info(Entry {
+                name: "/d".into(),
+                dir: true,
+                size: 0,
+            })),
+        );
+        h.complete(2, Observed::Done(Outcome::Unit));
         check(&h, &m).unwrap();
     }
 

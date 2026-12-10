@@ -113,6 +113,7 @@ test-only.
 | `scripts/dst/lint.py` | the grep lint: the same bans textually (no build needed), plus what clippy cannot see: unbiased `select!`, process-global statics, `thread_local!`, iteration over default-hashed maps, `/etc/passwd`, fork-unsafe parking in `fsfast-py` |
 | `scripts/dst/sites.py` | the shared-state site list (DST_PLAN 4.6), compared with `docs/dst/shared-state-sites.txt` |
 | `scripts/dst/lint.sh [--clippy]` | runs all three; CI runs it in the `clippy` job as the warn-only `dst-lint` step |
+| `scripts/dst/release-features.sh` | resolves the features of the wheel (`fsfast-py`) and of `fsf` (`fsfast-cli`), default and all features, and of `--workspace --exclude fsfast-sim`, and fails if fsfast-core's `sim` feature or fsfast-sim is reachable (DST_PLAN section 10); `lint.sh` runs it too, and CI runs it as a **blocking** step of the `clippy` job |
 
 Allowances: `scripts/dst/lint-allow.txt` lists the files where banned calls
 are the point (the seam modules, the existing environment seams, the

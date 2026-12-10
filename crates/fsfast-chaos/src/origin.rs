@@ -59,9 +59,7 @@ async fn serve(store: &Store, req: Request) -> Response {
                 return StatusCode::BAD_REQUEST.into_response();
             };
             let mut st = store.lock();
-            if headers
-                .get(header::IF_NONE_MATCH)
-                .is_some_and(|v| v == "*")
+            if headers.get(header::IF_NONE_MATCH).is_some_and(|v| v == "*")
                 && st.contains_key(&path)
             {
                 return StatusCode::PRECONDITION_FAILED.into_response();

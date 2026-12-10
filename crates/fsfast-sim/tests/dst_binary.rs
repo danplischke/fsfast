@@ -35,7 +35,14 @@ fn selfcheck_with_interposer() {
 fn run_and_replay() {
     let (ok, text) = dst(&["run", "--world", "all", "--seeds", "20", "--jobs", "2"]);
     assert!(ok, "{text}");
-    let (ok, a) = dst(&["replay", "--world", "memory", "--seed", "0x2a", "--hash-only"]);
+    let (ok, a) = dst(&[
+        "replay",
+        "--world",
+        "memory",
+        "--seed",
+        "0x2a",
+        "--hash-only",
+    ]);
     assert!(ok, "{a}");
     let (_, b) = dst(&["replay", "--world", "memory", "--seed", "42", "--hash-only"]);
     assert_eq!(a, b);

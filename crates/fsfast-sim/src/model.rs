@@ -170,6 +170,22 @@ pub enum Call {
 }
 
 impl Call {
+    /// Whether the call never changes the model, whatever the state.
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Call::Info(_)
+                | Call::Exists(_)
+                | Call::Ls(_)
+                | Call::Find { .. }
+                | Call::Cat { .. }
+                | Call::CatRanges { .. }
+                | Call::ReadAt { .. }
+                | Call::ReadMany { .. }
+                | Call::Snapshot { .. }
+        )
+    }
+
     /// Short name of the operation kind (statistics, reports).
     pub fn kind(&self) -> &'static str {
         match self {
@@ -338,6 +354,49 @@ pub struct ModelFs {
     local: BTreeMap<String, Vec<u8>>,
 }
 
+impl ModelFs {
+    /// Hash the state up to renaming of version tokens. Versions only
+    /// matter by equality (is this write handle's file still the one it
+    /// opened?), so two states that differ only in which numbers were
+    /// handed out are the same state; the raw numbers depend on the order
+    /// in which commuting operations were applied, and hashing them would
+    /// defeat the linearizability checker's memoisation.
+    pub fn state_hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        use std::hash::Hash;
+        let mut canon: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut c = |v: u64| {
+            let n = canon.len() as u64;
+            *canon.entry(v).or_insert(n)
+        };
+        self.profile.hash(h);
+        self.dirs.hash(h);
+        self.reads.hash(h);
+        self.local.hash(h);
+        for (p, f) in &self.files {
+            p.hash(h);
+            f.data.hash(h);
+            c(f.version).hash(h);
+        }
+        0xffu8.hash(h);
+        for (id, w) in &self.writes {
+            id.hash(h);
+            w.path.hash(h);
+            c(w.version).hash(h);
+            match &w.restore {
+                Some(f) => {
+                    1u8.hash(h);
+                    f.data.hash(h);
+                    c(f.version).hash(h);
+                }
+                None => 0u8.hash(h),
+            }
+            w.published.hash(h);
+            w.pending.hash(h);
+            w.state.hash(h);
+        }
+    }
+}
+
 /// fsspec `MemoryFileSystem._strip_protocol` for strings.
 pub fn strip(path: &str) -> String {
     let p = path.strip_prefix("memory://").unwrap_or(path);
@@ -458,7 +517,12 @@ impl ModelFs {
         Ok(out)
     }
 
-    fn find(&self, p: &str, maxdepth: Option<usize>, withdirs: bool) -> Result<Vec<Entry>, ErrorKind> {
+    fn find(
+        &self,
+        p: &str,
+        maxdepth: Option<usize>,
+        withdirs: bool,
+    ) -> Result<Vec<Entry>, ErrorKind> {
         if maxdepth == Some(0) {
             return err(ErrorKind::InvalidInput);
         }
@@ -725,7 +789,8 @@ impl ModelFs {
             .get(&w.path)
             .is_some_and(|f| f.version == w.version);
         if owned || !self.profile.stale_publish_dropped {
-            self.files.insert(w.path.clone(), FileE { data, version: v });
+            self.files
+                .insert(w.path.clone(), FileE { data, version: v });
             w.version = v;
         }
     }
@@ -828,12 +893,10 @@ impl ModelFs {
             Call::Rm(p) => unit(self.rm(&strip(p))),
             Call::RmMany(ps) => Outcome::Multi(ps.iter().map(|p| self.rm(&strip(p))).collect()),
             Call::Mkdir { path, parents } => unit(self.mkdir(&strip(path), *parents)),
-            Call::Makedirs { path, exist_ok } => {
-                match self.mkdir(&strip(path), true) {
-                    Err(ErrorKind::AlreadyExists) if *exist_ok => Outcome::Unit,
-                    r => unit(r),
-                }
-            }
+            Call::Makedirs { path, exist_ok } => match self.mkdir(&strip(path), true) {
+                Err(ErrorKind::AlreadyExists) if *exist_ok => Outcome::Unit,
+                r => unit(r),
+            },
             Call::Rmdir(p) => unit(self.rmdir(&strip(p))),
             Call::Cp { src, dst } => unit(self.cp(&strip(src), &strip(dst))),
             Call::Mv { src, dst } => unit(self.mv(&strip(src), &strip(dst))),
@@ -865,8 +928,8 @@ impl ModelFs {
             }
             Call::ReadAt { h, off, len } => match self.reads.get(h) {
                 Some(d) => {
-                    let (s, e) = RangeSpec::Bounded(*off, off.saturating_add(*len))
-                        .resolve(d.len() as u64);
+                    let (s, e) =
+                        RangeSpec::Bounded(*off, off.saturating_add(*len)).resolve(d.len() as u64);
                     Outcome::Data(d[s as usize..e as usize].to_vec())
                 }
                 None => Outcome::NoHandle,
@@ -1035,7 +1098,10 @@ mod tests {
         let mut fs = m();
         pipe(&mut fs, "/a/b/c", b"x");
         pipe(&mut fs, "/a/f", b"yy");
-        assert_eq!(fs.apply(&Call::Info("/a".into())), Outcome::Info(Entry::dir("/a")));
+        assert_eq!(
+            fs.apply(&Call::Info("/a".into())),
+            Outcome::Info(Entry::dir("/a"))
+        );
         assert_eq!(
             names(fs.apply(&Call::Ls("/a".into()))),
             vec![("/a/b".into(), true), ("/a/f".into(), false)]
@@ -1053,10 +1119,16 @@ mod tests {
                 ("/a/f".into(), false)
             ]
         );
-        assert_eq!(fs.apply(&Call::Ls("/zz".into())), Outcome::Err(ErrorKind::NotFound));
+        assert_eq!(
+            fs.apply(&Call::Ls("/zz".into())),
+            Outcome::Err(ErrorKind::NotFound)
+        );
         // A file shadowed by a directory of the same name.
         pipe(&mut fs, "/a/b", b"!");
-        assert_eq!(fs.apply(&Call::Info("/a/b".into())), Outcome::Info(Entry::dir("/a/b")));
+        assert_eq!(
+            fs.apply(&Call::Info("/a/b".into())),
+            Outcome::Info(Entry::dir("/a/b"))
+        );
         assert_eq!(
             names(fs.apply(&Call::Ls("/a".into()))),
             vec![
@@ -1078,14 +1150,29 @@ mod tests {
             }),
             Outcome::Unit
         );
-        assert_eq!(fs.apply(&Call::Info("/w".into())), Outcome::Info(Entry::file("/w", 0)));
-        fs.apply(&Call::Write { h: 1, data: b"ab".to_vec() });
-        assert_eq!(fs.apply(&Call::Info("/w".into())), Outcome::Info(Entry::file("/w", 0)));
+        assert_eq!(
+            fs.apply(&Call::Info("/w".into())),
+            Outcome::Info(Entry::file("/w", 0))
+        );
+        fs.apply(&Call::Write {
+            h: 1,
+            data: b"ab".to_vec(),
+        });
+        assert_eq!(
+            fs.apply(&Call::Info("/w".into())),
+            Outcome::Info(Entry::file("/w", 0))
+        );
         fs.apply(&Call::Flush { h: 1 });
-        assert_eq!(fs.apply(&Call::Info("/w".into())), Outcome::Info(Entry::file("/w", 2)));
+        assert_eq!(
+            fs.apply(&Call::Info("/w".into())),
+            Outcome::Info(Entry::file("/w", 2))
+        );
         // Replaced meanwhile: later publishes are dropped.
         pipe(&mut fs, "/w", b"other");
-        fs.apply(&Call::Write { h: 1, data: b"cd".to_vec() });
+        fs.apply(&Call::Write {
+            h: 1,
+            data: b"cd".to_vec(),
+        });
         assert_eq!(fs.apply(&Call::Close { h: 1 }), Outcome::Unit);
         assert_eq!(
             fs.apply(&Call::Cat {
@@ -1095,7 +1182,10 @@ mod tests {
             Outcome::Data(b"other".to_vec())
         );
         assert_eq!(
-            fs.apply(&Call::Write { h: 1, data: vec![1] }),
+            fs.apply(&Call::Write {
+                h: 1,
+                data: vec![1]
+            }),
             Outcome::Err(ErrorKind::InvalidInput)
         );
         // Abort restores an appended-to file.
@@ -1104,7 +1194,10 @@ mod tests {
             mode: Mode::Append,
             h: 2,
         });
-        fs.apply(&Call::Write { h: 2, data: b"++".to_vec() });
+        fs.apply(&Call::Write {
+            h: 2,
+            data: b"++".to_vec(),
+        });
         fs.apply(&Call::Flush { h: 2 });
         fs.apply(&Call::Abort { h: 2 });
         assert_eq!(
@@ -1114,7 +1207,10 @@ mod tests {
             }),
             Outcome::Data(b"other".to_vec())
         );
-        assert_eq!(fs.apply(&Call::Close { h: 2 }), Outcome::Err(ErrorKind::InvalidInput));
+        assert_eq!(
+            fs.apply(&Call::Close { h: 2 }),
+            Outcome::Err(ErrorKind::InvalidInput)
+        );
     }
 
     #[test]
@@ -1127,7 +1223,10 @@ mod tests {
             }),
             Outcome::Unit
         );
-        assert_eq!(fs.apply(&Call::Rmdir("/q".into())), Outcome::Err(ErrorKind::NotFound));
+        assert_eq!(
+            fs.apply(&Call::Rmdir("/q".into())),
+            Outcome::Err(ErrorKind::NotFound)
+        );
         pipe(&mut fs, "/t/x/y", b"z");
         assert_eq!(
             fs.apply(&Call::Mv {

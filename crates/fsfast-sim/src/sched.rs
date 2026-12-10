@@ -106,7 +106,12 @@ impl SpawnHook for SimSpawnHook {
         self.shared
             .trace
             .record(Tag::Spawn, &[ordinal, kind, location_hash(loc)], || {
-                format!("task {ordinal} {:?} at {}:{}", info.kind, loc.file(), loc.line())
+                format!(
+                    "task {ordinal} {:?} at {}:{}",
+                    info.kind,
+                    loc.file(),
+                    loc.line()
+                )
             });
         self.shared.stats_mut().tasks_spawned += 1;
         Some(Box::new(TaskGate {
@@ -129,9 +134,9 @@ impl PollGate for TaskGate {
     fn before_poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.shared.tick();
         if self.delay.skip(&self.shared) {
-            self.shared
-                .trace
-                .record(Tag::Delay, &[self.ordinal], || format!("task {}", self.ordinal));
+            self.shared.trace.record(Tag::Delay, &[self.ordinal], || {
+                format!("task {}", self.ordinal)
+            });
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
@@ -181,8 +186,9 @@ impl Drop for OpScope {
 }
 
 /// A client-operation future: perturbed like a gated task, and dropped
-/// after its `cancel_at`-th poll when it has not finished by then
-/// (cancellation by poll count). Resolves to `None` when cancelled.
+/// at its poll number `cancel_at + 1` when it has not finished by then
+/// (cancellation by poll count; `0` drops it before its first poll).
+/// Resolves to `None` when cancelled.
 pub struct OpFuture<'a, T> {
     shared: Arc<Shared>,
     inner: Option<Pin<Box<dyn Future<Output = T> + Send + 'a>>>,
@@ -230,36 +236,10 @@ impl<T> Future for OpFuture<'_, T> {
         let this = &mut *self;
         this.shared.tick();
         this.polls += 1;
-        let cancel_now = this.cancel_at.is_some_and(|n| this.polls >= n);
-        if !this.delay.skip(&this.shared) {
-            let Some(inner) = this.inner.as_mut() else {
-                panic!("OpFuture polled after completion");
-            };
-            this.inner_polls += 1;
-            let prev = CURRENT_OP.with(|c| c.replace(Some(this.ctx)));
-            let scope = OpScope(prev);
-            let r = inner.as_mut().poll(cx);
-            drop(scope);
-            if let Poll::Ready(v) = r {
-                this.inner = None;
-                return Poll::Ready(OpResult {
-                    value: Some(v),
-                    polls: this.polls,
-                    inner_polls: this.inner_polls,
-                });
-            }
-        } else if !cancel_now {
-            this.shared
-                .trace
-                .record(Tag::Delay, &[u64::MAX, this.ctx.id], || {
-                    format!("op {}", this.ctx.id)
-                });
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        if cancel_now {
+        if this.cancel_at.is_some_and(|n| this.polls > n) {
             // Drop the operation where it stands: every await point (and the
-            // instant before its first poll) is a cancellation point.
+            // instant before its first poll, `cancel_at == 0`) is a
+            // cancellation point.
             let prev = CURRENT_OP.with(|c| c.replace(Some(this.ctx)));
             let scope = OpScope(prev);
             this.inner = None;
@@ -274,7 +254,34 @@ impl<T> Future for OpFuture<'_, T> {
                 inner_polls: this.inner_polls,
             });
         }
-        Poll::Pending
+        if this.delay.skip(&this.shared) {
+            this.shared
+                .trace
+                .record(Tag::Delay, &[u64::MAX, this.ctx.id], || {
+                    format!("op {}", this.ctx.id)
+                });
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let Some(inner) = this.inner.as_mut() else {
+            panic!("OpFuture polled after completion");
+        };
+        this.inner_polls += 1;
+        let prev = CURRENT_OP.with(|c| c.replace(Some(this.ctx)));
+        let scope = OpScope(prev);
+        let r = inner.as_mut().poll(cx);
+        drop(scope);
+        match r {
+            Poll::Ready(v) => {
+                this.inner = None;
+                Poll::Ready(OpResult {
+                    value: Some(v),
+                    polls: this.polls,
+                    inner_polls: this.inner_polls,
+                })
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 

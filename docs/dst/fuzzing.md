@@ -183,8 +183,9 @@ Coverage is libFuzzer's `cov:` (edges).
 | `paths` | 637 k | 1088 | clean |
 | `cli_args` | 220 k (round 3) | 5396 | clean after two oracle fixes |
 
-Findings F-fuzz-001 to F-fuzz-005 are recorded in `docs/dst/findings.md`,
-and their inputs are in `fuzz/regressions/`.
+Findings F-fuzz-001 to F-fuzz-006 are recorded in `docs/dst/findings.md`,
+and their inputs are in `fuzz/regressions/` (F-fuzz-006 was found by code
+review while verifying F-fuzz-001; the `http_headers` target reaches it).
 
 Oracle false positives fixed during triage (not bugs):
 

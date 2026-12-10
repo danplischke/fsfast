@@ -115,7 +115,7 @@ fn size(rng: &mut Rng, profile: &Profile) -> usize {
 /// same operations).
 pub fn generate(rng: &mut Rng, n: usize, profile: &Profile, seed: u64) -> Vec<Op> {
     let mut ops = Vec::with_capacity(n);
-    let mut next_id = seed.wrapping_mul(1_000_003);
+    let base_id = seed.wrapping_mul(1_000_003);
     // (weight, kind); kinds the backend cannot do get weight 0.
     let w = |on: bool, w: u64| if on { w } else { 0 };
     let table: [(u64, u8); 9] = [
@@ -130,7 +130,8 @@ pub fn generate(rng: &mut Rng, n: usize, profile: &Profile, seed: u64) -> Vec<Op
         (w(profile.mv, 5), 8),
     ];
     let total: u64 = table.iter().map(|t| t.0).sum();
-    for _ in 0..n {
+    for i in 1..=n as u64 {
+        let next_id = base_id.wrapping_add(i);
         let mut x = rng.below(total);
         let mut kind = 0;
         for (wt, k) in table {
@@ -141,7 +142,6 @@ pub fn generate(rng: &mut Rng, n: usize, profile: &Profile, seed: u64) -> Vec<Op
             x -= wt;
         }
         let name = *rng.pick(&NAMES);
-        next_id += 1;
         let op = match kind {
             0 => {
                 let len = size(rng, profile);
@@ -163,7 +163,11 @@ pub fn generate(rng: &mut Rng, n: usize, profile: &Profile, seed: u64) -> Vec<Op
             2 => Op::Read { name },
             3 => Op::ReadRange {
                 name,
-                start: if rng.chance(0.3) { 0 } else { rng.range(0, 600 << 10) },
+                start: if rng.chance(0.3) {
+                    0
+                } else {
+                    rng.range(0, 600 << 10)
+                },
                 len: rng.range(1, 300 << 10),
             },
             4 => Op::Info { name },
@@ -258,17 +262,19 @@ async fn execute(fs: Arc<dyn FileSystem>, dir: String, op: Op) -> Outcome {
             let p = path(name);
             let r = match chunk {
                 None => fs.pipe_file(&p, data, &WriteOptions::default()).await,
-                Some(c) => async {
-                    let mut h = fs.open_write(&p, &WriteOptions::default()).await?;
-                    let mut off = 0;
-                    while off < data.len() {
-                        let end = (off + c).min(data.len());
-                        h.write(data.slice(off..end)).await?;
-                        off = end;
+                Some(c) => {
+                    async {
+                        let mut h = fs.open_write(&p, &WriteOptions::default()).await?;
+                        let mut off = 0;
+                        while off < data.len() {
+                            let end = (off + c).min(data.len());
+                            h.write(data.slice(off..end)).await?;
+                            off = end;
+                        }
+                        h.close().await
                     }
-                    h.close().await
+                    .await
                 }
-                .await,
             };
             Outcome::Unit(r.map_err(ek))
         }
@@ -309,7 +315,11 @@ async fn execute(fs: Arc<dyn FileSystem>, dir: String, op: Op) -> Outcome {
 /// Run `op` on its own task (a panic inside fsfast is caught and reported)
 /// within `bound`. A timed-out operation is dropped: as far as the oracle is
 /// concerned it failed after its requests may have left.
-pub async fn run_op(target: &Target, op: &Op, bound: Duration) -> (Outcome, Duration, Option<String>) {
+pub async fn run_op(
+    target: &Target,
+    op: &Op,
+    bound: Duration,
+) -> (Outcome, Duration, Option<String>) {
     let started = Instant::now();
     let task = tokio::spawn(execute(target.fs.clone(), target.dir.clone(), op.clone()));
     let abort = task.abort_handle();
@@ -362,14 +372,14 @@ pub fn check(model: &mut Model, target: &Target, op: &Op, out: &Outcome) {
             model.create_new(&p(name), &content(*id, *len), &unit(o));
         }
         (Op::Read { name }, Outcome::Data(r)) => {
-            model.read(&p(name), &r.as_ref().map(Bytes::clone).map_err(|e| e.0));
+            model.read(&p(name), &r.as_ref().map_err(|e| e.0).cloned());
         }
         (Op::ReadRange { name, start, len }, Outcome::Data(r)) => {
             model.read_range(
                 &p(name),
                 *start,
                 start + len,
-                &r.as_ref().map(Bytes::clone).map_err(|e| e.0),
+                &r.as_ref().map_err(|e| e.0).cloned(),
             );
         }
         (Op::Info { name }, Outcome::Size(r)) => {

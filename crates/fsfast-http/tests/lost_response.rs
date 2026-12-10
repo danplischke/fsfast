@@ -120,7 +120,10 @@ async fn reads_cut_mid_body_return_exact_bytes() {
     let fs = fs();
     let data = blob();
     assert_eq!(data.len(), BLOB_LEN);
-    for (i, how) in [Lose::BeforeResponse, Lose::MidBody].into_iter().enumerate() {
+    for (i, how) in [Lose::BeforeResponse, Lose::MidBody]
+        .into_iter()
+        .enumerate()
+    {
         let path = format!("/data/plain/r{i}");
         lose(&s, &path, how);
         let got = fs.cat_file(&s.url(&path), ByteRange::Full).await;

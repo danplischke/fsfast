@@ -51,7 +51,9 @@ async fn run(sim: Sim) {
     });
     sim.trace().record_fmt(
         Tag::Note,
-        format_args!("net swarm clients={clients} intensity={intensity} link={link:?} max_len={max_len}"),
+        format_args!(
+            "net swarm clients={clients} intensity={intensity} link={link:?} max_len={max_len}"
+        ),
     );
     let net = SimNet::new(
         Arc::new(sim.streams().latency.fork()),
@@ -122,7 +124,7 @@ async fn run(sim: Sim) {
         let len = sim.streams().workload.range(0, max_len) as usize;
         let payload = sim.streams().data.bytes(len);
         tasks.push(fsfast_core::task::spawn(async move {
-            client(&sim, &*dialer, c, payload).await;
+            client(&sim, &dialer, c, payload).await;
         }));
     }
     for t in tasks {
@@ -132,9 +134,9 @@ async fn run(sim: Sim) {
     }
     net.unbind("echo", PORT);
     match server.await {
-        Ok(total) => sim
-            .trace()
-            .record(Tag::Note, &[total], || format!("server echoed {total} bytes")),
+        Ok(total) => sim.trace().record(Tag::Note, &[total], || {
+            format!("server echoed {total} bytes")
+        }),
         Err(e) => sim.fail(format!("server task failed: {e}")),
     }
 }
@@ -147,7 +149,7 @@ async fn client(sim: &Sim, dialer: &SimDialer, c: usize, payload: Vec<u8>) {
     let plan = *stream_plan(&stream);
     let (mut rd, mut wr) = tokio::io::split(stream);
     let to_send = payload.clone();
-    let writer = fsfast_core::task::spawn(async move {
+    let mut writer = fsfast_core::task::spawn(async move {
         let r = wr.write_all(&to_send).await;
         if r.is_ok() {
             let _ = wr.shutdown().await;
@@ -156,14 +158,44 @@ async fn client(sim: &Sim, dialer: &SimDialer, c: usize, payload: Vec<u8>) {
     });
     let mut got = Vec::new();
     let read = tokio::time::timeout(Duration::from_secs(3600), rd.read_to_end(&mut got)).await;
-    let (wrote, wr) = match writer.await {
-        Ok(v) => v,
-        Err(e) => return sim.fail(format!("client {c}: writer task failed: {e}")),
+    // The writer can only be stuck when the reader gave up (the peer
+    // stopped reading our echo): bound it too, so a liveness failure is
+    // reported instead of a hang.
+    let (wrote, wr) = match tokio::time::timeout(Duration::from_secs(3600), &mut writer).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return sim.fail(format!("client {c}: writer task failed: {e}")),
+        Err(_) => {
+            writer.abort();
+            if plan.is_lossy() {
+                // Expected: our reads stopped (stall, reset, truncation),
+                // so the echo backs up into our writes.
+                sim.trace()
+                    .record(Tag::Note, &[c as u64, got.len() as u64], || {
+                        format!("client {c} gave up writing after a lossy read fault")
+                    });
+                if !payload.starts_with(&got) {
+                    sim.fail(format!("client {c}: received bytes that are not a prefix"));
+                }
+                return;
+            }
+            return sim.fail(format!(
+                "client {c}: writer stuck for an hour after the read ended with {:?} \
+                 (got {} of {} bytes, plan {plan:?})",
+                read.map(|r| r.map_err(|e| e.kind())),
+                got.len(),
+                payload.len()
+            ));
+        }
     };
     drop(rd.unsplit(wr));
     sim.trace().record(
         Tag::Note,
-        &[c as u64, got.len() as u64, u64::from(read.is_ok()), u64::from(wrote.is_ok())],
+        &[
+            c as u64,
+            got.len() as u64,
+            u64::from(read.is_ok()),
+            u64::from(wrote.is_ok()),
+        ],
         || {
             format!(
                 "client {c} sent {} got {} read={:?} write={:?}",

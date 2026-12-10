@@ -197,7 +197,65 @@ impl S3PartSink {
             .await
     }
 
+    /// `CompleteMultipartUpload`, recognising our own commit when the
+    /// answer is ambiguous.
+    ///
+    /// The request is retried (S3 applies it at most once per upload), so
+    /// when S3 commits the upload but the response is lost (connection
+    /// dropped, 5xx after the commit), the retry can find the upload gone:
+    /// `404 NoSuchUpload` (MinIO and others drop completed upload IDs at
+    /// once; AWS documents the case). Before reporting that as a failure,
+    /// `HeadObject` the key: an object whose ETag is the multipart ETag of
+    /// exactly our parts holds exactly our bytes, so the write succeeded.
     pub(crate) async fn complete(&self, parts: &[(u32, String)], create_only: bool) -> Result<()> {
+        let err = match self.complete_request(parts, create_only).await {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        if !is_no_such_upload(&err) {
+            return Err(err);
+        }
+        let Some(expected) = multipart_etag(parts.iter().map(|(_, e)| e.as_str())) else {
+            // Part ETags that are not MD5s (SSE-KMS, SSE-C, some servers):
+            // the object's ETag cannot be predicted, so the outcome stays
+            // unknown and the error is reported.
+            tracing::debug!(path = %self.path, "NoSuchUpload on complete; part ETags are not MD5s, cannot verify the commit");
+            return Err(err);
+        };
+        match self.head_etag().await {
+            Ok(Some(etag)) if etag_eq(&etag, &expected) => {
+                tracing::debug!(path = %self.path, etag = %etag, "CompleteMultipartUpload retry found the upload committed");
+                Ok(())
+            }
+            Ok(_) => Err(err),
+            Err(h) => {
+                tracing::debug!(path = %self.path, error = %h, "HEAD to verify a multipart commit failed");
+                Err(err)
+            }
+        }
+    }
+
+    /// The `ETag` of the object at the upload's key, if it exists.
+    async fn head_etag(&self) -> Result<Option<String>> {
+        let call = Call::new(Op::HeadObject, Method::HEAD, &self.path)
+            .bucket(&self.bucket)
+            .key(&self.key)
+            .extra(self.extra.as_ref());
+        let res = self
+            .st
+            .client
+            .execute(call, |resp| async move {
+                Ok(resp.header_str("etag").map(str::to_owned))
+            })
+            .await;
+        match res {
+            Ok(etag) => Ok(etag),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn complete_request(&self, parts: &[(u32, String)], create_only: bool) -> Result<()> {
         let upload_id = self
             .upload_id
             .get()
@@ -290,6 +348,42 @@ impl S3PartSinkBuilder {
             part_offset: 0,
         }
     }
+}
+
+/// Whether `e` is S3's `NoSuchUpload` (the upload ID does not exist).
+fn is_no_such_upload(e: &Error) -> bool {
+    e.kind() == ErrorKind::NotFound
+        && e.details()
+            .iter()
+            .any(|d| matches!(d, fsfast_core::Detail::Code(c) if c == "NoSuchUpload"))
+}
+
+/// The ETag S3 gives an object assembled from parts with these ETags:
+/// `"<hex MD5 of the concatenated binary part MD5s>-<part count>"`. `None`
+/// when a part ETag is not a hex MD5 (encrypted uploads, servers with other
+/// ETag schemes), or there are no parts.
+fn multipart_etag<'a>(part_etags: impl ExactSizeIterator<Item = &'a str>) -> Option<String> {
+    use md5::{Digest, Md5};
+    let n = part_etags.len();
+    if n == 0 {
+        return None;
+    }
+    let mut h = Md5::new();
+    for e in part_etags {
+        let hex_md5 = e.trim().trim_matches('"');
+        let mut raw = [0u8; 16];
+        hex::decode_to_slice(hex_md5, &mut raw).ok()?;
+        h.update(raw);
+    }
+    Some(format!("\"{}-{n}\"", hex::encode(h.finalize())))
+}
+
+/// ETags compared without quotes and case (some servers send uppercase hex
+/// or drop the quotes).
+fn etag_eq(a: &str, b: &str) -> bool {
+    a.trim()
+        .trim_matches('"')
+        .eq_ignore_ascii_case(b.trim().trim_matches('"'))
 }
 
 /// A 412 on a create-only write means the object exists.
@@ -993,6 +1087,36 @@ fn fastrand_u64() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multipart_etag_is_md5_of_part_md5s() {
+        use md5::{Digest, Md5};
+        let parts: [&[u8]; 2] = [b"hello ", b"world"];
+        let etags: Vec<String> = parts
+            .iter()
+            .map(|p| format!("\"{}\"", hex::encode(Md5::digest(p))))
+            .collect();
+        let mut cat = Vec::new();
+        for p in parts {
+            cat.extend_from_slice(&Md5::digest(p));
+        }
+        let want = format!("\"{}-2\"", hex::encode(Md5::digest(&cat)));
+        let got = multipart_etag(etags.iter().map(String::as_str)).unwrap();
+        assert_eq!(got, want);
+        // Unquoted / uppercase part ETags give the same result.
+        let upper: Vec<String> = etags
+            .iter()
+            .map(|e| e.trim_matches('"').to_ascii_uppercase())
+            .collect();
+        assert_eq!(
+            multipart_etag(upper.iter().map(String::as_str)),
+            Some(want.clone())
+        );
+        assert!(etag_eq(&want, &want.trim_matches('"').to_ascii_uppercase()));
+        // Not MD5s (SSE-KMS style), or no parts: unknown.
+        assert_eq!(multipart_etag(["\"abc\""].into_iter()), None);
+        assert_eq!(multipart_etag(std::iter::empty()), None);
+    }
 
     #[test]
     fn copy_ranges_cover_the_object() {

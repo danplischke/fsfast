@@ -249,7 +249,9 @@ impl Sim {
     /// reported together).
     pub fn fail(&self, msg: impl Into<String>) {
         let msg = msg.into();
-        self.shared.trace.record_str(Tag::Note, &format!("FAIL {msg}"));
+        self.shared
+            .trace
+            .record_str(Tag::Note, &format!("FAIL {msg}"));
         lock(&self.shared.failures).push(msg);
     }
 
@@ -282,7 +284,7 @@ impl Sim {
     }
 
     /// Wrap a client operation: perturbed polls, optional cancellation
-    /// after the `cancel_at`-th poll, and an [`OpContext`] for fault
+    /// at poll `cancel_at + 1` (0: before the first poll), and an [`OpContext`] for fault
     /// attribution while it is polled.
     pub fn op<'a, T>(
         &self,
@@ -508,7 +510,8 @@ fn run_on_this_thread(spec: &WorldSpec, cfg: RunConfig) -> RunReport {
             "{:?} {}{}",
             op.kind,
             op.path.display(),
-            op.to.map(|t| format!(" -> {}", t.display()))
+            op.to
+                .map(|t| format!(" -> {}", t.display()))
                 .unwrap_or_default()
         );
         disk_trace.record_str(Tag::Disk, &s);
@@ -534,13 +537,17 @@ fn run_on_this_thread(spec: &WorldSpec, cfg: RunConfig) -> RunReport {
         shared: shared.clone(),
     };
 
-    // Is the interposer serving this thread? (Checked, not assumed.)
-    let interposed = interpose::available() && cfg.interpose_clock && {
+    // Is the interposer serving this thread? (Checked, not assumed.) The
+    // probe runs whether clock interposition is on or off, so the counted
+    // clock reads (hashed at the end) do not differ between the two modes
+    // of the clock-override comparison.
+    let probe = interpose::available() && {
         #[allow(clippy::disallowed_methods)] // checking the interposer itself
         let now = SystemTime::now();
         now.duration_since(UNIX_EPOCH)
             .is_ok_and(|d| d.as_secs() == interpose::WALL_EPOCH_SECS)
     };
+    let interposed = cfg.interpose_clock && probe;
     if interpose::available() && cfg.interpose_clock && !interposed {
         sim.fail("the libc interposer is linked but did not serve SystemTime::now()");
     }
@@ -548,8 +555,7 @@ fn run_on_this_thread(spec: &WorldSpec, cfg: RunConfig) -> RunReport {
 
     let body = (spec.body)(sim.clone());
     let run = async {
-        match tokio::time::timeout(cfg.virtual_limit, AssertUnwindSafe(body).catch_unwind()).await
-        {
+        match tokio::time::timeout(cfg.virtual_limit, AssertUnwindSafe(body).catch_unwind()).await {
             Err(_) => sim.fail(format!(
                 "liveness: the world body did not finish within {:?} of virtual time \
                  (deadlock or unbounded wait)",
@@ -593,9 +599,11 @@ fn run_on_this_thread(spec: &WorldSpec, cfg: RunConfig) -> RunReport {
     // End-of-run counters (section 4.7): draws per stream, the seam's
     // entropy draws, the interposer's random draws and clock reads.
     for (name, n) in shared.streams.draw_counts() {
-        trace.record(Tag::End, &[crate::rng::fnv1a(0, name.as_bytes()), n], || {
-            format!("draws {name} {n}")
-        });
+        trace.record(
+            Tag::End,
+            &[crate::rng::fnv1a(0, name.as_bytes()), n],
+            || format!("draws {name} {n}"),
+        );
     }
     let e = entropy.draws();
     trace.record(Tag::End, &[1, e], || format!("entropy seam draws {e}"));

@@ -179,7 +179,12 @@ pub fn run_id(seed: u64) -> String {
     let t = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
-    format!("{:08x}-{:x}-{:x}", seed as u32, std::process::id(), t & 0xff_ffff)
+    format!(
+        "{:08x}-{:x}-{:x}",
+        seed as u32,
+        std::process::id(),
+        t & 0xff_ffff
+    )
 }
 
 impl Target {
@@ -210,8 +215,10 @@ impl Target {
                     ("connect_timeout", Value::Int(CONNECT_TIMEOUT)),
                     ("read_timeout", Value::Int(READ_TIMEOUT)),
                 ]))?;
-                let direct = format!("http://{}", host_port(&get("FSFAST_TEST_S3_ENDPOINT", ""))
-                    .unwrap_or_default());
+                let direct = format!(
+                    "http://{}",
+                    host_port(&get("FSFAST_TEST_S3_ENDPOINT", "")).unwrap_or_default()
+                );
                 Target {
                     kind,
                     fs: Arc::new(fs),
@@ -224,7 +231,10 @@ impl Target {
             }
             Kind::Gcs => {
                 let fs = fsfast_gcs::GCSFileSystem::from_options(opts(&[
-                    ("endpoint_url", Value::from(format!("http://{listen}").as_str())),
+                    (
+                        "endpoint_url",
+                        Value::from(format!("http://{listen}").as_str()),
+                    ),
                     ("token", Value::from("anon")),
                     ("project", Value::from("test-project")),
                     ("session_kwargs", http_timeouts()),
@@ -300,7 +310,10 @@ impl Target {
                 let fs = fsfast_smb::SmbFileSystem::from_options(opts(&[
                     ("host", Value::from(host)),
                     ("port", Value::Int(port.parse().unwrap_or(445))),
-                    ("username", Value::from(get("FSFAST_TEST_SMB_USER", "fsfast").as_str())),
+                    (
+                        "username",
+                        Value::from(get("FSFAST_TEST_SMB_USER", "fsfast").as_str()),
+                    ),
                     (
                         "password",
                         Value::from(get("FSFAST_TEST_SMB_PASSWORD", "fsfastpw").as_str()),
@@ -330,7 +343,10 @@ impl Target {
                 let fs = fsfast_sftp::SftpFileSystem::from_options(opts(&[
                     ("host", Value::from(host)),
                     ("port", Value::Int(port.parse().unwrap_or(22))),
-                    ("username", Value::from(get("FSFAST_TEST_SFTP_USER", "fsfast").as_str())),
+                    (
+                        "username",
+                        Value::from(get("FSFAST_TEST_SFTP_USER", "fsfast").as_str()),
+                    ),
                     (
                         "password",
                         Value::from(get("FSFAST_TEST_SFTP_PASSWORD", "fsfastpw").as_str()),
@@ -417,7 +433,10 @@ fn open_fds_below(dir: &std::path::Path) -> Result<Vec<String>, String> {
     let procs = std::fs::read_dir("/proc").map_err(|e| format!("/proc: {e}"))?;
     for p in procs.flatten() {
         let name = p.file_name();
-        let Some(pid) = name.to_str().filter(|s| s.bytes().all(|b| b.is_ascii_digit())) else {
+        let Some(pid) = name
+            .to_str()
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        else {
             continue;
         };
         let Ok(fds) = std::fs::read_dir(p.path().join("fd")) else {
@@ -478,8 +497,10 @@ async fn s3_multipart_uploads(
             SystemTime::now(),
         )
         .map_err(|e| e.to_string())?;
-    let mut cfg = HttpConfig::default();
-    cfg.proxy = fsfast_http_transport::ProxyConfig::Disabled;
+    let cfg = HttpConfig {
+        proxy: fsfast_http_transport::ProxyConfig::Disabled,
+        ..HttpConfig::default()
+    };
     let client = HttpClient::new(cfg).map_err(|e| e.to_string())?;
     let mut req = Request::new(Method::GET, url.as_str()).map_err(|e| e.to_string())?;
     for (k, v) in &headers {

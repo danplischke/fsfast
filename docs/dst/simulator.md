@@ -26,10 +26,14 @@ $D selfcheck --seeds 4                          # double run, position, cross-pr
 $D canaries                                     # section 4.7 table
 ```
 
-A plain `cargo build -p fsfast-sim` works too (without `tokio_unstable`
-the runtime's internal RNG and task hooks are not seeded; the worlds are
-still deterministic in practice because they keep to one task scheduler
-path, but CI and replays should use the flag).
+A plain `cargo build -p fsfast-sim` works too, but without `tokio_unstable`
+the runtime's internal RNG (the one `tokio::select!` uses to pick a branch)
+and task hooks are not seeded. The memory, net, hyper and TLS worlds happen
+to stay deterministic without it; a world whose dependencies `select!`
+does not: russh diverged on 67 of 300 seeds in the plain build and on none
+with the flag (`docs/dst/spikes.md`, spike 1). CI, replays and every world
+that runs russh must use the flag, spelled exactly as above
+(`--cfg=tokio_unstable` fingerprints differently and rebuilds everything).
 
 Seeds are decimal, `0x` hex, or any other string (hashed with FNV-1a), so
 `--seed-base $GITHUB_SHA` explores fresh seeds per commit.
@@ -37,6 +41,7 @@ Seeds are decimal, `0x` hex, or any other string (hashed with FNV-1a), so
 Limits, accepted by `run`, `replay` and `shrink`, and printed in every
 replay line: `--max-ops N`, `--clients N`, `--no-faults`, `--no-perturb`,
 `--no-cancel`, `--no-interpose-clock`, `--no-interpose-random`.
+`--wall-timeout 300s` raises the real-time watchdog for one slow replay.
 
 A failing seed prints the failures, the commit and a replay line, and
 writes `target/dst/cases/<world>-<seed>.txt`. Exit status is non-zero
@@ -65,8 +70,9 @@ when any seed fails.
   the replay line instead of blocking the runner.
 
 `Sim::op(ctx, cancel_at, fut)` runs one operation under poll
-perturbation and cancels it (drops the future) once it has been polled
-`cancel_at` times without finishing: cancellation by poll count.
+perturbation and cancels it (drops the future) at poll `cancel_at + 1`
+when it has not finished by then: cancellation by poll count (`0` drops
+it before its first poll).
 
 ### SimNet (`src/net.rs`)
 
@@ -115,7 +121,16 @@ perturbation, cancellation probability, fault probabilities, data sizes).
 The history (invocation/response per op, cancellations, injected faults)
 is checked for linearizability against `ModelFs` (`src/model.rs`), an
 independent model written from fsspec's `memory.py` semantics (not a copy
-of fsfast-memory): Wing and Gong search with Lowe's memoisation.
+of fsfast-memory): Wing and Gong search with Lowe's memoisation. Three
+reductions keep it fast, each covered by a unit test in `history.rs`:
+the memo key hashes the model up to renaming of version tokens (commuting
+writes hand out different numbers in different orders), and drops
+cancelled operations that can no longer be placed; a required read-only
+operation that matches the model now is placed without branching when
+that cannot tighten the order constraints; a cancelled operation that
+would change nothing is not placed at that point. `DST_CHECK_NO_REDUCE=1`
+turns the last two off; `DST_CHECK_BUDGET` (default 2 million steps)
+bounds the search, and running out is reported as a failure.
 Cancelled operations may take effect or not; a fault injected before the
 effect must surface as that error (per path for `rm_files`) and leave no
 effect; a fault injected after the effect leaves the effect and replaces
@@ -187,11 +202,44 @@ exits non-zero unless every expectation holds.
   there is no replay from a recorded operation list yet.
 - `shrink` reduces the configuration (faults, cancellation, perturbation,
   clients, op count), not the operation sequence.
-- The raw-syscall canary stands in for aws-lc (no TLS backend runs in a
-  world yet).
+- The raw-syscall canary stands in for aws-lc in the `dst` binary; real
+  aws-lc (via rustls and russh) runs only in the spike tests so far, and
+  its raw `getrandom` syscalls make TLS ciphertext vary between runs as
+  section 4.7 predicts (`docs/dst/spikes.md`).
 
 ## Speed
 
-Debug build, 3 jobs on the 4-core dev machine: memory world roughly
-80-500 seeds/s depending on the seed range (the linearizability search
-dominates for seeds with many concurrent operations).
+Measured for spike 3 (`docs/dst/spikes.md`, which has the full tables and
+the proposed CI budgets), 30 s runs, `tokio_unstable`, on the shared 4-core
+machine (load average 1-4.5), all seeds passing:
+
+| World | debug, jobs 1 | debug, jobs 4 | release, jobs 1 | release, jobs 4 |
+|---|---|---|---|---|
+| memory | 128/s | 558/s | 535/s | 2,668/s |
+| net | 220/s | 927/s | 1,662/s | 8,712/s |
+
+`--check-determinism` halves the rate. Build of `dst` (`-j 2`): debug 14.9 s
+cold, 4.4 s warm after an engine change; release (thin LTO,
+`codegen-units = 1`) 34.1 s cold, 20.5 s warm. Worlds with real crypto
+(the spike's russh world: 16 seeds/s per core in debug) are about 10x
+slower than memory, and linking aws-lc raises the cold build to 1.5
+minutes or more.
+
+Earlier, over 140,000 memory seeds and 7,000 net seeds ran clean with the
+final checker; no fsfast bug was found by this tool so far.
+
+## Spikes and models in this crate
+
+- `tests/spike_wire.rs`: hyper (h1, h2), tokio-rustls and russh worlds over
+  `SimNet` with double-run and position checks (spike 1). Integration
+  tests of this package link with the interposer's exported symbols
+  (`build.rs`, `rustc-link-arg-tests`) so `src/bin/dst/interpose.rs` can be
+  included with `#[path]` and interposes for real.
+- `tests/spike_shuttle.rs`: shuttle-tokio probes and a shuttle model of
+  the production `ElasticSemaphore` (spike 2). `build.rs` generates the
+  model from `crates/fsfast-engine/src/elastic.rs` by rewriting its two
+  imports (atomics to `shuttle::sync::atomic`, the semaphore to a
+  tokio-semantics model semaphore) and fails the build with
+  `compile_error!` if either rewrite no longer matches exactly once. It
+  also generates a mutant (excess permits not returned) that the model
+  must catch.

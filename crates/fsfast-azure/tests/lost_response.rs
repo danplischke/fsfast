@@ -167,20 +167,27 @@ fn apply(m: &mut Model, s: &Seen) -> (&'static str, Reply) {
             }
             let body = String::from_utf8_lossy(&s.body).into_owned();
             let staged = m.staged.get(&name).cloned().unwrap_or_default();
-            let old: BTreeMap<String, Vec<u8>> =
-                cur.map(|b| b.committed.into_iter().collect()).unwrap_or_default();
+            let old: BTreeMap<String, Vec<u8>> = cur
+                .map(|b| b.committed.into_iter().collect())
+                .unwrap_or_default();
             let mut committed = Vec::new();
             // The model accepts the tags in document order; fsfast lists
             // `<Committed>` IDs first, then `<Latest>`.
             for id in xml_values(&body, "Committed") {
                 let Some(d) = old.get(&id) else {
-                    return ("put_block_list", Reply::azure_error(400, "InvalidBlockList"));
+                    return (
+                        "put_block_list",
+                        Reply::azure_error(400, "InvalidBlockList"),
+                    );
                 };
                 committed.push((id, d.clone()));
             }
             for id in xml_values(&body, "Latest") {
                 let Some(d) = staged.get(&id).or_else(|| old.get(&id)) else {
-                    return ("put_block_list", Reply::azure_error(400, "InvalidBlockList"));
+                    return (
+                        "put_block_list",
+                        Reply::azure_error(400, "InvalidBlockList"),
+                    );
                 };
                 committed.push((id, d.clone()));
             }
@@ -211,8 +218,10 @@ fn apply(m: &mut Model, s: &Seen) -> (&'static str, Reply) {
             }
             b.data.extend_from_slice(&s.body);
             b.etag = m.etag();
-            let r = props(Reply::new(201), &b)
-                .header("x-ms-blob-append-offset", &(b.data.len() - s.body.len()).to_string());
+            let r = props(Reply::new(201), &b).header(
+                "x-ms-blob-append-offset",
+                &(b.data.len() - s.body.len()).to_string(),
+            );
             m.blobs.insert(name, b);
             ("append", r)
         }
@@ -358,9 +367,13 @@ async fn lost_put_blob_reply_is_retried_without_side_effects() {
     for f in FAULTS {
         let w = World::new(&[]).await;
         w.fault("put_blob", 1, f);
-        w.fs.pipe_file("c/a", Bytes::from_static(b"payload"), &WriteOptions::default())
-            .await
-            .unwrap_or_else(|e| panic!("{f:?}: {e}"));
+        w.fs.pipe_file(
+            "c/a",
+            Bytes::from_static(b"payload"),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{f:?}: {e}"));
         assert_eq!(w.blob("a").as_deref(), Some(&b"payload"[..]), "{f:?}");
         assert_eq!(w.names(), ["a"]);
     }
@@ -375,7 +388,9 @@ async fn lost_create_only_put_blob_is_ambiguous_but_applied_once() {
         let w = World::new(&[]).await;
         w.fault("put_blob", 1, f);
         let cn = WriteOptions::default().with_mode(WriteMode::CreateNew);
-        let r = w.fs.pipe_file("c/n", Bytes::from_static(b"mine"), &cn).await;
+        let r =
+            w.fs.pipe_file("c/n", Bytes::from_static(b"mine"), &cn)
+                .await;
         eprintln!("create-only Put Blob, {f:?}: {r:?}");
         if let Err(e) = r {
             assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{f:?}: {e}");

@@ -436,7 +436,10 @@ pub struct FaultStream<S> {
     id: u64,
     read: u64,
     written: u64,
-    delay: Option<Pin<Box<Sleep>>>,
+    // One pending delay per direction: the two halves of a split stream
+    // are polled by different tasks, and a shared timer would keep only
+    // the last task's waker (a lost wake-up).
+    delay: [Option<Pin<Box<Sleep>>>; 2],
 }
 
 impl<S> std::fmt::Debug for FaultStream<S> {
@@ -462,7 +465,7 @@ impl<S> FaultStream<S> {
             id,
             read: 0,
             written: 0,
-            delay: None,
+            delay: [None, None],
         }
     }
 
@@ -487,32 +490,38 @@ impl<S> FaultStream<S> {
     }
 
     /// Poll a pending injected delay; `Ready` once none is pending.
-    fn poll_delay(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.delay.is_none()
+    fn poll_delay(&mut self, dir: usize, cx: &mut Context<'_>) -> Poll<()> {
+        if self.delay[dir].is_none()
             && self.plan.delay_permille > 0
             && self.rng.below(1000) < u64::from(self.plan.delay_permille)
         {
             let max = self.plan.delay_max.as_nanos().max(1) as u64;
             let d = Duration::from_nanos(self.rng.range(1, max));
-            self.trace.record(Tag::Fault, &[self.id, d.as_nanos() as u64], || {
-                format!("stream {} delay {d:?}", self.id)
-            });
-            self.delay = Some(Box::pin(tokio::time::sleep(d)));
+            self.trace
+                .record(Tag::Fault, &[self.id, d.as_nanos() as u64], || {
+                    format!("stream {} delay {d:?}", self.id)
+                });
+            self.delay[dir] = Some(Box::pin(tokio::time::sleep(d)));
         }
-        if let Some(s) = self.delay.as_mut() {
+        if let Some(s) = self.delay[dir].as_mut() {
             if s.as_mut().poll(cx).is_pending() {
                 return Poll::Pending;
             }
-            self.delay = None;
+            self.delay[dir] = None;
         }
         Poll::Ready(())
     }
 
     fn note(&self, what: &str, at: u64) {
-        self.trace
-            .record_fmt(Tag::Fault, format_args!("stream {} {what} at {at}", self.id));
+        self.trace.record_fmt(
+            Tag::Fault,
+            format_args!("stream {} {what} at {at}", self.id),
+        );
     }
 }
+
+const READ: usize = 0;
+const WRITE: usize = 1;
 
 fn limit(at: Option<u64>, done: u64) -> Option<u64> {
     at.map(|a| a.saturating_sub(done))
@@ -536,7 +545,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultStream<S> {
             // A peer that stops sending without closing: no wake-up ever.
             return Poll::Pending;
         }
-        if this.poll_delay(cx).is_pending() {
+        if this.poll_delay(READ, cx).is_pending() {
             return Poll::Pending;
         }
         let mut cap = buf.remaining();
@@ -578,7 +587,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FaultStream<S> {
             this.note("reset (write)", this.written);
             return Poll::Ready(Err(reset_err()));
         }
-        if this.poll_delay(cx).is_pending() {
+        if this.poll_delay(WRITE, cx).is_pending() {
             return Poll::Pending;
         }
         let mut cap = data.len();

@@ -12,7 +12,8 @@ fn worlds_pass_and_are_deterministic() {
     for w in worlds::ALL {
         for seed in [1u64, 2, 0xdead_beef] {
             let cfg = RunConfig::new(seed);
-            let r = check::double_run(&w, &cfg).unwrap_or_else(|d| panic!("{}: {}", d.check, d.report));
+            let r =
+                check::double_run(&w, &cfg).unwrap_or_else(|d| panic!("{}: {}", d.check, d.report));
             assert!(r.passed(), "{} seed {seed:#x}: {:?}", w.name, r.failures);
             check::position_independence(&w, &cfg, seed ^ 0x55)
                 .unwrap_or_else(|d| panic!("{}: {}", d.check, d.report));
@@ -31,7 +32,12 @@ fn different_seeds_differ() {
 fn memory_world_many_seeds() {
     for seed in 0..64u64 {
         let r = run_world(&worlds::memory::WORLD, RunConfig::new(seed));
-        assert!(r.passed(), "seed {seed:#x}: {}\n{}", r.replay_line(), r.failures.join("\n"));
+        assert!(
+            r.passed(),
+            "seed {seed:#x}: {}\n{}",
+            r.replay_line(),
+            r.failures.join("\n")
+        );
     }
 }
 

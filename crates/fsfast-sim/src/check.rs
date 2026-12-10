@@ -101,7 +101,14 @@ pub fn position_independence(
     let alone = run_world(spec, cfg.clone());
     let _ = run_world(spec, RunConfig::new(other));
     let after = run_world(spec, cfg.clone());
-    compare("position independence (after another seed)", spec, &alone, &after, cfg, cfg)?;
+    compare(
+        "position independence (after another seed)",
+        spec,
+        &alone,
+        &after,
+        cfg,
+        cfg,
+    )?;
     let spec2 = *spec;
     // dst-allow(thread-spawn): the simulator owns its threads.
     #[allow(clippy::disallowed_methods)]
@@ -144,7 +151,13 @@ pub fn random_override(spec: &WorldSpec, cfg: &RunConfig) -> Result<(), Divergen
 pub fn cross_process(exe: &Path, spec: &WorldSpec, cfg: &RunConfig) -> Result<(), Divergence> {
     let here = run_world(spec, cfg.clone());
     let mut cmd = Command::new(exe);
-    cmd.args(["replay", "--world", spec.name, "--seed", &format!("{:#x}", cfg.seed)]);
+    cmd.args([
+        "replay",
+        "--world",
+        spec.name,
+        "--seed",
+        &format!("{:#x}", cfg.seed),
+    ]);
     cmd.arg("--hash-only");
     for f in cfg.replay_flags().split_whitespace() {
         cmd.arg(f);

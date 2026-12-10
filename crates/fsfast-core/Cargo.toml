@@ -11,7 +11,11 @@ repository.workspace = true
 # Simulation hooks for deterministic simulation testing (docs/DST_PLAN.md).
 # Test-only: never enabled in wheels or release binaries. Every hook is inert
 # until a simulator installs it on a thread, so builds where Cargo's feature
-# unification switches this on behave like production builds.
+# unification switches this on (any `--workspace` build: fsfast-sim enables
+# it) behave like production builds, but they do not compile the production
+# code paths under `cfg(not(feature = "sim"))`. CI therefore builds and tests
+# the production configuration with `--workspace --exclude fsfast-sim`, and
+# scripts/dst/release-features.sh checks that the wheel and fsf exclude it.
 sim = []
 
 [dependencies]

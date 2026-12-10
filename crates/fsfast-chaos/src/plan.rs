@@ -115,11 +115,18 @@ fn toxic_kind(rng: &mut Rng, kind: &str) -> ToxicKind {
                 rng.range(2048, 1 << 20)
             },
         },
-        "slicer" => ToxicKind::Slicer {
-            average_size: rng.range(1, 4096),
-            size_variation: rng.range(0, 512),
-            delay_us: rng.range(0, 2000),
-        },
+        "slicer" => {
+            // Toxiproxy 2.12's slicer splits a chunk at its midpoint
+            // ± size_variation and panics (killing the whole proxy) when the
+            // variation exceeds half of the piece being split; pieces can be
+            // as small as average_size / 2, so stay below a quarter.
+            let average_size = rng.range(4, 4096);
+            ToxicKind::Slicer {
+                average_size,
+                size_variation: rng.range(0, average_size / 4),
+                delay_us: rng.range(0, 2000),
+            }
+        }
         other => panic!("unknown toxic kind {other:?}"),
     }
 }
@@ -156,5 +163,22 @@ mod tests {
         assert!(a.phases.iter().any(|p| !p.is_empty()));
         let none = FaultPlan::generate(&mut Rng::new(42), 40, 4, &[]);
         assert!(none.phases.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn slicer_variation_stays_in_toxiproxys_safe_range() {
+        for seed in 0..500 {
+            let plan = FaultPlan::generate(&mut Rng::new(seed), 40, 4, &["slicer"]);
+            for t in plan.phases.iter().flatten() {
+                if let ToxicKind::Slicer {
+                    average_size,
+                    size_variation,
+                    ..
+                } = t.kind
+                {
+                    assert!(size_variation * 4 <= average_size, "{t}");
+                }
+            }
+        }
     }
 }

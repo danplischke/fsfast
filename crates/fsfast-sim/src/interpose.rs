@@ -147,7 +147,10 @@ pub fn clock_value(kind: ClockKind) -> Option<(u64, u32)> {
                 u128::from(MONO_EPOCH_SECS) * 1_000_000_000 + u128::from(c.virt_nanos)
             }
         };
-        out = Some(((nanos / 1_000_000_000) as u64, (nanos % 1_000_000_000) as u32));
+        out = Some((
+            (nanos / 1_000_000_000) as u64,
+            (nanos % 1_000_000_000) as u32,
+        ));
     });
     out
 }
@@ -183,10 +186,7 @@ mod tests {
         assert!(!fill_random(&mut a));
         enter(5, true, true);
         assert!(fill_random(&mut a));
-        assert_eq!(
-            clock_value(ClockKind::Realtime),
-            Some((WALL_EPOCH_SECS, 0))
-        );
+        assert_eq!(clock_value(ClockKind::Realtime), Some((WALL_EPOCH_SECS, 0)));
         set_virtual_nanos(1_500_000_000);
         assert_eq!(
             clock_value(ClockKind::Monotonic),

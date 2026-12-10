@@ -69,9 +69,22 @@ jobs:
         with:
           shared-key: clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # fsfast-sim enables fsfast-core's test-only `sim` feature, and Cargo
+      # unifies features over the selected packages: a plain `--workspace`
+      # run would check every crate with the simulation hooks compiled in.
+      # So the production configuration (feature `sim` off) excludes
+      # fsfast-sim, and fsfast-sim is checked on its own.
+      - name: cargo clippy (production features, without fsfast-sim)
+        run: cargo clippy --workspace --exclude fsfast-sim --all-targets --locked -- -D warnings
+      - name: cargo clippy (fsfast-sim, feature sim)
+        run: cargo clippy -p fsfast-sim --all-targets --locked -- -D warnings
       - name: clippy (fsf with only the in-process backends)
         run: cargo clippy -p fsfast-cli --no-default-features --features local,memory --all-targets --locked -- -D warnings
+      # Blocking: the wheel and fsf must never compile the simulation hooks
+      # (DST_PLAN section 10, dst-lint).
+      - name: release features exclude sim
+        if: success() || failure()
+        run: scripts/dst/release-features.sh --locked
       # Determinism contract for the simulation tests (docs/dst/contract.md):
       # grep lint, shared-state site list, clippy with scripts/dst/clippy.toml.
       # Warn-only until crates are listed in scripts/dst/deny-crates.txt.
@@ -110,7 +123,9 @@ jobs:
       # crate that fails; runs even when fmt failed.
       - name: cargo clippy (latest stable)
         if: success() || failure()
-        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+        run: |
+          cargo clippy --workspace --exclude fsfast-sim --all-targets --locked --keep-going -- -D warnings
+          cargo clippy -p fsfast-sim --all-targets --locked -- -D warnings
       - name: clippy (fsf with only the in-process backends, latest stable)
         if: success() || failure()
         run: cargo clippy -p fsfast-cli --no-default-features --features local,memory --all-targets --locked -- -D warnings
@@ -137,10 +152,17 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # No FSFAST_TEST_* variables are set: every service-backed test must
       # print a skip message and pass.
-      - run: cargo test --workspace --locked
+      # Production configuration: fsfast-sim is excluded because it turns on
+      # fsfast-core's test-only `sim` feature for every crate in the same
+      # Cargo invocation (feature unification), see the clippy job.
+      - name: cargo test (production features, without fsfast-sim)
+        run: cargo test --workspace --exclude fsfast-sim --locked
+      # The simulator's own tests (feature `sim` on).
+      - name: cargo test (fsfast-sim)
+        run: cargo test -p fsfast-sim --locked
       # The determinism seams with their simulation hooks compiled in
-      # (feature `sim`, test-only; the plain run above covers the production
-      # defaults).
+      # (feature `sim`, test-only; the production run above covers the
+      # hook-free defaults).
       - name: cargo test (determinism seams, feature sim)
         run: cargo test -p fsfast-core -p fsfast-engine --features fsfast-core/sim,fsfast-engine/sim --locked --lib
 
@@ -175,12 +197,15 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Build before starting the services so the containers are not
       # competing with the compiler for the runner's cores.
+      # Production features: fsfast-sim (no service tests) is excluded so
+      # that it does not switch on fsfast-core/sim for the backends; it runs
+      # in the test job.
       - name: Build tests
-        run: cargo test --workspace --locked --no-run
+        run: cargo test --workspace --exclude fsfast-sim --locked --no-run
       - name: Start test services (RustFS, Samba, OpenSSH, fake-gcs-server, Azurite)
         run: .github/scripts/ci-services.sh
       - name: Rust tests with live services
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo test --workspace --exclude fsfast-sim --locked --no-fail-fast
       # The SFTP public-key tests write the test user's authorized_keys,
       # which test-services.sh (run as root) leaves writable by root and the
       # test user only: as the runner user they print a skip message and

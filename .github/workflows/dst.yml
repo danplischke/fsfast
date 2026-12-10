@@ -58,10 +58,13 @@ jobs:
         id: canaries
         continue-on-error: true
         run: target/sim/release/dst canaries
+      # DST_PLAN section 10 (dst-pr): double run, position independence,
+      # cross-process replay and the clock/random overrides on 20 seeds per
+      # world.
       - name: Determinism self-check
         id: selfcheck
         continue-on-error: true
-        run: target/sim/release/dst selfcheck --seeds 4
+        run: target/sim/release/dst selfcheck --seeds 20
       - name: Seeded runs
         id: runs
         continue-on-error: true
@@ -70,10 +73,16 @@ jobs:
           [ -n "$budget" ] || budget="$PR_TIME_BUDGET"
           # A fresh seed base per run (printed), so CI explores new seeds.
           base="${GITHUB_SHA:0:12}-${GITHUB_RUN_ATTEMPT}"
+          # --check-determinism runs every seed twice and compares the trace
+          # hashes, so nondeterminism on any explored seed fails the step
+          # (not only on the self-check's fixed seeds). It halves the seeds
+          # explored per budget.
+          status=0
           for w in memory net; do
             target/sim/release/dst run --world "$w" --time-budget "${budget}s" \
-              --seed-base "$base" --jobs 2
+              --seed-base "$base" --jobs 2 --check-determinism || status=1
           done
+          exit $status
       - name: Upload failing cases
         if: always()
         uses: actions/upload-artifact@v4

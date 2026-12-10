@@ -93,9 +93,10 @@ impl<F: FileSystem> SimFs<F> {
             Injected::Before(k) => ("before", k),
             Injected::After(k) => ("after", k),
         };
-        self.sim
-            .trace()
-            .record_fmt(Tag::Fault, format_args!("op {} {method} {when} {kind:?}", op.id));
+        self.sim.trace().record_fmt(
+            Tag::Fault,
+            format_args!("op {} {method} {when} {kind:?}", op.id),
+        );
         self.sim.stats_mut().faults += 1;
         self.history
             .lock()

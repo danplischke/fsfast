@@ -108,7 +108,11 @@ fn ranged(s: &Seen, data: Vec<u8>) -> Reply {
     let (a, b) = spec.split_once('-').unwrap();
     let len = data.len();
     let a: usize = a.parse().unwrap();
-    let b: usize = if b.is_empty() { len - 1 } else { b.parse::<usize>().unwrap().min(len - 1) };
+    let b: usize = if b.is_empty() {
+        len - 1
+    } else {
+        b.parse::<usize>().unwrap().min(len - 1)
+    };
     Reply::new(206)
         .header("content-range", &format!("bytes {a}-{b}/{len}"))
         .body(data[a..=b].to_vec())
@@ -178,7 +182,11 @@ fn apply_once(m: &mut Model, s: &Seen) -> (&'static str, Reply) {
             let a: usize = range.split_once('-').unwrap().0.parse().unwrap();
             // Strict GCS: a chunk must start at the persisted offset or
             // before it (overlap is skipped), never after (a gap).
-            assert!(a <= sess.data.len(), "gap: chunk at {a}, have {}", sess.data.len());
+            assert!(
+                a <= sess.data.len(),
+                "gap: chunk at {a}, have {}",
+                sess.data.len()
+            );
             let skip = sess.data.len() - a;
             if skip < s.body.len() {
                 sess.data.extend_from_slice(&s.body[skip..]);
@@ -215,7 +223,10 @@ fn apply_once(m: &mut Model, s: &Seen) -> (&'static str, Reply) {
                 Reply::json(200, json!({"kind": "storage#objects", "items": items})),
             );
         }
-        return ("other", Reply::gcs_error(400, "invalid", "unexpected request"));
+        return (
+            "other",
+            Reply::gcs_error(400, "invalid", "unexpected request"),
+        );
     };
     if s.method == "POST"
         && let Some((src, dst)) = rest.split_once("/moveTo/o/")
@@ -253,7 +264,10 @@ fn apply_once(m: &mut Model, s: &Seen) -> (&'static str, Reply) {
             let r = m.resource(&name);
             ("info", Reply::json(200, r))
         }
-        _ => ("other", Reply::gcs_error(400, "invalid", "unexpected request")),
+        _ => (
+            "other",
+            Reply::gcs_error(400, "invalid", "unexpected request"),
+        ),
     }
 }
 
@@ -306,11 +320,9 @@ impl World {
         for (k, v) in pairs {
             o.insert((*k).into(), v.clone());
         }
-        let fs = GCSFileSystem::from_options_with_env(
-            o,
-            GcsEnv::from_pairs([("NO_GCE_CHECK", "true")]),
-        )
-        .unwrap();
+        let fs =
+            GCSFileSystem::from_options_with_env(o, GcsEnv::from_pairs([("NO_GCE_CHECK", "true")]))
+                .unwrap();
         World {
             model,
             fs,
@@ -336,9 +348,13 @@ async fn lost_simple_upload_reply_is_retried_without_side_effects() {
     for f in FAULTS {
         let w = World::new(true, &[]).await;
         w.fault("upload", 1, f);
-        w.fs.pipe_file("bkt/a", Bytes::from_static(b"payload"), &WriteOptions::default())
-            .await
-            .unwrap_or_else(|e| panic!("{f:?}: {e}"));
+        w.fs.pipe_file(
+            "bkt/a",
+            Bytes::from_static(b"payload"),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{f:?}: {e}"));
         assert_eq!(w.object("a").as_deref(), Some(&b"payload"[..]), "{f:?}");
         assert_eq!(w.names().len(), 1);
     }
@@ -354,7 +370,9 @@ async fn lost_create_only_upload_is_ambiguous_but_applied_once() {
         let w = World::new(true, &[]).await;
         w.fault("upload", 1, f);
         let cn = WriteOptions::default().with_mode(WriteMode::CreateNew);
-        let r = w.fs.pipe_file("bkt/c", Bytes::from_static(b"mine"), &cn).await;
+        let r =
+            w.fs.pipe_file("bkt/c", Bytes::from_static(b"mine"), &cn)
+                .await;
         eprintln!("create-only upload, {f:?}: {r:?}");
         if let Err(e) = r {
             assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{f:?}: {e}");
@@ -364,7 +382,11 @@ async fn lost_create_only_upload_is_ambiguous_but_applied_once() {
 }
 
 fn big() -> Bytes {
-    Bytes::from((0..(1300u32 << 10)).map(|i| (i % 251) as u8).collect::<Vec<_>>())
+    Bytes::from(
+        (0..(1300u32 << 10))
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// Resumable upload: a lost reply to an intermediate chunk, to the final
@@ -378,11 +400,10 @@ async fn lost_resumable_upload_replies_recover_from_the_session() {
             let w = World::new(true, &[("upload_chunk_size", Value::Int(512 << 10))]).await;
             w.fault(op, 1, f);
             let data = big();
-            let mut h = w
-                .fs
-                .open_write("bkt/big", &WriteOptions::default())
-                .await
-                .unwrap();
+            let mut h =
+                w.fs.open_write("bkt/big", &WriteOptions::default())
+                    .await
+                    .unwrap();
             let mut r = Ok(());
             for piece in data.chunks(100_000) {
                 r = h.write(Bytes::copy_from_slice(piece)).await;
@@ -438,9 +459,13 @@ async fn lost_delete_reply_is_ambiguous_but_the_object_is_gone() {
 async fn lost_rewrite_reply_is_retried() {
     for f in FAULTS {
         let w = World::new(true, &[]).await;
-        w.fs.pipe_file("bkt/s", Bytes::from_static(b"data"), &WriteOptions::default())
-            .await
-            .unwrap();
+        w.fs.pipe_file(
+            "bkt/s",
+            Bytes::from_static(b"data"),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
         w.fault("rewrite", 1, f);
         w.fs.cp_file("bkt/s", "bkt/t")
             .await
@@ -457,9 +482,13 @@ async fn lost_rewrite_reply_is_retried() {
 async fn lost_move_reply_with_idempotency_token_succeeds() {
     for f in FAULTS {
         let w = World::new(true, &[]).await;
-        w.fs.pipe_file("bkt/m", Bytes::from_static(b"data"), &WriteOptions::default())
-            .await
-            .unwrap();
+        w.fs.pipe_file(
+            "bkt/m",
+            Bytes::from_static(b"data"),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
         w.fault("move", 1, f);
         w.fs.mv_file("bkt/m", "bkt/n")
             .await
@@ -477,9 +506,13 @@ async fn lost_move_reply_with_idempotency_token_succeeds() {
 async fn lost_move_reply_without_token_support_keeps_the_data() {
     for f in FAULTS {
         let w = World::new(false, &[]).await;
-        w.fs.pipe_file("bkt/m", Bytes::from_static(b"data"), &WriteOptions::default())
-            .await
-            .unwrap();
+        w.fs.pipe_file(
+            "bkt/m",
+            Bytes::from_static(b"data"),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
         w.fault("move", 1, f);
         let r = w.fs.mv_file("bkt/m", "bkt/n").await;
         eprintln!("move without token support, {f:?}: {r:?}");

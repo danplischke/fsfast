@@ -263,7 +263,7 @@ impl Model {
                     State::Present(x) => {
                         let len = x.len() as u64;
                         let (a, z) = (start.min(len) as usize, end.min(len) as usize);
-                        &x[a..z.max(a)] == &b[..]
+                        x[a..z.max(a)] == b[..]
                     }
                     State::Unknown => true,
                     State::Absent => false,
@@ -435,7 +435,11 @@ fn mismatch_hint(states: &[State], got: &[u8]) -> Option<String> {
     for s in states {
         let State::Present(x) = s else { continue };
         if got.len() < x.len() && x.starts_with(got) {
-            return Some(format!("a truncated copy: {} of {} bytes", got.len(), x.len()));
+            return Some(format!(
+                "a truncated copy: {} of {} bytes",
+                got.len(),
+                x.len()
+            ));
         }
         if got.len() > x.len() && got.starts_with(x) {
             return Some(format!(
@@ -500,7 +504,10 @@ mod tests {
     fn known_ambiguities_are_not_hard() {
         let mut m = Model::new(false);
         m.create_new("c", &b(b"x"), &Err(ErrorKind::AlreadyExists));
-        assert_eq!(m.violations[0].severity, Severity::Known("false-already-exists"));
+        assert_eq!(
+            m.violations[0].severity,
+            Severity::Known("false-already-exists")
+        );
         assert_eq!(m.states("c"), vec![State::Present(b(b"x"))]);
         m.rm("c", &Err(ErrorKind::NotFound));
         assert_eq!(m.violations[1].severity, Severity::Known("false-not-found"));

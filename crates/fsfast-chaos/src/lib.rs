@@ -139,9 +139,7 @@ async fn run_through(
     let _ = writeln!(
         log,
         "backend {kind}, seed {:#x}, {} ops, dir {}, proxy {proxy} on {listen}\nfault plan:\n{plan}",
-        cfg.seed,
-        cfg.ops,
-        target.dir
+        cfg.seed, cfg.ops, target.dir
     );
     let mut setup_err = None;
     for _ in 0..3 {

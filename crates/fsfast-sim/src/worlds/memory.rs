@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
 use fsfast_core::{
-    ByteRange, FileInfo, FileSystem, FindOptions, ReadHandle, ReadOptions, WriteHandle,
-    WriteMode, WriteOptions,
+    ByteRange, FileInfo, FileSystem, FindOptions, ReadHandle, ReadOptions, WriteHandle, WriteMode,
+    WriteOptions,
 };
 use fsfast_memory::MemoryFileSystem;
 
@@ -305,7 +305,8 @@ fn note_times(sim: &Sim, infos: &[FileInfo]) {
         .filter_map(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .collect();
-    sim.trace().record_fmt(Tag::Note, format_args!("mtimes {t:?}"));
+    sim.trace()
+        .record_fmt(Tag::Note, format_args!("mtimes {t:?}"));
 }
 
 fn err(e: fsfast_core::Error) -> Outcome {
@@ -360,9 +361,12 @@ impl Client {
     }
 
     fn mode(&self) -> Mode {
-        *self
-            .work
-            .pick(&[Mode::Overwrite, Mode::Overwrite, Mode::CreateNew, Mode::Append])
+        *self.work.pick(&[
+            Mode::Overwrite,
+            Mode::Overwrite,
+            Mode::CreateNew,
+            Mode::Append,
+        ])
     }
 
     fn range(&self) -> RangeSpec {
@@ -386,10 +390,7 @@ impl Client {
     /// Generate the next call.
     fn next_call(&self, ctx: &Ctx, sim: &Sim) -> Call {
         let mut kind = KINDS[self.work.weighted(&ctx.swarm.weights)];
-        if matches!(
-            kind,
-            Kind::ReadAt | Kind::ReadMany | Kind::CloseRead
-        ) && self.reads.is_empty()
+        if matches!(kind, Kind::ReadAt | Kind::ReadMany | Kind::CloseRead) && self.reads.is_empty()
         {
             kind = Kind::OpenRead;
         }
@@ -425,9 +426,9 @@ impl Client {
                 mode: self.mode(),
             },
             Kind::Rm => Call::Rm(self.path(ctx)),
-            Kind::RmMany => Call::RmMany(
-                (0..self.work.range(1, 3)).map(|_| self.path(ctx)).collect(),
-            ),
+            Kind::RmMany => {
+                Call::RmMany((0..self.work.range(1, 3)).map(|_| self.path(ctx)).collect())
+            }
             Kind::Mkdir => Call::Mkdir {
                 path: self.path(ctx),
                 parents: self.work.chance(0.5),
@@ -511,7 +512,7 @@ impl Client {
             // Dropping a handle is not cancellable (the drop is the effect).
             let cancel = !matches!(call, Call::Drop { .. })
                 && sim.streams().schedule.chance(ctx.swarm.cancel_prob);
-            let cancel_at = cancel.then(|| sim.streams().schedule.range(1, 4));
+            let cancel_at = cancel.then(|| sim.streams().schedule.range(0, 3));
             self.call(ctx, call, cancel_at).await;
         }
         // Release everything: drop write handles, close read handles.
@@ -536,10 +537,7 @@ impl Client {
         sim.stats_mut().ops += 1;
         let single = !matches!(
             call,
-            Call::Put { .. }
-                | Call::Get { .. }
-                | Call::Snapshot { .. }
-                | Call::LocalSet { .. }
+            Call::Put { .. } | Call::Get { .. } | Call::Snapshot { .. } | Call::LocalSet { .. }
         );
         let op_ctx = OpContext {
             id,
@@ -667,12 +665,15 @@ impl Client {
                         Err(e) => err(e),
                     })
                 }
-                Call::Cat { path, range } => none(match fs.cat_file(path, byte_range(*range)).await {
-                    Ok(b) => Outcome::Data(b.to_vec()),
-                    Err(e) => err(e),
-                }),
+                Call::Cat { path, range } => {
+                    none(match fs.cat_file(path, byte_range(*range)).await {
+                        Ok(b) => Outcome::Data(b.to_vec()),
+                        Err(e) => err(e),
+                    })
+                }
                 Call::CatRanges { path, ranges } => {
-                    let rs: Vec<std::ops::Range<u64>> = ranges.iter().map(|(s, e)| *s..*e).collect();
+                    let rs: Vec<std::ops::Range<u64>> =
+                        ranges.iter().map(|(s, e)| *s..*e).collect();
                     none(match fs.cat_ranges(path, &rs).await {
                         Ok(v) => Outcome::DataVec(v.iter().map(|b| b.to_vec()).collect()),
                         Err(e) => err(e),
@@ -695,9 +696,7 @@ impl Client {
                     ))
                 }
                 Call::Mkdir { path, parents } => none(unit(fs.mkdir(path, *parents).await)),
-                Call::Makedirs { path, exist_ok } => {
-                    none(unit(fs.makedirs(path, *exist_ok).await))
-                }
+                Call::Makedirs { path, exist_ok } => none(unit(fs.makedirs(path, *exist_ok).await)),
                 Call::Rmdir(p) => none(unit(fs.rmdir(p).await)),
                 Call::Cp { src, dst } => none(unit(fs.cp_file(src, dst).await)),
                 Call::Mv { src, dst } => none(unit(fs.mv_file(src, dst).await)),
@@ -767,16 +766,18 @@ impl Client {
                     local,
                     remote,
                     mode,
-                } => none(unit(fs.put_file(Path::new(local), remote, &mode_of(*mode)).await)),
+                } => none(unit(
+                    fs.put_file(Path::new(local), remote, &mode_of(*mode)).await,
+                )),
                 Call::Get { remote, local } => {
                     none(unit(fs.get_file(remote, Path::new(local)).await))
                 }
-                Call::LocalSet { local, data } => none(
-                    match fsfast_core::localio::write(local, data).await {
+                Call::LocalSet { local, data } => {
+                    none(match fsfast_core::localio::write(local, data).await {
                         Ok(()) => Outcome::Unit,
                         Err(e) => err(e.into()),
-                    },
-                ),
+                    })
+                }
                 Call::Snapshot { universe } => none(snapshot(sim, fs, universe).await),
             }
         }

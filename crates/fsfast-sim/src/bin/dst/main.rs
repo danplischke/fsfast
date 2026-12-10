@@ -36,7 +36,7 @@ const USAGE: &str = "usage:
   dst selfcheck [--world <name|all>] [--seeds N]
   dst canaries
   dst shrink --world <name> --seed S [limits]
-limits: --max-ops N --clients N --no-faults --no-perturb --no-cancel --no-interpose-clock --no-interpose-random";
+limits: --max-ops N --clients N --no-faults --no-perturb --no-cancel --no-interpose-clock --no-interpose-random --wall-timeout 120s";
 
 /// Parsed command line.
 #[derive(Default)]
@@ -57,6 +57,7 @@ struct Args {
     no_cancel: bool,
     no_clock: bool,
     no_random: bool,
+    wall_timeout: Option<Duration>,
 }
 
 /// A seed: decimal, `0x` hex, or any other string (hashed).
@@ -105,6 +106,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--jobs" => a.jobs = val()?.parse().map_err(|e| format!("--jobs: {e}"))?,
             "--max-ops" => a.max_ops = Some(val()?.parse().map_err(|e| format!("--max-ops: {e}"))?),
             "--clients" => a.clients = Some(val()?.parse().map_err(|e| format!("--clients: {e}"))?),
+            "--wall-timeout" => a.wall_timeout = Some(parse_duration(&val()?)?),
             "--trace" => a.trace = true,
             "--hash-only" => a.hash_only = true,
             "--check-determinism" => a.check_det = true,
@@ -130,6 +132,9 @@ impl Args {
         c.no_cancel = self.no_cancel;
         c.interpose_clock = !self.no_clock;
         c.interpose_random = !self.no_random;
+        if let Some(t) = self.wall_timeout {
+            c.wall_timeout = t;
+        }
         c
     }
 
@@ -181,7 +186,12 @@ fn write_case(r: &RunReport, extra: &str) {
 }
 
 fn print_failure(r: &RunReport) {
-    eprintln!("FAIL world {} seed {:#x} (commit {})", r.world, r.seed, commit());
+    eprintln!(
+        "FAIL world {} seed {:#x} (commit {})",
+        r.world,
+        r.seed,
+        commit()
+    );
     for f in &r.failures {
         for l in f.lines().take(60) {
             eprintln!("  {l}");
@@ -333,14 +343,20 @@ fn cmd_selfcheck(a: &Args) -> Result<ExitCode, String> {
                     Ok(()) => {}
                     Err(d) => {
                         bad += 1;
-                        eprintln!("FAIL {} world {} seed {seed:#x}\n{}", d.check, w.name, d.report);
+                        eprintln!(
+                            "FAIL {} world {} seed {seed:#x}\n{}",
+                            d.check, w.name, d.report
+                        );
                     }
                 }
             }
         }
         println!("selfcheck {}: {n} seeds checked", w.name);
     }
-    println!("selfcheck: {bad} divergences (interposer {})", fsfast_sim::interpose::available());
+    println!(
+        "selfcheck: {bad} divergences (interposer {})",
+        fsfast_sim::interpose::available()
+    );
     Ok(if bad == 0 {
         ExitCode::SUCCESS
     } else {

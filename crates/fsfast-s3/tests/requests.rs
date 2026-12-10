@@ -69,6 +69,22 @@ struct Store {
     /// Replace this object with these bytes right after the first
     /// `UploadPartCopy` (a concurrent overwrite in the middle of a copy).
     overwrite_after_part_copy: Option<(String, Vec<u8>)>,
+    /// ETags of objects assembled by `CompleteMultipartUpload`, as S3
+    /// computes them (MD5 of the part MD5s, `-<count>`), with the plain MD5
+    /// of the content they were computed for (an overwrite invalidates
+    /// them).
+    multipart_etags: HashMap<String, (String, String)>,
+}
+
+impl Store {
+    /// The ETag S3 reports for the object `key` holding `data`.
+    fn etag(&self, key: &str, data: &[u8]) -> String {
+        let md5 = etag_of(data);
+        match self.multipart_etags.get(key) {
+            Some((etag, content)) if *content == md5 => etag.clone(),
+            _ => md5,
+        }
+    }
 }
 
 /// Injected faults: (operation, how many times, status, error code).
@@ -106,8 +122,17 @@ impl Drop for Fake {
         if std::thread::panicking() {
             return;
         }
-        let left: Vec<_> = self.lost.lock().iter().filter(|f| f.1 > 0).cloned().collect();
-        assert!(left.is_empty(), "lost-response faults that never fired: {left:?}");
+        let left: Vec<_> = self
+            .lost
+            .lock()
+            .iter()
+            .filter(|f| f.1 > 0)
+            .cloned()
+            .collect();
+        assert!(
+            left.is_empty(),
+            "lost-response faults that never fired: {left:?}"
+        );
     }
 }
 
@@ -203,7 +228,7 @@ fn handle(store: &Mutex<Store>, s: &Seen) -> (u16, Vec<(String, String)>, Vec<u8
                     not_found()
                 };
             };
-            let etag = etag_of(data);
+            let etag = st.etag(&key, data);
             if let Some(m) = s.h("if-match")
                 && m != etag
             {
@@ -303,7 +328,7 @@ fn handle(store: &Mutex<Store>, s: &Seen) -> (u16, Vec<(String, String)>, Vec<u8
                 return not_found();
             };
             if let Some(m) = s.h("x-amz-copy-source-if-match")
-                && m != etag_of(&data)
+                && m != st.etag(&src, &data)
             {
                 return (
                     412,
@@ -354,13 +379,22 @@ fn handle(store: &Mutex<Store>, s: &Seen) -> (u16, Vec<(String, String)>, Vec<u8
             };
             let body = String::from_utf8_lossy(&s.body).into_owned();
             let mut data = Vec::new();
-            for n in xml_tag_values(&body, "PartNumber") {
-                data.extend_from_slice(&parts[&n.parse::<u32>().unwrap()]);
+            let mut md5s = Vec::new();
+            use md5::{Digest, Md5};
+            let numbers = xml_tag_values(&body, "PartNumber");
+            for n in &numbers {
+                let part = &parts[&n.parse::<u32>().unwrap()];
+                data.extend_from_slice(part);
+                md5s.extend_from_slice(&Md5::digest(part));
             }
+            let etag = format!("\"{}-{}\"", hex::encode(Md5::digest(&md5s)), numbers.len());
+            st.multipart_etags
+                .insert(key.clone(), (etag.clone(), etag_of(&data)));
             st.objects.insert(key, (data, HeaderMap::new()));
-            ok(
-                "<CompleteMultipartUploadResult><ETag>\"x-2\"</ETag></CompleteMultipartUploadResult>",
-            )
+            ok(&format!(
+                "<CompleteMultipartUploadResult><ETag>{}</ETag></CompleteMultipartUploadResult>",
+                etag.replace('"', "&quot;")
+            ))
         }
         "AbortMultipartUpload" => {
             st.uploads.remove(&s.query["uploadId"]);
@@ -372,13 +406,14 @@ fn handle(store: &Mutex<Store>, s: &Seen) -> (u16, Vec<(String, String)>, Vec<u8
             let mut out = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
             let mut n = 0;
             for (k, (d, _)) in &st.objects {
+                let etag = st.etag(k, d);
                 if let Some(rest) = k.strip_prefix(&format!("{bucket}/"))
                     && rest.starts_with(&prefix)
                 {
                     out.push_str(&format!(
                         "<Contents><Key>{rest}</Key><Size>{}</Size><ETag>{}</ETag></Contents>",
                         d.len(),
-                        etag_of(d).replace('"', "&quot;")
+                        etag.replace('"', "&quot;")
                     ));
                     n += 1;
                 }
@@ -1436,7 +1471,11 @@ async fn object_data_carries_content_md5() {
 const LOST: [Lost; 3] = [Lost::BeforeResponse, Lost::MidBody, Lost::ServerError];
 
 fn multipart_data() -> Bytes {
-    Bytes::from((0..(11u32 << 20)).map(|i| (i % 251) as u8).collect::<Vec<_>>())
+    Bytes::from(
+        (0..(11u32 << 20))
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    )
 }
 
 #[tokio::test]
@@ -1472,9 +1511,10 @@ async fn lost_create_only_put_is_ambiguous_but_applied_once() {
         let fs = s3(&f, &[("probe_conditional_writes", false.into())]);
         let cn = WriteOptions::default().with_mode(WriteMode::CreateNew);
         f.lost.lock().push(("PutObject", 1, how));
-        match fs.pipe_file("b/c", Bytes::from_static(b"mine"), &cn).await {
-            Ok(()) => {}
-            Err(e) => assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{how:?}: {e}"),
+        let r = fs.pipe_file("b/c", Bytes::from_static(b"mine"), &cn).await;
+        eprintln!("create-only PutObject, {how:?}: {r:?}");
+        if let Err(e) = r {
+            assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{how:?}: {e}");
         }
         assert_eq!(f.store.lock().objects["b/c"].0, b"mine", "{how:?}");
     }
@@ -1531,7 +1571,6 @@ async fn lost_create_multipart_response_leaks_no_upload() {
 /// `NoSuchUpload` (the upload is gone because it was completed). The client
 /// must not report the committed write as failed.
 #[tokio::test]
-#[ignore = "F-mock-001 (docs/dst/findings.md): close() reports NotFound for a committed multipart upload"]
 async fn lost_complete_multipart_response_keeps_the_committed_write() {
     let mut failures = Vec::new();
     for how in LOST {
@@ -1557,6 +1596,39 @@ async fn lost_complete_multipart_response_keeps_the_committed_write() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The other side of F-mock-001: a `NoSuchUpload` from
+/// `CompleteMultipartUpload` that is *not* our own commit (the upload was
+/// aborted or expired; the key is missing or holds other bytes) is still
+/// reported as a failure after the verifying `HEAD`.
+#[tokio::test]
+async fn genuine_no_such_upload_on_complete_is_reported() {
+    for existing in [None, Some(b"other bytes".to_vec())] {
+        let f = fake().await;
+        let fs = s3(&f, &[("part_size", Value::Int(5 << 20))]);
+        if let Some(d) = &existing {
+            f.store
+                .lock()
+                .objects
+                .insert("b/big".into(), (d.clone(), HeaderMap::new()));
+        }
+        f.faults
+            .lock()
+            .push(("CompleteMultipartUpload", 1, 404, "NoSuchUpload"));
+        let e = fs
+            .pipe_file("b/big", multipart_data(), &WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{existing:?}: {e}");
+        let ops = f.ops();
+        assert!(ops.contains(&"HeadObject"), "{ops:?}");
+        assert_eq!(
+            f.store.lock().objects.get("b/big").map(|o| o.0.clone()),
+            existing,
+            "the key is untouched"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1595,9 +1667,13 @@ async fn lost_copy_responses_are_retried_and_mv_completes() {
     for how in LOST {
         let f = fake().await;
         let fs = s3(&f, &[]);
-        fs.pipe_file("b/src", Bytes::from_static(b"data"), &WriteOptions::default())
-            .await
-            .unwrap();
+        fs.pipe_file(
+            "b/src",
+            Bytes::from_static(b"data"),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
         f.lost.lock().push(("CopyObject", 1, how));
         fs.cp_file("b/src", "b/dst")
             .await

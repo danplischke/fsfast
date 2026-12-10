@@ -444,7 +444,7 @@ async fn serve(st: Arc<Shared>, req: Request) -> Response {
             ranged(&method, &h, &data, &[(header::ETAG, etag)], None, false)
         }
         ["data", "flaky", _] => {
-            if st.counter.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
+            if st.counter.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
                 StatusCode::SERVICE_UNAVAILABLE.into_response()
             } else {
                 ranged(&method, &h, &blob, &[], None, false)
