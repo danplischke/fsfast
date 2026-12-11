@@ -1,7 +1,7 @@
 # ADR-0004: Autotuner foundations: core hooks, endpoint registry, localio extension, explicit options
 
 - Status: Accepted (DST owner review in section 15; every DST concern is
-  resolved in this text). The autotuner owner decisions that are still open
+  resolved in this text). Signed off by the project owner on 2026-12-11. The autotuner owner decisions that are still open
   (PLAN §13, decisions 6-12) and DST decisions 3-11 (DST_PLAN §14) are not
   decided here; section 13 shows that the design works with either answer.
 - Date: 2026-12-10

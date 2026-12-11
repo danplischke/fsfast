@@ -101,7 +101,7 @@ Final state of the exit criteria:
 |---|---|---|
 | A0a | Python tests pass with identical requests on the wire | met (gate: wire identity 5/5) |
 | A0a | netem profiles reproduce their RTT and rate | met with the toxiproxy backend only; `sch_netem` not validated (open) |
-| A0a | ADR accepted by the DST owners | **partly**: agent review only, no human sign-off (open) |
+| A0a | ADR accepted by the DST owners | met (agent review, then project-owner sign-off on 2026-12-11) |
 | A0b | `stats()` shows every §4.9 signal | met for the A0b scope (gate: `test_a0b_signals.py` pass) |
 | A0b | default `fs.open()` reports source `default` | met |
 | A0b | benchmarks within noise of before | met (54 cells; measured under load 6-11, valid as a before/after comparison only) |
@@ -110,7 +110,6 @@ Final state of the exit criteria:
 
 ## Open gaps
 
-- **Human sign-off** of ADR-0004 by the DST owners.
 - **`sch_netem` validation** on a runner that has it, before the netem
   backend is used in CI. `bench/netem/test_netem.py` is not in `ci.yml`.
 - **`fsfast-sim`'s `ProbedLocalIo`** uses the defaulted new `LocalIo`

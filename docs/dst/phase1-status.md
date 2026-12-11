@@ -95,7 +95,7 @@ Final state of the exit criteria:
   `swarm.cfg.hints.unwrap_or_default()` while `SimReadHandle` falls back to
   the inner filesystem's hints; the core world always sets `Some(hints)`.
 - Open production findings and DST owner decisions: see "Open findings for
-  the owner". Autotuner items (human sign-off of ADR-0004, `sch_netem`
+  the owner". Autotuner items (`sch_netem`
   validation on a runner with netem, owner decisions 6-12): see
   `docs/autotune/a0-status.md` "Open gaps".
 
