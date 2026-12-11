@@ -152,7 +152,7 @@ def write_log(dirpath: Path, traces: dict[str, list[dict]]) -> list[str]:
 def tlc(jar: Path, workdir: Path) -> tuple[bool, str]:
     cmd = [
         "java", "-XX:+UseParallelGC", "-cp", str(jar), "tlc2.TLC",
-        "-workers", "1", "-cleanup", "-noGenerateSpecTE",
+        "-workers", "1", "-cleanup",
         "-metadir", str(workdir / "states"),
         "-config", "TraceSmbConnection.cfg", "TraceSmbConnection.tla",
     ]

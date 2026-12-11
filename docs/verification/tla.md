@@ -25,10 +25,19 @@ events, and every recorded connection must be a behaviour of the model.
 
 ## How to run
 
-You need Java 11 or later and `tla2tools.jar` v1.8.0
-(sha256 `28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b`,
+You need Java 11 or later and `tla2tools.jar` v1.7.4, TLC 2.19
+(sha256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`,
 default location `~/.local/share/tla/tla2tools.jar`, or set
 `TLA2TOOLS_JAR`).
+
+The pin was v1.8.0 until 2026-12-11. Upstream's v1.8.0 release asset is
+rebuilt in place (its sha256 changed from `28db9aef…` to `f2f243b0…` with
+no new tag), so a checksum pin on it breaks without warning. v1.7.4 is a
+fixed release. Every configuration gives the same result and the same
+distinct-state counts under both versions, and the trace checker accepts
+the same 31 traces. TLC 2.19 has no `-noGenerateSpecTE` option, so the
+scripts no longer pass it; error-trace files TLC writes on a violation are
+git-ignored.
 
 ```sh
 specs/tla/run_tlc.sh                      # every configuration (about 5 min with 2 workers)
@@ -201,7 +210,7 @@ as a deadlock.
 
 ## Results
 
-TLC (tla2tools.jar v1.8.0, sha256 above; build banner 2026.12.06) ran on this machine with `-workers 2`. "Expected"
+TLC (tla2tools.jar v1.8.0, build banner 2026.12.06; re-checked with v1.7.4 on 2026-12-11 with identical counts) ran on this machine with `-workers 2`. "Expected"
 is what `run_tlc.sh` enforces.
 
 | Config | Scope | Expected | Result | Distinct states | Time |

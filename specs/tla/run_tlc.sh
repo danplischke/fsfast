@@ -48,7 +48,7 @@ for cfg in "${ORDER[@]}"; do
   log="$meta/$cfg.log"
   start=$(date +%s)
   set +e
-  java -XX:+UseParallelGC "-Xmx$HEAP" -cp "$JAR" tlc2.TLC -workers "$WORKERS" -noGenerateSpecTE \
+  java -XX:+UseParallelGC "-Xmx$HEAP" -cp "$JAR" tlc2.TLC -workers "$WORKERS" \
     -metadir "$meta/$cfg" -config "$cfg.cfg" MC_SmbConnection.tla >"$log" 2>&1
   set -e
   secs=$(( $(date +%s) - start ))

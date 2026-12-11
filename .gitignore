@@ -34,3 +34,9 @@ __pycache__/
 .hypothesis/
 dist/
 bench/results/raw/
+
+# TLC error-trace files (TLC 2.19 has no -noGenerateSpecTE)
+specs/tla/*_TTrace_*.tla
+specs/tla/*_TTrace_*.bin
+specs/tla/SpecTE*
+specs/tla/states/
