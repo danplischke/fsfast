@@ -127,6 +127,8 @@ Final state of the exit criteria:
 - No Python transcript reaches the S3 per-open `block_size` override; only
   the Rust `live_hints` tests cover per-open overrides.
 - F-a0-014 (SMB `pipe_file` counts `bytes_written` twice) is open, low.
-- Open owner decisions 6-12 (PLAN §13) are not decided. A0a/A0b do not
-  depend on their answers (ADR §13): both pin kinds sit behind one switch
-  (`ConcurrencyPins`, now `exact`).
+- Owner decisions 8 (concurrency options are ceilings; `ConcurrencyPins`
+  is now `ceiling`) and 12 (default sizes may change in A0c, gated on the
+  sweep and netem run, with a release note) were decided on 2026-12-11.
+  Decisions 6, 7 and 9-11 (PLAN §13) are open; A0a/A0b do not depend on
+  them (ADR §13).

@@ -96,7 +96,7 @@ Final state of the exit criteria:
   the inner filesystem's hints; the core world always sets `Some(hints)`.
 - Open production findings and DST owner decisions: see "Open findings for
   the owner". Autotuner items (`sch_netem`
-  validation on a runner with netem, owner decisions 6-12): see
+  validation on a runner with netem, owner decisions 6, 7, 9-11): see
   `docs/autotune/a0-status.md` "Open gaps".
 
 ## Close-out runs (sim-worlds track)

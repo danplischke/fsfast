@@ -12,7 +12,8 @@
 //!   exact pin ([`KnobSource::UserPinned`]);
 //! * an explicit concurrency option is an exact pin or a ceiling
 //!   ([`KnobSource::UserCeiling`]) according to [`ConcurrencyPins`], the
-//!   one switch for the open owner decision 8.
+//!   one switch for owner decision 8 (decided: ceiling, see
+//!   [`DEFAULT_CONCURRENCY_PINS`]).
 //!
 //! **No value changes in A0b**: no controller exists, so a pin of either
 //! kind leaves the user's value in place; only the reported source differs.
@@ -159,10 +160,12 @@ impl ConcurrencyPins {
     }
 }
 
-/// Until the owner decides: `Exact`, the conservative reading of fsspec
-/// users' intent (and what every value already is today, since nothing
-/// moves). Changing the answer is this one line plus its tests.
-pub const DEFAULT_CONCURRENCY_PINS: ConcurrencyPins = ConcurrencyPins::Exact;
+/// PLAN decision 8 (owner, 2026-12-11): `Ceiling`. An explicit concurrency
+/// option is an upper bound the tuner may stay below on a congested
+/// endpoint but never exceeds; `autotune=False` or `autotune_bounds` give
+/// exact control. Until a controller exists the effective values are the
+/// same either way; only the reported source (`user-ceiling`) differs.
+pub const DEFAULT_CONCURRENCY_PINS: ConcurrencyPins = ConcurrencyPins::Ceiling;
 
 /// One row of a backend's pin table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -487,6 +490,6 @@ mod tests {
         ] {
             assert!(!s.as_str().is_empty());
         }
-        assert_eq!(DEFAULT_CONCURRENCY_PINS.as_str(), "exact");
+        assert_eq!(DEFAULT_CONCURRENCY_PINS.as_str(), "ceiling");
     }
 }

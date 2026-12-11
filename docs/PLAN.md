@@ -931,14 +931,15 @@ called `profile`: s3fs already uses `profile` for the AWS profile name.
    and the tuner logs what it did with it once per knob. Options that
    change what goes on the wire (`part_size`, `fixed_upload_size`,
    `request_size`, `upload_chunk_size`, a per-open `block_size`) are exact
-   pins. For concurrency-type options (`max_pool_connections`,
-   `limit_per_host`, `max_concurrency`, `upload_concurrency`) there are two
-   possible meanings, and the owner decides which is the default (§13,
-   decision 8): an exact pin, as fsspec users may expect, or a ceiling,
-   which avoids freezing fsfast at s3fs-era workaround values (many users
-   copy `max_pool_connections=10–50`, and fsspec config files and wrapper
-   libraries inject keys, so "key present" does not prove intent). The pin
-   table supports both kinds from A0b. Either way, `stats()` reports the
+   pins. Concurrency-type options (`max_pool_connections`,
+   `limit_per_host`, `max_concurrency`, `upload_concurrency`, SMB/SFTP
+   `max_inflight`, `max_credits`, `connections`) are **ceilings** (§13,
+   decision 8, decided 2026-12-11): the tuner may stay below the user's
+   value but never exceeds it, which avoids freezing fsfast at s3fs-era
+   workaround values (many users copy `max_pool_connections=10–50`, and
+   fsspec config files and wrapper libraries inject keys, so "key present"
+   does not prove intent). The pin table supports both kinds from A0b; the
+   switch is `DEFAULT_CONCURRENCY_PINS`. Either way, `stats()` reports the
    knob as `user-pinned` or `user-ceiling`, `autotune_bounds={"max_concurrency":
    (4, 64)}` gives an explicit range, and `autotune=False` restores
    exact pinning of everything. Per-instance pins are local semaphores on
@@ -1607,7 +1608,7 @@ follows from v0.2.
    directory by default, or only when the user opts in (some clusters put
    home directories on NFS)? *Recommendation: opt-in until A3 has run on a
    multi-worker Dask setup, then on by default.*
-8. **User-set concurrency limits.** Does an explicit `max_concurrency`
+8. **User-set concurrency limits.** *Decided 2026-12-11: ceiling.* Does an explicit `max_concurrency`
    (or `limit_per_host`, `max_pool_connections`, `upload_concurrency`) pin
    the knob exactly, or act as a ceiling for the tuner? This is a genuine
    trade-off, so both sides are stated. *Exact pin:* matches what fsspec
@@ -1634,7 +1635,7 @@ follows from v0.2.
 11. **Real-endpoint budget for the autotuner** (shared with DST_PLAN
     decision 9): emulators do not show S3 prefix scaling, burst credits or
     real egress costs.
-12. **Python S3 read size.** Python S3 `open()` reads with 8 MiB ranged
+12. **Python S3 read size.** *Decided 2026-12-11: yes, gated: a default size changes only when the baseline sweep supports it and its netem run passes, with a release note; explicit user values never change.* Python S3 `open()` reads with 8 MiB ranged
     GETs today (the backend's `IoHints.request_size`); s3fs's
     `default_block_size` (50 MiB), forwarded as explicit, sizes only
     block-cache blocks and upload parts (F-a0-011). A0a keeps all of that;

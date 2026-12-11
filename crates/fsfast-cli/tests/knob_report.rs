@@ -1,8 +1,9 @@
 //! The `knobs()` reports of every backend (ADR-0004 step 6): values equal
 //! the effective values the backend uses, defaults equal a default
 //! instance's values, and sources follow the pin table — absent and
-//! forwarded options are `default`, explicit ones `user-pinned` (exact
-//! concurrency pins are today's default answer to open decision 8).
+//! forwarded options are `default`, explicit wire-shaping ones
+//! `user-pinned` and explicit concurrency ones `user-ceiling` (owner
+//! decision 8: concurrency options are ceilings).
 
 use fsfast_core::{EXPLICIT_KEYS_OPTION, FileSystem, Options, Value};
 use fsfast_engine::tune::pins::{Knob, KnobReport, KnobSource};
@@ -66,7 +67,7 @@ fn s3_defaults_forwarded_and_explicit() {
     let fs = s3(&[("max_concurrency", Value::Int(10)), listed(&[])]);
     check(&fs.knobs(), Knob::StreamsPerRead, 10, KnobSource::Default);
 
-    // The same value set by the user is a pin.
+    // The same value set by the user is a ceiling (decision 8).
     let fs = s3(&[
         ("max_concurrency", Value::Int(10)),
         (
@@ -76,9 +77,9 @@ fn s3_defaults_forwarded_and_explicit() {
         listed(&["max_concurrency", "config_kwargs"]),
     ]);
     let r = fs.knobs();
-    check(&r, Knob::StreamsPerRead, 10, KnobSource::UserPinned);
-    check(&r, Knob::UploadConcurrency, 10, KnobSource::UserPinned);
-    check(&r, Knob::EndpointConcurrency, 50, KnobSource::UserPinned);
+    check(&r, Knob::StreamsPerRead, 10, KnobSource::UserCeiling);
+    check(&r, Knob::UploadConcurrency, 10, KnobSource::UserCeiling);
+    check(&r, Knob::EndpointConcurrency, 50, KnobSource::UserCeiling);
     check(&r, Knob::RequestSize, 8 << 20, KnobSource::Default);
 
     // No list at all (a Rust caller): everything present is explicit.
@@ -129,7 +130,7 @@ fn other_backends_report_their_effective_values() {
     )
     .unwrap();
     let r = az.knobs();
-    check(&r, Knob::UploadConcurrency, 16, KnobSource::UserPinned);
+    check(&r, Knob::UploadConcurrency, 16, KnobSource::UserCeiling);
     check(
         &r,
         Knob::UploadChunkSize,
@@ -161,7 +162,7 @@ fn other_backends_report_their_effective_values() {
     ]))
     .unwrap();
     let r = smb.knobs();
-    check(&r, Knob::SmbMaxInflight, 32, KnobSource::UserPinned);
+    check(&r, Knob::SmbMaxInflight, 32, KnobSource::UserCeiling);
     check(
         &r,
         Knob::SmbReadChunk,
@@ -176,7 +177,7 @@ fn other_backends_report_their_effective_values() {
     ]))
     .unwrap();
     let r = sftp.knobs();
-    check(&r, Knob::Connections, 8, KnobSource::UserPinned);
+    check(&r, Knob::Connections, 8, KnobSource::UserCeiling);
     check(
         &r,
         Knob::SftpMaxInflight,

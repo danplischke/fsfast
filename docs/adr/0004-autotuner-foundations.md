@@ -1022,11 +1022,11 @@ plugs into `SimFs` beside the registry.
 |---|---|
 | PLAN 6: autotune default | Sharing and `restore_cold` hang on the autotune mode, not on its default; `autotune=False` keeps A0b behaviour exactly |
 | PLAN 7: profile persistence default | The profile store is an optional part of `TuneContext` (A3); `None` means memory-only. The `localio` extension is needed either way, because DST tests the store |
-| PLAN 8: concurrency pin kind | `ConcurrencyPins` switch with `DEFAULT_CONCURRENCY_PINS`; both kinds implemented and tested from A0b; no value differs until a controller exists |
+| PLAN 8: concurrency pin kind | `ConcurrencyPins` switch with `DEFAULT_CONCURRENCY_PINS`; both kinds implemented and tested from A0b; no value differs until a controller exists. **Decided 2026-12-11: `Ceiling`** (explicit concurrency options report `user-ceiling`) |
 | PLAN 9: fsfast-only option names | No new option names in A0. The reserved key `_fsfast_explicit` is internal (Python adds it; users never type it). Knob names exist only as `stats()` keys |
 | PLAN 10: objective presets | Nothing in A0 depends on them; `requests_by_class` records what any preset needs |
 | PLAN 11: real-endpoint budget | Not needed for A0 |
-| PLAN 12: Python S3 read size | The class default travels separately (`defaults["block_size"]`, §6), so A0c changes one Python constant with no plumbing; if the owner says no, nothing else changes |
+| PLAN 12: Python S3 read size | The class default travels separately (`defaults["block_size"]`, §6), so A0c changes one Python constant with no plumbing. **Decided 2026-12-11: yes, gated** on the baseline sweep and its netem run, with a release note |
 | DST 3 (retry ambiguity), 4 (contracts) | No retry, write or drop semantics change |
 | DST 5 (local durability) | The profile store fsyncs its own fragments before the rename whatever the local backend does; its crash checker (A3) is strict for the store only |
 | DST 6 (parity vs correctness) | Python keeps forwarding s3fs's class defaults (parity); only their source label changes |

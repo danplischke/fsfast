@@ -46,7 +46,7 @@ def test_stats_has_every_signal_section():
     t = s["tuner"]
     assert t["mode"] == "off"
     assert t["objective"] is None
-    assert t["concurrency_pins"] == "exact"
+    assert t["concurrency_pins"] == "ceiling"
     assert t["decisions"] == 0 and t["probe_requests"] == 0
 
 
@@ -102,14 +102,14 @@ def test_s3_forwarded_default_is_not_a_pin():
     assert knobs["endpoint_concurrency"]["value"] == 256
 
 
-def test_s3_explicit_options_are_pins_with_unchanged_values():
+def test_s3_explicit_options_are_pins_or_ceilings_with_unchanged_values():
     fs = _s3(max_concurrency=10, default_block_size=8 * MiB, config_kwargs={"max_pool_connections": 50})
     knobs = fs.rust.stats()["tuner"]["knobs"]
     assert knobs["streams_per_read"] == {
         "value": 10,
         "default": 16,
-        "source": "user-pinned",
-        "lo": 10,
+        "source": "user-ceiling",
+        "lo": 1,
         "hi": 10,
         "last_change": None,
         "reason": None,
@@ -117,7 +117,7 @@ def test_s3_explicit_options_are_pins_with_unchanged_values():
     assert knobs["part_size"]["value"] == 8 * MiB
     assert knobs["part_size"]["source"] == "user-pinned"
     assert knobs["endpoint_concurrency"]["value"] == 50
-    assert knobs["endpoint_concurrency"]["source"] == "user-pinned"
+    assert knobs["endpoint_concurrency"]["source"] == "user-ceiling"
 
 
 def test_s3_endpoints_empty_before_first_request():
