@@ -502,25 +502,37 @@ def test_large_buffer_arguments_are_copied_without_the_gil(isolated_memory_fs):
     copy_time = time.perf_counter() - t0
     if copy_time < 0.02:
         pytest.skip(f"copy too fast to measure ({copy_time:.3f}s)")
-    gaps = [0.0]
-    stop = threading.Event()
+    def longest_stall() -> float:
+        gaps = [0.0]
+        stop = threading.Event()
 
-    def spin() -> None:
-        last = time.perf_counter()
-        while not stop.is_set():
-            now = time.perf_counter()
-            gaps.append(now - last)
-            last = now
+        def spin() -> None:
+            last = time.perf_counter()
+            while not stop.is_set():
+                now = time.perf_counter()
+                gaps.append(now - last)
+                last = now
 
-    t = threading.Thread(target=spin)
-    t.start()
-    time.sleep(0.05)
-    gaps.clear()
-    isolated_memory_fs.pipe_file("/big", data)
-    stop.set()
-    t.join()
-    assert isolated_memory_fs.size("/big") == len(data)
-    assert max(gaps) < copy_time * 0.6, (max(gaps), copy_time)
+        t = threading.Thread(target=spin)
+        t.start()
+        time.sleep(0.05)
+        gaps.clear()
+        isolated_memory_fs.pipe_file("/big", data)
+        stop.set()
+        t.join()
+        assert isolated_memory_fs.size("/big") == len(data)
+        return max(gaps)
+
+    # A copy that holds the GIL stalls the spinner for the whole copy on every
+    # attempt; a one-off scheduler or page-fault hiccup does not repeat. With
+    # a short copy (fast machines, ~30 ms) a single hiccup can reach 60% of
+    # it, so take the best of up to three attempts.
+    stalls = []
+    for _ in range(3):
+        stalls.append(longest_stall())
+        if stalls[-1] < copy_time * 0.6:
+            break
+    assert min(stalls) < copy_time * 0.6, (stalls, copy_time)
 
 
 def test_zarr_like_use_from_a_loop_in_another_thread(tmp):
