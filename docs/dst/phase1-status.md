@@ -12,7 +12,7 @@ concurrency tier in `docs/dst/concurrency.md`.
 
 | # | Criterion (DST_PLAN Phase 1 "Exit") | Status | Evidence |
 |---|---|---|---|
-| 1a | All **engine** mutants caught | met (close-out) | All engine, core, memory and testkit mutants are now stored patches under `crates/fsfast-sim/mutants/` and re-run by `scripts/dst/mutants.py run` (G-1): block cache slice, readahead slice, uploader offset, `get_file` byte drop, `makedirs` exist_ok, memory `cp_file` truncation and `rm_files` missing-path, each caught by its base world with 0 failures on the unmutated base. The two plan-table mutants (G-2) are planted: `engine-reader-stale-error` (a failed block stays cached and the pending fetch replays the error) is caught by `dst engine` 3000 seeds through `[reader-heal]`; `engine-budget-not-restored-on-cancel` (the uploader's part permit is held across `upload_part` and leaked on cancel) is caught by `dst engine` 1000 seeds through `[budget-leak]`. The concurrency model gaps are closed in `crates/fsfast-models` (`docs/dst/concurrency.md` "closed in close-out"): `elastic_no_overtake` (REV-GAP-2) catches `elastic_overtake`; `aimd_admission` checks `in_flight <= limit` at acquisition; the uploader scenario asserts the `reserve_step` over-commit bound (`Force` only with no own part in flight, at most one forced part) and catches `upload_force_busy`. All 15 generated model mutants are caught. |
+| 1a | All **engine** mutants caught | met (close-out; re-confirmed in the final gate) | All engine, core, memory and testkit mutants are now stored patches under `crates/fsfast-sim/mutants/` and re-run by `scripts/dst/mutants.py run` (G-1): block cache slice, readahead slice, uploader offset, `get_file` byte drop, `makedirs` exist_ok, memory `cp_file` truncation and `rm_files` missing-path, each caught by its base world with 0 failures on the unmutated base. The two plan-table mutants (G-2) are planted: `engine-reader-stale-error` (a failed block stays cached and the pending fetch replays the error) is caught by `dst engine` 3000 seeds through `[reader-heal]`; `engine-budget-not-restored-on-cancel` (the uploader's part permit is held across `upload_part` and leaked on cancel) is caught by `dst engine` 1000 seeds through `[budget-leak]`. The concurrency model gaps are closed in `crates/fsfast-models` (`docs/dst/concurrency.md` "closed in close-out"): `elastic_no_overtake` (REV-GAP-2) catches `elastic_overtake`; `aimd_admission` checks `in_flight <= limit` at acquisition; the uploader scenario asserts the `reserve_step` over-commit bound (`Force` only with no own part in flight, at most one forced part) and catches `upload_force_busy`. All 14 generated model mutants are caught (final gate: `cargo test -p fsfast-models` with the dst.yml `models` settings, 14 of 14 reported caught). The final gate re-ran every engine, core, memory, testkit and CLI patch with the fixed runner: 19 of 19 caught (see "Final gate"). |
 | 1b | All **testkit** mutants caught | partly | `dst run --world testkit --seeds 300`: 0 failing; 25 of the 26 injected semantic faults (`Fault` in `crates/fsfast-sim/src/worlds/testkit.rs`) counted `testkit:caught:*` (including `MkdirAlwaysParents` after the F-p1-012 fix). One known miss remains, `InfoDeepPathsMissing` (F-p1-013, 13 of 300 seeds). The fix-stage verifier judged it an oracle-attribution artefact of the world (`mkdir_rmdir`/`makedirs` do catch it when they run), so a check exists; the world's fault-to-check map still needs widening before the miss counter can go to zero. |
 | 1c | All **first-tier Python** mutants caught | met | `scripts/dst/py-sim.sh mutants` (now delegating to `scripts/dst/mutants.py run py-`, patches under `crates/fsfast-sim/mutants/py-*.patch`): 6 of 6 caught. Close-out: `py-invalidate-below-noop` and `py-cp-file-no-invalidation` were caught only through the Hypothesis example database (`.hypothesis`) left by earlier runs, about 1 run in 3 without it; the runner now deletes the database, the checks run all of `tests/python/test_dst_listings.py`, and the new fixed case `test_recursive_copy_into_a_cached_tree` catches the `_invalidate_below` no-op deterministically (5 of 5 runs for every listings mutant) (keyword destination ignored, `cp_file` without invalidation, ancestors not walked, `commit()` after `discard()`, `makedirs` without invalidation, `_invalidate_below` no-op). `scripts/dst/py-sim.sh test`: 45 passed, 3 xfailed (F-p1-016, F-p1-017 x2). The later-tier Python mutants of §4.5 (exception types with `SSH_FX_BAD_MESSAGE`, per-call options, `readlines(hint)`, transaction temp files) belong to the Tier B Python state machines (DST_PLAN §8.8 oracles), not this tier, and are not implemented. |
 | 1d | All **first-tier CLI** mutants caught, incl. the three criticals | met | The three criticals were planted by hand and caught: `rm -r` through a symlinked directory (local blast-radius test), the bare-root refusal removed (`rm -r sim://`, sim test), `scheme()` slicing `&s[..n]` (local test, panic on `Grüße`); plus two misplaced-copy mutants added in review. Fixed cases for all three live in `crates/fsfast-cli/tests/blast_radius.rs`. `cargo test -p fsfast-cli --test blast_radius`: pass. The five CLI mutants are stored as patches (`cli-rm-follows-symlink`, `cli-rm-bare-root`, `cli-scheme-byte-slice`, `cli-cp-r-into-parent`, `cli-cp-file-into-parent`) and `scripts/dst/mutants.py run cli-` re-runs them (G-1). The other CLI mutants of §4.5 (fail-fast `cp` truncation, URL password echoed) need the backend worlds of later phases. |
@@ -25,7 +25,79 @@ Overall: **Phase 1 is not closed.** Criteria 1a, 1c, 1d, 2, 3 are met
 Criterion 4 is met since the close-out sim-worlds track (G-6), and the
 base-world failures of this review (G-3, G-4, G-5) plus the memory-world
 model gap (H-p1-001) are closed: see "Close-out runs (sim-worlds track)".
-Open: the testkit attribution miss.
+Open: the testkit attribution miss (1b, G-9). Final state of each
+criterion after the close-out gate: see "Final gate".
+
+## Final gate (close-out, 2026-12-11)
+
+Run on the uncommitted tree over f277ff0 after all four close-out tracks
+(sim-worlds, mutants, a0b-adr-steps, a0b-small) had finished. Nothing in the
+tree needed a fix: no formatting or clippy change was made. The `dst`
+binary was built once (`RUSTFLAGS="--cfg tokio_unstable"
+CARGO_TARGET_DIR=target/sim cargo build -p fsfast-sim --release --bin dst`,
+md5 `ba66d6c661fe19d7a7bd86b4c8294364`) and copied aside, so every `dst`
+row below ran the same binary while other tracks kept building.
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all --check` | pass |
+| `cargo clippy --workspace --all-targets -j 2 -- -D warnings` | pass |
+| `RUSTFLAGS="--cfg tokio_unstable" CARGO_TARGET_DIR=target/sim cargo clippy -p fsfast-sim -p fsfast-core -p fsfast-engine -p fsfast-cli -p fsfast-memory -p fsfast-testkit --features fsfast-core/sim,fsfast-engine/sim,fsfast-cli/sim --all-targets -- -D warnings` | pass |
+| same flags, `cargo clippy -p fsfast-py --features sim --all-targets -- -D warnings` | pass |
+| `scripts/dst/lint.sh` | rc 0 (warn-only; `deny-crates.txt` is empty). The site list warns about **4 new shared-state sites** from the A0b tracks with no model or waiver: `crates/fsfast-engine/src/tune/hints.rs::TunedHints` (`AtomicU64`, `parking_lot::Mutex`), `crates/fsfast-py/src/record.rs::ACTIVE`, `::Active`, `::Sink`. "95 sites, 4 new, 0 vanished, 48 without a model or waiver". Not registered here: choosing a model or waiver for each is an owner decision (open below). Release-features check: ok for every target. |
+| dst.yml `dst` job: `dst canaries` | 17 expectations, 0 wrong (interposer true) |
+| dst.yml `dst` job: `dst selfcheck --seeds 20` | 0 divergences (memory, net, core, engine, testkit) |
+| dst.yml `dst` job: `dst run --world W --time-budget 120s --seed-base closeout-final --jobs 2 --check-determinism` for W in memory, net, core, engine, testkit | 0 failing in every world: memory 73,638 seeds, net 205,874, core 136,562, engine 126,821, testkit 21,641 (base `0x729529dfa30a470`). No file written to `target/dst/cases`. |
+| dst.yml `lib-tests` job: `cargo test -p fsfast-sim -j 2` | pass: 34 lib tests, integration tests 4 + 3 + 8 + 6 + 1; 4 ignored, all in `spike_wire` and ignored before this wave: the manual tools `dump`, `sweep`, `first_run`, and `russh_is_deterministic` (ignored without `--cfg tokio_unstable`, as in this plain job) |
+| dst.yml `models` job: `cargo test -p fsfast-models --locked -- --nocapture` with `FSFAST_LOOM_PREEMPTIONS=0 FSFAST_SHUTTLE_ITERS=1000 FSFAST_SHUTTLE_MUTANT_ITERS=20000 PROPTEST_CASES=4096` | pass (11 + 18 tests); 14 of 14 generated model mutants reported caught |
+| dst.yml `models` job: `cargo test -p fsfast-engine --locked --lib "sm::"` | 20 passed |
+| `scripts/dst/mutants.py verify` | 25 patches, 0 stale |
+| `scripts/dst/mutants.py --work <scratch> run --no-models core- engine- memory- testkit- cli-` (the fixed runner: content-synced snapshot, fresh mtimes) | **19 of 19 caught**, every base check 0 failing / pass (15 base checks): CLI 5 (each fails `blast_radius`), `core-coalesced-shifts-pieces` 5 failing, `core-get-file-drops-byte` 43, `core-get-file-eof-probe` 4 (150k seeds; `get_file wrote 14 bytes but read 14 (a read at offset 14 is not a chunk of request_size 8; reads [(0, 8), (8, 6), (14, 0)])`), `core-get-file-retries-short-chunk` 10, `core-makedirs-exist-ok` 79, `engine-blocks-slice` 34, `engine-budget-not-restored-on-cancel` 33 (`[budget-leak]`), `engine-part-task-panics` 131, `engine-readahead-slice` 16, `engine-reader-stale-error` 22 (16 x `[reader-heal]`), `engine-run-parts-hangs` 128 (liveness), `engine-uploader-offset` 158, `memory-cp-file-truncates` 22, `testkit-rm-files-missing` 3 |
+| `cargo test -p fsfast-cli --test knob_values --test knob_report` | pass (A0b knob values unchanged) |
+
+Not run in the gate: the 6 Python patches of the `mutants` job and the
+`py-cli-sim` job (they need the sim build of the extension; the close-out
+mutants track ran them: 6 of 6 caught, 5 of 5 runs for every listings
+mutant; `py-sim.sh test` 45 passed, 3 xfailed). None of the DST jobs has
+run on a CI runner yet.
+
+Final state of the exit criteria:
+
+| # | Final state | Gate evidence |
+|---|---|---|
+| 1a | met | 14/14 model mutants caught (gate run); 25 stored patches apply (`verify`); all 19 engine, core, memory, testkit and CLI patches caught with the fixed runner in one run, every base check 0 failing, including the G-2 pair (`engine-reader-stale-error` via `[reader-heal]`, `engine-budget-not-restored-on-cancel` via `[budget-leak]`) |
+| 1b | **partly** (G-9) | testkit world 0 failing over 21,641 seeds; `InfoDeepPathsMissing` is still a known miss |
+| 1c | met | not re-run in the gate (py-cli-sim job; 6 of 6 caught in the close-out) |
+| 1d | met | 5 of 5 CLI patches caught in the gate's mutant run |
+| 2 | met | unchanged (documents) |
+| 3 | met (across worlds) | unchanged; not re-measured in the gate (no `--coverage` run) |
+| 4 | met, seed-base dependent | the `current_size` points need a lucky base or a longer run in 30k seeds (G-6 note) |
+
+**Stays open after the close-out:**
+
+- G-8 Python tier on real virtual time (`HostFs` is real time; pause
+  failpoints, not seeds).
+- G-9 testkit attribution (`InfoDeepPathsMissing` in `KNOWN_MISSES`;
+  criterion 1b partly).
+- G-10 macOS/Windows fork tiers (DST_PLAN §8.7) not wired.
+- The 6 Python mutants were not re-run with the fixed runner in the gate
+  (19 of 19 non-Python patches and 14 of 14 model mutants were), and the
+  `mutants`, `models` and `py-cli-sim` jobs have never run on a CI runner.
+- `mutants.py`'s `dst` base check accepts an unmutated run that fails for a
+  reason other than the expected tag (it only requires the tag to be
+  absent); G-1 above now says so.
+- G-6 coverage of the `current_size` points depends on the seed base in
+  30k-seed runs.
+- 4 new shared-state sites without a model or waiver (lint above).
+- `fsfast-sim`'s `ProbedLocalIo` does not forward the four new `LocalIo`
+  methods (ADR-0004 note 19).
+- Minor: `copy_read_cost` takes `window`/`request_size` from
+  `swarm.cfg.hints.unwrap_or_default()` while `SimReadHandle` falls back to
+  the inner filesystem's hints; the core world always sets `Some(hints)`.
+- Open production findings and DST owner decisions: see "Open findings for
+  the owner". Autotuner items (human sign-off of ADR-0004, `sch_netem`
+  validation on a runner with netem, owner decisions 6-12): see
+  `docs/autotune/a0-status.md` "Open gaps".
 
 ## Close-out runs (sim-worlds track)
 
@@ -98,12 +170,17 @@ Planted bugs. Each was reverted, and `git diff` shows no change under
 
 ## Open gaps (larger; not fixed here)
 
-- **G-1 Stored mutant set — closed (close-out).** 20 patches under
-  `crates/fsfast-sim/mutants/` (engine 5, core 2, memory 1, testkit 1, CLI 5,
-  Python 6; format in its `README.md`). `scripts/dst/mutants.py` (`list`,
+- **G-1 Stored mutant set — closed (close-out).** 25 patches under
+  `crates/fsfast-sim/mutants/` (engine 7, core 5, memory 1, testkit 1, CLI 5,
+  Python 6; format in its `README.md`; 20 when the builder's full run
+  was made, the sim-worlds track added `core-coalesced-shifts-pieces`,
+  `core-get-file-eof-probe`, `core-get-file-retries-short-chunk`,
+  `engine-part-task-panics`, `engine-run-parts-hangs`). `scripts/dst/mutants.py` (`list`,
   `verify`, `run [ID|prefix]`) applies each to a clean snapshot of the tree
   (`patch -p1 --fuzz=0`; a patch that no longer applies is reported STALE),
-  runs the unmutated base check first (it must pass, else INVALID), runs the
+  runs the unmutated base check first (it must pass, else INVALID; for a
+  `dst` check "pass" means the expected tag is absent from the output, so
+  a base run that fails for another reason is still accepted), runs the
   catching world/test and asserts the expected oracle tag or failing test
   appears; with no selection it also runs `cargo test -p fsfast-models` and
   checks that every model mutant of `crates/fsfast-models/build.rs` is
@@ -140,6 +217,22 @@ Planted bugs. Each was reverted, and `git diff` shows no change under
   but read 110 (the reads below offset 87 returned 110 bytes, not 87;
   reads [(0, 64), (64, 23), (64, 23)])`; reverted. Unit tests
   `worlds::core::tests::copy_read_cost_*`.
+  *Independent review (tightened):* the rule above still accepted one
+  unplanned request: after a non-empty short chunk, an extra empty read at
+  the new end `n` (an EOF probe) passed as "the empty short chunk". A
+  planted probe (`mutants/core-get-file-eof-probe.patch`) survived 0 of
+  150k `core` seeds at base `review3` (and 0 of 30k at review1, review2,
+  closeout1). `copy_read_cost` now also requires every read to be one
+  planned chunk: it starts on a multiple of `request_size` and no offset
+  is read twice. So a read at `n` is possible only when `n` is a chunk
+  boundary (the empty short chunk), and a dropped chunk past `n` read
+  twice fails even inside the window. With it the probe fails 8 of 150k
+  at review3, e.g. `get_file wrote 33 bytes but read 33 (a read at offset
+  33 is not a chunk of request_size 8; reads [(0, 8), (8, 8), (16, 8),
+  (24, 8), (32, 1), (33, 0)])`; reverted. Unmutated: core 30k at
+  review1/review2/closeout1/closeout2 and 300k at review4 0 failing; the
+  stored `core-get-file-retries-short-chunk` mutant is still caught (now
+  as "the chunk at offset 40 was read twice").
 - **G-4 Engine world: injected task panic reaches the world body — closed
   (close-out, harness; no production change).** Decision: the panic must
   stay a panic. The engine contract is explicit:

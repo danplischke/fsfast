@@ -1,0 +1,16 @@
+before cat_us_per_file=3.272 pipe_us_per_file=1.915
+after cat_us_per_file=2.528 pipe_us_per_file=1.814
+before cat_us_per_file=2.503 pipe_us_per_file=1.824
+after cat_us_per_file=3.600 pipe_us_per_file=2.239
+before cat_us_per_file=3.064 pipe_us_per_file=1.844
+after cat_us_per_file=2.591 pipe_us_per_file=1.832
+before cat_us_per_file=2.543 pipe_us_per_file=2.015
+after cat_us_per_file=2.569 pipe_us_per_file=1.874
+before cat_us_per_file=2.900 pipe_us_per_file=2.436
+after cat_us_per_file=3.813 pipe_us_per_file=2.797
+before cat_us_per_file=3.103 pipe_us_per_file=2.440
+after cat_us_per_file=3.387 pipe_us_per_file=2.045
+before cat_us_per_file=2.530 pipe_us_per_file=1.807
+after cat_us_per_file=2.514 pipe_us_per_file=1.811
+before cat_us_per_file=3.633 pipe_us_per_file=2.500
+after cat_us_per_file=2.574 pipe_us_per_file=2.585

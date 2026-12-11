@@ -356,7 +356,12 @@ impl MemLocalIo {
     /// need not exist), creating missing parent directories.
     pub fn insert_symlink(&self, path: impl AsRef<Path>, target: impl AsRef<Path>) {
         let k = key(path.as_ref());
-        let attrs = self.attrs(0o777 | UMASK);
+        // A symlink's own permission bits are always 0o777 on Linux: the
+        // umask does not apply (`self.attrs` would mask it to 0o755).
+        let attrs = Attrs {
+            mode: 0o777,
+            ..self.attrs(0o777)
+        };
         let mut nodes = lock(&self.shared.nodes);
         if let Some(parent) = k.parent() {
             self.mkdirs(&mut nodes, parent, DIR_MODE)

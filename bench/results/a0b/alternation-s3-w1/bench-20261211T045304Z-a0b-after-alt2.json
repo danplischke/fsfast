@@ -1,0 +1,615 @@
+{
+ "meta": {
+  "created_at": "20261211T045304Z",
+  "label": "a0b-after-alt2",
+  "profile": "default",
+  "impls": [
+   "fsfast"
+  ],
+  "workloads": [
+   "W1"
+  ],
+  "fsf": "fsf 0.1.0",
+  "fsf_path": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/after2/fsf",
+  "git": {
+   "sha": "f277ff011007ee7f3d75dd0efa094ac421311f81",
+   "dirty": true
+  },
+  "machine": {
+   "host": "vm",
+   "platform": "Linux-6.18.44-fc-v1523-x86_64-with-glibc2.39",
+   "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+   "cpus": 4,
+   "mem_gib": 15.7,
+   "python": "3.13.18",
+   "loadavg_start": [
+    7.06787109375,
+    8.041015625,
+    8.01123046875
+   ]
+  },
+  "python_packages": {
+   "fsfast": "0.1.0",
+   "fsspec": "2026.9.0",
+   "s3fs": "2026.9.0",
+   "gcsfs": "2026.8.2",
+   "adlfs": "2026.8.0",
+   "smbprotocol": "1.17.0",
+   "paramiko": "5.1.0",
+   "sshfs": "2026.11.0",
+   "asyncssh": "2.24.1",
+   "aiohttp": "3.14.5",
+   "aiobotocore": "3.10.0",
+   "botocore": "1.43.117",
+   "azure-storage-blob": "12.31.1",
+   "cryptography": "50.0.2"
+  },
+  "services": {
+   "s3 (RustFS)": {
+    "container": "fsfast-s3",
+    "image": "rustfs/rustfs:latest",
+    "image_id": "sha256:ee717072290b",
+    "created": "2026-12-11T03:44:47.586230769Z",
+    "labels": {
+     "version": "v1.0.6"
+    },
+    "version": "rustfs 1.0.6"
+   },
+   "gcs (fake-gcs-server)": {
+    "container": "fsfast-gcs",
+    "image": "fsouza/fake-gcs-server:latest",
+    "image_id": "sha256:797ce226d62f",
+    "created": "2026-12-11T03:44:36.601559364Z",
+    "labels": {
+     "org.opencontainers.image.version": "1.56.1"
+    }
+   },
+   "azure (Azurite)": {
+    "container": "fsfast-azure",
+    "image": "mcr.microsoft.com/azure-storage/azurite:latest",
+    "image_id": "sha256:c26024d62bf4",
+    "created": "2026-12-11T03:44:40.883048029Z",
+    "version": "3.38.0"
+   },
+   "smb (Samba smbd)": "Version 4.19.5-Ubuntu",
+   "sftp (OpenSSH sshd)": "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024",
+   "http (nginx)": null,
+   "smbclient": "Version 4.19.5-Ubuntu",
+   "ssh client": "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024",
+   "curl": "curl 8.5.0 (x86_64-pc-linux-gnu) libcurl/8.5.0 OpenSSL/3.0.13 zlib/1.3 brotli/1.1.0 zstd/1.5.5 libidn2/2.3.7 libpsl/0.21.2 (+libidn2/2.3.7) libssh/0.10.6/openssl/zlib nghttp2/1.59.0 librtmp/2.3 OpenLDAP/2.6.10"
+  },
+  "fsf_extra_args": [],
+  "local_dir": "/tmp",
+  "loadavg_end": [
+   6.9833984375,
+   7.98974609375,
+   7.99462890625
+  ]
+ },
+ "params": {
+  "size": 268435456,
+  "chunk": 8388608,
+  "small_count": 1000,
+  "small_size": 4096,
+  "info_count": 1000,
+  "ls_entries": 10000,
+  "ranges": 500,
+  "range_size": 65536,
+  "copy_count": 64,
+  "copy_size": 4194304,
+  "delete_count": 5000,
+  "repeat": 5,
+  "warmup": 1,
+  "concurrency": 32,
+  "seed": 24301
+ },
+ "runs": [
+  {
+   "impl": "fsfast",
+   "target": "s3",
+   "root": "fsbench-20261211t045304z-21659-fsfast",
+   "results": [
+    {
+     "workload": "W1",
+     "name": "seq-read",
+     "description": "read one large object (cat_file)",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.585478,
+      0.590407,
+      0.622124,
+      0.629172,
+      0.599903
+     ],
+     "best_s": 0.585478,
+     "median_s": 0.599903,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 458.489220641972,
+      "median": 447.46446695387755
+     },
+     "ops_per_s": {
+      "best": 1.7080054456069023,
+      "median": 1.6669350376497118
+     },
+     "cpu_s": {
+      "best": 0.374122,
+      "median": 0.388141
+     },
+     "stats_last_iter": {
+      "requests": 35,
+      "errors": 0,
+      "bytes_read": 285212672,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "info": {
+        "count": 1,
+        "mean_us": 814.0,
+        "p50_us": 814.0,
+        "p90_us": 814.0,
+        "p99_us": 814.0,
+        "max_us": 814.0,
+        "bytes": 0,
+        "ttfb_p50_us": 814.0,
+        "ttfb_p99_us": 814.0
+       },
+       "read": {
+        "count": 34,
+        "mean_us": 83040.0,
+        "p50_us": 79189.0,
+        "p90_us": 131072.0,
+        "p99_us": 145986.0,
+        "max_us": 145986.0,
+        "bytes": 285212672,
+        "ttfb_p50_us": 79189.0,
+        "ttfb_p99_us": 145986.0
+       }
+      },
+      "requests_by_class": {
+       "get": 35,
+       "put": 0,
+       "free": 0
+      },
+      "app_limited": 35,
+      "size_buckets": {
+       "read": {
+        "8m_64m": {
+         "count": 34,
+         "ttfb_p50_us": 79189.0,
+         "rate_p50_bps": 72701269
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 3,
+       "errors": 0,
+       "bytes_read": 268435456,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "read": {
+         "count": 2,
+         "mean_us": 260041.00000000003,
+         "p50_us": 98304.0,
+         "p90_us": 427382.0,
+         "p99_us": 427382.0,
+         "max_us": 427382.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        },
+        "open": {
+         "count": 1,
+         "mean_us": 902.0,
+         "p50_us": 902.0,
+         "p90_us": 902.0,
+         "p99_us": 902.0,
+         "max_us": 902.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 2,
+        "put": 1,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [
+       {
+        "key": "http://127.0.0.1:9000",
+        "http_version": "http/1.1",
+        "limit": 64,
+        "in_flight": 0,
+        "available": 64,
+        "owner": "client"
+       }
+      ],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 268435456,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": "client",
+       "knobs": {
+        "request_size": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "streams_per_read": {
+         "value": 10,
+         "default": 16,
+         "source": "default",
+         "lo": 10,
+         "hi": 10,
+         "last_change": null,
+         "reason": null
+        },
+        "endpoint_concurrency": {
+         "value": 256,
+         "default": 256,
+         "source": "default",
+         "lo": 256,
+         "hi": 256,
+         "last_change": null,
+         "reason": null
+        },
+        "part_size": {
+         "value": 16777216,
+         "default": 16777216,
+         "source": "default",
+         "lo": 16777216,
+         "hi": 16777216,
+         "last_change": null,
+         "reason": null
+        },
+        "upload_concurrency": {
+         "value": 10,
+         "default": 16,
+         "source": "default",
+         "lo": 10,
+         "hi": 10,
+         "last_change": null,
+         "reason": null
+        },
+        "copy_part_size": {
+         "value": 67108864,
+         "default": 67108864,
+         "source": "default",
+         "lo": 67108864,
+         "hi": 67108864,
+         "last_change": null,
+         "reason": null
+        },
+        "coalesce_gap": {
+         "value": 1048576,
+         "default": 1048576,
+         "source": "default",
+         "lo": 1048576,
+         "hi": 1048576,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 33554432,
+         "default": 33554432,
+         "source": "default",
+         "lo": 33554432,
+         "hi": 33554432,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W1",
+     "name": "seq-read-open",
+     "description": "read one large object through open() in chunk-sized read() calls",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456,
+      "read_size": 8388608
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.531058,
+      0.433975,
+      0.456769,
+      0.419059,
+      0.511264
+     ],
+     "best_s": 0.419059,
+     "median_s": 0.456769,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 640.5674338028933,
+      "median": 587.6837909321631
+     },
+     "ops_per_s": {
+      "best": 2.3862996466565627,
+      "median": 2.189292724922907
+     },
+     "cpu_s": {
+      "best": 0.194188,
+      "median": 0.205729
+     },
+     "stats_last_iter": {
+      "requests": 33,
+      "errors": 0,
+      "bytes_read": 268435456,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "info": {
+        "count": 1,
+        "mean_us": 1049.0,
+        "p50_us": 1049.0,
+        "p90_us": 1049.0,
+        "p99_us": 1049.0,
+        "max_us": 1049.0,
+        "bytes": 0,
+        "ttfb_p50_us": 1049.0,
+        "ttfb_p99_us": 1049.0
+       },
+       "read": {
+        "count": 32,
+        "mean_us": 57861.0,
+        "p50_us": 54067.0,
+        "p90_us": 106496.0,
+        "p99_us": 129497.0,
+        "max_us": 129497.0,
+        "bytes": 268435456,
+        "ttfb_p50_us": 54067.0,
+        "ttfb_p99_us": 129497.0
+       }
+      },
+      "requests_by_class": {
+       "get": 33,
+       "put": 0,
+       "free": 0
+      },
+      "app_limited": 33,
+      "size_buckets": {
+       "read": {
+        "8m_64m": {
+         "count": 32,
+         "ttfb_p50_us": 54067.0,
+         "rate_p50_bps": 96468992
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 1,
+       "errors": 0,
+       "bytes_read": 268435456,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "open": {
+         "count": 1,
+         "mean_us": 1159.0,
+         "p50_us": 1159.0,
+         "p90_us": 1159.0,
+         "p99_us": 1159.0,
+         "max_us": 1159.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 1,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [
+       {
+        "key": "http://127.0.0.1:9000",
+        "http_version": "http/1.1",
+        "limit": 64,
+        "in_flight": 0,
+        "available": 64,
+        "owner": "client"
+       }
+      ],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 268435456,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 1,
+       "hits": 31,
+       "misses": 1,
+       "resets": 0,
+       "window_bytes_max": 67108864,
+       "bytes_prefetched": 260046848,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": "client",
+       "knobs": {
+        "request_size": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "streams_per_read": {
+         "value": 10,
+         "default": 16,
+         "source": "default",
+         "lo": 10,
+         "hi": 10,
+         "last_change": null,
+         "reason": null
+        },
+        "endpoint_concurrency": {
+         "value": 256,
+         "default": 256,
+         "source": "default",
+         "lo": 256,
+         "hi": 256,
+         "last_change": null,
+         "reason": null
+        },
+        "part_size": {
+         "value": 16777216,
+         "default": 16777216,
+         "source": "default",
+         "lo": 16777216,
+         "hi": 16777216,
+         "last_change": null,
+         "reason": null
+        },
+        "upload_concurrency": {
+         "value": 10,
+         "default": 16,
+         "source": "default",
+         "lo": 10,
+         "hi": 10,
+         "last_change": null,
+         "reason": null
+        },
+        "copy_part_size": {
+         "value": 67108864,
+         "default": 67108864,
+         "source": "default",
+         "lo": 67108864,
+         "hi": 67108864,
+         "last_change": null,
+         "reason": null
+        },
+        "coalesce_gap": {
+         "value": 1048576,
+         "default": 1048576,
+         "source": "default",
+         "lo": 1048576,
+         "hi": 1048576,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 33554432,
+         "default": 33554432,
+         "source": "default",
+         "lo": 33554432,
+         "hi": 33554432,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {
+        "request_size": {
+         "default": 1
+        },
+        "streams_per_read": {
+         "default": 1
+        },
+        "block_cache_blocks": {
+         "default": 1
+        },
+        "cache_strategy": {
+         "default": 1
+        }
+       },
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    }
+   ],
+   "class": "fsfast._s3.S3FileSystem",
+   "wall_s": 7.899,
+   "max_rss_mib": 429.3,
+   "exit_code": 0,
+   "loadavg_before": [
+    7.06787109375,
+    8.041015625,
+    8.01123046875
+   ],
+   "loadavg_after": [
+    6.9833984375,
+    7.98974609375,
+    7.99462890625
+   ],
+   "description": "fsfast.S3FileSystem"
+  }
+ ]
+}

@@ -239,6 +239,136 @@ What changed, by finding:
   of old and new binaries, which was not done.
   `cat_ranges` stays because it also bounds read amplification.
 
+## A0b before/after (2026-12-11)
+
+A0b (ADR-0004: explicit knobs, pin tables, `stats()` signals, the endpoint
+registry, trace recording) must not change performance. This run compares
+the last commit before A0a/A0b (`d45cbfe`) with the close-out tree
+(`f277ff0`), both release builds made the same way, on memory, local, s3,
+sftp and smb, small and large reads and writes (W1-W4 of the `default`
+profile), through fsfast's Python classes and through `fsf`. Raw documents,
+scripts and build notes: [`bench/results/a0b/`](../bench/results/a0b/).
+
+**Verdict: every cell is within noise; no regression was found.** Cells
+whose medians moved by 10% or more in the first run were measured again
+(more rounds, back-to-back before/after pairs and in-process loops), and
+none of the moves reproduced.
+
+Method:
+
+* 5 rounds per side on loopback and 3 per side at 20 ms RTT (s3,
+  toxiproxy delay backend), each round `repeat=5` timed iterations after
+  one warm-up, rounds interleaved ABBA (`before1 after1 after2 before2
+  ...`) so drift hits both sides alike.
+* `bench/a0b_compare.py` pools the iterations of each cell per side.
+  **within noise** means the change of the medians is no larger than the
+  larger interquartile range of the two sides (relative to its median),
+  and the two min-max ranges overlap.
+* Machine load: no build ran during a round (the round script waits for
+  `rustc`/`cargo`/`cbmc`), but other engineers' DST runs (`dst run --jobs
+  2`, about 1.5 cores) ran during most rounds. Load averages were 6-11 on
+  4 cores (`contention-*.txt`). Interleaving spreads this over both sides;
+  it widens the spreads below. Absolute figures are therefore lower than in
+  the tables above and are not comparable with them.
+* An earlier attempt (before the session restart) was discarded: two of
+  its after-rounds failed on a full disk (SMB and SFTP W2), and its after
+  build predated the last change to `fsfast-core`'s range planner.
+* One before-round of the repeat set lost its s3 fsfast W4 cell to RustFS
+  answering `503 ServiceUnavailable` after the retries (hence 25/30).
+
+### Loopback, 5 rounds per side (25 iterations per cell and side)
+
+| net | target | impl | workload | unit | n before/after | median before | median after | change | spread before (min-max, CV) | spread after (min-max, CV) | verdict |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| loopback | local | fsf | W1 seq-read | MB/s | 25/25 | 6342 | 6572 | +3.6% | 4018-9399, 24.3% | 4339-9158, 20.0% | within noise |
+| loopback | local | fsf | W2 seq-write | MB/s | 25/25 | 4444 | 4273 | -3.8% | 2104-4746, 11.7% | 3464-5018, 9.1% | within noise |
+| loopback | local | fsf | W3 small-read | ops/s | 25/25 | 8.054e+04 | 7.55e+04 | -6.3% | 3.953e+04-1e+05, 21.0% | 3.994e+04-1.027e+05, 16.5% | within noise |
+| loopback | local | fsf | W4 small-write | ops/s | 25/25 | 3501 | 3129 | -10.6% | 2941-1.311e+04, 60.2% | 2440-1.267e+04, 67.4% | within noise |
+| loopback | local | fsfast | W1 seq-read | MB/s | 25/25 | 2229 | 2118 | -5.0% | 1947-2748, 9.3% | 1584-2608, 13.3% | within noise |
+| loopback | local | fsfast | W1 seq-read-open | MB/s | 25/25 | 5236 | 4886 | -6.7% | 3901-6930, 13.0% | 4271-6004, 10.9% | within noise |
+| loopback | local | fsfast | W2 seq-write | MB/s | 25/25 | 4583 | 4534 | -1.1% | 1161-5105, 19.3% | 2218-4843, 12.7% | within noise |
+| loopback | local | fsfast | W3 small-read | ops/s | 25/25 | 4.782e+04 | 4.837e+04 | +1.2% | 3.619e+04-7.587e+04, 20.1% | 3.16e+04-6.199e+04, 14.7% | within noise |
+| loopback | local | fsfast | W4 small-write | ops/s | 25/25 | 3575 | 3155 | -11.8% | 2351-3.905e+04, 128.8% | 2397-3894, 12.0% | within noise |
+| loopback | memory | fsf | W1 seq-read | MB/s | 25/25 | 2.618e+07 | 2.547e+07 | -2.7% | 8.032e+06-2.75e+07, 15.7% | 8.729e+06-2.676e+07, 18.7% | within noise |
+| loopback | memory | fsf | W2 seq-write | MB/s | 25/25 | 2264 | 2129 | -6.0% | 1930-2343, 4.5% | 2004-2270, 3.7% | within noise |
+| loopback | memory | fsf | W3 small-read | ops/s | 25/25 | 2.519e+06 | 1.956e+06 | -22.3% | 1.803e+06-2.942e+06, 15.4% | 1.604e+06-2.98e+06, 20.8% | within noise |
+| loopback | memory | fsf | W4 small-write | ops/s | 25/25 | 5.523e+05 | 5.315e+05 | -3.8% | 5.187e+05-6e+05, 3.6% | 2.998e+05-5.995e+05, 27.3% | within noise |
+| loopback | memory | fsfast | W1 seq-read | MB/s | 25/25 | 3174 | 3324 | +4.7% | 880.6-4462, 25.7% | 2354-4018, 13.3% | within noise |
+| loopback | memory | fsfast | W1 seq-read-open | MB/s | 25/25 | 6529 | 6648 | +1.8% | 5663-7211, 5.3% | 4379-6839, 7.7% | within noise |
+| loopback | memory | fsfast | W2 seq-write | MB/s | 25/25 | 2119 | 2103 | -0.7% | 1719-2269, 6.1% | 1587-2190, 6.8% | within noise |
+| loopback | memory | fsfast | W3 small-read | ops/s | 25/25 | 4.99e+05 | 5.084e+05 | +1.9% | 4.067e+05-5.479e+05, 8.1% | 3.291e+05-5.615e+05, 14.8% | within noise |
+| loopback | memory | fsfast | W4 small-write | ops/s | 25/25 | 4.055e+05 | 3.96e+05 | -2.3% | 2.354e+05-4.419e+05, 21.7% | 2.229e+05-4.55e+05, 15.7% | within noise |
+| loopback | s3 | fsf | W1 seq-read | MB/s | 25/25 | 706.6 | 673.5 | -4.7% | 643.2-824.9, 6.7% | 587.6-773.6, 8.4% | within noise |
+| loopback | s3 | fsf | W2 seq-write | MB/s | 25/25 | 270.2 | 301.4 | +11.5% | 154.7-336.2, 16.7% | 167.5-343.6, 16.7% | within noise |
+| loopback | s3 | fsf | W3 small-read | ops/s | 25/25 | 5685 | 5935 | +4.4% | 4877-7392, 13.5% | 4585-6975, 10.1% | within noise |
+| loopback | s3 | fsf | W4 small-write | ops/s | 25/25 | 1420 | 1368 | -3.7% | 1124-2002, 20.5% | 942.9-2092, 24.0% | within noise |
+| loopback | s3 | fsfast | W1 seq-read | MB/s | 25/25 | 514.8 | 511.4 | -0.6% | 438.9-625.5, 8.9% | 400.9-725.7, 18.8% | within noise |
+| loopback | s3 | fsfast | W1 seq-read-open | MB/s | 25/25 | 720.6 | 648.4 | -10.0% | 574.5-799.5, 8.7% | 514.9-952.3, 17.8% | within noise |
+| loopback | s3 | fsfast | W2 seq-write | MB/s | 25/25 | 260.2 | 257.5 | -1.1% | 128.9-316.7, 24.9% | 113.2-310.4, 18.4% | within noise |
+| loopback | s3 | fsfast | W3 small-read | ops/s | 25/25 | 6770 | 5946 | -12.2% | 5514-7736, 8.1% | 4660-7524, 15.1% | within noise |
+| loopback | s3 | fsfast | W4 small-write | ops/s | 25/25 | 1523 | 1363 | -10.5% | 1141-1887, 10.9% | 1049-1720, 12.2% | within noise |
+| loopback | sftp | fsf | W1 seq-read | MB/s | 25/25 | 623.3 | 633.7 | +1.7% | 559.3-843.2, 10.4% | 537.2-880.6, 13.2% | within noise |
+| loopback | sftp | fsf | W2 seq-write | MB/s | 25/25 | 626.3 | 660.2 | +5.4% | 557.7-760.3, 6.8% | 514.4-910.2, 14.4% | within noise |
+| loopback | sftp | fsf | W3 small-read | ops/s | 25/25 | 2.161e+04 | 2.31e+04 | +6.9% | 1.704e+04-2.842e+04, 13.0% | 1.579e+04-3.007e+04, 16.4% | within noise |
+| loopback | sftp | fsf | W4 small-write | ops/s | 25/25 | 3468 | 3850 | +11.0% | 2618-2.275e+04, 102.9% | 2689-5581, 19.4% | within noise |
+| loopback | sftp | fsfast | W1 seq-read | MB/s | 25/25 | 494 | 536.6 | +8.6% | 370-588.1, 11.6% | 218.2-740.3, 23.2% | within noise |
+| loopback | sftp | fsfast | W1 seq-read-open | MB/s | 25/25 | 630.8 | 609.6 | -3.4% | 476.3-876.6, 15.5% | 503.3-983.2, 19.2% | within noise |
+| loopback | sftp | fsfast | W2 seq-write | MB/s | 25/25 | 605.4 | 602.1 | -0.5% | 443.4-778.4, 9.0% | 452.2-989.9, 20.7% | within noise |
+| loopback | sftp | fsfast | W3 small-read | ops/s | 25/25 | 1.425e+04 | 1.477e+04 | +3.7% | 1.153e+04-2.123e+04, 16.9% | 9574-2.03e+04, 19.3% | within noise |
+| loopback | sftp | fsfast | W4 small-write | ops/s | 25/25 | 3137 | 3165 | +0.9% | 2165-6055, 38.9% | 2511-2.126e+04, 102.1% | within noise |
+| loopback | smb | fsf | W1 seq-read | MB/s | 25/25 | 1627 | 1648 | +1.3% | 1419-1939, 8.0% | 1301-2033, 10.0% | within noise |
+| loopback | smb | fsf | W2 seq-write | MB/s | 25/25 | 1951 | 1786 | -8.4% | 1286-2699, 17.7% | 915.3-2345, 19.5% | within noise |
+| loopback | smb | fsf | W3 small-read | ops/s | 25/25 | 1.439e+04 | 1.377e+04 | -4.3% | 9784-2.338e+04, 24.5% | 1.038e+04-1.933e+04, 16.6% | within noise |
+| loopback | smb | fsf | W4 small-write | ops/s | 25/25 | 1686 | 1537 | -8.9% | 1468-2309, 13.0% | 1267-1755, 7.8% | within noise |
+| loopback | smb | fsfast | W1 seq-read | MB/s | 25/25 | 1096 | 1108 | +1.1% | 904.7-1299, 9.5% | 871.8-1323, 9.5% | within noise |
+| loopback | smb | fsfast | W1 seq-read-open | MB/s | 25/25 | 1700 | 1808 | +6.3% | 1421-1925, 6.4% | 1417-2150, 9.9% | within noise |
+| loopback | smb | fsfast | W2 seq-write | MB/s | 25/25 | 1763 | 1888 | +7.1% | 645.2-2303, 22.5% | 1485-2699, 14.2% | within noise |
+| loopback | smb | fsfast | W3 small-read | ops/s | 25/25 | 1.451e+04 | 1.526e+04 | +5.2% | 1.008e+04-2.109e+04, 19.3% | 9349-1.83e+04, 15.3% | within noise |
+| loopback | smb | fsfast | W4 small-write | ops/s | 25/25 | 2453 | 1560 | -36.4% | 1197-3424, 31.3% | 1197-1791, 9.1% | within noise |
+
+### s3 at 20 ms RTT (`--net-profile rtt20`), 3 rounds per side
+
+| net | target | impl | workload | unit | n before/after | median before | median after | change | spread before (min-max, CV) | spread after (min-max, CV) | verdict |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| rtt20 | s3 | fsf | W1 seq-read | MB/s | 15/15 | 421.8 | 429.1 | +1.7% | 371.2-478.7, 6.1% | 387.1-493.4, 6.5% | within noise |
+| rtt20 | s3 | fsf | W2 seq-write | MB/s | 15/15 | 222.6 | 233.6 | +4.9% | 191.3-253.1, 7.0% | 173.9-272.4, 10.2% | within noise |
+| rtt20 | s3 | fsf | W3 small-read | ops/s | 15/15 | 1285 | 1283 | -0.1% | 1245-1315, 1.8% | 1271-1338, 1.6% | within noise |
+| rtt20 | s3 | fsf | W4 small-write | ops/s | 15/15 | 934.3 | 1001 | +7.1% | 816.8-1035, 6.0% | 884.8-1059, 5.1% | within noise |
+| rtt20 | s3 | fsfast | W1 seq-read | MB/s | 15/15 | 327.5 | 328.5 | +0.3% | 304-356.3, 4.8% | 308.5-366.6, 5.0% | within noise |
+| rtt20 | s3 | fsfast | W1 seq-read-open | MB/s | 15/15 | 406.8 | 421.4 | +3.6% | 372.2-437.3, 4.6% | 346.9-447, 6.2% | within noise |
+| rtt20 | s3 | fsfast | W2 seq-write | MB/s | 15/15 | 214.6 | 215 | +0.2% | 141.3-226.3, 9.5% | 156-233.8, 9.7% | within noise |
+| rtt20 | s3 | fsfast | W3 small-read | ops/s | 15/15 | 3222 | 3260 | +1.2% | 2658-3717, 9.6% | 2505-3793, 10.1% | within noise |
+| rtt20 | s3 | fsfast | W4 small-write | ops/s | 15/15 | 1323 | 1240 | -6.3% | 1001-1559, 11.0% | 973.7-1565, 12.0% | within noise |
+
+### Follow-up of the largest median changes
+
+The rule above calls every cell within noise, but some medians moved by 10%
+or more. Each was measured again; none held up:
+
+| cell | first run | follow-up | result |
+|---|---|---|---|
+| smb fsfast W4 small-write | -36.4% | 6 more rounds: -15.4%; 10 back-to-back pairs: **+1.2%** (1471 vs 1488 ops/s) | The before side had a fast mode (2,500-3,100 ops/s) in 5 of its first 11 rounds, all in the first 40 minutes; once it was gone, both builds ran at 1,300-1,800. In tight alternation the two are equal: Samba's state, not the client. |
+| smb fsf W3/W4 (Rust only) | -4.3% / -8.9%; repeat -16.5% / -8.0% | 12 back-to-back `fsf bench` pairs: paired after/before ratio 1.07 (W3) and 0.99 (W4); after faster in 7/12 and 5/12 pairs | equal; both sides drifted down together during the session (W4 from 1,890 to 1,400 ops/s) |
+| memory fsf W3 small-read | -22.3% | 6 rounds: -1.2%; 8 pairs: -2.6% | bimodal on both sides (round medians at about 1.9-2.1M and 2.7-2.9M ops/s; 3 of 5 before rounds and 2 of 5 after rounds in the fast mode) |
+| memory fsfast W3/W4 | +1.9% / -2.3%; repeat -8.6% / -1.2%; 8 pairs -9.2% / -15.9% | in-process loop of `cat`/`pipe` of 1000 x 4 KiB (80 iterations per process, 12 alternating processes, fresh paths): per-file cost 2.68 vs 2.74 µs for `cat` (min 2.51 vs 2.49) and 1.93 vs 1.95 µs for `pipe` (min 1.84 vs 1.85); after slower in 7/12 pairs | the per-call cost is unchanged to within 2%; the workload figures swing with machine load (the Rust-only fsf rows swing the same way) |
+| s3 fsfast W3/W4 | -12.2% / -10.5% | 6 rounds: -1.0% / +3.0% | equal |
+| s3 fsfast W1 seq-read-open | -10.0% | 6 pairs: -7.0% (seq-read -16.1%; round medians 443-659 before, 418-714 after; after ahead in 3 of 6 pairs); at 20 ms RTT +3.6%; client CPU of `cat_file` of 128 MiB, 12 iterations x 8 alternating processes: median 201 vs 204 ms, min 195.0 vs 195.6 ms | RustFS is the bottleneck on loopback (50-60% of a core) and swings with load; the client does the same work |
+| local W4 small-write (both impls) | -11.8% / -10.6% | 8 pairs: -0.5% (fsfast), +10.3% (fsf) | CV over 100% (writeback); equal |
+
+Client CPU per iteration (`cpu_s` of the fsfast rows, median of round
+medians) moved by -7% to +10% across cells with no consistent sign. The two
+larger increases in the first run were not confirmed: smb W4 (+21%) was
+-0.6% in the 10 alternating pairs, local W3 (+10%) was +1.3% in the 8
+pairs.
+
+What A0b adds on the request path, for reference: one `RequestRecord`
+(a few relaxed atomic adds) per request in place of the old
+`record_request`, one uncontended mutex lock to read the live `IoHints`
+once per operation, the endpoint registry's lookup in place of the old
+per-client host map (same lock pattern), a byte counter per HTTP body
+chunk, and a read of the speculative-scope task-local per request. None of
+this shows at the resolution of these measurements.
+
 ## Method
 
 `bench/run.py` (see [bench/README.md](../bench/README.md)) runs each

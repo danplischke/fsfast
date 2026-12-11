@@ -1,0 +1,23 @@
+Mutant: core-get-file-eof-probe
+Tier: simulator
+Source: sim-worlds close-out review (G-3); findings.md H-p1-002
+What: after a non-empty short chunk, get_file sends one extra request at the new end of file to confirm EOF (an unplanned read that returns nothing: the copy_read_cost chunk-boundary rule)
+Check: dst core 150000 [cost-exact-read]
+
+--- a/crates/fsfast-core/src/fs.rs
++++ b/crates/fsfast-core/src/fs.rs
+@@ -447,9 +447,13 @@ pub trait FileSystem: Send + Sync + fmt::Debug + 'static {
+             .buffered(hints.max_concurrency.max(1));
+             while let Some((r, chunk)) = s.next().await {
+                 let chunk = chunk?;
+-                let last = short_chunk_ends_copy(&*h, remote, r, &chunk).await?;
++                let last = short_chunk_ends_copy(&*h, remote, r.clone(), &chunk).await?;
+                 f.write_all(&chunk).await?;
+                 if last {
++                    // MUTANT-PROBE: an extra request at the new end of file to confirm EOF
++                    if !chunk.is_empty() {
++                        let _ = h.read_at(r.start + chunk.len() as u64, (r.end - r.start) as usize).await?;
++                    }
+                     break;
+                 }
+             }

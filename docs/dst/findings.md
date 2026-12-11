@@ -876,7 +876,13 @@ worlds fail (or would hide a bug). Details and evidence in
   - the reads below the written length `n` sum to exactly `n`;
   - at most one read sits at `n`, and it is the empty short chunk;
   - past `n`, fewer than `window` reads are allowed, each at most
-    `request_size`, and only when the copy ended short.
+    `request_size`, and only when the copy ended short;
+  - (independent review) every read is one planned chunk: it starts on a
+    multiple of `request_size` and no offset is read twice. Without this
+    rule an extra empty request at `n` after a non-empty short chunk (an
+    EOF probe) passed as "the empty short chunk": the stored mutant
+    `core-get-file-eof-probe` survived 150k seeds before and fails 8 of
+    150k (base `review3`) after.
 
   A planted mutant (`get_file` retries a short chunk) is caught: 15, 14
   and 19 failing of 30k seeds at closeout1/2/3. Seeds

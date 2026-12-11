@@ -1,0 +1,142 @@
+{
+  "cleanup": {
+    "errors": [],
+    "ran": true,
+    "removed_dirs": 4,
+    "removed_files": 1000
+  },
+  "config": {
+    "block_size": null,
+    "concurrency": 32,
+    "count": 1000,
+    "dest": null,
+    "dirs": null,
+    "file_size": 4096,
+    "info_count": null,
+    "io_concurrency": null,
+    "iterations": 5,
+    "range_size": 262144,
+    "ranges": 256,
+    "seed": 24301,
+    "size": 67108864,
+    "warmup": 1,
+    "workloads": [
+      "W3",
+      "W4"
+    ]
+  },
+  "error": null,
+  "interrupted": false,
+  "prefix": "/data/fsbench-ab-after-12/fsf-bench-1796964378544-21842-ef81c106",
+  "protocol": "smb",
+  "results": [
+    {
+      "best_s": 0.051213066,
+      "bytes_per_iter": 4096000,
+      "description": "read --count files of --file-size, --concurrency in flight",
+      "iterations": 5,
+      "latency_ms": {
+        "count": 5000,
+        "kind": "op",
+        "max": 7.927783,
+        "mean": 1.7280828942000026,
+        "min": 0.111262,
+        "p50": 1.443011,
+        "p90": 3.342761,
+        "p99": 5.016456
+      },
+      "mb_per_s": {
+        "best": 79.97958958364258,
+        "median": 69.50560170011786
+      },
+      "median_s": 0.058930502,
+      "name": "small-read",
+      "ops_per_iter": 1000,
+      "ops_per_s": {
+        "best": 19526.266988193987,
+        "median": 16969.14104006784
+      },
+      "params": {
+        "concurrency": 32,
+        "count": 1000,
+        "file_size": 4096
+      },
+      "stats": {
+        "bytes_read": 20480000,
+        "bytes_written": 0,
+        "errors": 0,
+        "requests": 5000,
+        "requests_by_op": {
+          "read": 5000
+        },
+        "retries": 0,
+        "throttles": 0
+      },
+      "times_s": [
+        0.063308584,
+        0.062632111,
+        0.05307864,
+        0.051213066,
+        0.058930502
+      ],
+      "warmup": 1,
+      "workload": "W3"
+    },
+    {
+      "best_s": 0.707798338,
+      "bytes_per_iter": 4096000,
+      "description": "write --count files of --file-size, --concurrency in flight",
+      "iterations": 5,
+      "latency_ms": {
+        "count": 5000,
+        "kind": "op",
+        "max": 94.863047,
+        "mean": 23.03759624819995,
+        "min": 0.721541,
+        "p50": 18.150647,
+        "p90": 49.020327,
+        "p99": 85.823467
+      },
+      "mb_per_s": {
+        "best": 5.786959053300292,
+        "median": 5.5924835295557305
+      },
+      "median_s": 0.732411634,
+      "name": "small-write",
+      "ops_per_iter": 1000,
+      "ops_per_s": {
+        "best": 1412.8318001221414,
+        "median": 1365.352424207942
+      },
+      "params": {
+        "concurrency": 32,
+        "count": 1000,
+        "file_size": 4096
+      },
+      "stats": {
+        "bytes_read": 0,
+        "bytes_written": 20480000,
+        "errors": 0,
+        "requests": 5000,
+        "requests_by_op": {
+          "write": 5000
+        },
+        "retries": 0,
+        "throttles": 0
+      },
+      "times_s": [
+        0.707798338,
+        0.721616995,
+        0.732411634,
+        0.758187153,
+        0.75181177
+      ],
+      "warmup": 1,
+      "workload": "W4"
+    }
+  ],
+  "started_at": "2026-12-11T04:46:18.545867Z",
+  "tool": "fsf",
+  "url": "smb://127.0.0.1/data/fsbench-ab-after-12",
+  "version": "0.1.0"
+}

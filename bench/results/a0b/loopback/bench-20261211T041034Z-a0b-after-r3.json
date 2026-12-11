@@ -1,0 +1,6385 @@
+{
+ "meta": {
+  "created_at": "20261211T041034Z",
+  "label": "a0b-after-r3",
+  "profile": "default",
+  "impls": [
+   "fsfast",
+   "fsf"
+  ],
+  "workloads": [
+   "W1",
+   "W2",
+   "W3",
+   "W4"
+  ],
+  "fsf": "fsf 0.1.0",
+  "fsf_path": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/after2/fsf",
+  "git": {
+   "sha": "f277ff011007ee7f3d75dd0efa094ac421311f81",
+   "dirty": true
+  },
+  "machine": {
+   "host": "vm",
+   "platform": "Linux-6.18.44-fc-v1523-x86_64-with-glibc2.39",
+   "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+   "cpus": 4,
+   "mem_gib": 15.7,
+   "python": "3.13.18",
+   "loadavg_start": [
+    8.76611328125,
+    8.18115234375,
+    5.34375
+   ]
+  },
+  "python_packages": {
+   "fsfast": "0.1.0",
+   "fsspec": "2026.9.0",
+   "s3fs": "2026.9.0",
+   "gcsfs": "2026.8.2",
+   "adlfs": "2026.8.0",
+   "smbprotocol": "1.17.0",
+   "paramiko": "5.1.0",
+   "sshfs": "2026.11.0",
+   "asyncssh": "2.24.1",
+   "aiohttp": "3.14.5",
+   "aiobotocore": "3.10.0",
+   "botocore": "1.43.117",
+   "azure-storage-blob": "12.31.1",
+   "cryptography": "50.0.2"
+  },
+  "services": {
+   "s3 (RustFS)": {
+    "container": "fsfast-s3",
+    "image": "rustfs/rustfs:latest",
+    "image_id": "sha256:ee717072290b",
+    "created": "2026-12-11T03:44:47.586230769Z",
+    "labels": {
+     "version": "v1.0.6"
+    },
+    "version": "rustfs 1.0.6"
+   },
+   "gcs (fake-gcs-server)": {
+    "container": "fsfast-gcs",
+    "image": "fsouza/fake-gcs-server:latest",
+    "image_id": "sha256:797ce226d62f",
+    "created": "2026-12-11T03:44:36.601559364Z",
+    "labels": {
+     "org.opencontainers.image.version": "1.56.1"
+    }
+   },
+   "azure (Azurite)": {
+    "container": "fsfast-azure",
+    "image": "mcr.microsoft.com/azure-storage/azurite:latest",
+    "image_id": "sha256:c26024d62bf4",
+    "created": "2026-12-11T03:44:40.883048029Z",
+    "version": "3.38.0"
+   },
+   "smb (Samba smbd)": "Version 4.19.5-Ubuntu",
+   "sftp (OpenSSH sshd)": "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024",
+   "http (nginx)": null,
+   "smbclient": "Version 4.19.5-Ubuntu",
+   "ssh client": "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024",
+   "curl": "curl 8.5.0 (x86_64-pc-linux-gnu) libcurl/8.5.0 OpenSSL/3.0.13 zlib/1.3 brotli/1.1.0 zstd/1.5.5 libidn2/2.3.7 libpsl/0.21.2 (+libidn2/2.3.7) libssh/0.10.6/openssl/zlib nghttp2/1.59.0 librtmp/2.3 OpenLDAP/2.6.10"
+  },
+  "fsf_extra_args": [],
+  "local_dir": "/tmp",
+  "loadavg_end": [
+   8.748046875,
+   8.55322265625,
+   5.79736328125
+  ]
+ },
+ "params": {
+  "size": 268435456,
+  "chunk": 8388608,
+  "small_count": 1000,
+  "small_size": 4096,
+  "info_count": 1000,
+  "ls_entries": 10000,
+  "ranges": 500,
+  "range_size": 65536,
+  "copy_count": 64,
+  "copy_size": 4194304,
+  "delete_count": 5000,
+  "repeat": 5,
+  "warmup": 1,
+  "concurrency": 32,
+  "seed": 24301
+ },
+ "runs": [
+  {
+   "impl": "fsfast",
+   "target": "memory",
+   "root": "/fsbench-20261211t041034z-9520-fsfast",
+   "results": [
+    {
+     "workload": "W1",
+     "name": "seq-read",
+     "description": "read one large object (cat_file)",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.074983,
+      0.080318,
+      0.079944,
+      0.077504,
+      0.079514
+     ],
+     "best_s": 0.074983,
+     "median_s": 0.079514,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 3579.950343681091,
+      "median": 3375.9475661334327
+     },
+     "ops_per_s": {
+      "best": 13.336354284290563,
+      "median": 12.576384716232988
+     },
+     "cpu_s": {
+      "best": 0.167678,
+      "median": 0.169001
+     },
+     "stats_last_iter": {
+      "requests": 1,
+      "errors": 0,
+      "bytes_read": 268435456,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "read": {
+        "count": 1,
+        "mean_us": 3.0,
+        "p50_us": 3.0,
+        "p90_us": 3.0,
+        "p99_us": 3.0,
+        "max_us": 3.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 1,
+       "put": 0,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {},
+      "source": "calls",
+      "calls": {
+       "requests": 1,
+       "errors": 0,
+       "bytes_read": 268435456,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "read": {
+         "count": 1,
+         "mean_us": 3.0,
+         "p50_us": 3.0,
+         "p90_us": 3.0,
+         "p99_us": 3.0,
+         "max_us": 3.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 1,
+        "put": 0,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 0,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {},
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W1",
+     "name": "seq-read-open",
+     "description": "read one large object through open() in chunk-sized read() calls",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456,
+      "read_size": 8388608
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.040577,
+      0.039566,
+      0.039752,
+      0.039252,
+      0.040138
+     ],
+     "best_s": 0.039252,
+     "median_s": 0.039752,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 6838.729262908622,
+      "median": 6752.767910695501
+     },
+     "ops_per_s": {
+      "best": 25.47625177692109,
+      "median": 25.15602078547888
+     },
+     "cpu_s": {
+      "best": 0.039893,
+      "median": 0.040418
+     },
+     "stats_last_iter": {
+      "requests": 1,
+      "errors": 0,
+      "bytes_read": 268435456,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "open": {
+        "count": 1,
+        "mean_us": 8.0,
+        "p50_us": 8.0,
+        "p90_us": 8.0,
+        "p99_us": 8.0,
+        "max_us": 8.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 0,
+       "put": 1,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {},
+      "source": "calls",
+      "calls": {
+       "requests": 1,
+       "errors": 0,
+       "bytes_read": 268435456,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "open": {
+         "count": 1,
+         "mean_us": 8.0,
+         "p50_us": 8.0,
+         "p90_us": 8.0,
+         "p99_us": 8.0,
+         "max_us": 8.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 1,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 33554432,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 1,
+       "hits": 31,
+       "misses": 1,
+       "resets": 0,
+       "window_bytes_max": 33554432,
+       "bytes_prefetched": 260046848,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {},
+       "opens": {
+        "request_size": {
+         "default": 1
+        },
+        "streams_per_read": {
+         "default": 1
+        },
+        "block_cache_blocks": {
+         "default": 1
+        },
+        "cache_strategy": {
+         "default": 1
+        }
+       },
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W2",
+     "name": "seq-write",
+     "description": "write one large object through open('wb') in chunk-sized write() calls",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456,
+      "write_size": 8388608
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.130474,
+      0.127642,
+      0.127458,
+      0.127909,
+      0.137808
+     ],
+     "best_s": 0.127458,
+     "median_s": 0.127909,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 2106.073310090336,
+      "median": 2098.6486315956186
+     },
+     "ops_per_s": {
+      "best": 7.8457344699290985,
+      "median": 7.81807538716353
+     },
+     "cpu_s": {
+      "best": 0.126767,
+      "median": 0.127357
+     },
+     "stats_last_iter": {
+      "requests": 2,
+      "errors": 0,
+      "bytes_read": 0,
+      "bytes_written": 268435456,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "open": {
+        "count": 1,
+        "mean_us": 45.0,
+        "p50_us": 45.0,
+        "p90_us": 45.0,
+        "p99_us": 45.0,
+        "max_us": 45.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       },
+       "close": {
+        "count": 1,
+        "mean_us": 137592.0,
+        "p50_us": 137592.0,
+        "p90_us": 137592.0,
+        "p99_us": 137592.0,
+        "max_us": 137592.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 0,
+       "put": 2,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {},
+      "source": "calls",
+      "calls": {
+       "requests": 2,
+       "errors": 0,
+       "bytes_read": 0,
+       "bytes_written": 268435456,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "open": {
+         "count": 1,
+         "mean_us": 45.0,
+         "p50_us": 45.0,
+         "p90_us": 45.0,
+         "p99_us": 45.0,
+         "max_us": 45.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        },
+        "close": {
+         "count": 1,
+         "mean_us": 137592.0,
+         "p50_us": 137592.0,
+         "p90_us": 137592.0,
+         "p99_us": 137592.0,
+         "max_us": 137592.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 2,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 33554432,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {},
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W3",
+     "name": "small-read",
+     "description": "cat() of small_count small files",
+     "impl": "fsfast",
+     "params": {
+      "count": 1000,
+      "file_size": 4096
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.002105,
+      0.001942,
+      0.001808,
+      0.001787,
+      0.001781
+     ],
+     "best_s": 0.001781,
+     "median_s": 0.001808,
+     "bytes_per_iter": 4096000,
+     "ops_per_iter": 1000,
+     "mb_per_s": {
+      "best": 2299.7166338652805,
+      "median": 2265.0720469469707
+     },
+     "ops_per_s": {
+      "best": 561454.2563147658,
+      "median": 552996.1052116627
+     },
+     "cpu_s": {
+      "best": 0.001787,
+      "median": 0.001814
+     },
+     "stats_last_iter": {
+      "requests": 1000,
+      "errors": 0,
+      "bytes_read": 4096000,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "read": {
+        "count": 1000,
+        "mean_us": 0.0,
+        "p50_us": 0.0,
+        "p90_us": 0.0,
+        "p99_us": 0.0,
+        "max_us": 4.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 1000,
+       "put": 0,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {},
+      "source": "calls",
+      "calls": {
+       "requests": 1000,
+       "errors": 0,
+       "bytes_read": 4096000,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "read": {
+         "count": 1000,
+         "mean_us": 0.0,
+         "p50_us": 0.0,
+         "p90_us": 0.0,
+         "p99_us": 0.0,
+         "max_us": 4.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 1000,
+        "put": 0,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 33554432,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {},
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W4",
+     "name": "small-write",
+     "description": "pipe() of small_count small files",
+     "impl": "fsfast",
+     "params": {
+      "count": 1000,
+      "file_size": 4096
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.002224,
+      0.002198,
+      0.002241,
+      0.002391,
+      0.002288
+     ],
+     "best_s": 0.002198,
+     "median_s": 0.002241,
+     "bytes_per_iter": 4096000,
+     "ops_per_iter": 1000,
+     "mb_per_s": {
+      "best": 1863.7742976672737,
+      "median": 1828.0801320123182
+     },
+     "ops_per_s": {
+      "best": 455023.02189142426,
+      "median": 446308.62597956986
+     },
+     "cpu_s": {
+      "best": 0.002203,
+      "median": 0.002247
+     },
+     "stats_last_iter": {
+      "requests": 1000,
+      "errors": 0,
+      "bytes_read": 0,
+      "bytes_written": 4096000,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "write": {
+        "count": 1000,
+        "mean_us": 1.0,
+        "p50_us": 1.0,
+        "p90_us": 1.0,
+        "p99_us": 2.0,
+        "max_us": 25.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 0,
+       "put": 1000,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {},
+      "source": "calls",
+      "calls": {
+       "requests": 1000,
+       "errors": 0,
+       "bytes_read": 0,
+       "bytes_written": 4096000,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "write": {
+         "count": 1000,
+         "mean_us": 1.0,
+         "p50_us": 1.0,
+         "p90_us": 1.0,
+         "p99_us": 2.0,
+         "max_us": 25.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 1000,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 33554432,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {},
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    }
+   ],
+   "class": "fsfast._memory.MemoryFileSystem",
+   "wall_s": 2.159,
+   "max_rss_mib": 569.1,
+   "exit_code": 0,
+   "loadavg_before": [
+    8.38427734375,
+    8.111328125,
+    5.33642578125
+   ],
+   "loadavg_after": [
+    8.38427734375,
+    8.111328125,
+    5.33642578125
+   ],
+   "description": "fsfast.MemoryFileSystem"
+  },
+  {
+   "impl": "fsf",
+   "target": "memory",
+   "results": [
+    {
+     "best_s": 1.0268e-05,
+     "bytes_per_iter": 268435456,
+     "description": "large sequential read of one --size file (parallel ranged reads)",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5,
+      "kind": "iteration",
+      "max": 0.010922,
+      "mean": 0.0105328,
+      "min": 0.010227,
+      "p50": 0.0105,
+      "p90": 0.010922,
+      "p99": 0.010922
+     },
+     "mb_per_s": {
+      "best": 26142915.46552396,
+      "median": 25468259.58254269
+     },
+     "median_s": 1.054e-05,
+     "name": "seq-read",
+     "ops_per_iter": 1,
+     "ops_per_s": {
+      "best": 97389.94935722633,
+      "median": 94876.66034155597
+     },
+     "params": {
+      "block_size": null,
+      "io_concurrency": null,
+      "size": 268435456
+     },
+     "stats": null,
+     "times_s": [
+      1.0966e-05,
+      1.054e-05,
+      1.0275e-05,
+      1.0823e-05,
+      1.0268e-05
+     ],
+     "warmup": 1,
+     "workload": "W1",
+     "impl": "fsf",
+     "fsf_group": "big"
+    },
+    {
+     "best_s": 0.119049951,
+     "bytes_per_iter": 268435456,
+     "description": "large sequential write of one --size file (--block-size chunks)",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5,
+      "kind": "iteration",
+      "max": 133.974435,
+      "mean": 125.89695999999999,
+      "min": 119.049094,
+      "p50": 123.850894,
+      "p90": 133.974435,
+      "p99": 133.974435
+     },
+     "mb_per_s": {
+      "best": 2254.813662208059,
+      "median": 2167.3962805529304
+     },
+     "median_s": 0.123851581,
+     "name": "seq-write",
+     "ops_per_iter": 1,
+     "ops_per_s": {
+      "best": 8.399835460663063,
+      "median": 8.074180336866268
+     },
+     "params": {
+      "block_size": 4194304,
+      "size": 268435456
+     },
+     "stats": null,
+     "times_s": [
+      0.131853813,
+      0.133975295,
+      0.123851581,
+      0.119049951,
+      0.120758322
+     ],
+     "warmup": 1,
+     "workload": "W2",
+     "impl": "fsf",
+     "fsf_group": "big"
+    },
+    {
+     "best_s": 0.000346188,
+     "bytes_per_iter": 4096000,
+     "description": "read --count files of --file-size, --concurrency in flight",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5000,
+      "kind": "op",
+      "max": 0.012768,
+      "mean": 0.00021026119999999912,
+      "min": 0.000132,
+      "p50": 0.000204,
+      "p90": 0.000234,
+      "p99": 0.000276
+     },
+     "mb_per_s": {
+      "best": 11831.72149236831,
+      "median": 11216.693594764081
+     },
+     "median_s": 0.00036517,
+     "name": "small-read",
+     "ops_per_iter": 1000,
+     "ops_per_s": {
+      "best": 2888603.8799727317,
+      "median": 2738450.5846591997
+     },
+     "params": {
+      "concurrency": 32,
+      "count": 1000,
+      "file_size": 4096
+     },
+     "stats": null,
+     "times_s": [
+      0.000366374,
+      0.000346188,
+      0.000346695,
+      0.000386971,
+      0.00036517
+     ],
+     "warmup": 1,
+     "workload": "W3",
+     "impl": "fsf",
+     "fsf_group": "small"
+    },
+    {
+     "best_s": 0.001680246,
+     "bytes_per_iter": 4096000,
+     "description": "write --count files of --file-size, --concurrency in flight",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5000,
+      "kind": "op",
+      "max": 0.071726,
+      "mean": 0.001528713800000005,
+      "min": 0.00135,
+      "p50": 0.001428,
+      "p90": 0.001609,
+      "p99": 0.002528
+     },
+     "mb_per_s": {
+      "best": 2437.7382835608596,
+      "median": 2430.6037700468437
+     },
+     "median_s": 0.001685178,
+     "name": "small-write",
+     "ops_per_iter": 1000,
+     "ops_per_s": {
+      "best": 595150.9481349755,
+      "median": 593409.1235465927
+     },
+     "params": {
+      "concurrency": 32,
+      "count": 1000,
+      "file_size": 4096
+     },
+     "stats": null,
+     "times_s": [
+      0.001799847,
+      0.001680246,
+      0.001683023,
+      0.001685178,
+      0.001692845
+     ],
+     "warmup": 1,
+     "workload": "W4",
+     "impl": "fsf",
+     "fsf_group": "small"
+    }
+   ],
+   "groups": [
+    {
+     "group": "big",
+     "url": "memory://fsbench-20261211t041034z-9520-fsf-big",
+     "config": {
+      "block_size": null,
+      "concurrency": 32,
+      "count": 256,
+      "dest": null,
+      "dirs": null,
+      "file_size": 16384,
+      "info_count": null,
+      "io_concurrency": null,
+      "iterations": 5,
+      "range_size": 65536,
+      "ranges": 500,
+      "seed": 24301,
+      "size": 268435456,
+      "warmup": 1,
+      "workloads": [
+       "W1",
+       "W2"
+      ]
+     },
+     "cleanup": {
+      "errors": [],
+      "ran": true,
+      "removed_dirs": 4,
+      "removed_files": 1
+     },
+     "error": null,
+     "exit_code": 0
+    },
+    {
+     "group": "small",
+     "url": "memory://fsbench-20261211t041034z-9520-fsf-small",
+     "config": {
+      "block_size": null,
+      "concurrency": 32,
+      "count": 1000,
+      "dest": null,
+      "dirs": null,
+      "file_size": 4096,
+      "info_count": null,
+      "io_concurrency": null,
+      "iterations": 5,
+      "range_size": 262144,
+      "ranges": 256,
+      "seed": 24301,
+      "size": 67108864,
+      "warmup": 1,
+      "workloads": [
+       "W3",
+       "W4"
+      ]
+     },
+     "cleanup": {
+      "errors": [],
+      "ran": true,
+      "removed_dirs": 4,
+      "removed_files": 1000
+     },
+     "error": null,
+     "exit_code": 0
+    }
+   ],
+   "version": "0.1.0",
+   "wall_s": 0.992,
+   "loadavg_before": [
+    8.38427734375,
+    8.111328125,
+    5.33642578125
+   ],
+   "loadavg_after": [
+    8.38427734375,
+    8.111328125,
+    5.33642578125
+   ]
+  },
+  {
+   "impl": "fsfast",
+   "target": "local",
+   "root": "/tmp/fsbench-20261211t041034z-9520-fsfast",
+   "results": [
+    {
+     "workload": "W1",
+     "name": "seq-read",
+     "description": "read one large object (cat_file)",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.125995,
+      0.114904,
+      0.103667,
+      0.109191,
+      0.108853
+     ],
+     "best_s": 0.103667,
+     "median_s": 0.109191,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 2589.3954724130012,
+      "median": 2458.392968277281
+     },
+     "ops_per_s": {
+      "best": 9.646249832261358,
+      "median": 9.158227474530342
+     },
+     "cpu_s": {
+      "best": 0.223284,
+      "median": 0.229588
+     },
+     "stats_last_iter": {
+      "requests": 3,
+      "errors": 0,
+      "bytes_read": 268435456,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "info": {
+        "count": 1,
+        "mean_us": 20.0,
+        "p50_us": 20.0,
+        "p90_us": 20.0,
+        "p99_us": 20.0,
+        "max_us": 20.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       },
+       "read": {
+        "count": 1,
+        "mean_us": 42528.0,
+        "p50_us": 42528.0,
+        "p90_us": 42528.0,
+        "p99_us": 42528.0,
+        "max_us": 42528.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       },
+       "open": {
+        "count": 1,
+        "mean_us": 15.0,
+        "p50_us": 15.0,
+        "p90_us": 15.0,
+        "p99_us": 15.0,
+        "max_us": 15.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 2,
+       "put": 1,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {},
+      "source": "calls",
+      "calls": {
+       "requests": 3,
+       "errors": 0,
+       "bytes_read": 268435456,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "info": {
+         "count": 1,
+         "mean_us": 20.0,
+         "p50_us": 20.0,
+         "p90_us": 20.0,
+         "p99_us": 20.0,
+         "max_us": 20.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        },
+        "read": {
+         "count": 1,
+         "mean_us": 42528.0,
+         "p50_us": 42528.0,
+         "p90_us": 42528.0,
+         "p99_us": 42528.0,
+         "max_us": 42528.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        },
+        "open": {
+         "count": 1,
+         "mean_us": 15.0,
+         "p50_us": 15.0,
+         "p90_us": 15.0,
+         "p99_us": 15.0,
+         "max_us": 15.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 2,
+        "put": 1,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 0,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {},
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W1",
+     "name": "seq-read-open",
+     "description": "read one large object through open() in chunk-sized read() calls",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456,
+      "read_size": 8388608
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.051169,
+      0.061532,
+      0.051163,
+      0.059132,
+      0.044707
+     ],
+     "best_s": 0.044707,
+     "median_s": 0.051169,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 6004.332837854081,
+      "median": 5246.102151840583
+     },
+     "ops_per_s": {
+      "best": 22.3678828695941,
+      "median": 19.543253450991894
+     },
+     "cpu_s": {
+      "best": 0.083388,
+      "median": 0.089293
+     },
+     "stats_last_iter": {
+      "requests": 1,
+      "errors": 0,
+      "bytes_read": 268435456,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "open": {
+        "count": 1,
+        "mean_us": 30.0,
+        "p50_us": 30.0,
+        "p90_us": 30.0,
+        "p99_us": 30.0,
+        "max_us": 30.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 0,
+       "put": 1,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {},
+      "source": "calls",
+      "calls": {
+       "requests": 1,
+       "errors": 0,
+       "bytes_read": 268435456,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "open": {
+         "count": 1,
+         "mean_us": 30.0,
+         "p50_us": 30.0,
+         "p90_us": 30.0,
+         "p99_us": 30.0,
+         "max_us": 30.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 1,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 33554432,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 1,
+       "hits": 31,
+       "misses": 1,
+       "resets": 0,
+       "window_bytes_max": 33554432,
+       "bytes_prefetched": 260046848,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {},
+       "opens": {
+        "request_size": {
+         "default": 1
+        },
+        "streams_per_read": {
+         "default": 1
+        },
+        "block_cache_blocks": {
+         "default": 1
+        },
+        "cache_strategy": {
+         "default": 1
+        }
+       },
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W2",
+     "name": "seq-write",
+     "description": "write one large object through open('wb') in chunk-sized write() calls",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456,
+      "write_size": 8388608
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.057671,
+      0.075229,
+      0.058408,
+      0.056591,
+      0.059527
+     ],
+     "best_s": 0.056591,
+     "median_s": 0.058408,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 4743.460080499601,
+      "median": 4595.852619665108
+     },
+     "ops_per_s": {
+      "best": 17.67076581902653,
+      "median": 17.120885177199202
+     },
+     "cpu_s": {
+      "best": 0.055426,
+      "median": 0.057699
+     },
+     "stats_last_iter": {
+      "requests": 2,
+      "errors": 0,
+      "bytes_read": 0,
+      "bytes_written": 268435456,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "open": {
+        "count": 1,
+        "mean_us": 127.0,
+        "p50_us": 127.0,
+        "p90_us": 127.0,
+        "p99_us": 127.0,
+        "max_us": 127.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       },
+       "close": {
+        "count": 1,
+        "mean_us": 2634.0,
+        "p50_us": 2634.0,
+        "p90_us": 2634.0,
+        "p99_us": 2634.0,
+        "max_us": 2634.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 0,
+       "put": 2,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {},
+      "source": "calls",
+      "calls": {
+       "requests": 2,
+       "errors": 0,
+       "bytes_read": 0,
+       "bytes_written": 268435456,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "open": {
+         "count": 1,
+         "mean_us": 127.0,
+         "p50_us": 127.0,
+         "p90_us": 127.0,
+         "p99_us": 127.0,
+         "max_us": 127.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        },
+        "close": {
+         "count": 1,
+         "mean_us": 2634.0,
+         "p50_us": 2634.0,
+         "p90_us": 2634.0,
+         "p99_us": 2634.0,
+         "max_us": 2634.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 2,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 33554432,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {},
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W3",
+     "name": "small-read",
+     "description": "cat() of small_count small files",
+     "impl": "fsfast",
+     "params": {
+      "count": 1000,
+      "file_size": 4096
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.020949,
+      0.020519,
+      0.020673,
+      0.016131,
+      0.021635
+     ],
+     "best_s": 0.016131,
+     "median_s": 0.020673,
+     "bytes_per_iter": 4096000,
+     "ops_per_iter": 1000,
+     "mb_per_s": {
+      "best": 253.91633084764268,
+      "median": 198.13180476458314
+     },
+     "ops_per_s": {
+      "best": 61991.291710850266,
+      "median": 48372.022647603306
+     },
+     "cpu_s": {
+      "best": 0.026029,
+      "median": 0.028505
+     },
+     "stats_last_iter": {
+      "requests": 1000,
+      "errors": 0,
+      "bytes_read": 4096000,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "read": {
+        "count": 1000,
+        "mean_us": 61.0,
+        "p50_us": 47.0,
+        "p90_us": 106.0,
+        "p99_us": 180.0,
+        "max_us": 3361.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 1000,
+       "put": 0,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {},
+      "source": "calls",
+      "calls": {
+       "requests": 1000,
+       "errors": 0,
+       "bytes_read": 4096000,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "read": {
+         "count": 1000,
+         "mean_us": 61.0,
+         "p50_us": 47.0,
+         "p90_us": 106.0,
+         "p99_us": 180.0,
+         "max_us": 3361.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 1000,
+        "put": 0,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 33554432,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {},
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W4",
+     "name": "small-write",
+     "description": "pipe() of small_count small files",
+     "impl": "fsfast",
+     "params": {
+      "count": 1000,
+      "file_size": 4096
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.270471,
+      0.275087,
+      0.274815,
+      0.286834,
+      0.295064
+     ],
+     "best_s": 0.270471,
+     "median_s": 0.275087,
+     "bytes_per_iter": 4096000,
+     "ops_per_iter": 1000,
+     "mb_per_s": {
+      "best": 15.143964848469707,
+      "median": 14.889829547726471
+     },
+     "ops_per_s": {
+      "best": 3697.257043083425,
+      "median": 3635.212291925408
+     },
+     "cpu_s": {
+      "best": 0.484034,
+      "median": 0.509001
+     },
+     "stats_last_iter": {
+      "requests": 1000,
+      "errors": 0,
+      "bytes_read": 0,
+      "bytes_written": 4096000,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "write": {
+        "count": 1000,
+        "mean_us": 1560.0,
+        "p50_us": 1198.0,
+        "p90_us": 3185.0,
+        "p99_us": 6016.0,
+        "max_us": 8981.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 0,
+       "put": 1000,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {},
+      "source": "calls",
+      "calls": {
+       "requests": 1000,
+       "errors": 0,
+       "bytes_read": 0,
+       "bytes_written": 4096000,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "write": {
+         "count": 1000,
+         "mean_us": 1560.0,
+         "p50_us": 1198.0,
+         "p90_us": 3185.0,
+         "p99_us": 6016.0,
+         "max_us": 8981.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 1000,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 33554432,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {},
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    }
+   ],
+   "class": "fsfast._local.LocalFileSystem",
+   "wall_s": 4.242,
+   "max_rss_mib": 421.6,
+   "exit_code": 0,
+   "loadavg_before": [
+    8.38427734375,
+    8.111328125,
+    5.33642578125
+   ],
+   "loadavg_after": [
+    7.95263671875,
+    8.0263671875,
+    5.32373046875
+   ],
+   "description": "fsfast.LocalFileSystem"
+  },
+  {
+   "impl": "fsf",
+   "target": "local",
+   "results": [
+    {
+     "best_s": 0.039307089,
+     "bytes_per_iter": 268435456,
+     "description": "large sequential read of one --size file (parallel ranged reads)",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5,
+      "kind": "iteration",
+      "max": 52.375946,
+      "mean": 47.4273866,
+      "min": 39.306234,
+      "p50": 48.607812,
+      "p90": 52.375946,
+      "p99": 52.375946
+     },
+     "mb_per_s": {
+      "best": 6829.186867539338,
+      "median": 5522.375741408054
+     },
+     "median_s": 0.048608691,
+     "name": "seq-read",
+     "ops_per_iter": 1,
+     "ops_per_s": {
+      "best": 25.440703584027805,
+      "median": 20.57245277392884
+     },
+     "params": {
+      "block_size": null,
+      "io_concurrency": null,
+      "size": 268435456
+     },
+     "stats": null,
+     "times_s": [
+      0.048608691,
+      0.049974253,
+      0.0523767,
+      0.039307089,
+      0.046874167
+     ],
+     "warmup": 1,
+     "workload": "W1",
+     "impl": "fsf",
+     "fsf_group": "big"
+    },
+    {
+     "best_s": 0.053491365,
+     "bytes_per_iter": 268435456,
+     "description": "large sequential write of one --size file (--block-size chunks)",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5,
+      "kind": "iteration",
+      "max": 68.32521,
+      "mean": 59.9783796,
+      "min": 53.490185,
+      "p50": 59.275653,
+      "p90": 68.32521,
+      "p99": 68.32521
+     },
+     "mb_per_s": {
+      "best": 5018.29512109104,
+      "median": 4528.546996735018
+     },
+     "median_s": 0.059276288,
+     "name": "seq-write",
+     "ops_per_iter": 1,
+     "ops_per_s": {
+      "best": 18.694606129419206,
+      "median": 16.8701521930658
+     },
+     "params": {
+      "block_size": 4194304,
+      "size": 268435456
+     },
+     "stats": null,
+     "times_s": [
+      0.059276288,
+      0.057144936,
+      0.06165794,
+      0.068326765,
+      0.053491365
+     ],
+     "warmup": 1,
+     "workload": "W2",
+     "impl": "fsf",
+     "fsf_group": "big"
+    },
+    {
+     "best_s": 0.012393101,
+     "bytes_per_iter": 4096000,
+     "description": "read --count files of --file-size, --concurrency in flight",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5000,
+      "kind": "op",
+      "max": 2.18816,
+      "mean": 0.22120443399999995,
+      "min": 0.009533,
+      "p50": 0.214147,
+      "p90": 0.389235,
+      "p99": 0.733371
+     },
+     "mb_per_s": {
+      "best": 330.5064648468531,
+      "median": 289.0054522261499
+     },
+     "median_s": 0.014172743,
+     "name": "small-read",
+     "ops_per_iter": 1000,
+     "ops_per_s": {
+      "best": 80690.05489425124,
+      "median": 70557.97173489987
+     },
+     "params": {
+      "concurrency": 32,
+      "count": 1000,
+      "file_size": 4096
+     },
+     "stats": null,
+     "times_s": [
+      0.014985351,
+      0.012393101,
+      0.013259414,
+      0.014172743,
+      0.015344821
+     ],
+     "warmup": 1,
+     "workload": "W3",
+     "impl": "fsf",
+     "fsf_group": "small"
+    },
+    {
+     "best_s": 0.335183917,
+     "bytes_per_iter": 4096000,
+     "description": "write --count files of --file-size, --concurrency in flight",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5000,
+      "kind": "op",
+      "max": 84.403658,
+      "mean": 11.248130510599994,
+      "min": 0.02145,
+      "p50": 2.755279,
+      "p90": 41.188535,
+      "p99": 66.668277
+     },
+     "mb_per_s": {
+      "best": 12.220156732639413,
+      "median": 11.611717469144873
+     },
+     "median_s": 0.352747129,
+     "name": "small-write",
+     "ops_per_iter": 1000,
+     "ops_per_s": {
+      "best": 2983.4367023045443,
+      "median": 2834.8919602404476
+     },
+     "params": {
+      "concurrency": 32,
+      "count": 1000,
+      "file_size": 4096
+     },
+     "stats": null,
+     "times_s": [
+      0.352666434,
+      0.40988342,
+      0.352747129,
+      0.361655273,
+      0.335183917
+     ],
+     "warmup": 1,
+     "workload": "W4",
+     "impl": "fsf",
+     "fsf_group": "small"
+    }
+   ],
+   "groups": [
+    {
+     "group": "big",
+     "url": "/tmp/fsbench-20261211t041034z-9520-fsf-big",
+     "config": {
+      "block_size": null,
+      "concurrency": 32,
+      "count": 256,
+      "dest": null,
+      "dirs": null,
+      "file_size": 16384,
+      "info_count": null,
+      "io_concurrency": null,
+      "iterations": 5,
+      "range_size": 65536,
+      "ranges": 500,
+      "seed": 24301,
+      "size": 268435456,
+      "warmup": 1,
+      "workloads": [
+       "W1",
+       "W2"
+      ]
+     },
+     "cleanup": {
+      "errors": [],
+      "ran": true,
+      "removed_dirs": 4,
+      "removed_files": 1
+     },
+     "error": null,
+     "exit_code": 0
+    },
+    {
+     "group": "small",
+     "url": "/tmp/fsbench-20261211t041034z-9520-fsf-small",
+     "config": {
+      "block_size": null,
+      "concurrency": 32,
+      "count": 1000,
+      "dest": null,
+      "dirs": null,
+      "file_size": 4096,
+      "info_count": null,
+      "io_concurrency": null,
+      "iterations": 5,
+      "range_size": 262144,
+      "ranges": 256,
+      "seed": 24301,
+      "size": 67108864,
+      "warmup": 1,
+      "workloads": [
+       "W3",
+       "W4"
+      ]
+     },
+     "cleanup": {
+      "errors": [],
+      "ran": true,
+      "removed_dirs": 4,
+      "removed_files": 1000
+     },
+     "error": null,
+     "exit_code": 0
+    }
+   ],
+   "version": "0.1.0",
+   "wall_s": 3.36,
+   "loadavg_before": [
+    7.95263671875,
+    8.0263671875,
+    5.32373046875
+   ],
+   "loadavg_after": [
+    10.35888671875,
+    8.5244140625,
+    5.49951171875
+   ]
+  },
+  {
+   "impl": "fsfast",
+   "target": "s3",
+   "root": "fsbench-20261211t041034z-9520-fsfast",
+   "results": [
+    {
+     "workload": "W1",
+     "name": "seq-read",
+     "description": "read one large object (cat_file)",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.469072,
+      0.481349,
+      0.543776,
+      0.519117,
+      0.485815
+     ],
+     "best_s": 0.469072,
+     "median_s": 0.485815,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 572.2697126290618,
+      "median": 552.5471680291218
+     },
+     "ops_per_s": {
+      "best": 2.1318708085606315,
+      "median": 2.058398604501493
+     },
+     "cpu_s": {
+      "best": 0.319129,
+      "median": 0.350538
+     },
+     "stats_last_iter": {
+      "requests": 35,
+      "errors": 0,
+      "bytes_read": 285212672,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "info": {
+        "count": 1,
+        "mean_us": 840.0,
+        "p50_us": 840.0,
+        "p90_us": 840.0,
+        "p99_us": 840.0,
+        "max_us": 840.0,
+        "bytes": 0,
+        "ttfb_p50_us": 840.0,
+        "ttfb_p99_us": 840.0
+       },
+       "read": {
+        "count": 34,
+        "mean_us": 64386.0,
+        "p50_us": 61440.0,
+        "p90_us": 114688.0,
+        "p99_us": 142407.0,
+        "max_us": 142407.0,
+        "bytes": 285212672,
+        "ttfb_p50_us": 61440.0,
+        "ttfb_p99_us": 142407.0
+       }
+      },
+      "requests_by_class": {
+       "get": 35,
+       "put": 0,
+       "free": 0
+      },
+      "app_limited": 35,
+      "size_buckets": {
+       "read": {
+        "8m_64m": {
+         "count": 34,
+         "ttfb_p50_us": 61440.0,
+         "rate_p50_bps": 96468992
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 3,
+       "errors": 0,
+       "bytes_read": 268435456,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "read": {
+         "count": 2,
+         "mean_us": 205759.0,
+         "p50_us": 81920.0,
+         "p90_us": 339915.0,
+         "p99_us": 339915.0,
+         "max_us": 339915.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        },
+        "open": {
+         "count": 1,
+         "mean_us": 924.0,
+         "p50_us": 924.0,
+         "p90_us": 924.0,
+         "p99_us": 924.0,
+         "max_us": 924.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 2,
+        "put": 1,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [
+       {
+        "key": "http://127.0.0.1:9000",
+        "http_version": "http/1.1",
+        "limit": 64,
+        "in_flight": 0,
+        "available": 64,
+        "owner": "client"
+       }
+      ],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 268435456,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": "client",
+       "knobs": {
+        "request_size": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "streams_per_read": {
+         "value": 10,
+         "default": 16,
+         "source": "default",
+         "lo": 10,
+         "hi": 10,
+         "last_change": null,
+         "reason": null
+        },
+        "endpoint_concurrency": {
+         "value": 256,
+         "default": 256,
+         "source": "default",
+         "lo": 256,
+         "hi": 256,
+         "last_change": null,
+         "reason": null
+        },
+        "part_size": {
+         "value": 16777216,
+         "default": 16777216,
+         "source": "default",
+         "lo": 16777216,
+         "hi": 16777216,
+         "last_change": null,
+         "reason": null
+        },
+        "upload_concurrency": {
+         "value": 10,
+         "default": 16,
+         "source": "default",
+         "lo": 10,
+         "hi": 10,
+         "last_change": null,
+         "reason": null
+        },
+        "copy_part_size": {
+         "value": 67108864,
+         "default": 67108864,
+         "source": "default",
+         "lo": 67108864,
+         "hi": 67108864,
+         "last_change": null,
+         "reason": null
+        },
+        "coalesce_gap": {
+         "value": 1048576,
+         "default": 1048576,
+         "source": "default",
+         "lo": 1048576,
+         "hi": 1048576,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 33554432,
+         "default": 33554432,
+         "source": "default",
+         "lo": 33554432,
+         "hi": 33554432,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W1",
+     "name": "seq-read-open",
+     "description": "read one large object through open() in chunk-sized read() calls",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456,
+      "read_size": 8388608
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.351596,
+      0.406625,
+      0.375867,
+      0.345494,
+      0.380497
+     ],
+     "best_s": 0.345494,
+     "median_s": 0.375867,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 776.9604574732257,
+      "median": 714.176506613958
+     },
+     "ops_per_s": {
+      "best": 2.8944032545135383,
+      "median": 2.6605148114783987
+     },
+     "cpu_s": {
+      "best": 0.158662,
+      "median": 0.161962
+     },
+     "stats_last_iter": {
+      "requests": 33,
+      "errors": 0,
+      "bytes_read": 268435456,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "info": {
+        "count": 1,
+        "mean_us": 718.0,
+        "p50_us": 718.0,
+        "p90_us": 718.0,
+        "p99_us": 718.0,
+        "max_us": 718.0,
+        "bytes": 0,
+        "ttfb_p50_us": 718.0,
+        "ttfb_p99_us": 718.0
+       },
+       "read": {
+        "count": 32,
+        "mean_us": 45627.0,
+        "p50_us": 45056.0,
+        "p90_us": 76458.0,
+        "p99_us": 98034.0,
+        "max_us": 98034.0,
+        "bytes": 268435456,
+        "ttfb_p50_us": 45056.0,
+        "ttfb_p99_us": 98034.0
+       }
+      },
+      "requests_by_class": {
+       "get": 33,
+       "put": 0,
+       "free": 0
+      },
+      "app_limited": 33,
+      "size_buckets": {
+       "read": {
+        "8m_64m": {
+         "count": 32,
+         "ttfb_p50_us": 45056.0,
+         "rate_p50_bps": 134217728
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 1,
+       "errors": 0,
+       "bytes_read": 268435456,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "open": {
+         "count": 1,
+         "mean_us": 809.0,
+         "p50_us": 809.0,
+         "p90_us": 809.0,
+         "p99_us": 809.0,
+         "max_us": 809.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 1,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [
+       {
+        "key": "http://127.0.0.1:9000",
+        "http_version": "http/1.1",
+        "limit": 64,
+        "in_flight": 0,
+        "available": 64,
+        "owner": "client"
+       }
+      ],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 268435456,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 1,
+       "hits": 31,
+       "misses": 1,
+       "resets": 0,
+       "window_bytes_max": 67108864,
+       "bytes_prefetched": 260046848,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": "client",
+       "knobs": {
+        "request_size": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "streams_per_read": {
+         "value": 10,
+         "default": 16,
+         "source": "default",
+         "lo": 10,
+         "hi": 10,
+         "last_change": null,
+         "reason": null
+        },
+        "endpoint_concurrency": {
+         "value": 256,
+         "default": 256,
+         "source": "default",
+         "lo": 256,
+         "hi": 256,
+         "last_change": null,
+         "reason": null
+        },
+        "part_size": {
+         "value": 16777216,
+         "default": 16777216,
+         "source": "default",
+         "lo": 16777216,
+         "hi": 16777216,
+         "last_change": null,
+         "reason": null
+        },
+        "upload_concurrency": {
+         "value": 10,
+         "default": 16,
+         "source": "default",
+         "lo": 10,
+         "hi": 10,
+         "last_change": null,
+         "reason": null
+        },
+        "copy_part_size": {
+         "value": 67108864,
+         "default": 67108864,
+         "source": "default",
+         "lo": 67108864,
+         "hi": 67108864,
+         "last_change": null,
+         "reason": null
+        },
+        "coalesce_gap": {
+         "value": 1048576,
+         "default": 1048576,
+         "source": "default",
+         "lo": 1048576,
+         "hi": 1048576,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 33554432,
+         "default": 33554432,
+         "source": "default",
+         "lo": 33554432,
+         "hi": 33554432,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {
+        "request_size": {
+         "default": 1
+        },
+        "streams_per_read": {
+         "default": 1
+        },
+        "block_cache_blocks": {
+         "default": 1
+        },
+        "cache_strategy": {
+         "default": 1
+        }
+       },
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W2",
+     "name": "seq-write",
+     "description": "write one large object through open('wb') in chunk-sized write() calls",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456,
+      "write_size": 8388608
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.875155,
+      1.029028,
+      0.871613,
+      0.886856,
+      2.37143
+     ],
+     "best_s": 0.871613,
+     "median_s": 0.886856,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 307.9756163073054,
+      "median": 302.6819947089672
+     },
+     "ops_per_s": {
+      "best": 1.1472985755924336,
+      "median": 1.127578298408416
+     },
+     "cpu_s": {
+      "best": 0.821782,
+      "median": 0.832471
+     },
+     "stats_last_iter": {
+      "requests": 8,
+      "errors": 0,
+      "bytes_read": 739,
+      "bytes_written": 268436169,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "write": {
+        "count": 8,
+        "mean_us": 1343429.0,
+        "p50_us": 1887436.0,
+        "p90_us": 2068992.9999999998,
+        "p99_us": 2068992.9999999998,
+        "max_us": 2068992.9999999998,
+        "bytes": 268436908,
+        "ttfb_p50_us": 1887436.0,
+        "ttfb_p99_us": 2068992.9999999998
+       }
+      },
+      "requests_by_class": {
+       "get": 0,
+       "put": 8,
+       "free": 0
+      },
+      "app_limited": 8,
+      "size_buckets": {
+       "write": {
+        "lt64k": {
+         "count": 2,
+         "ttfb_p50_us": 2560.0,
+         "rate_p50_bps": 68656
+        },
+        "1m_8m": {
+         "count": 1,
+         "ttfb_p50_us": 763614.0,
+         "rate_p50_bps": 8239052
+        },
+        "8m_64m": {
+         "count": 5,
+         "ttfb_p50_us": 1992294.0,
+         "rate_p50_bps": 27121084
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 2,
+       "errors": 0,
+       "bytes_read": 0,
+       "bytes_written": 268435456,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "open": {
+         "count": 1,
+         "mean_us": 9.0,
+         "p50_us": 9.0,
+         "p90_us": 9.0,
+         "p99_us": 9.0,
+         "max_us": 9.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        },
+        "close": {
+         "count": 1,
+         "mean_us": 2095367.0,
+         "p50_us": 2095367.0,
+         "p90_us": 2095367.0,
+         "p99_us": 2095367.0,
+         "max_us": 2095367.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 2,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [
+       {
+        "key": "http://127.0.0.1:9000",
+        "http_version": "http/1.1",
+        "limit": 64,
+        "in_flight": 0,
+        "available": 64,
+        "owner": "client"
+       }
+      ],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 268435456,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": "client",
+       "knobs": {
+        "request_size": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "streams_per_read": {
+         "value": 10,
+         "default": 16,
+         "source": "default",
+         "lo": 10,
+         "hi": 10,
+         "last_change": null,
+         "reason": null
+        },
+        "endpoint_concurrency": {
+         "value": 256,
+         "default": 256,
+         "source": "default",
+         "lo": 256,
+         "hi": 256,
+         "last_change": null,
+         "reason": null
+        },
+        "part_size": {
+         "value": 16777216,
+         "default": 16777216,
+         "source": "default",
+         "lo": 16777216,
+         "hi": 16777216,
+         "last_change": null,
+         "reason": null
+        },
+        "upload_concurrency": {
+         "value": 10,
+         "default": 16,
+         "source": "default",
+         "lo": 10,
+         "hi": 10,
+         "last_change": null,
+         "reason": null
+        },
+        "copy_part_size": {
+         "value": 67108864,
+         "default": 67108864,
+         "source": "default",
+         "lo": 67108864,
+         "hi": 67108864,
+         "last_change": null,
+         "reason": null
+        },
+        "coalesce_gap": {
+         "value": 1048576,
+         "default": 1048576,
+         "source": "default",
+         "lo": 1048576,
+         "hi": 1048576,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 33554432,
+         "default": 33554432,
+         "source": "default",
+         "lo": 33554432,
+         "hi": 33554432,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W3",
+     "name": "small-read",
+     "description": "cat() of small_count small files",
+     "impl": "fsfast",
+     "params": {
+      "count": 1000,
+      "file_size": 4096
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.203983,
+      0.164889,
+      0.147362,
+      0.143606,
+      0.142389
+     ],
+     "best_s": 0.142389,
+     "median_s": 0.147362,
+     "bytes_per_iter": 4096000,
+     "ops_per_iter": 1000,
+     "mb_per_s": {
+      "best": 28.766233924945357,
+      "median": 27.795520570014105
+     },
+     "ops_per_s": {
+      "best": 7023.006329332363,
+      "median": 6786.0157641636
+     },
+     "cpu_s": {
+      "best": 0.081666,
+      "median": 0.091355
+     },
+     "stats_last_iter": {
+      "requests": 1000,
+      "errors": 0,
+      "bytes_read": 4096000,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "read": {
+        "count": 1000,
+        "mean_us": 14684.0,
+        "p50_us": 13790.0,
+        "p90_us": 22729.0,
+        "p99_us": 32426.000000000004,
+        "max_us": 36177.0,
+        "bytes": 4096000,
+        "ttfb_p50_us": 13790.0,
+        "ttfb_p99_us": 32426.000000000004
+       }
+      },
+      "requests_by_class": {
+       "get": 1000,
+       "put": 0,
+       "free": 0
+      },
+      "app_limited": 873,
+      "size_buckets": {
+       "read": {
+        "lt64k": {
+         "count": 1000,
+         "ttfb_p50_us": 13790.0,
+         "rate_p50_bps": 296082
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 1000,
+       "errors": 0,
+       "bytes_read": 4096000,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "read": {
+         "count": 1000,
+         "mean_us": 65400.0,
+         "p50_us": 65766.0,
+         "p90_us": 112428.0,
+         "p99_us": 122434.0,
+         "max_us": 122434.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 1000,
+        "put": 0,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [
+       {
+        "key": "http://127.0.0.1:9000",
+        "http_version": "http/1.1",
+        "limit": 121,
+        "in_flight": 0,
+        "available": 121,
+        "owner": "client"
+       }
+      ],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 268435456,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": "client",
+       "knobs": {
+        "request_size": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "streams_per_read": {
+         "value": 10,
+         "default": 16,
+         "source": "default",
+         "lo": 10,
+         "hi": 10,
+         "last_change": null,
+         "reason": null
+        },
+        "endpoint_concurrency": {
+         "value": 256,
+         "default": 256,
+         "source": "default",
+         "lo": 256,
+         "hi": 256,
+         "last_change": null,
+         "reason": null
+        },
+        "part_size": {
+         "value": 16777216,
+         "default": 16777216,
+         "source": "default",
+         "lo": 16777216,
+         "hi": 16777216,
+         "last_change": null,
+         "reason": null
+        },
+        "upload_concurrency": {
+         "value": 10,
+         "default": 16,
+         "source": "default",
+         "lo": 10,
+         "hi": 10,
+         "last_change": null,
+         "reason": null
+        },
+        "copy_part_size": {
+         "value": 67108864,
+         "default": 67108864,
+         "source": "default",
+         "lo": 67108864,
+         "hi": 67108864,
+         "last_change": null,
+         "reason": null
+        },
+        "coalesce_gap": {
+         "value": 1048576,
+         "default": 1048576,
+         "source": "default",
+         "lo": 1048576,
+         "hi": 1048576,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 33554432,
+         "default": 33554432,
+         "source": "default",
+         "lo": 33554432,
+         "hi": 33554432,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W4",
+     "name": "small-write",
+     "description": "pipe() of small_count small files",
+     "impl": "fsfast",
+     "params": {
+      "count": 1000,
+      "file_size": 4096
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.675808,
+      0.733983,
+      0.581507,
+      0.609237,
+      0.638782
+     ],
+     "best_s": 0.581507,
+     "median_s": 0.638782,
+     "bytes_per_iter": 4096000,
+     "ops_per_iter": 1000,
+     "mb_per_s": {
+      "best": 7.043761282678329,
+      "median": 6.41220602491236
+     },
+     "ops_per_s": {
+      "best": 1719.6682819038888,
+      "median": 1565.479986550869
+     },
+     "cpu_s": {
+      "best": 0.161567,
+      "median": 0.17579
+     },
+     "stats_last_iter": {
+      "requests": 1000,
+      "errors": 0,
+      "bytes_read": 0,
+      "bytes_written": 4096000,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "write": {
+        "count": 1000,
+        "mean_us": 72728.0,
+        "p50_us": 72451.0,
+        "p90_us": 97308.0,
+        "p99_us": 127658.0,
+        "max_us": 132010.0,
+        "bytes": 4096000,
+        "ttfb_p50_us": 72451.0,
+        "ttfb_p99_us": 127658.0
+       }
+      },
+      "requests_by_class": {
+       "get": 0,
+       "put": 1000,
+       "free": 0
+      },
+      "app_limited": 391,
+      "size_buckets": {
+       "write": {
+        "lt64k": {
+         "count": 1000,
+         "ttfb_p50_us": 72451.0,
+         "rate_p50_bps": 56433
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 1000,
+       "errors": 0,
+       "bytes_read": 0,
+       "bytes_written": 4096000,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "write": {
+         "count": 1000,
+         "mean_us": 316497.0,
+         "p50_us": 315013.0,
+         "p90_us": 574451.0,
+         "p99_us": 597197.0,
+         "max_us": 597197.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 1000,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [
+       {
+        "key": "http://127.0.0.1:9000",
+        "http_version": "http/1.1",
+        "limit": 121,
+        "in_flight": 0,
+        "available": 121,
+        "owner": "client"
+       }
+      ],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 268435456,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": "client",
+       "knobs": {
+        "request_size": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "streams_per_read": {
+         "value": 10,
+         "default": 16,
+         "source": "default",
+         "lo": 10,
+         "hi": 10,
+         "last_change": null,
+         "reason": null
+        },
+        "endpoint_concurrency": {
+         "value": 256,
+         "default": 256,
+         "source": "default",
+         "lo": 256,
+         "hi": 256,
+         "last_change": null,
+         "reason": null
+        },
+        "part_size": {
+         "value": 16777216,
+         "default": 16777216,
+         "source": "default",
+         "lo": 16777216,
+         "hi": 16777216,
+         "last_change": null,
+         "reason": null
+        },
+        "upload_concurrency": {
+         "value": 10,
+         "default": 16,
+         "source": "default",
+         "lo": 10,
+         "hi": 10,
+         "last_change": null,
+         "reason": null
+        },
+        "copy_part_size": {
+         "value": 67108864,
+         "default": 67108864,
+         "source": "default",
+         "lo": 67108864,
+         "hi": 67108864,
+         "last_change": null,
+         "reason": null
+        },
+        "coalesce_gap": {
+         "value": 1048576,
+         "default": 1048576,
+         "source": "default",
+         "lo": 1048576,
+         "hi": 1048576,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 33554432,
+         "default": 33554432,
+         "source": "default",
+         "lo": 33554432,
+         "hi": 33554432,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    }
+   ],
+   "class": "fsfast._s3.S3FileSystem",
+   "wall_s": 29.329,
+   "max_rss_mib": 459.9,
+   "exit_code": 0,
+   "loadavg_before": [
+    10.35888671875,
+    8.5244140625,
+    5.49951171875
+   ],
+   "loadavg_after": [
+    10.2099609375,
+    8.66552734375,
+    5.64404296875
+   ],
+   "description": "fsfast.S3FileSystem"
+  },
+  {
+   "impl": "fsf",
+   "target": "s3",
+   "results": [
+    {
+     "best_s": 0.350561835,
+     "bytes_per_iter": 268435456,
+     "description": "large sequential read of one --size file (parallel ranged reads)",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5,
+      "kind": "iteration",
+      "max": 398.700325,
+      "mean": 373.6040058,
+      "min": 350.561154,
+      "p50": 367.4967,
+      "p90": 398.700325,
+      "p99": 398.700325
+     },
+     "mb_per_s": {
+      "best": 765.7292642822913,
+      "median": 730.4422100539356
+     },
+     "median_s": 0.367497185,
+     "name": "seq-read",
+     "ops_per_iter": 1,
+     "ops_per_s": {
+      "best": 2.852563799479199,
+      "median": 2.7211092787010056
+     },
+     "params": {
+      "block_size": null,
+      "io_concurrency": null,
+      "size": 268435456
+     },
+     "stats": {
+      "bytes_read": 1342177280,
+      "bytes_written": 0,
+      "errors": 0,
+      "requests": 165,
+      "requests_by_op": {
+       "info": 5,
+       "read": 160
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      0.359990385,
+      0.398700992,
+      0.367497185,
+      0.391272597,
+      0.350561835
+     ],
+     "warmup": 1,
+     "workload": "W1",
+     "impl": "fsf",
+     "fsf_group": "big"
+    },
+    {
+     "best_s": 0.79735002,
+     "bytes_per_iter": 268435456,
+     "description": "large sequential write of one --size file (--block-size chunks)",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5,
+      "kind": "iteration",
+      "max": 858.448191,
+      "mean": 828.4833692,
+      "min": 797.349235,
+      "p50": 837.852994,
+      "p90": 858.448191,
+      "p99": 858.448191
+     },
+     "mb_per_s": {
+      "best": 336.6594961645577,
+      "median": 320.38464491473917
+     },
+     "median_s": 0.837853687,
+     "name": "seq-write",
+     "ops_per_iter": 1,
+     "ops_per_s": {
+      "best": 1.2541543549469027,
+      "median": 1.1935258094770431
+     },
+     "params": {
+      "block_size": 8388608,
+      "size": 268435456
+     },
+     "stats": {
+      "bytes_read": 4300,
+      "bytes_written": 1342185680,
+      "errors": 0,
+      "requests": 90,
+      "requests_by_op": {
+       "write": 90
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      0.858448778,
+      0.842269154,
+      0.79735002,
+      0.806498538,
+      0.837853687
+     ],
+     "warmup": 1,
+     "workload": "W2",
+     "impl": "fsf",
+     "fsf_group": "big"
+    },
+    {
+     "best_s": 0.155436322,
+     "bytes_per_iter": 4096000,
+     "description": "read --count files of --file-size, --concurrency in flight",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5000,
+      "kind": "op",
+      "max": 18.615977,
+      "mean": 5.042012454599994,
+      "min": 0.684546,
+      "p50": 4.722791,
+      "p90": 7.712413,
+      "p99": 11.69724
+     },
+     "mb_per_s": {
+      "best": 26.351627131269872,
+      "median": 22.92510543239757
+     },
+     "median_s": 0.178668753,
+     "name": "small-read",
+     "ops_per_iter": 1000,
+     "ops_per_s": {
+      "best": 6433.502717595184,
+      "median": 5596.949568456438
+     },
+     "params": {
+      "concurrency": 32,
+      "count": 1000,
+      "file_size": 4096
+     },
+     "stats": {
+      "bytes_read": 20480000,
+      "bytes_written": 0,
+      "errors": 0,
+      "requests": 5000,
+      "requests_by_op": {
+       "read": 5000
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      0.186158337,
+      0.184620053,
+      0.178668753,
+      0.155436322,
+      0.155732039
+     ],
+     "warmup": 1,
+     "workload": "W3",
+     "impl": "fsf",
+     "fsf_group": "small"
+    },
+    {
+     "best_s": 0.781488139,
+     "bytes_per_iter": 4096000,
+     "description": "write --count files of --file-size, --concurrency in flight",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5000,
+      "kind": "op",
+      "max": 76.730029,
+      "mean": 26.106084953799975,
+      "min": 4.365812,
+      "p50": 25.070434,
+      "p90": 38.058034,
+      "p99": 53.453601
+     },
+     "mb_per_s": {
+      "best": 5.241282363211913,
+      "median": 5.161152286470161
+     },
+     "median_s": 0.793621225,
+     "name": "small-write",
+     "ops_per_iter": 1000,
+     "ops_per_s": {
+      "best": 1279.6099519560335,
+      "median": 1260.046944939004
+     },
+     "params": {
+      "concurrency": 32,
+      "count": 1000,
+      "file_size": 4096
+     },
+     "stats": {
+      "bytes_read": 0,
+      "bytes_written": 20480000,
+      "errors": 0,
+      "requests": 5000,
+      "requests_by_op": {
+       "write": 5000
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      0.917702575,
+      0.783010971,
+      0.843709006,
+      0.781488139,
+      0.793621225
+     ],
+     "warmup": 1,
+     "workload": "W4",
+     "impl": "fsf",
+     "fsf_group": "small"
+    }
+   ],
+   "groups": [
+    {
+     "group": "big",
+     "url": "s3://fsbench-20261211t041034z-9520-fsf-big",
+     "config": {
+      "block_size": null,
+      "concurrency": 32,
+      "count": 256,
+      "dest": null,
+      "dirs": null,
+      "file_size": 16384,
+      "info_count": null,
+      "io_concurrency": null,
+      "iterations": 5,
+      "range_size": 65536,
+      "ranges": 500,
+      "seed": 24301,
+      "size": 268435456,
+      "warmup": 1,
+      "workloads": [
+       "W1",
+       "W2"
+      ]
+     },
+     "cleanup": {
+      "errors": [],
+      "ran": true,
+      "removed_dirs": 1,
+      "removed_files": 1
+     },
+     "error": null,
+     "exit_code": 0
+    },
+    {
+     "group": "small",
+     "url": "s3://fsbench-20261211t041034z-9520-fsf-small",
+     "config": {
+      "block_size": null,
+      "concurrency": 32,
+      "count": 1000,
+      "dest": null,
+      "dirs": null,
+      "file_size": 4096,
+      "info_count": null,
+      "io_concurrency": null,
+      "iterations": 5,
+      "range_size": 262144,
+      "ranges": 256,
+      "seed": 24301,
+      "size": 67108864,
+      "warmup": 1,
+      "workloads": [
+       "W3",
+       "W4"
+      ]
+     },
+     "cleanup": {
+      "errors": [],
+      "ran": true,
+      "removed_dirs": 1,
+      "removed_files": 1000
+     },
+     "error": null,
+     "exit_code": 0
+    }
+   ],
+   "version": "0.1.0",
+   "wall_s": 26.955,
+   "loadavg_before": [
+    10.2099609375,
+    8.66552734375,
+    5.64404296875
+   ],
+   "loadavg_after": [
+    10.29345703125,
+    8.7939453125,
+    5.7666015625
+   ]
+  },
+  {
+   "impl": "fsfast",
+   "target": "sftp",
+   "root": "/tmp/fsbench-20261211t041034z-9520-fsfast",
+   "results": [
+    {
+     "workload": "W1",
+     "name": "seq-read",
+     "description": "read one large object (cat_file)",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.410804,
+      0.362747,
+      0.439231,
+      0.469745,
+      0.494719
+     ],
+     "best_s": 0.362747,
+     "median_s": 0.439231,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 740.0072220016908,
+      "median": 611.1488296920583
+     },
+     "ops_per_s": {
+      "best": 2.756741724914651,
+      "median": 2.276706806168177
+     },
+     "cpu_s": {
+      "best": 0.378137,
+      "median": 0.392645
+     },
+     "stats_last_iter": {
+      "requests": 62,
+      "errors": 0,
+      "bytes_read": 268435456,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "read": {
+        "count": 61,
+        "mean_us": 131394.0,
+        "p50_us": 123863.0,
+        "p90_us": 180224.0,
+        "p99_us": 197673.0,
+        "max_us": 197673.0,
+        "bytes": 268435456,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       },
+       "open": {
+        "count": 1,
+        "mean_us": 175.0,
+        "p50_us": 175.0,
+        "p90_us": 175.0,
+        "p99_us": 175.0,
+        "max_us": 175.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 61,
+       "put": 1,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {
+       "read": {
+        "1m_8m": {
+         "count": 60,
+         "ttfb_p50_us": null,
+         "rate_p50_bps": null
+        },
+        "8m_64m": {
+         "count": 1,
+         "ttfb_p50_us": null,
+         "rate_p50_bps": null
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 3,
+       "errors": 0,
+       "bytes_read": 268435456,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "read": {
+         "count": 2,
+         "mean_us": 173919.0,
+         "p50_us": 28672.0,
+         "p90_us": 319361.0,
+         "p99_us": 319361.0,
+         "max_us": 319361.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        },
+        "open": {
+         "count": 1,
+         "mean_us": 177.0,
+         "p50_us": 177.0,
+         "p90_us": 177.0,
+         "p99_us": 177.0,
+         "max_us": 177.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 2,
+        "put": 1,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 0,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": {
+       "window_max": 64,
+       "window_last": 64,
+       "inflight_max": 64
+      },
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {
+        "coalesce_gap": {
+         "value": 262144,
+         "default": 262144,
+         "source": "default",
+         "lo": 262144,
+         "hi": 262144,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "connections": {
+         "value": 4,
+         "default": 4,
+         "source": "default",
+         "lo": 4,
+         "hi": 4,
+         "last_change": null,
+         "reason": null
+        },
+        "sftp_max_inflight": {
+         "value": 64,
+         "default": 64,
+         "source": "default",
+         "lo": 64,
+         "hi": 64,
+         "last_change": null,
+         "reason": null
+        },
+        "sftp_chunk": {
+         "value": 0,
+         "default": 0,
+         "source": "default",
+         "lo": 0,
+         "hi": 0,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W1",
+     "name": "seq-read-open",
+     "description": "read one large object through open() in chunk-sized read() calls",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456,
+      "read_size": 8388608
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.464988,
+      0.346777,
+      0.31726,
+      0.358421,
+      0.4336
+     ],
+     "best_s": 0.31726,
+     "median_s": 0.358421,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 846.1050989753938,
+      "median": 748.9384348957866
+     },
+     "ops_per_s": {
+      "best": 3.1519871166921924,
+      "median": 2.790013085662524
+     },
+     "cpu_s": {
+      "best": 0.206771,
+      "median": 0.213888
+     },
+     "stats_last_iter": {
+      "requests": 67,
+      "errors": 0,
+      "bytes_read": 268435456,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "read": {
+        "count": 66,
+        "mean_us": 21671.0,
+        "p50_us": 21708.0,
+        "p90_us": 34816.0,
+        "p99_us": 36681.0,
+        "max_us": 36681.0,
+        "bytes": 268435456,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       },
+       "open": {
+        "count": 1,
+        "mean_us": 272.0,
+        "p50_us": 272.0,
+        "p90_us": 272.0,
+        "p99_us": 272.0,
+        "max_us": 272.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 66,
+       "put": 1,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {
+       "read": {
+        "lt64k": {
+         "count": 1,
+         "ttfb_p50_us": null,
+         "rate_p50_bps": null
+        },
+        "64k_1m": {
+         "count": 1,
+         "ttfb_p50_us": null,
+         "rate_p50_bps": null
+        },
+        "1m_8m": {
+         "count": 64,
+         "ttfb_p50_us": null,
+         "rate_p50_bps": null
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 1,
+       "errors": 0,
+       "bytes_read": 268435456,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "open": {
+         "count": 1,
+         "mean_us": 274.0,
+         "p50_us": 274.0,
+         "p90_us": 274.0,
+         "p99_us": 274.0,
+         "max_us": 274.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 1,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 25067520,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 1,
+       "hits": 31,
+       "misses": 1,
+       "resets": 0,
+       "window_bytes_max": 33423360,
+       "bytes_prefetched": 260046848,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": {
+       "window_max": 64,
+       "window_last": 64,
+       "inflight_max": 64
+      },
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {
+        "coalesce_gap": {
+         "value": 262144,
+         "default": 262144,
+         "source": "default",
+         "lo": 262144,
+         "hi": 262144,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "connections": {
+         "value": 4,
+         "default": 4,
+         "source": "default",
+         "lo": 4,
+         "hi": 4,
+         "last_change": null,
+         "reason": null
+        },
+        "sftp_max_inflight": {
+         "value": 64,
+         "default": 64,
+         "source": "default",
+         "lo": 64,
+         "hi": 64,
+         "last_change": null,
+         "reason": null
+        },
+        "sftp_chunk": {
+         "value": 0,
+         "default": 0,
+         "source": "default",
+         "lo": 0,
+         "hi": 0,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {
+        "request_size": {
+         "default": 1
+        },
+        "streams_per_read": {
+         "default": 1
+        },
+        "block_cache_blocks": {
+         "default": 1
+        },
+        "cache_strategy": {
+         "default": 1
+        }
+       },
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W2",
+     "name": "seq-write",
+     "description": "write one large object through open('wb') in chunk-sized write() calls",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456,
+      "write_size": 8388608
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.297895,
+      0.271188,
+      0.281765,
+      0.537768,
+      0.510041
+     ],
+     "best_s": 0.271188,
+     "median_s": 0.297895,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 989.8500012614222,
+      "median": 901.1071472330993
+     },
+     "ops_per_s": {
+      "best": 3.68747860663169,
+      "median": 3.3568857134621566
+     },
+     "cpu_s": {
+      "best": 0.204996,
+      "median": 0.240572
+     },
+     "stats_last_iter": {
+      "requests": 1030,
+      "errors": 0,
+      "bytes_read": 0,
+      "bytes_written": 268435456,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "write": {
+        "count": 1029,
+        "mean_us": 30947.0,
+        "p50_us": 28364.0,
+        "p90_us": 40457.0,
+        "p99_us": 72341.0,
+        "max_us": 72341.0,
+        "bytes": 268435456,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       },
+       "open": {
+        "count": 1,
+        "mean_us": 297.0,
+        "p50_us": 297.0,
+        "p90_us": 297.0,
+        "p99_us": 297.0,
+        "max_us": 297.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 0,
+       "put": 1030,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {
+       "write": {
+        "lt64k": {
+         "count": 1,
+         "ttfb_p50_us": null,
+         "rate_p50_bps": null
+        },
+        "64k_1m": {
+         "count": 1028,
+         "ttfb_p50_us": null,
+         "rate_p50_bps": null
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 2,
+       "errors": 0,
+       "bytes_read": 0,
+       "bytes_written": 268435456,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "open": {
+         "count": 1,
+         "mean_us": 298.0,
+         "p50_us": 298.0,
+         "p90_us": 298.0,
+         "p99_us": 298.0,
+         "max_us": 298.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        },
+        "close": {
+         "count": 1,
+         "mean_us": 25361.0,
+         "p50_us": 25361.0,
+         "p90_us": 25361.0,
+         "p99_us": 25361.0,
+         "max_us": 25361.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 2,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 25067520,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": {
+       "window_max": 64,
+       "window_last": 64,
+       "inflight_max": 64
+      },
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {
+        "coalesce_gap": {
+         "value": 262144,
+         "default": 262144,
+         "source": "default",
+         "lo": 262144,
+         "hi": 262144,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "connections": {
+         "value": 4,
+         "default": 4,
+         "source": "default",
+         "lo": 4,
+         "hi": 4,
+         "last_change": null,
+         "reason": null
+        },
+        "sftp_max_inflight": {
+         "value": 64,
+         "default": 64,
+         "source": "default",
+         "lo": 64,
+         "hi": 64,
+         "last_change": null,
+         "reason": null
+        },
+        "sftp_chunk": {
+         "value": 0,
+         "default": 0,
+         "source": "default",
+         "lo": 0,
+         "hi": 0,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W3",
+     "name": "small-read",
+     "description": "cat() of small_count small files",
+     "impl": "fsfast",
+     "params": {
+      "count": 1000,
+      "file_size": 4096
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.049251,
+      0.091352,
+      0.067246,
+      0.054504,
+      0.051569
+     ],
+     "best_s": 0.049251,
+     "median_s": 0.054504,
+     "bytes_per_iter": 4096000,
+     "ops_per_iter": 1000,
+     "mb_per_s": {
+      "best": 83.16584261925135,
+      "median": 75.14981894337596
+     },
+     "ops_per_s": {
+      "best": 20304.160795715663,
+      "median": 18347.123765472646
+     },
+     "cpu_s": {
+      "best": 0.054117,
+      "median": 0.055061
+     },
+     "stats_last_iter": {
+      "requests": 1000,
+      "errors": 0,
+      "bytes_read": 4096000,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "read": {
+        "count": 1000,
+        "mean_us": 1218.0,
+        "p50_us": 1114.0,
+        "p90_us": 1831.0,
+        "p99_us": 4189.0,
+        "max_us": 4270.0,
+        "bytes": 4096000,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 1000,
+       "put": 0,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {
+       "read": {
+        "lt64k": {
+         "count": 1000,
+         "ttfb_p50_us": null,
+         "rate_p50_bps": null
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 1000,
+       "errors": 0,
+       "bytes_read": 4096000,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "read": {
+         "count": 1000,
+         "mean_us": 1218.0,
+         "p50_us": 1114.0,
+         "p90_us": 1831.0,
+         "p99_us": 4189.0,
+         "max_us": 4271.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 1000,
+        "put": 0,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 25067520,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": {
+       "window_max": 64,
+       "window_last": 64,
+       "inflight_max": 64
+      },
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {
+        "coalesce_gap": {
+         "value": 262144,
+         "default": 262144,
+         "source": "default",
+         "lo": 262144,
+         "hi": 262144,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "connections": {
+         "value": 4,
+         "default": 4,
+         "source": "default",
+         "lo": 4,
+         "hi": 4,
+         "last_change": null,
+         "reason": null
+        },
+        "sftp_max_inflight": {
+         "value": 64,
+         "default": 64,
+         "source": "default",
+         "lo": 64,
+         "hi": 64,
+         "last_change": null,
+         "reason": null
+        },
+        "sftp_chunk": {
+         "value": 0,
+         "default": 0,
+         "source": "default",
+         "lo": 0,
+         "hi": 0,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W4",
+     "name": "small-write",
+     "description": "pipe() of small_count small files",
+     "impl": "fsfast",
+     "params": {
+      "count": 1000,
+      "file_size": 4096
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.300221,
+      0.296729,
+      0.291736,
+      0.214967,
+      0.216193
+     ],
+     "best_s": 0.214967,
+     "median_s": 0.291736,
+     "bytes_per_iter": 4096000,
+     "ops_per_iter": 1000,
+     "mb_per_s": {
+      "best": 19.05412247197395,
+      "median": 14.040081127263502
+     },
+     "ops_per_s": {
+      "best": 4651.885369134266,
+      "median": 3427.7541814608157
+     },
+     "cpu_s": {
+      "best": 0.076679,
+      "median": 0.092471
+     },
+     "stats_last_iter": {
+      "requests": 2000,
+      "errors": 0,
+      "bytes_read": 0,
+      "bytes_written": 4096000,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "write": {
+        "count": 1000,
+        "mean_us": 1792.0,
+        "p50_us": 1187.0,
+        "p90_us": 3983.9999999999995,
+        "p99_us": 7296.0,
+        "max_us": 11740.0,
+        "bytes": 4096000,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       },
+       "open": {
+        "count": 1000,
+        "mean_us": 3435.0,
+        "p50_us": 2876.0,
+        "p90_us": 6810.0,
+        "p99_us": 10122.0,
+        "max_us": 13475.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 0,
+       "put": 2000,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {
+       "write": {
+        "lt64k": {
+         "count": 1000,
+         "ttfb_p50_us": null,
+         "rate_p50_bps": null
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 1000,
+       "errors": 0,
+       "bytes_read": 0,
+       "bytes_written": 4096000,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "write": {
+         "count": 1000,
+         "mean_us": 5262.0,
+         "p50_us": 4798.0,
+         "p90_us": 9526.0,
+         "p99_us": 14012.0,
+         "max_us": 17456.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 1000,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 25067520,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": {
+       "window_max": 64,
+       "window_last": 64,
+       "inflight_max": 64
+      },
+      "smb": null,
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {
+        "coalesce_gap": {
+         "value": 262144,
+         "default": 262144,
+         "source": "default",
+         "lo": 262144,
+         "hi": 262144,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "connections": {
+         "value": 4,
+         "default": 4,
+         "source": "default",
+         "lo": 4,
+         "hi": 4,
+         "last_change": null,
+         "reason": null
+        },
+        "sftp_max_inflight": {
+         "value": 64,
+         "default": 64,
+         "source": "default",
+         "lo": 64,
+         "hi": 64,
+         "last_change": null,
+         "reason": null
+        },
+        "sftp_chunk": {
+         "value": 0,
+         "default": 0,
+         "source": "default",
+         "lo": 0,
+         "hi": 0,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    }
+   ],
+   "class": "fsfast._sftp.SFTPFileSystem",
+   "wall_s": 10.714,
+   "max_rss_mib": 596.3,
+   "exit_code": 0,
+   "loadavg_before": [
+    10.29345703125,
+    8.7939453125,
+    5.7666015625
+   ],
+   "loadavg_after": [
+    9.4853515625,
+    8.6689453125,
+    5.75830078125
+   ],
+   "description": "fsfast.SFTPFileSystem"
+  },
+  {
+   "impl": "fsf",
+   "target": "sftp",
+   "results": [
+    {
+     "best_s": 0.367121841,
+     "bytes_per_iter": 268435456,
+     "description": "large sequential read of one --size file (parallel ranged reads)",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5,
+      "kind": "iteration",
+      "max": 499.655717,
+      "mean": 425.1590786,
+      "min": 367.12135,
+      "p50": 413.548178,
+      "p90": 499.655717,
+      "p99": 499.655717
+     },
+     "mb_per_s": {
+      "best": 731.1890114432065,
+      "median": 649.1026724239595
+     },
+     "median_s": 0.41354853,
+     "name": "seq-read",
+     "ops_per_iter": 1,
+     "ops_per_s": {
+      "best": 2.7238913306713344,
+      "median": 2.418095888286678
+     },
+     "params": {
+      "block_size": null,
+      "io_concurrency": null,
+      "size": 268435456
+     },
+     "stats": {
+      "bytes_read": 1342177280,
+      "bytes_written": 0,
+      "errors": 0,
+      "requests": 330,
+      "requests_by_op": {
+       "open": 5,
+       "read": 325
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      0.401840133,
+      0.41354853,
+      0.44363105,
+      0.499656285,
+      0.367121841
+     ],
+     "warmup": 1,
+     "workload": "W1",
+     "impl": "fsf",
+     "fsf_group": "big"
+    },
+    {
+     "best_s": 0.294929833,
+     "bytes_per_iter": 268435456,
+     "description": "large sequential write of one --size file (--block-size chunks)",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5,
+      "kind": "iteration",
+      "max": 458.347504,
+      "mean": 362.5193752,
+      "min": 294.929195,
+      "p50": 375.09591,
+      "p90": 458.347504,
+      "p99": 458.347504
+     },
+     "mb_per_s": {
+      "best": 910.1671854267792,
+      "median": 715.6435729583128
+     },
+     "median_s": 0.375096579,
+     "name": "seq-write",
+     "ops_per_iter": 1,
+     "ops_per_s": {
+      "best": 3.3906369858487664,
+      "median": 2.6659800594982235
+     },
+     "params": {
+      "block_size": 4194304,
+      "size": 268435456
+     },
+     "stats": {
+      "bytes_read": 0,
+      "bytes_written": 1342177280,
+      "errors": 0,
+      "requests": 5150,
+      "requests_by_op": {
+       "open": 5,
+       "write": 5145
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      0.376546683,
+      0.375096579,
+      0.458347963,
+      0.294929833,
+      0.307678638
+     ],
+     "warmup": 1,
+     "workload": "W2",
+     "impl": "fsf",
+     "fsf_group": "big"
+    },
+    {
+     "best_s": 0.03325125,
+     "bytes_per_iter": 4096000,
+     "description": "read --count files of --file-size, --concurrency in flight",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5000,
+      "kind": "op",
+      "max": 6.255972,
+      "mean": 1.1430885219999984,
+      "min": 0.404525,
+      "p50": 1.036629,
+      "p90": 1.49674,
+      "p99": 4.224517
+     },
+     "mb_per_s": {
+      "best": 123.18333897221908,
+      "median": 109.30461397298308
+     },
+     "median_s": 0.037473258,
+     "name": "small-read",
+     "ops_per_iter": 1000,
+     "ops_per_s": {
+      "best": 30074.057366264424,
+      "median": 26685.69677074782
+     },
+     "params": {
+      "concurrency": 32,
+      "count": 1000,
+      "file_size": 4096
+     },
+     "stats": {
+      "bytes_read": 20480000,
+      "bytes_written": 0,
+      "errors": 0,
+      "requests": 5000,
+      "requests_by_op": {
+       "read": 5000
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      0.039947599,
+      0.043084764,
+      0.03325125,
+      0.037017707,
+      0.037473258
+     ],
+     "warmup": 1,
+     "workload": "W3",
+     "impl": "fsf",
+     "fsf_group": "small"
+    },
+    {
+     "best_s": 0.249876818,
+     "bytes_per_iter": 4096000,
+     "description": "write --count files of --file-size, --concurrency in flight",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5000,
+      "kind": "op",
+      "max": 31.592739,
+      "mean": 8.257402328800007,
+      "min": 0.200476,
+      "p50": 7.293977,
+      "p90": 15.399031,
+      "p99": 25.388798
+     },
+     "mb_per_s": {
+      "best": 16.39207683523487,
+      "median": 15.77025455782014
+     },
+     "median_s": 0.259729479,
+     "name": "small-write",
+     "ops_per_iter": 1000,
+     "ops_per_s": {
+      "best": 4001.9718836022635,
+      "median": 3850.1598041553075
+     },
+     "params": {
+      "concurrency": 32,
+      "count": 1000,
+      "file_size": 4096
+     },
+     "stats": {
+      "bytes_read": 0,
+      "bytes_written": 20480000,
+      "errors": 0,
+      "requests": 10000,
+      "requests_by_op": {
+       "open": 5000,
+       "write": 5000
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      0.249876818,
+      0.259729479,
+      0.270779359,
+      0.25749807,
+      0.268919786
+     ],
+     "warmup": 1,
+     "workload": "W4",
+     "impl": "fsf",
+     "fsf_group": "small"
+    }
+   ],
+   "groups": [
+    {
+     "group": "big",
+     "url": "sftp://127.0.0.1/tmp/fsbench-20261211t041034z-9520-fsf-big",
+     "config": {
+      "block_size": null,
+      "concurrency": 32,
+      "count": 256,
+      "dest": null,
+      "dirs": null,
+      "file_size": 16384,
+      "info_count": null,
+      "io_concurrency": null,
+      "iterations": 5,
+      "range_size": 65536,
+      "ranges": 500,
+      "seed": 24301,
+      "size": 268435456,
+      "warmup": 1,
+      "workloads": [
+       "W1",
+       "W2"
+      ]
+     },
+     "cleanup": {
+      "errors": [],
+      "ran": true,
+      "removed_dirs": 4,
+      "removed_files": 1
+     },
+     "error": null,
+     "exit_code": 0
+    },
+    {
+     "group": "small",
+     "url": "sftp://127.0.0.1/tmp/fsbench-20261211t041034z-9520-fsf-small",
+     "config": {
+      "block_size": null,
+      "concurrency": 32,
+      "count": 1000,
+      "dest": null,
+      "dirs": null,
+      "file_size": 4096,
+      "info_count": null,
+      "io_concurrency": null,
+      "iterations": 5,
+      "range_size": 262144,
+      "ranges": 256,
+      "seed": 24301,
+      "size": 67108864,
+      "warmup": 1,
+      "workloads": [
+       "W3",
+       "W4"
+      ]
+     },
+     "cleanup": {
+      "errors": [],
+      "ran": true,
+      "removed_dirs": 4,
+      "removed_files": 1000
+     },
+     "error": null,
+     "exit_code": 0
+    }
+   ],
+   "version": "0.1.0",
+   "wall_s": 7.776,
+   "loadavg_before": [
+    9.4853515625,
+    8.6689453125,
+    5.75830078125
+   ],
+   "loadavg_after": [
+    9.048828125,
+    8.5986328125,
+    5.76611328125
+   ]
+  },
+  {
+   "impl": "fsfast",
+   "target": "smb",
+   "root": "/data/fsbench-20261211t041034z-9520-fsfast",
+   "results": [
+    {
+     "workload": "W1",
+     "name": "seq-read",
+     "description": "read one large object (cat_file)",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.243051,
+      0.224744,
+      0.242303,
+      0.244151,
+      0.202846
+     ],
+     "best_s": 0.202846,
+     "median_s": 0.242303,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 1323.344662851215,
+      "median": 1107.8525142863814
+     },
+     "ops_per_s": {
+      "best": 4.929843034040983,
+      "median": 4.127072223597696
+     },
+     "cpu_s": {
+      "best": 0.295098,
+      "median": 0.31056
+     },
+     "stats_last_iter": {
+      "requests": 133,
+      "errors": 0,
+      "bytes_read": 268435456,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "read": {
+        "count": 129,
+        "mean_us": 43498.0,
+        "p50_us": 51161.0,
+        "p90_us": 62025.0,
+        "p99_us": 81920.0,
+        "max_us": 87916.0,
+        "bytes": 268435456,
+        "ttfb_p50_us": 51161.0,
+        "ttfb_p99_us": 81920.0
+       },
+       "open": {
+        "count": 2,
+        "mean_us": 605.0,
+        "p50_us": 512.0,
+        "p90_us": 715.0,
+        "p99_us": 715.0,
+        "max_us": 715.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       },
+       "close": {
+        "count": 2,
+        "mean_us": 282.0,
+        "p50_us": 288.0,
+        "p90_us": 289.0,
+        "p99_us": 289.0,
+        "max_us": 289.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 129,
+       "put": 4,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {
+       "read": {
+        "lt64k": {
+         "count": 1,
+         "ttfb_p50_us": 4.0,
+         "rate_p50_bps": null
+        },
+        "1m_8m": {
+         "count": 128,
+         "ttfb_p50_us": 51161.0,
+         "rate_p50_bps": null
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 3,
+       "errors": 0,
+       "bytes_read": 268435456,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "read": {
+         "count": 2,
+         "mean_us": 63986.0,
+         "p50_us": 12288.0,
+         "p90_us": 116843.0,
+         "p99_us": 116843.0,
+         "max_us": 116843.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        },
+        "open": {
+         "count": 1,
+         "mean_us": 499.0,
+         "p50_us": 499.0,
+         "p90_us": 499.0,
+         "p99_us": 499.0,
+         "max_us": 499.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 2,
+        "put": 1,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 33554432,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": {
+       "credits_available": 8705,
+       "credits_outstanding": 0,
+       "credit_waits": 0
+      },
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {
+        "coalesce_gap": {
+         "value": 65536,
+         "default": 65536,
+         "source": "default",
+         "lo": 65536,
+         "hi": 65536,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "connections": {
+         "value": 4,
+         "default": 4,
+         "source": "default",
+         "lo": 4,
+         "hi": 4,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_max_inflight": {
+         "value": 16,
+         "default": 16,
+         "source": "default",
+         "lo": 16,
+         "hi": 16,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_max_credits": {
+         "value": 2048,
+         "default": 2048,
+         "source": "default",
+         "lo": 2048,
+         "hi": 2048,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_read_chunk": {
+         "value": 2097152,
+         "default": 2097152,
+         "source": "default",
+         "lo": 2097152,
+         "hi": 2097152,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_write_chunk": {
+         "value": 2097152,
+         "default": 2097152,
+         "source": "default",
+         "lo": 2097152,
+         "hi": 2097152,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W1",
+     "name": "seq-read-open",
+     "description": "read one large object through open() in chunk-sized read() calls",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456,
+      "read_size": 8388608
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.13241,
+      0.147131,
+      0.147999,
+      0.13551,
+      0.161963
+     ],
+     "best_s": 0.13241,
+     "median_s": 0.147131,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 2027.3124329461687,
+      "median": 1824.4662482711603
+     },
+     "ops_per_s": {
+      "best": 7.552327338405582,
+      "median": 6.79666641455576
+     },
+     "cpu_s": {
+      "best": 0.146485,
+      "median": 0.15618
+     },
+     "stats_last_iter": {
+      "requests": 130,
+      "errors": 0,
+      "bytes_read": 268435456,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "read": {
+        "count": 128,
+        "mean_us": 6444.0,
+        "p50_us": 6485.0,
+        "p90_us": 9898.0,
+        "p99_us": 13653.0,
+        "max_us": 14195.0,
+        "bytes": 268435456,
+        "ttfb_p50_us": 6485.0,
+        "ttfb_p99_us": 13653.0
+       },
+       "open": {
+        "count": 1,
+        "mean_us": 485.0,
+        "p50_us": 485.0,
+        "p90_us": 485.0,
+        "p99_us": 485.0,
+        "max_us": 485.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       },
+       "close": {
+        "count": 1,
+        "mean_us": 325.0,
+        "p50_us": 325.0,
+        "p90_us": 325.0,
+        "p99_us": 325.0,
+        "max_us": 325.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 128,
+       "put": 2,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {
+       "read": {
+        "1m_8m": {
+         "count": 128,
+         "ttfb_p50_us": 6485.0,
+         "rate_p50_bps": null
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 1,
+       "errors": 0,
+       "bytes_read": 268435456,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "open": {
+         "count": 1,
+         "mean_us": 490.0,
+         "p50_us": 490.0,
+         "p90_us": 490.0,
+         "p99_us": 490.0,
+         "max_us": 490.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 1,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 33554432,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 1,
+       "hits": 31,
+       "misses": 1,
+       "resets": 0,
+       "window_bytes_max": 16777216,
+       "bytes_prefetched": 260046848,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": {
+       "credits_available": 8705,
+       "credits_outstanding": 0,
+       "credit_waits": 0
+      },
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {
+        "coalesce_gap": {
+         "value": 65536,
+         "default": 65536,
+         "source": "default",
+         "lo": 65536,
+         "hi": 65536,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "connections": {
+         "value": 4,
+         "default": 4,
+         "source": "default",
+         "lo": 4,
+         "hi": 4,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_max_inflight": {
+         "value": 16,
+         "default": 16,
+         "source": "default",
+         "lo": 16,
+         "hi": 16,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_max_credits": {
+         "value": 2048,
+         "default": 2048,
+         "source": "default",
+         "lo": 2048,
+         "hi": 2048,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_read_chunk": {
+         "value": 2097152,
+         "default": 2097152,
+         "source": "default",
+         "lo": 2097152,
+         "hi": 2097152,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_write_chunk": {
+         "value": 2097152,
+         "default": 2097152,
+         "source": "default",
+         "lo": 2097152,
+         "hi": 2097152,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {
+        "request_size": {
+         "default": 1
+        },
+        "streams_per_read": {
+         "default": 1
+        },
+        "block_cache_blocks": {
+         "default": 1
+        },
+        "cache_strategy": {
+         "default": 1
+        }
+       },
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W2",
+     "name": "seq-write",
+     "description": "write one large object through open('wb') in chunk-sized write() calls",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456,
+      "write_size": 8388608
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.149341,
+      0.172277,
+      0.147888,
+      0.142156,
+      0.125595
+     ],
+     "best_s": 0.125595,
+     "median_s": 0.147888,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 2137.3147489868375,
+      "median": 1815.125328094348
+     },
+     "ops_per_s": {
+      "best": 7.962117899160226,
+      "median": 6.761868775242374
+     },
+     "cpu_s": {
+      "best": 0.11317,
+      "median": 0.115314
+     },
+     "stats_last_iter": {
+      "requests": 129,
+      "errors": 0,
+      "bytes_read": 0,
+      "bytes_written": 268435456,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "write": {
+        "count": 128,
+        "mean_us": 453.0,
+        "p50_us": 2.0,
+        "p90_us": 2218.0,
+        "p99_us": 4755.0,
+        "max_us": 4755.0,
+        "bytes": 268435456,
+        "ttfb_p50_us": 2.0,
+        "ttfb_p99_us": 4755.0
+       },
+       "open": {
+        "count": 1,
+        "mean_us": 597.0,
+        "p50_us": 597.0,
+        "p90_us": 597.0,
+        "p99_us": 597.0,
+        "max_us": 597.0,
+        "bytes": 0,
+        "ttfb_p50_us": null,
+        "ttfb_p99_us": null
+       }
+      },
+      "requests_by_class": {
+       "get": 0,
+       "put": 129,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {
+       "write": {
+        "1m_8m": {
+         "count": 128,
+         "ttfb_p50_us": 2.0,
+         "rate_p50_bps": null
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 2,
+       "errors": 0,
+       "bytes_read": 0,
+       "bytes_written": 268435456,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "open": {
+         "count": 1,
+         "mean_us": 602.0,
+         "p50_us": 602.0,
+         "p90_us": 602.0,
+         "p99_us": 602.0,
+         "max_us": 602.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        },
+        "close": {
+         "count": 1,
+         "mean_us": 21274.0,
+         "p50_us": 21274.0,
+         "p90_us": 21274.0,
+         "p99_us": 21274.0,
+         "max_us": 21274.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 2,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 33554432,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": {
+       "credits_available": 30594,
+       "credits_outstanding": 0,
+       "credit_waits": 0
+      },
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {
+        "coalesce_gap": {
+         "value": 65536,
+         "default": 65536,
+         "source": "default",
+         "lo": 65536,
+         "hi": 65536,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "connections": {
+         "value": 4,
+         "default": 4,
+         "source": "default",
+         "lo": 4,
+         "hi": 4,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_max_inflight": {
+         "value": 16,
+         "default": 16,
+         "source": "default",
+         "lo": 16,
+         "hi": 16,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_max_credits": {
+         "value": 2048,
+         "default": 2048,
+         "source": "default",
+         "lo": 2048,
+         "hi": 2048,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_read_chunk": {
+         "value": 2097152,
+         "default": 2097152,
+         "source": "default",
+         "lo": 2097152,
+         "hi": 2097152,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_write_chunk": {
+         "value": 2097152,
+         "default": 2097152,
+         "source": "default",
+         "lo": 2097152,
+         "hi": 2097152,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W3",
+     "name": "small-read",
+     "description": "cat() of small_count small files",
+     "impl": "fsfast",
+     "params": {
+      "count": 1000,
+      "file_size": 4096
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.097307,
+      0.061743,
+      0.073423,
+      0.094982,
+      0.106959
+     ],
+     "best_s": 0.061743,
+     "median_s": 0.094982,
+     "bytes_per_iter": 4096000,
+     "ops_per_iter": 1000,
+     "mb_per_s": {
+      "best": 66.33904421374231,
+      "median": 43.123753750084234
+     },
+     "ops_per_s": {
+      "best": 16196.055716245683,
+      "median": 10528.26019289166
+     },
+     "cpu_s": {
+      "best": 0.045232,
+      "median": 0.057072
+     },
+     "stats_last_iter": {
+      "requests": 1000,
+      "errors": 0,
+      "bytes_read": 4096000,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "read": {
+        "count": 1000,
+        "mean_us": 4339.0,
+        "p50_us": 3667.0,
+        "p90_us": 7967.0,
+        "p99_us": 16384.0,
+        "max_us": 16853.0,
+        "bytes": 4096000,
+        "ttfb_p50_us": 3667.0,
+        "ttfb_p99_us": 16384.0
+       }
+      },
+      "requests_by_class": {
+       "get": 1000,
+       "put": 0,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {
+       "read": {
+        "lt64k": {
+         "count": 1000,
+         "ttfb_p50_us": 3667.0,
+         "rate_p50_bps": null
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 1000,
+       "errors": 0,
+       "bytes_read": 4096000,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "read": {
+         "count": 1000,
+         "mean_us": 4341.0,
+         "p50_us": 3667.0,
+         "p90_us": 7967.0,
+         "p99_us": 16384.0,
+         "max_us": 16856.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 1000,
+        "put": 0,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 33554432,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": {
+       "credits_available": 32768,
+       "credits_outstanding": 0,
+       "credit_waits": 0
+      },
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {
+        "coalesce_gap": {
+         "value": 65536,
+         "default": 65536,
+         "source": "default",
+         "lo": 65536,
+         "hi": 65536,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "connections": {
+         "value": 4,
+         "default": 4,
+         "source": "default",
+         "lo": 4,
+         "hi": 4,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_max_inflight": {
+         "value": 16,
+         "default": 16,
+         "source": "default",
+         "lo": 16,
+         "hi": 16,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_max_credits": {
+         "value": 2048,
+         "default": 2048,
+         "source": "default",
+         "lo": 2048,
+         "hi": 2048,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_read_chunk": {
+         "value": 2097152,
+         "default": 2097152,
+         "source": "default",
+         "lo": 2097152,
+         "hi": 2097152,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_write_chunk": {
+         "value": 2097152,
+         "default": 2097152,
+         "source": "default",
+         "lo": 2097152,
+         "hi": 2097152,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    },
+    {
+     "workload": "W4",
+     "name": "small-write",
+     "description": "pipe() of small_count small files",
+     "impl": "fsfast",
+     "params": {
+      "count": 1000,
+      "file_size": 4096
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.644145,
+      0.593947,
+      0.558352,
+      0.58291,
+      0.579925
+     ],
+     "best_s": 0.558352,
+     "median_s": 0.58291,
+     "bytes_per_iter": 4096000,
+     "ops_per_iter": 1000,
+     "mb_per_s": {
+      "best": 7.335868454969432,
+      "median": 7.026809188153349
+     },
+     "ops_per_s": {
+      "best": 1790.9835095140215,
+      "median": 1715.5295869515012
+     },
+     "cpu_s": {
+      "best": 0.125973,
+      "median": 0.135905
+     },
+     "stats_last_iter": {
+      "requests": 1000,
+      "errors": 0,
+      "bytes_read": 0,
+      "bytes_written": 4096000,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "write": {
+        "count": 1000,
+        "mean_us": 16589.0,
+        "p50_us": 12020.0,
+        "p90_us": 43574.0,
+        "p99_us": 57040.0,
+        "max_us": 61022.0,
+        "bytes": 4096000,
+        "ttfb_p50_us": 12020.0,
+        "ttfb_p99_us": 57040.0
+       }
+      },
+      "requests_by_class": {
+       "get": 0,
+       "put": 1000,
+       "free": 0
+      },
+      "app_limited": 0,
+      "size_buckets": {
+       "write": {
+        "lt64k": {
+         "count": 1000,
+         "ttfb_p50_us": 12020.0,
+         "rate_p50_bps": null
+        }
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 1000,
+       "errors": 0,
+       "bytes_read": 0,
+       "bytes_written": 4096000,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "write": {
+         "count": 1000,
+         "mean_us": 16592.0,
+         "p50_us": 12020.0,
+         "p90_us": 43574.0,
+         "p99_us": 57040.0,
+         "max_us": 61024.0,
+         "bytes": 0,
+         "ttfb_p50_us": null,
+         "ttfb_p99_us": null
+        }
+       },
+       "requests_by_class": {
+        "get": 0,
+        "put": 1000,
+        "free": 0
+       },
+       "app_limited": 0,
+       "size_buckets": {}
+      },
+      "endpoints": [],
+      "budget": {
+       "capacity": 2147483648,
+       "in_use": 0,
+       "available": 2147483648,
+       "overcommitted": false,
+       "peak_in_use": 33554432,
+       "scope": "process"
+      },
+      "readahead": {
+       "files": 0,
+       "hits": 0,
+       "misses": 0,
+       "resets": 0,
+       "window_bytes_max": 0,
+       "bytes_prefetched": 0,
+       "bytes_wasted": 0
+      },
+      "coalescing": {
+       "calls": 0,
+       "ranges": 0,
+       "groups": 0,
+       "bytes_requested": 0,
+       "bytes_fetched": 0,
+       "amplification": null
+      },
+      "sftp": null,
+      "smb": {
+       "credits_available": 32768,
+       "credits_outstanding": 0,
+       "credit_waits": 0
+      },
+      "tuner": {
+       "mode": "off",
+       "objective": null,
+       "concurrency_pins": "exact",
+       "registry": null,
+       "knobs": {
+        "coalesce_gap": {
+         "value": 65536,
+         "default": 65536,
+         "source": "default",
+         "lo": 65536,
+         "hi": 65536,
+         "last_change": null,
+         "reason": null
+        },
+        "max_coalesced": {
+         "value": 8388608,
+         "default": 8388608,
+         "source": "default",
+         "lo": 8388608,
+         "hi": 8388608,
+         "last_change": null,
+         "reason": null
+        },
+        "connections": {
+         "value": 4,
+         "default": 4,
+         "source": "default",
+         "lo": 4,
+         "hi": 4,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_max_inflight": {
+         "value": 16,
+         "default": 16,
+         "source": "default",
+         "lo": 16,
+         "hi": 16,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_max_credits": {
+         "value": 2048,
+         "default": 2048,
+         "source": "default",
+         "lo": 2048,
+         "hi": 2048,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_read_chunk": {
+         "value": 2097152,
+         "default": 2097152,
+         "source": "default",
+         "lo": 2097152,
+         "hi": 2097152,
+         "last_change": null,
+         "reason": null
+        },
+        "smb_write_chunk": {
+         "value": 2097152,
+         "default": 2097152,
+         "source": "default",
+         "lo": 2097152,
+         "hi": 2097152,
+         "last_change": null,
+         "reason": null
+        }
+       },
+       "opens": {},
+       "decisions": 0,
+       "probe_requests": 0
+      }
+     }
+    }
+   ],
+   "share": "data",
+   "class": "fsfast._smb.SMBFileSystem",
+   "wall_s": 9.903,
+   "max_rss_mib": 380.6,
+   "exit_code": 0,
+   "loadavg_before": [
+    9.048828125,
+    8.5986328125,
+    5.76611328125
+   ],
+   "loadavg_after": [
+    8.900390625,
+    8.57958984375,
+    5.79052734375
+   ],
+   "description": "fsfast.SMBFileSystem"
+  },
+  {
+   "impl": "fsf",
+   "target": "smb",
+   "results": [
+    {
+     "best_s": 0.132025131,
+     "bytes_per_iter": 268435456,
+     "description": "large sequential read of one --size file (parallel ranged reads)",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5,
+      "kind": "iteration",
+      "max": 144.2362,
+      "mean": 139.1768054,
+      "min": 132.024354,
+      "p50": 140.868369,
+      "p90": 144.2362,
+      "p99": 144.2362
+     },
+     "mb_per_s": {
+      "best": 2033.2148430134866,
+      "median": 1905.567954545458
+     },
+     "median_s": 0.140869002,
+     "name": "seq-read",
+     "ops_per_iter": 1,
+     "ops_per_s": {
+      "best": 7.574315529366905,
+      "median": 7.098793814128108
+     },
+     "params": {
+      "block_size": null,
+      "io_concurrency": null,
+      "size": 268435456
+     },
+     "stats": {
+      "bytes_read": 1342177280,
+      "bytes_written": 0,
+      "errors": 0,
+      "requests": 650,
+      "requests_by_op": {
+       "close": 5,
+       "open": 5,
+       "read": 640
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      0.140896992,
+      0.140869002,
+      0.132025131,
+      0.137859224,
+      0.144236667
+     ],
+     "warmup": 1,
+     "workload": "W1",
+     "impl": "fsf",
+     "fsf_group": "big"
+    },
+    {
+     "best_s": 0.128468887,
+     "bytes_per_iter": 268435456,
+     "description": "large sequential write of one --size file (--block-size chunks)",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5,
+      "kind": "iteration",
+      "max": 293.283546,
+      "mean": 174.8323154,
+      "min": 128.468327,
+      "p50": 150.270195,
+      "p90": 293.283546,
+      "p99": 293.283546
+     },
+     "mb_per_s": {
+      "best": 2089.4977941234906,
+      "median": 1786.3428212674726
+     },
+     "median_s": 0.150270963,
+     "name": "seq-write",
+     "ops_per_iter": 1,
+     "ops_per_s": {
+      "best": 7.78398586110581,
+      "median": 6.6546455817948
+     },
+     "params": {
+      "block_size": 2097152,
+      "size": 268435456
+     },
+     "stats": {
+      "bytes_read": 0,
+      "bytes_written": 1342177280,
+      "errors": 0,
+      "requests": 645,
+      "requests_by_op": {
+       "open": 5,
+       "write": 640
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      0.139430553,
+      0.128468887,
+      0.150270963,
+      0.162710138,
+      0.293284089
+     ],
+     "warmup": 1,
+     "workload": "W2",
+     "impl": "fsf",
+     "fsf_group": "big"
+    },
+    {
+     "best_s": 0.06494641,
+     "bytes_per_iter": 4096000,
+     "description": "read --count files of --file-size, --concurrency in flight",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5000,
+      "kind": "op",
+      "max": 9.9117,
+      "mean": 2.287848530599998,
+      "min": 0.094155,
+      "p50": 1.900326,
+      "p90": 4.40088,
+      "p99": 6.971771
+     },
+     "mb_per_s": {
+      "best": 63.06738124555307,
+      "median": 55.69423516803777
+     },
+     "median_s": 0.073544416,
+     "name": "small-read",
+     "ops_per_iter": 1000,
+     "ops_per_s": {
+      "best": 15397.309874402605,
+      "median": 13597.225382821722
+     },
+     "params": {
+      "concurrency": 32,
+      "count": 1000,
+      "file_size": 4096
+     },
+     "stats": {
+      "bytes_read": 20480000,
+      "bytes_written": 0,
+      "errors": 0,
+      "requests": 5000,
+      "requests_by_op": {
+       "read": 5000
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      0.06494641,
+      0.073544416,
+      0.072996312,
+      0.076694108,
+      0.092311625
+     ],
+     "warmup": 1,
+     "workload": "W3",
+     "impl": "fsf",
+     "fsf_group": "small"
+    },
+    {
+     "best_s": 0.569645124,
+     "bytes_per_iter": 4096000,
+     "description": "write --count files of --file-size, --concurrency in flight",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5000,
+      "kind": "op",
+      "max": 102.471267,
+      "mean": 20.747259756600027,
+      "min": 0.468971,
+      "p50": 16.11855,
+      "p90": 45.172155,
+      "p99": 67.429626
+     },
+     "mb_per_s": {
+      "best": 7.190441605535449,
+      "median": 6.394227361474923
+     },
+     "median_s": 0.640577785,
+     "name": "small-write",
+     "ops_per_iter": 1000,
+     "ops_per_s": {
+      "best": 1755.478907601428,
+      "median": 1561.0906644225886
+     },
+     "params": {
+      "concurrency": 32,
+      "count": 1000,
+      "file_size": 4096
+     },
+     "stats": {
+      "bytes_read": 0,
+      "bytes_written": 20480000,
+      "errors": 0,
+      "requests": 5000,
+      "requests_by_op": {
+       "write": 5000
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      0.569645124,
+      0.600182333,
+      0.640577785,
+      0.713968556,
+      0.78902608
+     ],
+     "warmup": 1,
+     "workload": "W4",
+     "impl": "fsf",
+     "fsf_group": "small"
+    }
+   ],
+   "groups": [
+    {
+     "group": "big",
+     "url": "smb://127.0.0.1/data/fsbench-20261211t041034z-9520-fsf-big",
+     "config": {
+      "block_size": null,
+      "concurrency": 32,
+      "count": 256,
+      "dest": null,
+      "dirs": null,
+      "file_size": 16384,
+      "info_count": null,
+      "io_concurrency": null,
+      "iterations": 5,
+      "range_size": 65536,
+      "ranges": 500,
+      "seed": 24301,
+      "size": 268435456,
+      "warmup": 1,
+      "workloads": [
+       "W1",
+       "W2"
+      ]
+     },
+     "cleanup": {
+      "errors": [],
+      "ran": true,
+      "removed_dirs": 4,
+      "removed_files": 1
+     },
+     "error": null,
+     "exit_code": 0
+    },
+    {
+     "group": "small",
+     "url": "smb://127.0.0.1/data/fsbench-20261211t041034z-9520-fsf-small",
+     "config": {
+      "block_size": null,
+      "concurrency": 32,
+      "count": 1000,
+      "dest": null,
+      "dirs": null,
+      "file_size": 4096,
+      "info_count": null,
+      "io_concurrency": null,
+      "iterations": 5,
+      "range_size": 262144,
+      "ranges": 256,
+      "seed": 24301,
+      "size": 67108864,
+      "warmup": 1,
+      "workloads": [
+       "W3",
+       "W4"
+      ]
+     },
+     "cleanup": {
+      "errors": [],
+      "ran": true,
+      "removed_dirs": 4,
+      "removed_files": 1000
+     },
+     "error": null,
+     "exit_code": 0
+    }
+   ],
+   "version": "0.1.0",
+   "wall_s": 8.653,
+   "loadavg_before": [
+    8.900390625,
+    8.57958984375,
+    5.79052734375
+   ],
+   "loadavg_after": [
+    8.748046875,
+    8.55322265625,
+    5.79736328125
+   ]
+  }
+ ]
+}

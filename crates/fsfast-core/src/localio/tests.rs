@@ -121,6 +121,9 @@ async fn extension_on_the_real_disk() {
 
     let lmd = symlink_metadata(&link).await.unwrap();
     assert_eq!(lmd.kind(), FileKind::Symlink);
+    // Linux reports a symlink's own permission bits as 0o777 (umask
+    // does not apply); MemLocalIo models the same.
+    assert_eq!(lmd.unix_mode(), Some(0o777));
     assert_eq!(metadata(&link).await.unwrap().kind(), FileKind::File);
 
     // Exclusive creation with a mode (the profile store's temp files).
@@ -394,6 +397,11 @@ mod sim {
         assert_eq!(
             symlink_metadata("/store/frag/b").await.unwrap().kind(),
             FileKind::Symlink
+        );
+        // A symlink's own bits are 0o777, as on Linux (no umask).
+        assert_eq!(
+            symlink_metadata("/store/frag/b").await.unwrap().unix_mode(),
+            Some(0o777)
         );
         // create_new refuses an existing (even dangling) symlink.
         io.insert_symlink("/store/frag/dangling", "nowhere");

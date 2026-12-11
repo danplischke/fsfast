@@ -61,11 +61,16 @@ def load(root: Path) -> dict[Cell, dict[str, list[float]]]:
         for run in doc.get("runs", []):
             for r in run.get("results", []):
                 times = r.get("times_s") or []
-                work = r.get("bytes_per_iter") or r.get("ops_per_iter")
+                # The unit run.py's report shows (`metric()`): MB/s for the
+                # large-transfer workloads, ops/s for the small-file ones.
+                if r.get("workload") in ("W1", "W2", "W6", "W7") and r.get(
+                    "bytes_per_iter"
+                ):
+                    unit, work, scale = "MB/s", r["bytes_per_iter"], 1e6
+                else:
+                    unit, work, scale = "ops/s", r.get("ops_per_iter"), 1.0
                 if not times or not work:
                     continue
-                unit = "MB/s" if r.get("bytes_per_iter") else "ops/s"
-                scale = 1e6 if unit == "MB/s" else 1.0
                 key = (
                     net,
                     run["target"],

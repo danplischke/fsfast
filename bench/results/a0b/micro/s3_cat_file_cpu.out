@@ -1,0 +1,16 @@
+before cpu_ms=203.7 wall_ms=314.0
+after cpu_ms=203.0 wall_ms=243.8
+before cpu_ms=207.5 wall_ms=241.0
+after cpu_ms=195.6 wall_ms=244.1
+before cpu_ms=215.2 wall_ms=250.8
+after cpu_ms=205.1 wall_ms=241.0
+before cpu_ms=197.8 wall_ms=234.1
+after cpu_ms=212.8 wall_ms=242.9
+before cpu_ms=199.0 wall_ms=264.4
+after cpu_ms=208.5 wall_ms=344.0
+before cpu_ms=195.0 wall_ms=344.6
+after cpu_ms=202.5 wall_ms=322.2
+before cpu_ms=200.5 wall_ms=361.5
+after cpu_ms=196.8 wall_ms=283.5
+before cpu_ms=202.3 wall_ms=235.2
+after cpu_ms=210.8 wall_ms=250.1

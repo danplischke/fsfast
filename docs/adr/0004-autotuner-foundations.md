@@ -1251,7 +1251,10 @@ implementation differs from the text above:
     Only a symlink as the *final* path component is followed or refused
     (`no_follow` gives `ELOOP`). A symlink anywhere in a parent component
     gives `Unsupported`, so a world cannot silently depend on unmodelled
-    behaviour. Symlink chains stop after 40 hops with `ELOOP`. The root
+    behaviour. Symlink chains stop after 40 hops with `ELOOP`. A
+    symlink's own mode is 0o777 with no umask, as Linux reports it
+    (`extension_on_the_real_disk` checks the real disk; the model first
+    gave 0o755, fixed in review). The root
     reports owner 0 and mode 0o755. `MemLocalIo::set_current_uid`,
     `set_owner` and `set_mode` let worlds model a foreign owner and
     group-writable files.
@@ -1268,9 +1271,14 @@ implementation differs from the text above:
     old code read `cfg.request_size`, and the snapshot holds that same
     value until A1 changes it, so the change has no effect in A0b.
 21. **Handles take one `HintsView::snapshot()` per operation.** Inside
-    `fetch_window`/`get_file`, the internal `RangeReader`s are built from
-    that one snapshot (`HintsView::new(base, HintOverrides::default())`),
-    so a whole operation sees one set of values. `TunedHints::set` is
+    `fetch_window`/`get_file`/`cat_file`, the part size and concurrency
+    passed to `read_parallel`/`read_parallel_into` come from that one
+    snapshot, so a whole operation sees one set of values. The internal
+    `RangeReader`s get a `HintsView::new(base, HintOverrides::default())`
+    over the same live base (not a frozen copy); they read no hints while
+    serving `read_at`, so only their informational `io_hints()` could
+    differ if A1a changes the base mid-operation. (Review correction: an
+    earlier wording said the readers were built from the snapshot.) `TunedHints::set` is
     `pub(crate)` with no caller until A1a.
 
 ## Appendix A: findings raised while writing this ADR

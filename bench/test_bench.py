@@ -263,3 +263,53 @@ def test_speedups_table() -> None:
         "|---|---|---|",
         "| W1 seq-read | 3.00x | n/a |",
     ]
+
+
+def test_a0b_compare_units_and_verdicts(tmp_path: Path) -> None:
+    import a0b_compare
+
+    def doc(label: str, w1: list[float], w4: list[float]) -> dict:
+        return {
+            "meta": {"label": label},
+            "runs": [
+                {
+                    "target": "memory",
+                    "impl": "fsfast",
+                    "results": [
+                        {
+                            "workload": "W1",
+                            "name": "seq-read",
+                            "bytes_per_iter": 100_000_000,
+                            "ops_per_iter": 1,
+                            "times_s": w1,
+                        },
+                        {
+                            "workload": "W4",
+                            "name": "small-write",
+                            "bytes_per_iter": 4_096_000,
+                            "ops_per_iter": 1000,
+                            "times_s": w4,
+                        },
+                    ],
+                }
+            ],
+        }
+
+    docs = {
+        "b.json": doc("a0b-before-r1", [1.0, 1.1, 0.9, 1.0], [0.1, 0.1, 0.1, 0.1]),
+        "a.json": doc("a0b-after-r1", [1.0, 1.05, 0.95, 1.0], [0.2, 0.2, 0.2, 0.2]),
+        "x.json": doc("baseline", [9.0], [9.0]),  # not an A0b document
+    }
+    for name, d in docs.items():
+        (tmp_path / name).write_text(json.dumps(d))
+    cells = a0b_compare.load(tmp_path)
+    w1 = cells[("loopback", "memory", "fsfast", "W1 seq-read", "MB/s")]
+    w4 = cells[("loopback", "memory", "fsfast", "W4 small-write", "ops/s")]
+    assert len(w1["before"]) == 4 and len(w1["after"]) == 4
+    assert w4["before"] == [10_000.0] * 4 and w4["after"] == [5_000.0] * 4
+    out = a0b_compare.table(cells)
+    assert "| W1 seq-read | MB/s | 4/4 | 100 | 100 | +0.0% |" in out
+    assert "within noise" in out.splitlines()[2]
+    # Half the ops/s with no spread on either side is a regression.
+    assert "| W4 small-write | ops/s | 4/4 | 1e+04 | 5000 | -50.0% |" in out
+    assert out.splitlines()[3].endswith("| slower |")

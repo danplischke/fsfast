@@ -1,0 +1,864 @@
+{
+ "meta": {
+  "created_at": "20261211T042813Z",
+  "label": "a0b-before-rn2",
+  "profile": "default",
+  "impls": [
+   "fsfast",
+   "fsf"
+  ],
+  "workloads": [
+   "W1",
+   "W2",
+   "W3",
+   "W4"
+  ],
+  "fsf": "fsf 0.1.0",
+  "fsf_path": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/before-bin/fsf",
+  "git": {
+   "sha": "f277ff011007ee7f3d75dd0efa094ac421311f81",
+   "dirty": true
+  },
+  "machine": {
+   "host": "vm",
+   "platform": "Linux-6.18.44-fc-v1523-x86_64-with-glibc2.39",
+   "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+   "cpus": 4,
+   "mem_gib": 15.7,
+   "python": "3.13.18",
+   "loadavg_start": [
+    10.6123046875,
+    9.1689453125,
+    7.234375
+   ]
+  },
+  "python_packages": {
+   "fsfast": "0.1.0",
+   "fsspec": "2026.9.0",
+   "s3fs": "2026.9.0",
+   "gcsfs": "2026.8.2",
+   "adlfs": "2026.8.0",
+   "smbprotocol": "1.17.0",
+   "paramiko": "5.1.0",
+   "sshfs": "2026.11.0",
+   "asyncssh": "2.24.1",
+   "aiohttp": "3.14.5",
+   "aiobotocore": "3.10.0",
+   "botocore": "1.43.117",
+   "azure-storage-blob": "12.31.1",
+   "cryptography": "50.0.2"
+  },
+  "services": {
+   "s3 (RustFS)": {
+    "container": "fsfast-s3",
+    "image": "rustfs/rustfs:latest",
+    "image_id": "sha256:ee717072290b",
+    "created": "2026-12-11T03:44:47.586230769Z",
+    "labels": {
+     "version": "v1.0.6"
+    },
+    "version": "rustfs 1.0.6"
+   },
+   "gcs (fake-gcs-server)": {
+    "container": "fsfast-gcs",
+    "image": "fsouza/fake-gcs-server:latest",
+    "image_id": "sha256:797ce226d62f",
+    "created": "2026-12-11T03:44:36.601559364Z",
+    "labels": {
+     "org.opencontainers.image.version": "1.56.1"
+    }
+   },
+   "azure (Azurite)": {
+    "container": "fsfast-azure",
+    "image": "mcr.microsoft.com/azure-storage/azurite:latest",
+    "image_id": "sha256:c26024d62bf4",
+    "created": "2026-12-11T03:44:40.883048029Z",
+    "version": "3.38.0"
+   },
+   "smb (Samba smbd)": "Version 4.19.5-Ubuntu",
+   "sftp (OpenSSH sshd)": "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024",
+   "http (nginx)": null,
+   "smbclient": "Version 4.19.5-Ubuntu",
+   "ssh client": "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024",
+   "curl": "curl 8.5.0 (x86_64-pc-linux-gnu) libcurl/8.5.0 OpenSSL/3.0.13 zlib/1.3 brotli/1.1.0 zstd/1.5.5 libidn2/2.3.7 libpsl/0.21.2 (+libidn2/2.3.7) libssh/0.10.6/openssl/zlib nghttp2/1.59.0 librtmp/2.3 OpenLDAP/2.6.10"
+  },
+  "fsf_extra_args": [],
+  "local_dir": "/tmp",
+  "net_profile": {
+   "slot": 0,
+   "netns": "fsfast-net0",
+   "backend": "toxiproxy",
+   "profile": {
+    "name": "rtt20",
+    "rtt_ms": 20,
+    "rate_mbit": null,
+    "rate_up_mbit": null,
+    "jitter_ms": 0.0,
+    "queue_ms": 25.0,
+    "description": "20 ms RTT, no rate cap"
+   },
+   "host_ip": "10.213.77.1",
+   "ns_ip": "10.213.77.2",
+   "services": {
+    "s3": [
+     9000,
+     39000
+    ],
+    "smb": [
+     445,
+     30445
+    ],
+    "sftp": [
+     2222,
+     32222
+    ],
+    "gcs": [
+     4443,
+     34443
+    ],
+    "azure": [
+     10000,
+     40000
+    ]
+   },
+   "applied_at": "2026-12-11T04:28:12Z"
+  },
+  "loadavg_end": [
+   9.7783203125,
+   9.2373046875,
+   7.408203125
+  ]
+ },
+ "params": {
+  "size": 268435456,
+  "chunk": 8388608,
+  "small_count": 1000,
+  "small_size": 4096,
+  "info_count": 1000,
+  "ls_entries": 10000,
+  "ranges": 500,
+  "range_size": 65536,
+  "copy_count": 64,
+  "copy_size": 4194304,
+  "delete_count": 5000,
+  "repeat": 5,
+  "warmup": 1,
+  "concurrency": 32,
+  "seed": 24301
+ },
+ "runs": [
+  {
+   "impl": "fsfast",
+   "target": "s3",
+   "root": "fsbench-20261211t042813z-13023-fsfast",
+   "results": [
+    {
+     "workload": "W1",
+     "name": "seq-read",
+     "description": "read one large object (cat_file)",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.797116,
+      0.753369,
+      0.790328,
+      0.767593,
+      0.796346
+     ],
+     "best_s": 0.753369,
+     "median_s": 0.790328,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 356.31357269913417,
+      "median": 339.6505976513544
+     },
+     "ops_per_s": {
+      "best": 1.3273714955863885,
+      "median": 1.2652970762973816
+     },
+     "cpu_s": {
+      "best": 0.371482,
+      "median": 0.409956
+     },
+     "stats_last_iter": {
+      "requests": 35,
+      "errors": 0,
+      "bytes_read": 285212672,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "info": {
+        "count": 1,
+        "mean_us": 21935.0,
+        "p50_us": 21935.0,
+        "p90_us": 21935.0,
+        "p99_us": 21935.0,
+        "max_us": 21935.0
+       },
+       "read": {
+        "count": 34,
+        "mean_us": 97509.0,
+        "p50_us": 92842.0,
+        "p90_us": 149796.0,
+        "p99_us": 156687.0,
+        "max_us": 156687.0
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 3,
+       "errors": 0,
+       "bytes_read": 268435456,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "read": {
+         "count": 2,
+         "mean_us": 355487.0,
+         "p50_us": 131072.0,
+         "p90_us": 581151.0,
+         "p99_us": 581151.0,
+         "max_us": 581151.0
+        },
+        "open": {
+         "count": 1,
+         "mean_us": 22116.0,
+         "p50_us": 22116.0,
+         "p90_us": 22116.0,
+         "p99_us": 22116.0,
+         "max_us": 22116.0
+        }
+       }
+      }
+     }
+    },
+    {
+     "workload": "W1",
+     "name": "seq-read-open",
+     "description": "read one large object through open() in chunk-sized read() calls",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456,
+      "read_size": 8388608
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.684417,
+      0.623459,
+      0.623985,
+      0.67273,
+      0.623077
+     ],
+     "best_s": 0.623077,
+     "median_s": 0.623985,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 430.82237625540995,
+      "median": 430.19540755238745
+     },
+     "ops_per_s": {
+      "best": 1.6049384186245872,
+      "median": 1.6026027781977783
+     },
+     "cpu_s": {
+      "best": 0.207181,
+      "median": 0.228809
+     },
+     "stats_last_iter": {
+      "requests": 33,
+      "errors": 0,
+      "bytes_read": 268435456,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "info": {
+        "count": 1,
+        "mean_us": 22079.0,
+        "p50_us": 22079.0,
+        "p90_us": 22079.0,
+        "p99_us": 22079.0,
+        "max_us": 22079.0
+       },
+       "read": {
+        "count": 32,
+        "mean_us": 78139.0,
+        "p50_us": 79189.0,
+        "p90_us": 109226.0,
+        "p99_us": 124503.0,
+        "max_us": 124503.0
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 1,
+       "errors": 0,
+       "bytes_read": 268435456,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "open": {
+         "count": 1,
+         "mean_us": 22180.0,
+         "p50_us": 22180.0,
+         "p90_us": 22180.0,
+         "p99_us": 22180.0,
+         "max_us": 22180.0
+        }
+       }
+      }
+     }
+    },
+    {
+     "workload": "W2",
+     "name": "seq-write",
+     "description": "write one large object through open('wb') in chunk-sized write() calls",
+     "impl": "fsfast",
+     "params": {
+      "size": 268435456,
+      "write_size": 8388608
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      1.199945,
+      1.276313,
+      1.900235,
+      1.215638,
+      1.241442
+     ],
+     "best_s": 1.199945,
+     "median_s": 1.241442,
+     "bytes_per_iter": 268435456,
+     "ops_per_iter": 1,
+     "mb_per_s": {
+      "best": 223.70639719422124,
+      "median": 216.228667642499
+     },
+     "ops_per_s": {
+      "best": 0.8333712711714999,
+      "median": 0.8055145578179471
+     },
+     "cpu_s": {
+      "best": 0.890635,
+      "median": 0.934742
+     },
+     "stats_last_iter": {
+      "requests": 8,
+      "errors": 0,
+      "bytes_read": 742,
+      "bytes_written": 268436169,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "write": {
+        "count": 8,
+        "mean_us": 515773.99999999994,
+        "p50_us": 589824.0,
+        "p90_us": 915420.0,
+        "p99_us": 915420.0,
+        "max_us": 915420.0
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 2,
+       "errors": 0,
+       "bytes_read": 0,
+       "bytes_written": 268435456,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "open": {
+         "count": 1,
+         "mean_us": 13.0,
+         "p50_us": 13.0,
+         "p90_us": 13.0,
+         "p99_us": 13.0,
+         "max_us": 13.0
+        },
+        "close": {
+         "count": 1,
+         "mean_us": 953653.0,
+         "p50_us": 953653.0,
+         "p90_us": 953653.0,
+         "p99_us": 953653.0,
+         "max_us": 953653.0
+        }
+       }
+      }
+     }
+    },
+    {
+     "workload": "W3",
+     "name": "small-read",
+     "description": "cat() of small_count small files",
+     "impl": "fsfast",
+     "params": {
+      "count": 1000,
+      "file_size": 4096
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.347791,
+      0.340382,
+      0.298475,
+      0.302478,
+      0.313232
+     ],
+     "best_s": 0.298475,
+     "median_s": 0.313232,
+     "bytes_per_iter": 4096000,
+     "ops_per_iter": 1000,
+     "mb_per_s": {
+      "best": 13.723113581895886,
+      "median": 13.076559549640086
+     },
+     "ops_per_s": {
+      "best": 3350.3695268300503,
+      "median": 3192.519421298849
+     },
+     "cpu_s": {
+      "best": 0.104813,
+      "median": 0.121418
+     },
+     "stats_last_iter": {
+      "requests": 1000,
+      "errors": 0,
+      "bytes_read": 4096000,
+      "bytes_written": 0,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "read": {
+        "count": 1000,
+        "mean_us": 34864.0,
+        "p50_us": 33373.0,
+        "p90_us": 47287.0,
+        "p99_us": 56226.0,
+        "max_us": 63433.0
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 1000,
+       "errors": 0,
+       "bytes_read": 4096000,
+       "bytes_written": 0,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "read": {
+         "count": 1000,
+         "mean_us": 165998.0,
+         "p50_us": 158378.0,
+         "p90_us": 277267.0,
+         "p99_us": 298298.0,
+         "max_us": 298298.0
+        }
+       }
+      }
+     }
+    },
+    {
+     "workload": "W4",
+     "name": "small-write",
+     "description": "pipe() of small_count small files",
+     "impl": "fsfast",
+     "params": {
+      "count": 1000,
+      "file_size": 4096
+     },
+     "warmup": 1,
+     "iterations": 5,
+     "times_s": [
+      0.722446,
+      0.791462,
+      0.75609,
+      0.871304,
+      0.765927
+     ],
+     "best_s": 0.722446,
+     "median_s": 0.765927,
+     "bytes_per_iter": 4096000,
+     "ops_per_iter": 1000,
+     "mb_per_s": {
+      "best": 5.669626992638661,
+      "median": 5.34777038455234
+     },
+     "ops_per_s": {
+      "best": 1384.1862774996732,
+      "median": 1305.6080040410986
+     },
+     "cpu_s": {
+      "best": 0.158244,
+      "median": 0.169325
+     },
+     "stats_last_iter": {
+      "requests": 1000,
+      "errors": 0,
+      "bytes_read": 0,
+      "bytes_written": 4096000,
+      "retries": 0,
+      "throttles": 0,
+      "ops": {
+       "write": {
+        "count": 1000,
+        "mean_us": 88378.0,
+        "p50_us": 87587.0,
+        "p90_us": 109621.0,
+        "p99_us": 150186.0,
+        "max_us": 158691.0
+       }
+      },
+      "source": "wire",
+      "calls": {
+       "requests": 1000,
+       "errors": 0,
+       "bytes_read": 0,
+       "bytes_written": 4096000,
+       "retries": 0,
+       "throttles": 0,
+       "ops": {
+        "write": {
+         "count": 1000,
+         "mean_us": 391018.0,
+         "p50_us": 386873.0,
+         "p90_us": 683225.0,
+         "p99_us": 728754.0,
+         "max_us": 728754.0
+        }
+       }
+      }
+     }
+    }
+   ],
+   "class": "fsfast._s3.S3FileSystem",
+   "wall_s": 39.042,
+   "max_rss_mib": 445.2,
+   "exit_code": 0,
+   "loadavg_before": [
+    10.6123046875,
+    9.1689453125,
+    7.234375
+   ],
+   "loadavg_after": [
+    9.9873046875,
+    9.1826171875,
+    7.3203125
+   ],
+   "description": "fsfast.S3FileSystem"
+  },
+  {
+   "impl": "fsf",
+   "target": "s3",
+   "results": [
+    {
+     "best_s": 0.612089377,
+     "bytes_per_iter": 268435456,
+     "description": "large sequential read of one --size file (parallel ranged reads)",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5,
+      "kind": "iteration",
+      "max": 691.791018,
+      "mean": 642.8656094,
+      "min": 612.08884,
+      "p50": 636.312301,
+      "p90": 691.791018,
+      "p99": 691.791018
+     },
+     "mb_per_s": {
+      "best": 438.5559790559803,
+      "median": 421.8606840314906
+     },
+     "median_s": 0.636313044,
+     "name": "seq-read",
+     "ops_per_iter": 1,
+     "ops_per_s": {
+      "best": 1.6337483341097097,
+      "median": 1.571553513525019
+     },
+     "params": {
+      "block_size": null,
+      "io_concurrency": null,
+      "size": 268435456
+     },
+     "stats": {
+      "bytes_read": 1342177280,
+      "bytes_written": 0,
+      "errors": 0,
+      "requests": 165,
+      "requests_by_op": {
+       "info": 5,
+       "read": 160
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      0.660929379,
+      0.691791595,
+      0.636313044,
+      0.613207507,
+      0.612089377
+     ],
+     "warmup": 1,
+     "workload": "W1",
+     "impl": "fsf",
+     "fsf_group": "big"
+    },
+    {
+     "best_s": 1.195066324,
+     "bytes_per_iter": 268435456,
+     "description": "large sequential write of one --size file (--block-size chunks)",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5,
+      "kind": "iteration",
+      "max": 1282.573378,
+      "mean": 1235.6130302,
+      "min": 1195.065819,
+      "p50": 1234.601702,
+      "p90": 1282.573378,
+      "p99": 1282.573378
+     },
+     "mb_per_s": {
+      "best": 224.61971407705738,
+      "median": 217.42668268644508
+     },
+     "median_s": 1.234602178,
+     "name": "seq-write",
+     "ops_per_iter": 1,
+     "ops_per_s": {
+      "best": 0.8367736416945509,
+      "median": 0.8099775116385709
+     },
+     "params": {
+      "block_size": 8388608,
+      "size": 268435456
+     },
+     "stats": {
+      "bytes_read": 4315,
+      "bytes_written": 1342185680,
+      "errors": 0,
+      "requests": 90,
+      "requests_by_op": {
+       "write": 90
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      1.234602178,
+      1.205879718,
+      1.195066324,
+      1.259945881,
+      1.282573956
+     ],
+     "warmup": 1,
+     "workload": "W2",
+     "impl": "fsf",
+     "fsf_group": "big"
+    },
+    {
+     "best_s": 0.770270639,
+     "bytes_per_iter": 4096000,
+     "description": "read --count files of --file-size, --concurrency in flight",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5000,
+      "kind": "op",
+      "max": 36.332179,
+      "mean": 24.559108671599972,
+      "min": 20.808702,
+      "p50": 23.930093,
+      "p90": 28.003765,
+      "p99": 32.01322
+     },
+     "mb_per_s": {
+      "best": 5.31761148953777,
+      "median": 5.250335536946329
+     },
+     "median_s": 0.780140616,
+     "name": "small-read",
+     "ops_per_iter": 1000,
+     "ops_per_s": {
+      "best": 1298.244992562932,
+      "median": 1281.8201994497874
+     },
+     "params": {
+      "concurrency": 32,
+      "count": 1000,
+      "file_size": 4096
+     },
+     "stats": {
+      "bytes_read": 20480000,
+      "bytes_written": 0,
+      "errors": 0,
+      "requests": 5000,
+      "requests_by_op": {
+       "read": 5000
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      0.783956328,
+      0.773144834,
+      0.803296564,
+      0.780140616,
+      0.770270639
+     ],
+     "warmup": 1,
+     "workload": "W3",
+     "impl": "fsf",
+     "fsf_group": "small"
+    },
+    {
+     "best_s": 0.965890331,
+     "bytes_per_iter": 4096000,
+     "description": "write --count files of --file-size, --concurrency in flight",
+     "iterations": 5,
+     "latency_ms": {
+      "count": 5000,
+      "kind": "op",
+      "max": 56.57974,
+      "mean": 31.624938358200055,
+      "min": 22.125222,
+      "p50": 30.632624,
+      "p90": 39.168883,
+      "p99": 48.282777
+     },
+     "mb_per_s": {
+      "best": 4.240647067829484,
+      "median": 4.068167247301697
+     },
+     "median_s": 1.006841595,
+     "name": "small-write",
+     "ops_per_iter": 1000,
+     "ops_per_s": {
+      "best": 1035.3142255443076,
+      "median": 993.2048943607658
+     },
+     "params": {
+      "concurrency": 32,
+      "count": 1000,
+      "file_size": 4096
+     },
+     "stats": {
+      "bytes_read": 0,
+      "bytes_written": 20480000,
+      "errors": 0,
+      "requests": 5000,
+      "requests_by_op": {
+       "write": 5000
+      },
+      "retries": 0,
+      "throttles": 0
+     },
+     "times_s": [
+      1.006841595,
+      1.01205275,
+      0.965890331,
+      0.968650992,
+      1.070264119
+     ],
+     "warmup": 1,
+     "workload": "W4",
+     "impl": "fsf",
+     "fsf_group": "small"
+    }
+   ],
+   "groups": [
+    {
+     "group": "big",
+     "url": "s3://fsbench-20261211t042813z-13023-fsf-big",
+     "config": {
+      "block_size": null,
+      "concurrency": 32,
+      "count": 256,
+      "dest": null,
+      "dirs": null,
+      "file_size": 16384,
+      "info_count": null,
+      "io_concurrency": null,
+      "iterations": 5,
+      "range_size": 65536,
+      "ranges": 500,
+      "seed": 24301,
+      "size": 268435456,
+      "warmup": 1,
+      "workloads": [
+       "W1",
+       "W2"
+      ]
+     },
+     "cleanup": {
+      "errors": [],
+      "ran": true,
+      "removed_dirs": 1,
+      "removed_files": 1
+     },
+     "error": null,
+     "exit_code": 0
+    },
+    {
+     "group": "small",
+     "url": "s3://fsbench-20261211t042813z-13023-fsf-small",
+     "config": {
+      "block_size": null,
+      "concurrency": 32,
+      "count": 1000,
+      "dest": null,
+      "dirs": null,
+      "file_size": 4096,
+      "info_count": null,
+      "io_concurrency": null,
+      "iterations": 5,
+      "range_size": 262144,
+      "ranges": 256,
+      "seed": 24301,
+      "size": 67108864,
+      "warmup": 1,
+      "workloads": [
+       "W3",
+       "W4"
+      ]
+     },
+     "cleanup": {
+      "errors": [],
+      "ran": true,
+      "removed_dirs": 1,
+      "removed_files": 1000
+     },
+     "error": null,
+     "exit_code": 0
+    }
+   ],
+   "version": "0.1.0",
+   "wall_s": 37.455,
+   "loadavg_before": [
+    9.9873046875,
+    9.1826171875,
+    7.3203125
+   ],
+   "loadavg_after": [
+    9.7783203125,
+    9.2373046875,
+    7.408203125
+   ]
+  }
+ ]
+}

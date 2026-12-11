@@ -832,7 +832,13 @@ fn clamped_piece_ok(vs: &[Bytes], s: u64, e: u64, d: &[u8]) -> bool {
 ///   chunk boundary after the short chunk), are at most `window - 1`
 ///   requests (`buffered(window)` holds the short chunk itself) of at most
 ///   `request_size` bytes each. An *empty* short chunk starts exactly at
-///   `n` (the file now ends there) and returned nothing.
+///   `n` (the file now ends there) and returned nothing;
+/// - every read is one planned chunk: it starts on a chunk boundary (a
+///   multiple of `request_size`), and no chunk is read twice. So a read at
+///   `n` is possible only when `n` is a boundary, i.e. the copy ended on an
+///   empty short chunk; after a non-empty short chunk `n` is inside that
+///   chunk, and an extra request there (an EOF probe, a retry at the new
+///   end) is a cost bug even when it returns nothing.
 fn copy_read_cost(
     reads: &[(u64, u64)],
     n: u64,
@@ -840,6 +846,16 @@ fn copy_read_cost(
     window: usize,
     request_size: u64,
 ) -> Option<String> {
+    if let Some(r) = reads.iter().find(|r| r.0 % request_size != 0) {
+        return Some(format!(
+            "a read at offset {} is not a chunk of request_size {request_size}",
+            r.0
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(r) = reads.iter().find(|r| !seen.insert(r.0)) {
+        return Some(format!("the chunk at offset {} was read twice", r.0));
+    }
     let below: u64 = reads.iter().filter(|r| r.0 < n).map(|r| r.1).sum();
     if below != n {
         return Some(format!(
@@ -1939,6 +1955,11 @@ mod tests {
         // A dropped chunk larger than request_size, or two reads at the end.
         assert!(copy_read_cost(&[(0, 4), (8, 5), (4, 2)], 6, true, 2, 4).is_some());
         assert!(copy_read_cost(&[(0, 4), (4, 0), (4, 0)], 4, true, 4, 4).is_some());
+        // An extra empty request at the new end after a non-empty short
+        // chunk (an EOF probe): not a planned chunk.
+        assert!(copy_read_cost(&[(0, 4), (4, 2), (6, 0)], 6, true, 2, 4).is_some());
+        // A dropped chunk read twice, even within the window.
+        assert!(copy_read_cost(&[(0, 4), (8, 4), (8, 4), (4, 2)], 6, true, 4, 4).is_some());
     }
 
     #[test]

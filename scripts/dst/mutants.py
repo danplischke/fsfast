@@ -30,8 +30,8 @@ Check kinds (the `Check:` header):
 
 The copy (default `target/mutants/tree`, `--work DIR` or `$MUTANTS_WORK`) is
 a snapshot of the working tree (tracked and untracked, not ignored files),
-synchronised by size and mtime so that repeated runs rebuild only what
-changed; it has its own target directory. The working tree itself is never
+synchronised by content (changed files get a new mtime) so that repeated
+runs rebuild only what changed; it has its own target directory. The working tree itself is never
 modified, so other work in it is unaffected.
 
     scripts/dst/mutants.py list
@@ -122,15 +122,20 @@ def snapshot(work: Path) -> None:
         src, dst = ROOT / rel, work / rel
         if not src.is_file():
             continue  # deleted but not yet staged
-        st = src.stat()
+        # Compared by content, and copied with a *new* mtime (never
+        # `copy2`): a file restored after a mutant has a newer mtime than
+        # the source, and copying the source's older mtime back would leave
+        # the copy's build artifacts (compiled from the mutant) looking
+        # fresh to cargo, so the next check would silently run the mutant.
+        data = src.read_bytes()
         try:
-            d = dst.stat()
-            if d.st_size == st.st_size and int(d.st_mtime) == int(st.st_mtime):
+            if dst.stat().st_size == len(data) and dst.read_bytes() == data:
                 continue
         except FileNotFoundError:
             pass
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
+        dst.write_bytes(data)
+        shutil.copymode(src, dst)
     # Drop files that left the tree (never the copy's own build outputs).
     for dirpath, dirnames, filenames in os.walk(work):
         rel_dir = Path(dirpath).relative_to(work)
