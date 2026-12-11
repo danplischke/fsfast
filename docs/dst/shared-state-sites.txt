@@ -22,7 +22,7 @@ crates/fsfast-engine/src/testing.rs::Gauge | - | atomic::AtomicUsize | waiver: t
 crates/fsfast-engine/src/testing.rs::MemPartSink | - | atomic::AtomicU32,atomic::AtomicU64,atomic::AtomicUsize,parking_lot::Mutex | waiver: test mock (feature testing)
 crates/fsfast-engine/src/testing.rs::MemReadHandle | - | atomic::AtomicU64,atomic::AtomicUsize,parking_lot::Mutex | waiver: test mock (feature testing)
 crates/fsfast-engine/src/tune/registry.rs::DEFAULT | static | std::sync::OnceLock | planned: ADR-0004 §4 (process-default registry; unused until A2b, sim panics if a world reaches it)
-crates/fsfast-engine/src/tune/registry.rs::EndpointEntry | - | atomic::AtomicU8 | planned: shuttle model (lookup/evict/restore)
+crates/fsfast-engine/src/tune/registry.rs::EndpointEntry | arc | atomic::AtomicU8 | planned: shuttle model (lookup/evict/restore)
 crates/fsfast-engine/src/tune/registry.rs::EndpointRegistry | arc | parking_lot::Mutex | planned: shuttle model (lookup/evict/restore)
 crates/fsfast-engine/src/tune/registry.rs::HostHandle | - | atomic::AtomicU8 | planned: shuttle model (lookup/evict/restore)
 crates/fsfast-engine/src/tune/registry.rs::Hot | - | atomic::AtomicU8 | planned: shuttle model (lookup/evict/restore)
@@ -42,7 +42,6 @@ crates/fsfast-http/src/links.rs::SIMPLE | static | std::sync::LazyLock | waiver:
 crates/fsfast-local/src/ops.rs::COUNTER | static | atomic::AtomicU64 | planned: DST_PLAN 4.2 (temp_sibling counter becomes per-instance)
 crates/fsfast-memory/src/lib.rs::GLOBAL_STORE | static | std::sync::LazyLock | planned: DST_PLAN 4.2 (isolated stores in every world)
 crates/fsfast-memory/src/lib.rs::Store | arc | parking_lot::RwLock | todo
-crates/fsfast-memory/src/store.rs::GENERATION | static | atomic::AtomicU64 | planned: DST_PLAN 4.2 (static generation counter)
 crates/fsfast-models/src/lib.rs::Mutex | arc | ?::Mutex | waiver: test-only checker runtime (loom/shuttle mutex wrapper), not production
 crates/fsfast-models/src/notify.rs::Notified | - | ?::Notify | waiver: test-only checker runtime (Notify model), not production
 crates/fsfast-models/src/notify.rs::Notify | - | ?::Notify,atomic::AtomicU64,std::sync::Mutex | waiver: test-only checker runtime (Notify model), not production
@@ -65,6 +64,7 @@ crates/fsfast-py/src/runtime.rs::ON | static | std::sync::OnceLock | todo
 crates/fsfast-py/src/runtime.rs::SPIN_US | static | std::sync::OnceLock | todo
 crates/fsfast-py/src/runtime.rs::Task | arc | atomic::AtomicBool,atomic::AtomicU8,parking_lot::Mutex,std::sync::OnceLock | todo
 crates/fsfast-py/src/runtime.rs::ThreadWaker | - | atomic::AtomicBool,std::sync::Condvar,std::sync::Mutex | planned: DST_PLAN 4.6 (bridge ThreadWaker, loom)
+crates/fsfast-py/src/sim.rs::CHECK | static | std::sync::OnceLock | waiver: simulation-only (feature sim, never in a wheel); a write-once OnceLock caching a dlsym result
 crates/fsfast-s3/src/client.rs::Client | arc | parking_lot::Mutex,parking_lot::RwLock,tokio::sync::OnceCell | todo
 crates/fsfast-s3/src/credentials/mod.rs::ChainProvider | - | parking_lot::Mutex | todo
 crates/fsfast-s3/src/credentials/mod.rs::CredentialsCache | arc | parking_lot::Mutex,parking_lot::RwLock,tokio::sync::Mutex | todo

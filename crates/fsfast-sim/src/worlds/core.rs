@@ -81,13 +81,15 @@ fn body_strict(sim: Sim) -> Body {
     Box::pin(run(sim, true))
 }
 
-/// Tags of known findings (docs/dst/phase1-candidates.md).
+/// Tags of open findings (docs/dst/phase1-candidates.md). The tags of
+/// fixed findings (`makedirs-race`: F-p1-006, `memory-append-lost`:
+/// F-p1-008) are not listed, so the base world fails on a regression.
+/// `unpinned-short-read-accepted` stays: F-p1-003 fixed the copies, the
+/// `cat_file`/`cat_ranges` defaults over an unpinned handle are untriaged.
 pub const KNOWN: &[&str] = &[
     "short-read-accepted",
     "unpinned-short-read-accepted",
-    "makedirs-race",
     "touch-truncates-existing",
-    "memory-append-lost",
     "copy-cancel-publishes-partial",
     "get-file-unbudgeted",
 ];

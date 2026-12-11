@@ -7,15 +7,16 @@ these is fixed there; a later stage fixes them test-first.
 
 | id | title | severity | status |
 |---|---|---|---|
-| F-a0-001 | Python S3 forwards s3fs class defaults as explicit options | medium (autotuner) | source tracking done in A0b (values unchanged) |
+| F-a0-001 | Python S3 forwards s3fs class defaults as explicit options | medium (autotuner) | source tracking done in A0b (values unchanged); judged not a bug by the fix-stage verifier (see "Fix-stage triage verdicts") |
 | F-a0-002 | HTTP host limiter evicted while a waiter holds it | low | fixed (`f_a0_002_waiter_granted_permit_keeps_its_limiter`) |
 | F-a0-003 | `plan_ranges` doc comment claims a false invariant | low (docs) | fixed (test `ops::tests::plan_ranges_may_cross_plain_groups_when_max_len_binds`) |
-| F-a0-004 | SMB and SFTP report `ops[*].bytes` 0 and no TTFB or size buckets | low (autotuner signals) | open (raised by the A0b review) |
+| F-a0-004 | SMB and SFTP report `ops[*].bytes` 0 and no TTFB or size buckets | low (autotuner signals) | fixed (`f_a0_004_smb_reads_and_writes_record_bytes_ttfb_and_size_buckets`, `f_a0_004_sftp_reads_and_writes_record_bytes_and_size_buckets`) |
 | F-a0-005 | No write-rate sample for HTTP uploads whose response body is not read | low (autotuner signals) | fixed (`write_rate_sampled_when_response_body_is_not_read`) |
 | F-a0-006 | `MemoryBudget::try_acquire` above `u32::MAX` bytes never samples `peak_in_use` | low (autotuner signals) | fixed (`budget::tests::f_a0_006_try_acquire_above_u32_max_samples_peak`) |
 | F-a0-011 | PLAN claims Python S3 `open()` reads with 50 MiB requests | medium (planning: A0c premise, decision 12) | fixed (`test_plan_does_not_claim_python_s3_reads_use_50mib_requests`, `test_python_s3_open_ranged_get_size_comes_from_request_size_not_block_size`) |
 | F-a0-012 | Python `HTTPFileSystem.open` ignored the filesystem's `cache_type` | low (parity) | fixed (`test_f_a0_012_instance_cache_type_is_used_by_open`) |
 | F-a0-013 | Invalid filesystem-level `cache_options`/`block_size` raise `ValueError` instead of pyo3's `TypeError`/`OverflowError` | low (A0a error-path behaviour change) | fixed (`test_f_a0_013_invalid_default_cache_options_raise_as_before`, `test_f_a0_013_invalid_default_block_size_raises_as_before`) |
+| F-a0-014 | SMB `pipe_file` through a handle counts `bytes_written` twice | low (stats) | open |
 
 F-a0-001 through F-a0-003 were raised while writing ADR-0004 and moved here
 from its appendix A when this file was created (A0b).
@@ -93,7 +94,7 @@ leaving two limiters for one host.**
 **F-a0-003: the doc comment of fsfast-py's `plan_ranges` claims an
 invariant that does not hold.**
 
-- *Location:* `crates/fsfast-py/src/ops.rs:789-790` (766-767 when first
+- *Location:* `crates/fsfast-py/src/ops.rs:789-794` (789-790 before the fix, 766-767 when first
   raised; the doc comment of `plan_ranges`: "Every group stays
   within the plain rule's groups, so the plan only ever splits them").
 - *Evidence:* found by the independent review. A faithful port of both
@@ -108,13 +109,14 @@ invariant that does not hold.**
   property test (fixed in §3).
 - *Severity:* low (documentation; no behaviour impact).
 - *Status:* fixed (documentation only, no behaviour change). The comment
-  (now around `ops.rs:789`) states the counterexample and the properties
+  (`ops.rs:789-794`) states the counterexample and the properties
   that do hold (ADR-0004 §3, D19): every bridged hole is `<= gap` and
   `<= max(useful + want, min(MIN_BRIDGED_GAP, gap))`, every group is within
   `max_len` unless it is a single range. Test
   `crates/fsfast-py/src/ops.rs` `ops::tests::plan_ranges_may_cross_plain_groups_when_max_len_binds`:
   first written to assert the old claim, it failed against the Rust code
-  ("guarded group [1, 2] crosses plain groups"); it now pins plain
+  ("OLDCLAIM guarded group [1, 2] crosses plain groups", `ops.rs:1569`);
+  it now asserts that a guarded group crosses the plain groups, pins plain
   `{0,1} {2}`, guarded `{0} {1,2}` and checks those properties. Run with
   `cargo test -p fsfast-py --lib plan_ranges`. The related guard miss
   (equal group counts send the backend's plain grouping, 100,001 bytes
@@ -179,6 +181,22 @@ reports their payload bytes as 0.**
   `ops.read.bytes >= 6 MiB` and a non-empty `size_buckets.read`.
 - *Severity:* low. These are observation-only signals; nothing on the
   wire changes.
+- *Status:* fixed. SMB READ/WRITE replies (handle `read_at`, pipelined
+  `cat_file`, compound reads, handle WRITEs and inline compound writes) go
+  through `handle::record_reply` (`crates/fsfast-smb/src/handle.rs`), which
+  calls `Stats::record` with the payload bytes and the reply time as TTFB
+  (SMB answers with one message). SFTP `run`, `get_file`, handle `read_at`
+  and each WRITE status call `Stats::record` with the payload bytes; they
+  claim no TTFB because the latency covers a pipeline (absent, not zero).
+  Request counts and price classes are unchanged. Tests:
+  `crates/fsfast-smb/tests/stats_signals.rs`
+  (`f_a0_004_smb_reads_and_writes_record_bytes_ttfb_and_size_buckets`) and
+  `crates/fsfast-sftp/tests/stats_signals.rs`
+  (`f_a0_004_sftp_reads_and_writes_record_bytes_and_size_buckets`), gated
+  on the SMB/SFTP test services. Both fail when the recorded payload is
+  forced back to 0 (the pre-fix `record_request` behaviour): `write bytes:
+  StatsSnapshot { requests: 4, ... }` at `stats_signals.rs:38` (SMB) and
+  `:42` (SFTP).
 
 **F-a0-005: HTTP uploads whose response body is never read get no
 write-rate sample.**
@@ -359,3 +377,54 @@ by the `plan_ranges` finding above, so it is filed here as F-a0-012.)
   `test_f_a0_012_instance_cache_type_is_used_by_open` (6 cases; failed
   before the fix, pass after), `test_f_a0_012_open_cache_type_overrides_instance`
   and `test_f_a0_012_class_default_unchanged` (pass before and after).
+
+**F-a0-014: SMB `pipe_file` through a write handle counts `bytes_written`
+twice.**
+
+- *Location:* `crates/fsfast-smb/src/lib.rs` `pipe_file` ends with
+  `self.client.stats.add_bytes_written(len)` for both paths, but the handle
+  path (`write_via_handle`) already adds each WRITE's length in
+  `crates/fsfast-smb/src/handle.rs` (after the WRITE reply). Pre-existing
+  (also in the commit before A0b: `lib.rs:748` and `handle.rs:461`).
+- *Evidence:* on the current code, one 6 MiB `pipe_file` to the shared
+  Samba service gives `bytes_written` 12582912 (left) vs 6291456 (right).
+  Replay: `eval "$(scripts/test-services.sh env)"; NO_PROXY=127.0.0.1,localhost
+  cargo test -p fsfast-smb --test stats_signals`, adding
+  `assert_eq!(s.bytes_written, data.len() as u64)` after the write.
+- *Why it matters:* `stats()["bytes_written"]` doubles for SMB files larger
+  than the inline-write limit. `ops.write.bytes` (from `RequestRecord`) is
+  correct, because the outer `pipe_file` record carries 0 bytes on the
+  handle path.
+- *Severity:* low (observation only).
+
+## Fix-stage triage verdicts (not bugs)
+
+The fix stage of the A0a/A0b + DST Phase 1 wave re-checked every raised item
+against the reference implementation and fsfast's documented contract. These
+reproduce as described but break neither, so they are not fixed; each stays
+recorded for the owner (summary in `docs/autotune/a0-status.md`).
+
+- **F-a0-001** (S3 forwards `max_concurrency=10`): s3fs's own default is
+  `max_concurrency=10` (`s3fs/core.py:390`), so the effective value is
+  exact parity; A0b reports it as source `default` (ADR-0004 step 6). Whether
+  the Rust default 16 and the Python default 10 are unified is open owner
+  decisions 8 and 12.
+- **Unpickled file reports `block_size`/`cache_type` as `explicit`** (raised
+  as "F-a0-002" by the a0a-python review; the id clashed and it was never
+  filed): fsspec's `AbstractBufferedFile.__reduce__` reopens with explicit
+  `block_size` and `cache_type` (`fsspec/spec.py:2309-2341`), and
+  `FsfastFile.__reduce__` copies it; effective values are unchanged.
+  Side note, pre-existing since before A0a: a pickled Azure file reopens with
+  `blocksize` 50 MiB as an explicit value, so its ranged reads switch from the
+  Rust default 8 MiB to 50 MiB requests after unpickling. Covered by the open
+  owner decisions 6-12 (how pins behave across a reopen); not filed.
+- **NOTE-a0a-1** (no `sch_netem` on this kernel; toxiproxy does not delay the
+  TCP handshake), **NOTE-a0a-2** (no storage option for h2c prior knowledge;
+  no reference implementation has one) and **NOTE-a0a-3** (toxiproxy adds
+  about 0.7-2.1 ms per round trip; every asserted RTT check is within ±15%):
+  environment and capability notes, documented in `docs/BENCHMARKS.md`.
+- **REV-GAP-2** (no loom/shuttle model asserts that an elastic grant never
+  overtakes outstanding debt) and **OBS-1/2/3** (concurrency observations):
+  test-coverage notes, not defects; the sequential engine tests catch the
+  REV-GAP-2 mutant, and `docs/dst/concurrency.md` lists the gap.
+

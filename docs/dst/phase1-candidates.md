@@ -26,6 +26,10 @@ keeps testing everything else. The `-strict` twins (`core-strict`,
 `engine-strict`, `testkit-strict`) fail on the tag, which is what makes a seed
 reproduce. When a finding is fixed, its tag is removed from the world's
 `KNOWN` list, and the base world then fails on any regression.
+(Completeness review: `makedirs-race` (F-p1-006) and `memory-append-lost`
+(F-p1-008) were removed from the core world's `KNOWN` list after their fixes;
+`unpinned-short-read-accepted` stays because F-p1-003 fixed the copies but not
+the `cat_file`/`cat_ranges` defaults over an unpinned handle.)
 
 ## Summary
 
@@ -294,13 +298,13 @@ fsfast-cli --features sim --test blast_radius` (multi-root simulated store).
 
 | Candidate | Verdict | Test |
 |---|---|---|
-| C1 fork child on a busy file object | reproduced: F-p1-015 | `test_dst_candidates.py::test_c1_*` |
+| C1 fork child on a busy file object | reproduced: F-p1-015 (fixed) | `test_dst_candidates.py::test_c1_*` |
 | C3 cancelled async `open_write` committed by Drop | reproduced: F-p1-016 | `test_dst_candidates.py::test_c3_*` |
 | C4 `ls` in flight across a mutation | reproduced: F-p1-017 (decision 6) | `test_dst_candidates.py::test_c4_*` |
 | C6 spooled commit retried after failure | reproduced: F-p1-018 | `test_dst_candidates.py::test_c6_*` |
 | Listings cache, sequential call shapes | no bug (23 shapes + state machine incl. bucket makedirs/rmdir and recursive copy/mv into cached trees) | `test_dst_listings.py` |
 | Signal handler re-entering a busy file | no hang (raises or works) | `test_signal_handler_reentering_a_busy_file_does_not_hang` |
-| `fsf` blast radius (symlinks, `..`, globs, unicode, empty, bare roots) | F-p1-019 (`cp -r src/..`), F-p1-020 (`rm -r link/..`, found in review); otherwise holds | `crates/fsfast-cli/tests/blast_radius.rs` |
+| `fsf` blast radius (symlinks, `..`, globs, unicode, empty, bare roots) | F-p1-019 (`cp -r src/..`, fixed), F-p1-020 (`rm -r link/..`, found in review); otherwise holds | `crates/fsfast-cli/tests/blast_radius.rs` |
 
 Mutants (all caught): `_objstore` invalidation ignoring keyword paths
 (call shapes), `cp_file` without invalidation and `invalidate_cache` not

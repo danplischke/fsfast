@@ -490,7 +490,7 @@ fn blast_radius_on_a_real_temporary_directory() {
             let fixed_known = FIXED
                 .get(case as usize)
                 .and_then(|f| {
-                    [(KNOWN_F019, "F-p1-019"), (KNOWN_F020, "F-p1-020")]
+                    [(KNOWN_F020, "F-p1-020")]
                         .into_iter()
                         .find(|(k, _)| f.0 == *k)
                 })
@@ -520,7 +520,7 @@ fn blast_radius_on_a_real_temporary_directory() {
         }
     }
     eprintln!(
-        "blast radius (local): {ran} commands, {} failures, {known} known (F-p1-019/020)",
+        "blast radius (local): {ran} commands, {} failures, {known} known (F-p1-020)",
         failures.len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
@@ -532,10 +532,6 @@ fn strict() -> bool {
 }
 
 /// The open finding a violating command reproduces, if it is one.
-///
-/// F-p1-019: `fsf cp -r SRC DST` with an existing directory `DST` and a
-/// source whose last component is `..` copies into `DST/..` (the base name
-/// `..` is joined unnormalised), i.e. next to the destination.
 ///
 /// F-p1-020: `fsf rm -r` of an operand whose last component is `..` (POSIX
 /// `rm` refuses such operands) removes what the kernel resolves it to:
@@ -551,18 +547,13 @@ fn known_finding(argv: &[String]) -> Option<&'static str> {
     {
         return Some("F-p1-020");
     }
-    let is_cp = argv.first().is_some_and(|c| c == "cp");
-    let srcs = argv.iter().skip(1).filter(|a| !a.starts_with('-'));
-    let n = srcs.clone().count();
-    let dotdot = srcs
-        .take(n.saturating_sub(1))
-        .any(|a| a.trim_end_matches('/').ends_with("..") && !a.ends_with('/'));
-    (is_cp && dotdot).then_some("F-p1-019")
+    None
 }
 
-/// The fixed case reproducing F-p1-019.
+/// The fixed case that reproduced F-p1-019 (fixed: a source ending in `..`
+/// must copy into the existing destination, not beside it).
 #[cfg(unix)]
-const KNOWN_F019: &[&str] = &["cp", "-r", "-q", "{s}/cwd/a/..", "{a}/d2"];
+const F019_DOTDOT_SOURCE: &[&str] = &["cp", "-r", "-q", "{s}/cwd/a/..", "{a}/d2"];
 
 /// The fixed case reproducing F-p1-020.
 #[cfg(unix)]
@@ -597,8 +588,8 @@ const FIXED: &[(&[&str], &[usize], bool)] = &[
     (&["cp", "-r", "-q", "{a}/[d]1", "{a}/d1/d2/"], &[4], true),
     (&["cp", "-q", "{a}/f1", "{a}/d1/renamed"], &[3], true),
     (&["cp", "-q", "{a}/f2", "{a}/d1/d2"], &[3], true),
-    // F-p1-019 (known): a source ending in `..` lands next to the destination.
-    (KNOWN_F019, &[4], true),
+    // F-p1-019 (fixed): a source ending in `..` landed next to the destination.
+    (F019_DOTDOT_SOURCE, &[4], true),
     // F-p1-020 (known): `rm -r` of `link/..` deletes the contents of the
     // link target's parent (POSIX rm refuses a `..` operand).
     (KNOWN_F020, &[3], false),

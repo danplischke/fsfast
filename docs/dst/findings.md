@@ -521,6 +521,11 @@ every default.
   --seed 0x4` passes; 300 `core-strict` seeds (76 with the append race) show no
   `memory-append-lost`. The tag is still listed in `KNOWN` in
   `crates/fsfast-sim/src/worlds/core.rs` (not edited by this fix).
+  Re-verified at 37c3c63: with the `commit_append` fallback disabled, 4 of the 5
+  `concurrent_append` tests fail (`baseA` vs `baseABBCCC`); restored, all pass,
+  `$D replay --world core-strict --seed 0x4` passes, and `dst run --world core-strict
+  --seeds 300` reports no `memory-append-lost` (its 14 failures are other open findings:
+  `short-read-accepted`, `get-file-unbudgeted`).
 
 ## F-p1-009: `PartUploader::bytes_written` counts the bytes of a failed write
 
@@ -651,15 +656,32 @@ so the reproductions are deterministic (no seed needed).
   that does not exist in the child (killed after 10 s).
 - **Reproducer:** `tests/python/test_dst_candidates.py::test_c1_fork_child_uses_busy_file_object`
   (failpoint `sim.read_at.before=1*pause`). With the lock checker on
-  (`_sim_lockcheck("report")`) the hang becomes an immediate `inherited-across-fork` report
-  naming `py.file.state`: `test_c1_lockcheck_names_the_inherited_lock` (passes, guards the
-  instrumentation).
+  (`_sim_lockcheck("report")`) the hang was an immediate `inherited-across-fork` report
+  naming `py.file.state`; after the fix `test_c1_lockcheck_sees_no_inherited_wait` asserts
+  no such report.
 - **Why it is a bug:** DST_PLAN candidate C1; fork-based multiprocessing (default on Linux
-  before 3.14) with a file object shared by threads hangs the worker. CPython's own
-  `BufferedReader` resets its lock in the child.
+  before 3.14) with a file object shared by threads hangs the worker. The fsspec reference
+  does not hang: `AbstractBufferedFile` (base of s3fs `S3File`) has no lock, and a child
+  forked while a parent thread is blocked in `_fetch_range` reads normally (triage check).
+  The fsfast-py `file.rs` module docs and PLAN §4.4 promise a reader keeps working in a
+  forked child. (Correction from triage: CPython 3.13's own `BufferedReader` does *not*
+  reset its lock in the child; it hangs the same way, so the case rests on the fsspec
+  reference and fsfast's own contract.)
 - **Severity guess:** medium (hang, needs fork while another thread is mid-operation on the
   same file object).
-- **Status:** open.
+- **Status:** fixed. `OwnedMutex` (`crates/fsfast-py/src/owned.rs`) records the
+  `fork_generation` its owner locked in; a lock attempt in a later generation takes over
+  (force-unlocks once) a lock whose owner is from an earlier generation, i.e. a parent
+  thread that does not exist in the child. The reader then continues on a fresh reader at
+  the requested position (existing fork path in `file.rs`); a busy writer raises the
+  forked-writer error and `close()` returns. Tests:
+  `owned::tests::lock_held_by_a_parent_thread_is_taken_over_after_fork` and
+  `owned::tests::lock_held_in_the_same_generation_is_not_taken_over` (unit, `cargo test -p
+  fsfast-py`), `tests/python/test_dst_candidates.py::test_c1_fork_child_uses_busy_file_object`,
+  `::test_c1_fork_child_uses_busy_writer`, `::test_c1_lockcheck_sees_no_inherited_wait`
+  (`scripts/dst/py-sim.sh build && FSFAST_DST_STRICT=1 scripts/dst/py-sim.sh test -k c1`).
+  Verified red with the takeover disabled (unit test fails after 5 s, all three C1 tests
+  fail) and green with it.
 
 ## F-p1-016: a cancelled async `open_write` whose result arrives anyway replaces the existing object with an empty one (C3)
 
@@ -727,7 +749,7 @@ so the reproductions are deterministic (no seed needed).
   `::test_c6_failed_commit_keeps_spool_until_retry_succeeds`,
   `::test_c6_failed_commit_then_discard_removes_spool`.
 
-## F-p1-019: `fsf cp -r` with a source ending in `..` writes next to the destination, outside it
+## F-p1-019: `fsf cp -r` with a source ending in `..` writes next to the destination, outside it (fixed)
 
 - **Component:** `crates/fsfast-cli/src/commands.rs:258-262`: with an existing destination
   directory and no trailing slash the destination root is `into(base_name)`, and the base name
@@ -750,7 +772,14 @@ so the reproductions are deterministic (no seed needed).
 - **Severity guess:** high for a CLI (writes and overwrites outside the named destination),
   needs a `..`-terminated source. The simulated multi-root store treats `..` as a literal
   key name (object-store semantics), so only the local test sees it.
-- **Status:** open.
+- **Status:** fixed. `plan_copy` now treats a source whose base name is `.`, `..` (or empty)
+  like a trailing-slash source: its contents are copied into the existing destination (GNU
+  `cp` behaviour), never into `dst/..`. Tests (fail on the old code):
+  `crates/fsfast-cli/src/commands.rs` `commands::tests::cp_dotdot_source_into_existing_dir_stays_inside`
+  (`src/a/..`, `src/a/b/../..`, `src/.` into an existing `x/y/dst`), and the blast-radius fixed
+  case `F019_DOTDOT_SOURCE` in `crates/fsfast-cli/tests/blast_radius.rs` (known-finding filter
+  removed; `FSFAST_BLAST_SEED=4 FSFAST_BLAST_CASES=300` passes). The Python API
+  (`fsfast` LocalFileSystem `copy`) is unchanged and still matches fsspec (open decision 6).
 
 ## F-p1-020: `fsf rm -r X/link/..` deletes the contents of the symlink target's parent
 
@@ -783,3 +812,28 @@ so the reproductions are deterministic (no seed needed).
 - **Found by:** independent review of track p1-python-cli (the builder's runs used seeds 2-9
   at 300 cases and seed 1 at the default 120; seed 1 at 400 cases hits it).
 - **Status:** open.
+
+## Fix-stage triage verdicts (Phase 1)
+
+The fix stage re-checked every open `F-p1` finding against the reference
+implementation (fsspec, s3fs, smbclient, sshfs) and fsfast's documented
+contract (`crates/fsfast-core/src/fs.rs`, `docs/dst/contract.md`, PLAN). The
+findings below reproduce as described, but the independent verifier judged
+that they break neither the reference nor the contract. Their status stays
+**open** (the owner decides; several touch DST decision 6, "reference parity
+versus correctness"), their tags stay in the worlds' `KNOWN` lists, and the
+`-strict` worlds still reproduce them. Summary in `docs/dst/phase1-status.md`.
+
+| Finding | Verdict | Main reason |
+|---|---|---|
+| F-p1-001 | not a bug | fsspec `AbstractBufferedFile.close` and CPython `IOBase.close` also mark closed before a failing close; fsfast-py drops the reader after the first attempt, so Drop releases the handle |
+| F-p1-002 | not a bug | needs a backend that breaks the documented exact-length `read_at` contract (`fs.rs:165-171`); no in-tree backend does. A length check in the defaults would be cheap hardening |
+| F-p1-005 | not a bug (oracle too strict) | the world's budget (`2 x request_size`) is never passed to core; core has no `MemoryBudget`; buffering is bounded by the backend's own hints. The `get-file-unbudgeted` oracle compares against an unwired constant |
+| F-p1-007 | hardening, not a bug | fsspec `AbstractFileSystem.touch` (inherited by adlfs) and s3fs `_touch` have the same exists-then-overwrite window |
+| F-p1-009 | not a bug | fsspec's `AbstractBufferedFile.write` also counts before `flush`; no production caller reads `PartUploader::bytes_written`, and a failed uploader is unusable |
+| F-p1-010 | quality gap, not a bug | fsspec's background block cache re-raises a failed prefetch into every later read; fsfast reports it once to a read that needs the block, and the retry succeeds (the module's documented promise) |
+| F-p1-011 | not a bug | write handles publish progressively by contract (`fs.rs:200-204`); fsspec `__exit__` and `smbclient.copyfile` leave partial targets too |
+| F-p1-013 | oracle attribution, not a testkit gap | `mkdir_rmdir` and `makedirs` call `info` on paths deeper than four components and catch the fault; the world credits only `info`/`find` and runs one random extra check |
+| F-p1-016 | not reachable, matches fsspec GC | `open_write_async` is private (`fs._rfs`), the public `open_async` raises `NotImplementedError`; a garbage-collected fsspec `wb` file also commits |
+| F-p1-017 | reference parity (decision 6) | s3fs `_lsdir` stores a listing taken before a concurrent invalidation the same way (checked by running it) |
+| F-p1-020 | parity nit, not the claimed severity | fsspec `LocalFileSystem.rm` deletes the same files (it raises `FileNotFoundError` only afterwards); the finding's "deletes nothing" was wrong. fsf exits 0 where fsspec raises |

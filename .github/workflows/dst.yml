@@ -139,3 +139,45 @@ jobs:
         run: cargo test -p fsfast-models --locked -- --nocapture
       - name: Extraction equivalence (old against new) and state-machine unit tests
         run: cargo test -p fsfast-engine --locked --lib "sm::"
+
+  # DST Phase 1, Python and CLI cheap tier (docs/DST_PLAN.md sections 8.7-8.9,
+  # docs/dst/phase1-candidates.md "Python bridge and CLI"): the sim build of
+  # the extension in an overlay package (scripts/dst/py-sim.sh), the Python
+  # DST tests (C1/C3/C4/C6 and the listings-cache machine; open findings are
+  # xfail), the first Python mutants (each must be caught), and the CLI
+  # blast-radius property on the multi-root simulated store. The local
+  # temp-dir variant of blast_radius already runs in ci.yml's workspace test.
+  py-cli-sim:
+    name: dst Python and CLI tier (warn-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    continue-on-error: true
+    env:
+      RUSTFLAGS: "--cfg tokio_unstable"
+      CARGO_TARGET_DIR: target/sim
+      PYTHON_VERSION: "3.13"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dst-py-cli-sim
+          cache-directories: target/sim
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Python test environment (.venv, as in development)
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r .github/requirements-test.txt
+      - name: Sim build of the extension (overlay under target/sim/py)
+        run: scripts/dst/py-sim.sh build
+      - name: Python DST tests
+        run: scripts/dst/py-sim.sh test --timeout=120 -ra
+      - name: First Python mutants (each must be caught)
+        run: scripts/dst/py-sim.sh mutants
+      - name: CLI blast radius on the multi-root simulated store
+        run: cargo test -p fsfast-cli --features sim --test blast_radius

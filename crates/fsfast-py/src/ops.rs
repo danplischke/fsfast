@@ -786,8 +786,12 @@ const PAGE: u64 = 4096;
 /// exactly as before; small isolated ranges stay separate requests instead
 /// of being chained into one huge read (500 random 64 KiB reads of a
 /// 256 MiB object fetched 163 MiB for 31 MiB with a plain 1 MiB gap).
-/// Every group stays within the plain rule's groups, so the plan only ever
-/// splits them. Empty ranges are not grouped.
+/// Each group bridges only holes that pass both rules, spans at most
+/// `max_len` (unless it is a single range) and every non-empty range is in
+/// exactly one group. Groups need not lie within the plain rule's groups:
+/// when `max_len` binds, a group that starts later because a hole was not
+/// bridged can take in a range the plain rule pushed into its next group
+/// (F-a0-003). Empty ranges are not grouped.
 pub(crate) fn plan_ranges(
     ranges: &[Range<u64>],
     gap: u64,
@@ -1565,12 +1569,13 @@ mod tests {
             .collect();
         assert_eq!(plain, vec![vec![0, 1], vec![2]]);
         let plan = plan_ranges(&ranges, gap, max);
-        for (_, m) in &plan {
-            assert!(
-                plain.iter().any(|p| m.iter().all(|i| p.contains(i))),
-                "OLDCLAIM guarded group {m:?} crosses plain groups"
-            );
-        }
+        // The old doc claim ("every group stays within the plain rule's
+        // groups") does not hold here.
+        assert!(
+            plan.iter()
+                .any(|(_, m)| !plain.iter().any(|p| m.iter().all(|i| p.contains(i)))),
+            "expected a guarded group that crosses plain groups: {plan:?}"
+        );
         let members: Vec<&[usize]> = plan.iter().map(|(_, m)| m.as_slice()).collect();
         assert_eq!(members, vec![&[0][..], &[1, 2][..]]);
         assert_eq!(plan[1].0, 100_000..160_000);

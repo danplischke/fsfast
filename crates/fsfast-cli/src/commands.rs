@@ -255,7 +255,12 @@ pub async fn plan_copy(src: &Resolved, dst: &Resolved, recursive: bool) -> Resul
             .with_path(src.loc.display_url())
             .with_kind(ErrorKind::IsADirectory));
     }
-    let dst_root = if dst_is_dir && !src.loc.trailing_slash {
+    // A source whose last component is `.` or `..` (`src/a/..`) names a
+    // directory but has no base name of its own: joining it would make the
+    // root `dst/..`, i.e. beside the destination (F-p1-019). Like GNU `cp`,
+    // copy its contents into the destination instead, as for `src/`.
+    let no_base_name = matches!(base_name.as_str(), "" | "." | "..");
+    let dst_root = if dst_is_dir && !src.loc.trailing_slash && !no_base_name {
         into(&base_name)
     } else {
         dst.path().to_owned()
@@ -596,5 +601,42 @@ mod tests {
         assert_eq!(long_line(&i), "-             12 1970-01-01 00:00:00 /x");
         let d = FileInfo::directory("/d");
         assert!(long_line(&d).starts_with("d              0 ----"));
+    }
+
+    /// F-p1-019: a source whose last component is `..` (or `.`) has no
+    /// usable base name; copying it into an existing directory must write
+    /// inside that directory (GNU `cp`), never into `dst/..` beside it.
+    #[tokio::test]
+    async fn cp_dotdot_source_into_existing_dir_stays_inside() {
+        let s = Session::new(OptionSet::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        std::fs::create_dir_all(t.join("src/a")).unwrap();
+        std::fs::write(t.join("src/f"), b"F").unwrap();
+        std::fs::write(t.join("src/a/g"), b"G").unwrap();
+        for (i, tail) in ["a/..", "a/b/../..", "."].iter().enumerate() {
+            let y = t.join(format!("x{i}/y"));
+            std::fs::create_dir_all(y.join("dst")).unwrap();
+            if *tail == "a/b/../.." {
+                std::fs::create_dir_all(t.join("src/a/b")).unwrap();
+            }
+            let src = format!("{}/src/{tail}", t.display());
+            let mut sink = Vec::new();
+            cp(
+                &s,
+                &src,
+                y.join("dst").to_str().unwrap(),
+                true,
+                2,
+                true,
+                &mut sink,
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read(y.join("dst/f")).unwrap(), b"F", "{src}");
+            assert_eq!(std::fs::read(y.join("dst/a/g")).unwrap(), b"G", "{src}");
+            assert!(!y.join("f").exists(), "{src}: wrote beside the destination");
+            assert!(!y.join("a").exists(), "{src}: wrote beside the destination");
+        }
     }
 }
