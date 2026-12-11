@@ -11,8 +11,8 @@ on:
   workflow_dispatch:
     inputs:
       time_budget:
-        description: "Seconds of seeded runs per world"
-        default: "600"
+        description: "Seconds of seeded runs per world (5 worlds; at most 330 so the job fits its 40-minute limit)"
+        default: "300"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -71,6 +71,13 @@ jobs:
         run: |
           budget="${{ github.event.inputs.time_budget }}"
           [ -n "$budget" ] || budget="$PR_TIME_BUDGET"
+          # Five worlds run in sequence inside the job's 40-minute limit
+          # (the build and canaries take ~5 minutes), so cap the per-world
+          # budget; a larger input would only get the job cancelled.
+          if [ "$budget" -gt 330 ]; then
+            echo "::warning title=DST::time_budget $budget s capped at 330 s per world"
+            budget=330
+          fi
           # A fresh seed base per run (printed), so CI explores new seeds.
           base="${GITHUB_SHA:0:12}-${GITHUB_RUN_ATTEMPT}"
           # --check-determinism runs every seed twice and compares the trace
