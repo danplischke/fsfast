@@ -60,3 +60,14 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 [dev-dependencies]
 tempfile = "3"
 fsfast-testkit.workspace = true
+
+# The knob snapshot tests construct every network backend directly, so they
+# only build with those backends enabled (CI also checks a local+memory-only
+# build of this crate).
+[[test]]
+name = "knob_report"
+required-features = ["http", "s3", "smb", "sftp", "gcs", "azure"]
+
+[[test]]
+name = "knob_values"
+required-features = ["http", "s3", "smb", "sftp", "gcs", "azure"]
