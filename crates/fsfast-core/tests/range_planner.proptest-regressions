@@ -1,0 +1,13 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc eabb0c1e2565a4fe3fe2b19ae48d7a4372f807add9df7466a52d97f1d154a8bb # shrinks to r = [158..189, 129..158], g = 0, m = 60
+cc 3ac3dba6b08bb12fc3ce875da233dc8a8fddec9d29774822947fd04bead2ac3e # shrinks to r = [157..191, 133..157], g = 0, m = 58
+cc f1fc5d2ed5395bf2dbb1d6ef77ecc796b14b3bebef0efd60d52136c5290c8061 # shrinks to r = [4..19, 0..4], g = 0, m = 19
+cc 5d7e6fc230a45667aca1f131c4f34ed97095f796942dce4196cd7c2250fee3fe # shrinks to r = [33044370..33044371, 25371749..29208059], g = 3836311, m = 33554432
+cc ad22d1ba50d10b0b622c65575f20dbecf7da61f62fe94df028330493a20993d0 # shrinks to r = [42092523..42591696, 46251797..46251798, 26426120..30086220, 20658009..22766020], g = 3660101, m = 33554432, guarded = true, drop = false
+cc c906e7d7d0cc14de1fa40a19dfce2138b60523b70e68717788fdcc9810a52679 # shrinks to r = [22981221..22981222, 0..0, 11082893..15045370, 2549492..4834954], g = 18446744073709551615, m = 33554432
+cc f71e623bed9ed15451147a5d877d5417b878aebb46326755060bcb4e2e2e7114 # shrinks to r = [48534504..48534505, 39330906..40032367, 41843028..43932705], g = 4601799, m = 33554432, guarded = true, drop = false

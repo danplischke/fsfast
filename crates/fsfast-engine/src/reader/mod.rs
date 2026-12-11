@@ -270,17 +270,39 @@ struct Fetch {
 
 impl Fetch {
     fn spawn_task(ctx: &Ctx, start: u64, len: usize) -> AbortOnDrop<Result<Bytes>> {
+        Fetch::spawn_task_in(ctx, start, len, false)
+    }
+
+    /// The fetch task of [`Fetch::spawn_task`], run in the speculative scope
+    /// when `speculative` (the requests are the same either way; only how
+    /// they are recorded differs).
+    fn spawn_task_in(
+        ctx: &Ctx,
+        start: u64,
+        len: usize,
+        speculative: bool,
+    ) -> AbortOnDrop<Result<Bytes>> {
         let h = ctx.handle.clone();
         if ctx.is_large(len) {
             // Large blocks (fsspec users often pass block_size=50 MiB) are
             // fetched as parallel parts. No extra budget: the caller's guard
             // already accounts for every byte of the block.
             let (part, conc, size) = (ctx.request_size, ctx.concurrency, ctx.size);
-            AbortOnDrop::spawn(async move {
+            let fut = async move {
                 read_parallel_within(&h, start..start + len as u64, size, part, conc, None).await
-            })
+            };
+            if speculative {
+                AbortOnDrop::spawn(crate::tune::signals::speculative(fut))
+            } else {
+                AbortOnDrop::spawn(fut)
+            }
         } else {
-            AbortOnDrop::spawn(async move { h.read_at(start, len).await })
+            let fut = async move { h.read_at(start, len).await };
+            if speculative {
+                AbortOnDrop::spawn(crate::tune::signals::speculative(fut))
+            } else {
+                AbortOnDrop::spawn(fut)
+            }
         }
     }
 
@@ -294,21 +316,12 @@ impl Fetch {
     }
 
     /// [`Fetch::spawn`] for speculative bytes (readahead beyond what the
-    /// caller asked for): the task runs in the speculative scope, so its
-    /// requests are recorded as app-limited (`waiter = false`).
-    ///
-    /// Speculative chunks are at most one request long (`chunk_size`), so
-    /// they are a single `read_at` in this task; a large one would spawn
-    /// its parts outside the scope and count them as demand reads.
+    /// caller asked for, block-cache prefetch): the task runs in the
+    /// speculative scope, so its requests are recorded as app-limited
+    /// (`waiter = false`). A large fetch's parallel parts inherit the scope
+    /// (`parallel::run_parts`), so every request of it is counted.
     fn spawn_speculative(ctx: &Ctx, start: u64, len: usize, guard: BudgetGuard) -> Self {
-        let task = if ctx.is_large(len) {
-            Fetch::spawn_task(ctx, start, len)
-        } else {
-            let h = ctx.handle.clone();
-            AbortOnDrop::spawn(crate::tune::signals::speculative(async move {
-                h.read_at(start, len).await
-            }))
-        };
+        let task = Fetch::spawn_task_in(ctx, start, len, true);
         Fetch {
             start,
             end: start + len as u64,

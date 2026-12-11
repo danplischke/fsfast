@@ -303,6 +303,13 @@ pub struct Profile {
     /// A publish is dropped (silently) when the entry was replaced or
     /// deleted since the handle's last publish.
     pub stale_publish_dropped: bool,
+    /// A publish whose entry was changed since the handle's last publish,
+    /// but is still the same file object (another handle or an appending
+    /// `pipe_file` wrote to it; not replaced or deleted), appends the
+    /// handle's unpublished bytes at the file's current end instead of
+    /// being dropped: fsspec's handles on one path share one `MemoryFile`
+    /// (F-p1-008, `fsfast-memory` `Inner::commit_append`).
+    pub shared_file_merges: bool,
     /// `mv` of a directory moves the tree in one step.
     pub atomic_move: bool,
 }
@@ -314,6 +321,7 @@ impl Profile {
         drop_publishes: true,
         flush_publishes: true,
         stale_publish_dropped: true,
+        shared_file_merges: true,
         atomic_move: true,
     };
 }
@@ -322,6 +330,10 @@ impl Profile {
 struct FileE {
     data: Vec<u8>,
     version: u64,
+    /// The file object (fsspec's `MemoryFile` instance): the version it was
+    /// created with. Kept by publishes and appends, new when the path is
+    /// replaced ([`Profile::shared_file_merges`]).
+    identity: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -335,6 +347,8 @@ enum WState {
 struct WriteH {
     path: String,
     version: u64,
+    /// [`FileE::identity`] of the file this handle writes to.
+    identity: u64,
     restore: Option<FileE>,
     published: Vec<u8>,
     pending: Vec<u8>,
@@ -376,17 +390,20 @@ impl ModelFs {
             p.hash(h);
             f.data.hash(h);
             c(f.version).hash(h);
+            c(f.identity).hash(h);
         }
         0xffu8.hash(h);
         for (id, w) in &self.writes {
             id.hash(h);
             w.path.hash(h);
             c(w.version).hash(h);
+            c(w.identity).hash(h);
             match &w.restore {
                 Some(f) => {
                     1u8.hash(h);
                     f.data.hash(h);
                     c(f.version).hash(h);
+                    c(f.identity).hash(h);
                 }
                 None => 0u8.hash(h),
             }
@@ -446,9 +463,11 @@ impl ModelFs {
     }
 
     fn new_file(&mut self, data: Vec<u8>) -> FileE {
+        let version = self.version();
         FileE {
             data,
-            version: self.version(),
+            version,
+            identity: version,
         }
     }
 
@@ -748,6 +767,7 @@ impl ModelFs {
             return Ok(WriteH {
                 path: p.to_owned(),
                 version: f.version,
+                identity: f.identity,
                 restore: Some(f.clone()),
                 published: f.data.clone(),
                 pending: Vec::new(),
@@ -762,6 +782,7 @@ impl ModelFs {
         Ok(WriteH {
             path: p.to_owned(),
             version,
+            identity: version,
             restore: None,
             published: Vec::new(),
             pending: Vec::new(),
@@ -779,19 +800,46 @@ impl ModelFs {
             return;
         }
         let v = self.version();
+        let merges = self.profile.shared_file_merges;
         let w = self.writes.get_mut(&h).expect("checked");
+        let pending = std::mem::take(&mut w.pending);
         let mut data = std::mem::take(&mut w.published);
-        data.extend_from_slice(&w.pending);
-        w.pending.clear();
+        data.extend_from_slice(&pending);
         w.published = data.clone();
-        let owned = self
-            .files
-            .get(&w.path)
-            .is_some_and(|f| f.version == w.version);
+        let cur = self.files.get(&w.path);
+        let owned = cur.is_some_and(|f| f.version == w.version);
         if owned || !self.profile.stale_publish_dropped {
-            self.files
-                .insert(w.path.clone(), FileE { data, version: v });
+            let identity = cur.map_or(w.identity, |f| f.identity);
+            self.files.insert(
+                w.path.clone(),
+                FileE {
+                    data,
+                    version: v,
+                    identity,
+                },
+            );
             w.version = v;
+        } else if merges
+            && let Some(f) = cur
+            && f.identity == w.identity
+        {
+            // Another writer changed the same file object: append this
+            // handle's new bytes at its current end and continue from the
+            // merged content. Abort now only undoes this append.
+            let prior = f.clone();
+            let mut merged = f.data.clone();
+            merged.extend_from_slice(&pending);
+            w.published = merged.clone();
+            w.version = v;
+            w.restore = Some(prior);
+            self.files.insert(
+                w.path.clone(),
+                FileE {
+                    data: merged,
+                    version: v,
+                    identity: w.identity,
+                },
+            );
         }
     }
 
@@ -1211,6 +1259,81 @@ mod tests {
             fs.apply(&Call::Close { h: 2 }),
             Outcome::Err(ErrorKind::InvalidInput)
         );
+    }
+
+    /// F-p1-008 (`fsfast-memory` `commit_append`): a handle whose file was
+    /// written by another writer, but not replaced, appends its new bytes
+    /// at the current end instead of dropping them.
+    #[test]
+    fn handles_on_one_file_object_merge() {
+        let cat = |fs: &mut ModelFs| {
+            fs.apply(&Call::Cat {
+                path: "/w".into(),
+                range: RangeSpec::Full,
+            })
+        };
+        // An overwrite handle, then an appending pipe to the same file
+        // object, then the handle's drop (the memory-world seed
+        // 0xe929762502e8dc1d, shrunk).
+        let mut fs = m();
+        fs.apply(&Call::OpenWrite {
+            path: "/w".into(),
+            mode: Mode::Overwrite,
+            h: 1,
+        });
+        assert_eq!(
+            fs.apply(&Call::Pipe {
+                path: "/w".into(),
+                data: b"AB".to_vec(),
+                mode: Mode::Append,
+            }),
+            Outcome::Unit
+        );
+        fs.apply(&Call::Write {
+            h: 1,
+            data: b"cd".to_vec(),
+        });
+        fs.apply(&Call::Drop { h: 1 });
+        assert_eq!(cat(&mut fs), Outcome::Data(b"ABcd".to_vec()));
+        // Two appenders: both appends are kept, in publish order; abort
+        // after a merge only undoes the aborting handle's own append.
+        let mut fs = m();
+        pipe(&mut fs, "/w", b"base");
+        for h in [1, 2] {
+            fs.apply(&Call::OpenWrite {
+                path: "/w".into(),
+                mode: Mode::Append,
+                h,
+            });
+        }
+        fs.apply(&Call::Write {
+            h: 1,
+            data: b"A".to_vec(),
+        });
+        fs.apply(&Call::Write {
+            h: 2,
+            data: b"B".to_vec(),
+        });
+        assert_eq!(fs.apply(&Call::Close { h: 1 }), Outcome::Unit);
+        fs.apply(&Call::Flush { h: 2 });
+        assert_eq!(cat(&mut fs), Outcome::Data(b"baseAB".to_vec()));
+        fs.apply(&Call::Abort { h: 2 });
+        assert_eq!(cat(&mut fs), Outcome::Data(b"baseA".to_vec()));
+        // A replaced file is not merged into: the old handle's data is
+        // dropped (fsspec orphans the old `MemoryFile`).
+        let mut fs = m();
+        fs.apply(&Call::OpenWrite {
+            path: "/w".into(),
+            mode: Mode::Overwrite,
+            h: 1,
+        });
+        pipe(&mut fs, "/w", b"new");
+        fs.apply(&Call::Write {
+            h: 1,
+            data: b"old".to_vec(),
+        });
+        assert_eq!(fs.apply(&Call::Close { h: 1 }), Outcome::Unit);
+        assert_eq!(cat(&mut fs), Outcome::Data(b"new".to_vec()));
     }
 
     #[test]

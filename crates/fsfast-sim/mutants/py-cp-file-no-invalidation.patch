@@ -1,0 +1,17 @@
+Mutant: py-cp-file-no-invalidation
+Tier: python
+Source: scripts/dst/py-sim.sh (first Python tier)
+What: cp_file does not invalidate the cached listings
+Check: pytest tests/python/test_dst_listings.py
+
+--- a/python/fsfast/_objstore.py
++++ b/python/fsfast/_objstore.py
+@@ -429,7 +429,7 @@
+     _rmdir = _ainvalidating(FsfastFileSystem._rmdir)
+     rm_file = _invalidating(FsfastFileSystem.rm_file)
+     _rm_file = _ainvalidating(FsfastFileSystem._rm_file)
+-    cp_file = _invalidating(FsfastFileSystem.cp_file, "path2")
++    cp_file = FsfastFileSystem.cp_file
+     _cp_file = _ainvalidating(FsfastFileSystem._cp_file, "path2")
+     _mv_file = _ainvalidating(FsfastFileSystem._mv_file, "path1", "path2")
+     put_file = _invalidating(FsfastFileSystem.put_file, "rpath")

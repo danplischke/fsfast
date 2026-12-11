@@ -15,6 +15,7 @@
 //!   (`block_on` with signal checks) and async bridges.
 //! * `gate` — the fork gate: `os.fork()` waits for backend code in progress.
 //! * `registry` — compiled-in backends and `make_filesystem`.
+//! * `record` — workload trace recording (`fsfast.tuning.record`).
 //! * `ext` — backend-specific methods (`RustFileSystem.call`).
 //! * `filesystem` / `ops` — `RustFileSystem` and its operations.
 //! * `file` — `RustReader` / `RustWriter`.
@@ -40,6 +41,7 @@ mod knobs;
 mod ops;
 mod out;
 mod owned;
+mod record;
 mod registry;
 mod runtime;
 #[cfg(feature = "sim")]
@@ -163,6 +165,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(filesystem::make_filesystem, m)?)?;
     m.add_function(wrap_pyfunction!(available_protocols, m)?)?;
     m.add_function(wrap_pyfunction!(runtime_info, m)?)?;
+    m.add_function(wrap_pyfunction!(record::record_start, m)?)?;
+    m.add_function(wrap_pyfunction!(record::record_stop, m)?)?;
+    m.add_function(wrap_pyfunction!(record::record_active, m)?)?;
     m.add_function(wrap_pyfunction!(_before_fork, m)?)?;
     m.add_function(wrap_pyfunction!(_after_fork_parent, m)?)?;
     m.add_function(wrap_pyfunction!(_after_fork_child, m)?)?;

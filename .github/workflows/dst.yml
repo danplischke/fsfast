@@ -181,3 +181,55 @@ jobs:
         run: scripts/dst/py-sim.sh mutants
       - name: CLI blast radius on the multi-root simulated store
         run: cargo test -p fsfast-cli --features sim --test blast_radius
+
+  # The stored mutant set (docs/DST_PLAN.md sections 4.5 and 10, "mutants
+  # with teeth"; docs/dst/phase1-status.md G-1): every patch under
+  # crates/fsfast-sim/mutants (engine, core, memory, testkit, CLI and the
+  # first Python tier) is applied to a private copy of the tree and its
+  # catching world or test must fail on it (and pass without it); the
+  # generated concurrency mutants of crates/fsfast-models/build.rs must each
+  # be caught by a loom or shuttle model. Each mutant rebuilds only the
+  # crates its patch touches, in the debug profile. Not on pull requests (it
+  # takes about an hour on a cold cache): on pushes to main and by hand.
+  # Warn-only, like the other DST jobs; the table goes to the job summary.
+  mutants:
+    name: dst mutants (warn-only)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    continue-on-error: true
+    env:
+      PYTHON_VERSION: "3.13"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dst-mutants
+          cache-directories: |
+            target/sim
+            target/mutants/tree/target
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Python test environment (.venv, as in development)
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r .github/requirements-test.txt
+      - name: Sim build of the extension (for the Python mutants)
+        run: scripts/dst/py-sim.sh build
+      - name: Every stored and generated mutant must be caught
+        id: mutants
+        run: |
+          set -o pipefail
+          scripts/dst/mutants.py run 2>&1 | tee mutants.log
+      - name: Report
+        if: always()
+        run: |
+          sed -n '/^| Mutant |/,$p' mutants.log >> "$GITHUB_STEP_SUMMARY" || true
+          if [ "${{ steps.mutants.outcome }}" != success ]; then
+            echo "::warning title=DST mutants::a mutant survived or a check could not run; see the job summary"
+          fi

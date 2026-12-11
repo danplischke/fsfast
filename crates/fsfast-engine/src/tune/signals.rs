@@ -45,7 +45,9 @@ pub mod keys {
 tokio::task_local! {
     /// Set (to `()`) while a task runs speculative work: readahead and
     /// block prefetches that no caller is waiting for. Task-local, so it is
-    /// per task and deterministic under simulation.
+    /// per task and deterministic under simulation. Not inherited by spawned
+    /// tasks: engine code that spawns parts of a speculative fetch re-enters
+    /// the scope for each (`parallel::run_parts`).
     static SPECULATIVE: ();
 }
 
@@ -399,11 +401,9 @@ mod tests {
         );
     }
 
-    /// The readahead's prefetches run in the speculative scope (their HTTP
-    /// requests are recorded with `waiter = false`); the reads a caller
-    /// awaits do not.
-    #[tokio::test(start_paused = true)]
-    async fn readahead_prefetches_are_speculative_and_demand_reads_are_not() {
+    /// A [`fsfast_core::ReadHandle`] that records `(range,
+    /// is_speculative())` for every `read_at`.
+    mod spy {
         use std::ops::Range;
         use std::sync::Arc;
 
@@ -412,14 +412,31 @@ mod tests {
         use fsfast_core::{FileInfo, IoHints, ReadHandle, Result};
         use parking_lot::Mutex;
 
+        use super::is_speculative;
         use crate::testing::{MemReadHandle, pattern};
-        use crate::{CacheMode, FileReader, MemoryBudget, ReaderConfig};
 
-        /// Records `(range, is_speculative())` for every `read_at`.
         #[derive(Debug)]
-        struct Spy {
+        pub(super) struct Spy {
             inner: MemReadHandle,
             seen: Mutex<Vec<(Range<u64>, bool)>>,
+        }
+
+        impl Spy {
+            /// A `size`-byte file served in `request_size` requests.
+            pub(super) fn new(size: usize, request_size: usize) -> Arc<Spy> {
+                Arc::new(Spy {
+                    inner: MemReadHandle::new(pattern(size)).with_hints(IoHints {
+                        request_size,
+                        max_concurrency: 4,
+                        ..IoHints::default()
+                    }),
+                    seen: Mutex::new(Vec::new()),
+                })
+            }
+
+            pub(super) fn seen(&self) -> Vec<(Range<u64>, bool)> {
+                self.seen.lock().clone()
+            }
         }
 
         #[async_trait]
@@ -437,15 +454,20 @@ mod tests {
                 self.inner.read_at(offset, len).await
             }
         }
+    }
 
-        let spy = Arc::new(Spy {
-            inner: MemReadHandle::new(pattern(64_000)).with_hints(IoHints {
-                request_size: 1000,
-                max_concurrency: 4,
-                ..IoHints::default()
-            }),
-            seen: Mutex::new(Vec::new()),
-        });
+    /// The readahead's prefetches run in the speculative scope (their HTTP
+    /// requests are recorded with `waiter = false`); the reads a caller
+    /// awaits do not.
+    #[tokio::test(start_paused = true)]
+    async fn readahead_prefetches_are_speculative_and_demand_reads_are_not() {
+        use std::sync::Arc;
+
+        use fsfast_core::ReadHandle;
+
+        use crate::{CacheMode, FileReader, MemoryBudget, ReaderConfig};
+
+        let spy = spy::Spy::new(64_000, 1000);
         let h: Arc<dyn ReadHandle> = spy.clone();
         let mut r = FileReader::new(
             h,
@@ -462,7 +484,7 @@ mod tests {
             r.read_into(&mut buf).await.unwrap();
         }
         r.close().await.unwrap();
-        let seen = spy.seen.lock().clone();
+        let seen = spy.seen();
         let first = seen
             .iter()
             .find(|(rg, _)| rg.start == 0)
@@ -475,6 +497,94 @@ mod tests {
             seen.iter().any(|(_, spec)| *spec),
             "sequential reads prefetch speculatively: {seen:?}"
         );
+    }
+
+    /// Run a block-cache reader (`background` cache: prefetch on) over a
+    /// spy and return every request it made: one small read at offset 0,
+    /// then a read of block 1 (which waits for the prefetch). Blocks are
+    /// `block_size` bytes, requests `request_size`.
+    async fn block_prefetch_requests(
+        block_size: usize,
+        request_size: usize,
+    ) -> Vec<(std::ops::Range<u64>, bool)> {
+        use std::sync::Arc;
+
+        use fsfast_core::ReadHandle;
+
+        use crate::{BlockCacheConfig, CacheMode, FileReader, MemoryBudget, ReaderConfig};
+
+        let spy = spy::Spy::new(block_size * 8, request_size);
+        let h: Arc<dyn ReadHandle> = spy.clone();
+        let mut r = FileReader::new(
+            h,
+            ReaderConfig {
+                cache: CacheMode::Blocks(BlockCacheConfig {
+                    block_size: Some(block_size),
+                    max_blocks: 4,
+                    prefetch: true,
+                }),
+                budget: Some(MemoryBudget::unlimited()),
+                ..ReaderConfig::default()
+            },
+        );
+        let mut buf = vec![0u8; 100];
+        r.read_into(&mut buf).await.unwrap();
+        // Served from the prefetched block: no demand request for block 1.
+        r.seek(std::io::SeekFrom::Start(block_size as u64 + 10))
+            .unwrap();
+        r.read_into(&mut buf).await.unwrap();
+        // Let block 2's prefetch (started by the second read) issue.
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        r.close().await.unwrap();
+        spy.seen()
+    }
+
+    /// Exact app-limited counts for the block cache (ADR-0004 A0b note 1):
+    /// the demand fetch of block 0 is not speculative; every request of the
+    /// prefetched blocks 1 and 2 is, and block 1 needs no demand request.
+    fn assert_block_prefetch_split(seen: &[(std::ops::Range<u64>, bool)], block: u64) {
+        assert!(!seen.is_empty());
+        for (rg, spec) in seen {
+            let idx = rg.start / block;
+            assert_eq!(
+                (rg.end - 1) / block,
+                idx,
+                "requests stay within one block: {seen:?}"
+            );
+            assert_eq!(
+                *spec,
+                idx >= 1,
+                "block {idx}: demand iff block 0, request {rg:?}: {seen:?}"
+            );
+        }
+        for idx in 0..=2 {
+            let covered: u64 = seen
+                .iter()
+                .filter(|(rg, _)| rg.start / block == idx)
+                .map(|(rg, _)| rg.end - rg.start)
+                .sum();
+            assert_eq!(covered, block, "block {idx} fetched once: {seen:?}");
+        }
+    }
+
+    /// Small blocks: one request per block.
+    #[tokio::test(start_paused = true)]
+    async fn block_cache_prefetch_is_speculative() {
+        let seen = block_prefetch_requests(1000, 1000).await;
+        assert_block_prefetch_split(&seen, 1000);
+    }
+
+    /// Large blocks (fsspec `block_size=50 MiB` style): a block is fetched as
+    /// parallel parts, each its own task; the parts of a prefetched block
+    /// still count as speculative.
+    #[tokio::test(start_paused = true)]
+    async fn large_block_prefetch_parts_are_speculative() {
+        let seen = block_prefetch_requests(4000, 1000).await;
+        assert!(
+            seen.iter().filter(|(rg, _)| rg.start < 4000).count() > 1,
+            "block 0 was fetched in parts: {seen:?}"
+        );
+        assert_block_prefetch_split(&seen, 4000);
     }
 
     #[test]

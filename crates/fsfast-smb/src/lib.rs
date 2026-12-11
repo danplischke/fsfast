@@ -86,6 +86,7 @@ use fsfast_core::{
     ReadOptions, Result, WriteHandle, WriteMode, WriteOptions, async_trait, copy_via_stream,
 };
 use fsfast_engine::stats::{OpKind, Stats};
+use fsfast_engine::tune::hints::TunedHints;
 use fsfast_engine::tune::pins::{DEFAULT_CONCURRENCY_PINS, Knob, KnobReport};
 use fsfast_engine::tune::signals::SmbSignals;
 use fsfast_smb_proto::fscc::{CreateAction, CreateDisposition, ShareAccess};
@@ -161,6 +162,9 @@ pub const INFO_KEYS: &[&str] = &["uid", "gid", "time", "mtime"];
 #[derive(Clone, Debug)]
 pub struct SmbFileSystem {
     client: Arc<Client>,
+    /// Live filesystem-level hints (ADR-0004 section 2). Handles report
+    /// the shape negotiated with the server instead (ADR-0004 A0b note 14).
+    hints: Arc<TunedHints>,
 }
 
 /// fsspec's class name.
@@ -170,8 +174,17 @@ impl SmbFileSystem {
     /// A filesystem for `cfg`. Nothing connects until the first operation
     /// (or [`SmbFileSystem::connect`]).
     pub fn new(cfg: SmbConfig) -> Self {
+        let hints = TunedHints::new(IoHints {
+            request_size: cfg.read_chunk_size,
+            // Fan-out of independent operations (find, rm_files, ...):
+            // compounds are cheap to pipeline on one connection.
+            max_concurrency: 64,
+            coalesce_gap: 64 << 10,
+            max_coalesced: (cfg.read_chunk_size * 4) as u64,
+        });
         SmbFileSystem {
             client: Arc::new(Client::new(cfg)),
+            hints,
         }
     }
 
@@ -610,14 +623,7 @@ impl FileSystem for SmbFileSystem {
     }
 
     fn io_hints(&self) -> IoHints {
-        IoHints {
-            request_size: self.client.cfg.read_chunk_size,
-            // Fan-out of independent operations (find, rm_files, ...):
-            // compounds are cheap to pipeline on one connection.
-            max_concurrency: 64,
-            coalesce_gap: 64 << 10,
-            max_coalesced: (self.client.cfg.read_chunk_size * 4) as u64,
-        }
+        self.hints.snapshot()
     }
 
     async fn info(&self, path: &str) -> Result<FileInfo> {

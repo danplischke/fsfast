@@ -29,5 +29,15 @@ getrandom = "0.4"
 pin-project-lite = "0.2"
 tokio.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# `O_NOFOLLOW` and `getuid` for the `localio` seam (ADR-0004 section 5).
+libc = "0.2"
+
 [dev-dependencies]
+proptest = "1.5"
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints.rust]
+# `cfg(kani)` gates the Kani proof harness of the range planner
+# (src/range.rs, `kani_proofs`; docs/verification/kani.md).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

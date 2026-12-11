@@ -1,0 +1,21 @@
+Mutant: testkit-rm-files-missing
+Tier: simulator
+Source: docs/dst/phase1-candidates.md, Review: mutation check
+What: the testkit's rm_files_batch check no longer checks the result for the missing path (the injected RmFilesIgnoresMissing fault then goes unseen)
+Check: dst testkit 200 [testkit-misses:RmFilesIgnoresMissing]
+
+--- a/crates/fsfast-testkit/src/checks/mutate.rs
++++ b/crates/fsfast-testkit/src/checks/mutate.rs
+@@ -49,11 +49,7 @@
+     ensure_eq!(results.len(), paths.len(), "rm_files: number of results");
+     for (i, (p, r)) in paths.iter().zip(results).enumerate() {
+         if *p == missing {
+-            expect_err(
+-                format!("rm_files result #{i} for missing {p:?}"),
+-                r,
+-                &[ErrorKind::NotFound],
+-            )?;
++            let _ = (i, r); // MUTANT: the missing path's result is not checked
+         } else {
+             r.ctx(format_args!("rm_files result #{i} for {p:?}"))?;
+             ctx.expect_missing(p).await?;

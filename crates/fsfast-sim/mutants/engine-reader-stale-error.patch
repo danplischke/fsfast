@@ -1,0 +1,49 @@
+Mutant: engine-reader-stale-error
+Tier: simulator
+Source: DST_PLAN 4.5 table, Engine row: a stale cached error in the reader (G-2)
+What: the block cache keeps a failed fetch and its error: every later read of that block reports the old error, after the backend has recovered (the sticky form of F-p1-010)
+Check: dst engine 3000 [reader-heal]
+
+--- a/crates/fsfast-engine/src/reader/blocks.rs
++++ b/crates/fsfast-engine/src/reader/blocks.rs
+@@ -151,7 +151,7 @@
+             let in_read = (first..=last).contains(&idx);
+             match e.fetch.settle() {
+                 Some(true) => {}
+-                Some(false) => drop.push(idx),
++                Some(false) => {} // MUTANT: failed fetches are kept
+                 None if in_read => drop.push(idx),
+                 None => {}
+             }
+@@ -201,7 +201,7 @@
+             Some(e) => e.fetch.ready().await.map(|_| ()),
+         };
+         if let Err(e) = res {
+-            self.remove(idx);
++            // MUTANT: the failed entry stays cached
+             return Err(e);
+         }
+         match self.map.get(&idx).map(|e| &e.fetch.state) {
+--- a/crates/fsfast-engine/src/reader/mod.rs
++++ b/crates/fsfast-engine/src/reader/mod.rs
+@@ -371,7 +371,19 @@
+     async fn ready(&mut self) -> Result<&Bytes> {
+         match &mut self.state {
+             FetchState::Pending(task) => {
+-                let data = task.await.map_err(join_error)??;
++                // MUTANT: a failed fetch keeps its error and reports it again
++                let data = match task.await.map_err(join_error).and_then(|r| r) {
++                    Ok(d) => d,
++                    Err(e) => {
++                        let e = Arc::new(e);
++                        let keep = e.clone();
++                        self.state = FetchState::Shared(
++                            async move { Err::<Bytes, Arc<Error>>(keep) }.boxed().shared(),
++                            0..0,
++                        );
++                        return Err(unshare_error(e));
++                    }
++                };
+                 check_len(self.start, (self.end - self.start) as usize, data.len())?;
+                 self.state = FetchState::Ready(data);
+             }

@@ -17,6 +17,7 @@
 //! [`MemLocalIo`] is a ready in-memory one with fault injection and
 //! cancellation points (docs/DST_PLAN.md section 4.3).
 
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
 use std::pin::Pin;
@@ -34,7 +35,7 @@ pub enum FileKind {
     /// A directory.
     Dir,
     /// A symbolic link (only reported by functions that do not follow
-    /// links; none of the current ones).
+    /// links: [`symlink_metadata`] and [`read_dir`]).
     Symlink,
     /// Anything else (FIFO, socket, device).
     Other,
@@ -47,16 +48,43 @@ pub struct Metadata {
     kind: FileKind,
     len: u64,
     modified: Option<SystemTime>,
+    /// Unix owner (`st_uid`), when the platform has one.
+    uid: Option<u32>,
+    /// Unix permission bits (`st_mode & 0o7777`), when the platform has them.
+    mode: Option<u32>,
 }
 
 impl Metadata {
     /// Metadata with the given fields (for [`LocalIo`] implementations).
+    /// The Unix owner and mode are unset; see [`Metadata::with_unix`].
     pub fn new(kind: FileKind, len: u64, modified: Option<SystemTime>) -> Self {
         Metadata {
             kind,
             len,
             modified,
+            uid: None,
+            mode: None,
         }
+    }
+
+    /// Attach a Unix owner and permission bits (for [`LocalIo`]
+    /// implementations); `mode` is masked to `0o7777`.
+    pub fn with_unix(self, uid: u32, mode: u32) -> Self {
+        Metadata {
+            uid: Some(uid),
+            mode: Some(mode & 0o7777),
+            ..self
+        }
+    }
+
+    /// The Unix owner (`st_uid`); `None` off Unix.
+    pub fn unix_uid(&self) -> Option<u32> {
+        self.uid
+    }
+
+    /// The Unix permission bits (`st_mode & 0o7777`); `None` off Unix.
+    pub fn unix_mode(&self) -> Option<u32> {
+        self.mode
     }
 
     fn from_std(md: &std::fs::Metadata) -> Self {
@@ -70,7 +98,13 @@ impl Metadata {
         } else {
             FileKind::Other
         };
-        Metadata::new(kind, md.len(), md.modified().ok())
+        let out = Metadata::new(kind, md.len(), md.modified().ok());
+        #[cfg(unix)]
+        let out = {
+            use std::os::unix::fs::MetadataExt;
+            out.with_unix(md.uid(), md.mode())
+        };
+        out
     }
 
     /// The object's kind.
@@ -104,7 +138,8 @@ impl Metadata {
     }
 }
 
-/// How to open a file; mirrors `std::fs::OpenOptions`.
+/// How to open a file; mirrors `std::fs::OpenOptions`, plus
+/// [`OpenOptions::no_follow`] and [`OpenOptions::mode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OpenOptions {
     read: bool,
@@ -113,6 +148,8 @@ pub struct OpenOptions {
     truncate: bool,
     create: bool,
     create_new: bool,
+    no_follow: bool,
+    mode: Option<u32>,
 }
 
 impl OpenOptions {
@@ -187,6 +224,32 @@ impl OpenOptions {
         self.create_new
     }
 
+    /// Fail instead of following a final symlink (Unix `O_NOFOLLOW`, which
+    /// reports `ELOOP`; Windows `FILE_FLAG_OPEN_REPARSE_POINT` plus a
+    /// reparse-point check on the opened handle). Symlinks in parent
+    /// components are still followed.
+    pub fn no_follow(&mut self, v: bool) -> &mut Self {
+        self.no_follow = v;
+        self
+    }
+
+    /// Permission bits for a file this open creates (Unix
+    /// `OpenOptionsExt::mode`, subject to the umask; ignored elsewhere).
+    pub fn mode(&mut self, mode: u32) -> &mut Self {
+        self.mode = Some(mode);
+        self
+    }
+
+    /// Whether [`OpenOptions::no_follow`] is set.
+    pub fn is_no_follow(&self) -> bool {
+        self.no_follow
+    }
+
+    /// The mode set with [`OpenOptions::mode`].
+    pub fn creation_mode(&self) -> Option<u32> {
+        self.mode
+    }
+
     fn to_tokio(self) -> tokio::fs::OpenOptions {
         let mut o = tokio::fs::OpenOptions::new();
         o.read(self.read)
@@ -195,6 +258,21 @@ impl OpenOptions {
             .truncate(self.truncate)
             .create(self.create)
             .create_new(self.create_new);
+        #[cfg(unix)]
+        {
+            if self.no_follow {
+                o.custom_flags(libc::O_NOFOLLOW);
+            }
+            if let Some(m) = self.mode {
+                o.mode(m);
+            }
+        }
+        #[cfg(windows)]
+        if self.no_follow {
+            /// `FILE_FLAG_OPEN_REPARSE_POINT`: open a reparse point itself.
+            const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            o.custom_flags(OPEN_REPARSE_POINT);
+        }
         o
     }
 
@@ -206,7 +284,17 @@ impl OpenOptions {
             return io.open(path, self).await.map(File::sim);
         }
         #[allow(clippy::disallowed_methods)] // this is the seam
-        self.to_tokio().open(path).await.map(File::os)
+        let f = self.to_tokio().open(path).await?;
+        // Windows has no `O_NOFOLLOW`: the reparse-point flag opened the
+        // link itself, so refuse it here (on the handle, not the path).
+        #[cfg(windows)]
+        if self.no_follow && f.metadata().await?.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{}: is a symbolic link", path.display()),
+            ));
+        }
+        Ok(File::os(f))
     }
 }
 
@@ -430,6 +518,126 @@ pub async fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     tokio::fs::create_dir_all(path).await
 }
 
+/// Metadata of a path without following a final symlink
+/// (`tokio::fs::symlink_metadata`): a symlink reports [`FileKind::Symlink`].
+pub async fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
+    let path = path.as_ref();
+    #[cfg(feature = "sim")]
+    if let Some(io) = slot::current() {
+        return io.symlink_metadata(path).await;
+    }
+    #[allow(clippy::disallowed_methods)] // this is the seam
+    tokio::fs::symlink_metadata(path)
+        .await
+        .map(|m| Metadata::from_std(&m))
+}
+
+/// [`create_dir_all`] with `mode` for the directories it creates (Unix
+/// `DirBuilder::mode`, subject to the umask; ignored elsewhere). Existing
+/// directories keep their mode.
+pub async fn create_dir_all_mode(path: impl AsRef<Path>, mode: u32) -> io::Result<()> {
+    let path = path.as_ref();
+    #[cfg(feature = "sim")]
+    if let Some(io) = slot::current() {
+        return io.create_dir_all_mode(path, mode).await;
+    }
+    #[allow(clippy::disallowed_methods)] // this is the seam
+    let mut b = tokio::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    b.mode(mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    b.create(path).await
+}
+
+/// One entry of [`read_dir`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    name: OsString,
+    kind: FileKind,
+}
+
+impl DirEntry {
+    /// An entry (for [`LocalIo`] implementations).
+    pub fn new(name: OsString, kind: FileKind) -> Self {
+        DirEntry { name, kind }
+    }
+
+    /// The entry's file name (no directory part).
+    pub fn file_name(&self) -> &OsStr {
+        &self.name
+    }
+
+    /// The entry's kind, without following symlinks (a symlink reports
+    /// [`FileKind::Symlink`]).
+    pub fn kind(&self) -> FileKind {
+        self.kind
+    }
+}
+
+/// Sort entries by the bytes of their names: the order [`read_dir`]
+/// promises, so that decisions taken while iterating are deterministic.
+fn sort_entries(entries: &mut [DirEntry]) {
+    entries.sort_by(|a, b| a.name.as_encoded_bytes().cmp(b.name.as_encoded_bytes()));
+}
+
+fn kind_of(ft: std::fs::FileType) -> FileKind {
+    if ft.is_symlink() {
+        FileKind::Symlink
+    } else if ft.is_file() {
+        FileKind::File
+    } else if ft.is_dir() {
+        FileKind::Dir
+    } else {
+        FileKind::Other
+    }
+}
+
+/// The entries of a directory, without `.` and `..`, **sorted by name
+/// bytes** (`std::fs::read_dir` order is unspecified). Each entry's kind
+/// does not follow symlinks. Meant for small directories: the listing is
+/// collected before it is returned.
+pub async fn read_dir(path: impl AsRef<Path>) -> io::Result<Vec<DirEntry>> {
+    let path = path.as_ref();
+    #[cfg(feature = "sim")]
+    if let Some(io) = slot::current() {
+        let mut v = io.read_dir(path).await?;
+        // The order is part of the contract, whatever the implementation.
+        sort_entries(&mut v);
+        return Ok(v);
+    }
+    #[allow(clippy::disallowed_methods)] // this is the seam
+    let mut rd = tokio::fs::read_dir(path).await?;
+    let mut out = Vec::new();
+    while let Some(e) = rd.next_entry().await? {
+        out.push(DirEntry::new(e.file_name(), kind_of(e.file_type().await?)));
+    }
+    sort_entries(&mut out);
+    Ok(out)
+}
+
+/// The uid that files the process trusts must be owned by (Unix `getuid`;
+/// `None` elsewhere). Behind the seam so simulated worlds can model
+/// foreign-owned files.
+pub fn current_uid() -> Option<u32> {
+    #[cfg(feature = "sim")]
+    if let Some(io) = slot::current() {
+        return io.current_uid();
+    }
+    #[cfg(unix)]
+    {
+        // dst-allow(process-identity): this is the seam
+        // SAFETY: `getuid` takes no arguments, touches no memory we own and
+        // cannot fail (POSIX: "shall always be successful").
+        Some(unsafe { libc::getuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Synchronous variants, for code that already runs in a blocking context
 /// (inside a [`crate::blocking()`] closure, or a constructor that reads a
 /// small config file). Never call these on an async runtime worker.
@@ -491,7 +699,7 @@ mod mem;
 #[cfg(feature = "sim")]
 pub use mem::{LocalOp, LocalOpKind, MemLocalIo};
 #[cfg(feature = "sim")]
-pub use sim_impl::{LocalFile, LocalIo, install};
+pub use sim_impl::{LocalFile, LocalIo, install, unsupported};
 
 #[cfg(feature = "sim")]
 mod slot {
@@ -514,8 +722,17 @@ mod sim_impl {
     use async_trait::async_trait;
     use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite};
 
-    use super::{Metadata, OpenOptions};
+    use super::{DirEntry, Metadata, OpenOptions};
     use crate::sim::HookGuard;
+
+    /// The error the defaulted [`LocalIo`] methods return for an operation
+    /// an implementation does not model (`ErrorKind::Unsupported`).
+    pub fn unsupported(op: &str) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{op}: not supported by this simulated disk"),
+        )
+    }
 
     /// An open file of a simulated local disk (feature `sim`).
     #[async_trait]
@@ -557,6 +774,27 @@ mod sim_impl {
         /// (`MemLocalIo` overrides it with a direct removal).
         fn remove_file_sync(&self, path: &Path) -> io::Result<()> {
             futures::executor::block_on(self.remove_file(path))
+        }
+        /// The entries of the directory `path` (any order: the seam sorts
+        /// them). Default: [`unsupported`].
+        async fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+            let _ = path;
+            Err(unsupported("read_dir"))
+        }
+        /// Metadata of `path` without following a final symlink. Default:
+        /// [`LocalIo::metadata`] (right for a disk without symlinks).
+        async fn symlink_metadata(&self, path: &Path) -> io::Result<Metadata> {
+            self.metadata(path).await
+        }
+        /// [`LocalIo::create_dir_all`] with a mode for the directories it
+        /// creates. Default: ignores the mode.
+        async fn create_dir_all_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+            let _ = mode;
+            self.create_dir_all(path).await
+        }
+        /// The uid [`super::current_uid`] reports. Default: `None`.
+        fn current_uid(&self) -> Option<u32> {
+            None
         }
     }
 

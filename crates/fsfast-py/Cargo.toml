@@ -37,7 +37,8 @@ sim = ["dep:fsfast-sim", "memory"]
 
 [dependencies]
 fsfast-core.workspace = true
-fsfast-engine.workspace = true
+# `trace`: workload trace recording (`fsfast.tuning.record`, ADR-0004 §8).
+fsfast-engine = { workspace = true, features = ["trace"] }
 fsfast-local = { workspace = true, optional = true }
 fsfast-memory = { workspace = true, optional = true }
 fsfast-http = { workspace = true, optional = true }
@@ -50,6 +51,9 @@ fsfast-azure = { workspace = true, optional = true }
 # not a workspace dependency of production crates).
 fsfast-sim = { path = "../fsfast-sim", optional = true }
 arc-swap = "1"
+# gzip for `.gz` trace files (pure-Rust miniz_oxide backend; already in the
+# dependency tree through russh).
+flate2 = "1"
 bytes.workspace = true
 futures.workspace = true
 memchr = "2"

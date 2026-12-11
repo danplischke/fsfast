@@ -1,0 +1,18 @@
+Mutant: cli-cp-file-into-parent
+Tier: simulator (blast radius)
+Source: docs/dst/phase1-candidates.md, Python bridge and CLI (added in review)
+What: a single-file copy into an existing directory lands in the destination's parent
+Check: test fsfast-cli --test blast_radius
+Expect: blast_radius_on_a_real_temporary_directory ... FAILED
+
+--- a/crates/fsfast-cli/src/commands.rs
++++ b/crates/fsfast-cli/src/commands.rs
+@@ -233,7 +233,7 @@
+     let mut plan = CopyPlan::default();
+     if !src_info.is_dir() {
+         let target = if dst_is_dir {
+-            into(&base_name)
++            child_path(dst.loc.backend, &fspath::parent(dst.path()), &base_name) // MUTANT
+         } else {
+             dst.path().to_owned()
+         };

@@ -1,0 +1,18 @@
+Mutant: cli-rm-follows-symlink
+Tier: simulator (blast radius)
+Source: docs/dst/phase1-candidates.md, Python bridge and CLI (critical 1)
+What: fsf rm -r through a symlinked directory deletes the target's contents
+Check: test fsfast-cli --test blast_radius
+Expect: blast_radius_on_a_real_temporary_directory ... FAILED
+
+--- a/crates/fsfast-cli/src/ops.rs
++++ b/crates/fsfast-cli/src/ops.rs
+@@ -201,7 +201,7 @@
+         .with_path(path));
+     }
+     let info = fs.info(path).await?;
+-    if !info.is_dir() || is_symlink(fs, path, &info).await {
++    if !info.is_dir() || (false && is_symlink(fs, path, &info).await) { // MUTANT
+         fs.rm_file(path).await?;
+         return Ok(Removed { files: 1, dirs: 0 });
+     }

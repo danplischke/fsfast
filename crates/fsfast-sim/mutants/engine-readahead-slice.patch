@@ -1,0 +1,17 @@
+Mutant: engine-readahead-slice
+Tier: simulator
+Source: docs/dst/phase1-candidates.md, Review: mutation check
+What: readahead returns slice(0..n) of the front chunk instead of slice(off..off+n)
+Check: dst engine 500 [reader-integrity]
+
+--- a/crates/fsfast-engine/src/reader/readahead.rs
++++ b/crates/fsfast-engine/src/reader/readahead.rs
+@@ -256,7 +256,7 @@
+         {
+             let end = front.end;
+             let off = (pos - front.start) as usize;
+-            let out = front.ready().await?.slice(off..off + n);
++            let out = front.ready().await?.slice(0..n); // MUTANT: offset ignored
+             if pos + n as u64 == end {
+                 self.chunks.pop_front();
+             }

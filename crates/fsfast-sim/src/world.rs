@@ -162,6 +162,9 @@ pub struct Stats {
     /// Per operation kind: the await points (probe labels) at which an
     /// operation of that kind was cancelled ([`crate::cover`]).
     pub cancel_points: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Virtual time of the stalls (fault class `hang`) injected so far,
+    /// summed whether or not they overlapped ([`Sim::grant_stall`]).
+    pub stall_injected: Duration,
 }
 
 /// State shared by a world's hooks and its body.
@@ -240,6 +243,28 @@ impl Sim {
     /// The world's local disk.
     pub fn localio(&self) -> &MemLocalIo {
         &self.shared.localio
+    }
+
+    /// Ask to inject a stall of `d` (fault class `hang`: a primitive that
+    /// does not answer for `d`). Granted while the stall time injected so
+    /// far, plus `d`, stays within the run's stall budget, which equals
+    /// [`RunConfig::virtual_limit`].
+    ///
+    /// The liveness bound of the world body is `virtual_limit` plus the
+    /// stall time granted (G-5): injected stalls are time the world spends
+    /// waiting by design, so a world that keeps making progress through
+    /// many of them is not a hang. The sum over-approximates the delay
+    /// (overlapping stalls are counted in full) and the budget bounds it,
+    /// so the bound never exceeds twice `virtual_limit`: a real hang (a
+    /// wait nothing will ever wake, or a loop that only makes progress
+    /// through stalls) still fails liveness.
+    pub fn grant_stall(&self, d: Duration) -> bool {
+        let mut st = self.stats_mut();
+        if st.stall_injected + d > self.shared.cfg.virtual_limit {
+            return false;
+        }
+        st.stall_injected += d;
+        true
     }
 
     /// Replace the perturbation settings.
@@ -565,10 +590,25 @@ fn run_on_this_thread(spec: &WorldSpec, cfg: RunConfig) -> RunReport {
 
     let body = (spec.body)(sim.clone());
     let run = async {
-        match tokio::time::timeout(cfg.virtual_limit, AssertUnwindSafe(body).catch_unwind()).await {
-            Err(_) => sim.fail(format!(
+        // Liveness: `virtual_limit` plus the injected stall time (see
+        // `Sim::grant_stall`). The deadline moves only while stalls are
+        // still being granted, and the stall budget bounds it.
+        let mut body = std::pin::pin!(AssertUnwindSafe(body).catch_unwind());
+        let began = tokio::time::Instant::now();
+        let outcome = loop {
+            let stalled = shared.stats_mut().stall_injected;
+            let deadline = began + cfg.virtual_limit + stalled;
+            match tokio::time::timeout_at(deadline, &mut body).await {
+                Ok(r) => break Ok(r),
+                Err(_) if shared.stats_mut().stall_injected > stalled => {}
+                Err(_) => break Err(stalled),
+            }
+        };
+        match outcome {
+            Err(stalled) => sim.fail(format!(
                 "liveness: the world body did not finish within {:?} of virtual time \
-                 (deadlock or unbounded wait)",
+                 ({:?} plus {stalled:?} of injected stalls; deadlock or unbounded wait)",
+                cfg.virtual_limit + stalled,
                 cfg.virtual_limit
             )),
             Ok(Err(p)) => sim.fail(format!("panic in the world body: {}", panic_message(&*p))),

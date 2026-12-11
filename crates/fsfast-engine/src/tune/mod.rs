@@ -2,6 +2,9 @@
 //! injectable endpoint registry, the pin table and the workload trace
 //! schema; **no behaviour change** (no controller writes any value yet).
 //!
+//! * [`hints`] — [`TunedHints`](hints::TunedHints) /
+//!   [`HintsView`](hints::HintsView): live hints, snapshot once per
+//!   operation (ADR-0004 section 2).
 //! * [`registry`] — [`EndpointRegistry`](registry::EndpointRegistry): host
 //!   limiters and endpoint entries as an injected value, with eviction that
 //!   keeps learned state.
@@ -17,6 +20,7 @@
 //! D10): no ambient clocks, randomness, hash-order iteration or process
 //! statics apart from the allow-listed registry default.
 
+pub mod hints;
 pub mod pins;
 pub mod registry;
 pub mod signals;

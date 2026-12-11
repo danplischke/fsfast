@@ -63,6 +63,13 @@ when any seed fails.
 - independent named RNG streams (`rng::Streams`: workload, schedule,
   latency, faults, data, swarm) so adding draws to one stream does not
   shift the others;
+- liveness: the world body must finish within `virtual_limit` (24 h) of
+  virtual time plus the stall time injected so far (fault class `hang`,
+  summed even when stalls overlap). Stall injection stops once the injected
+  total reaches `virtual_limit` (`Sim::grant_stall`), so the bound is at most
+  48 h: a world that makes progress through many injected stalls passes, and
+  a real hang (a wait nothing wakes, or progress only through stalls) still
+  fails (G-5 in `phase1-status.md`);
 - quiescence detection: after the body, the world waits until the runtime
   has no alive tasks (`num_alive_tasks`), bounded by `quiesce_limit` of
   virtual time; a world that never quiesces fails;
@@ -181,9 +188,11 @@ twin. The candidate verdicts and seeds are in
   faults, and `PartUploader` over `SimPartSink`. At the end, a heal phase
   (`SimCtx::set_quiet(true)`: faults off, latency kept) checks that every
   reader recovers. A separate budget pool runs the `force_acquire`/`acquire`
-  pressure scenario, and `panic_at` injects panics into spawned tasks. At
-  the end the world checks that the budget is back to full and that no read
-  handle leaked.
+  pressure scenario, and `panic_at` injects panics into spawned tasks
+  during the faulty phase only (the heal phase turns it off with the other
+  faults: the engine re-raises a spawned task's panic on its owner by design,
+  which in the heal phase is the world body). At the end the world checks
+  that the budget is back to full and that no read handle leaked.
 * **`testkit`** (`src/worlds/testkit.rs`) runs the `fsfast-testkit`
   conformance suite (random `parallelism`, `run_id` = seed) over a memory
   backend. With no fault, the suite must pass. With one of 26 semantic
@@ -208,7 +217,12 @@ of the run report, not of the trace hash.
 substrate (per primitive), the bytes requested and returned, the peak of
 reads in flight, and bytes per operation. The core world checks that a
 fault-free `cat_file` or `get_file` reads exactly the bytes it returns
-(`cost-exact-read`: no read amplification), and that `get_file` keeps no
+(`cost-exact-read`: no read amplification). For `get_file` the check is per
+`read_at` (`Cost::per_op_reads`, `copy_read_cost`): the reads below the end
+of the written file return exactly its length, and reads past it are allowed
+only when the copy ended on an unpinned short chunk (F-p1-003): at most
+`max_concurrency - 1` dropped in-flight chunks of at most `request_size`
+each, plus the empty short chunk itself. `get_file` must also keep no
 more in flight than the world's budget (F-p1-005). Each run's totals are
 recorded in the trace.
 

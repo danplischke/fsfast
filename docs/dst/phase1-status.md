@@ -12,18 +12,52 @@ concurrency tier in `docs/dst/concurrency.md`.
 
 | # | Criterion (DST_PLAN Phase 1 "Exit") | Status | Evidence |
 |---|---|---|---|
-| 1a | All **engine** mutants caught | partly | Five hand-planted engine/core/memory mutants (block cache slice, readahead slice, `get_file` byte drop, memory `cp_file` truncation, uploader offset) fail the base worlds (`phase1-candidates.md` "Review: mutation check"). The concurrency mutants of `crates/fsfast-models/build.rs` (budget, elastic, AIMD, plus `aimd_double_grow` added in review) are caught by loom/shuttle (`docs/dst/concurrency.md`). **Not done:** the two engine mutants named in DST_PLAN §4.5's table ("a stale cached error in the reader", "budget not restored on cancel") were never planted as mutants; the stale error shows up only as the live finding F-p1-010 (`reader-stale-error`). Model gaps left open: no model checks that an elastic grant never overtakes debt (REV-GAP-2; the sequential unit tests catch it) or the `reserve_step` over-commit bound. |
+| 1a | All **engine** mutants caught | met (close-out) | All engine, core, memory and testkit mutants are now stored patches under `crates/fsfast-sim/mutants/` and re-run by `scripts/dst/mutants.py run` (G-1): block cache slice, readahead slice, uploader offset, `get_file` byte drop, `makedirs` exist_ok, memory `cp_file` truncation and `rm_files` missing-path, each caught by its base world with 0 failures on the unmutated base. The two plan-table mutants (G-2) are planted: `engine-reader-stale-error` (a failed block stays cached and the pending fetch replays the error) is caught by `dst engine` 3000 seeds through `[reader-heal]`; `engine-budget-not-restored-on-cancel` (the uploader's part permit is held across `upload_part` and leaked on cancel) is caught by `dst engine` 1000 seeds through `[budget-leak]`. The concurrency model gaps are closed in `crates/fsfast-models` (`docs/dst/concurrency.md` "closed in close-out"): `elastic_no_overtake` (REV-GAP-2) catches `elastic_overtake`; `aimd_admission` checks `in_flight <= limit` at acquisition; the uploader scenario asserts the `reserve_step` over-commit bound (`Force` only with no own part in flight, at most one forced part) and catches `upload_force_busy`. All 15 generated model mutants are caught. |
 | 1b | All **testkit** mutants caught | partly | `dst run --world testkit --seeds 300`: 0 failing; 25 of the 26 injected semantic faults (`Fault` in `crates/fsfast-sim/src/worlds/testkit.rs`) counted `testkit:caught:*` (including `MkdirAlwaysParents` after the F-p1-012 fix). One known miss remains, `InfoDeepPathsMissing` (F-p1-013, 13 of 300 seeds). The fix-stage verifier judged it an oracle-attribution artefact of the world (`mkdir_rmdir`/`makedirs` do catch it when they run), so a check exists; the world's fault-to-check map still needs widening before the miss counter can go to zero. |
-| 1c | All **first-tier Python** mutants caught | met | `scripts/dst/py-sim.sh mutants`: 6 of 6 caught (keyword destination ignored, `cp_file` without invalidation, ancestors not walked, `commit()` after `discard()`, `makedirs` without invalidation, `_invalidate_below` no-op). `scripts/dst/py-sim.sh test`: 45 passed, 3 xfailed (F-p1-016, F-p1-017 x2). The later-tier Python mutants of §4.5 (exception types with `SSH_FX_BAD_MESSAGE`, per-call options, `readlines(hint)`, transaction temp files) belong to the Tier B Python state machines (DST_PLAN §8.8 oracles), not this tier, and are not implemented. |
-| 1d | All **first-tier CLI** mutants caught, incl. the three criticals | met, not reproducible | The three criticals were planted by hand and caught: `rm -r` through a symlinked directory (local blast-radius test), the bare-root refusal removed (`rm -r sim://`, sim test), `scheme()` slicing `&s[..n]` (local test, panic on `Grüße`); plus two misplaced-copy mutants added in review. Fixed cases for all three live in `crates/fsfast-cli/tests/blast_radius.rs`. `cargo test -p fsfast-cli --test blast_radius`: pass. **Gap:** the Rust mutants (CLI, engine, core, memory) exist only as reviewer procedures, not as patches under `crates/fsfast-sim/mutants/` as DST_PLAN §4.5 requires, so CI cannot re-run them. The other CLI mutants of §4.5 (fail-fast `cp` truncation, URL password echoed) need the backend worlds of later phases. |
+| 1c | All **first-tier Python** mutants caught | met | `scripts/dst/py-sim.sh mutants` (now delegating to `scripts/dst/mutants.py run py-`, patches under `crates/fsfast-sim/mutants/py-*.patch`): 6 of 6 caught. Close-out: `py-invalidate-below-noop` and `py-cp-file-no-invalidation` were caught only through the Hypothesis example database (`.hypothesis`) left by earlier runs, about 1 run in 3 without it; the runner now deletes the database, the checks run all of `tests/python/test_dst_listings.py`, and the new fixed case `test_recursive_copy_into_a_cached_tree` catches the `_invalidate_below` no-op deterministically (5 of 5 runs for every listings mutant) (keyword destination ignored, `cp_file` without invalidation, ancestors not walked, `commit()` after `discard()`, `makedirs` without invalidation, `_invalidate_below` no-op). `scripts/dst/py-sim.sh test`: 45 passed, 3 xfailed (F-p1-016, F-p1-017 x2). The later-tier Python mutants of §4.5 (exception types with `SSH_FX_BAD_MESSAGE`, per-call options, `readlines(hint)`, transaction temp files) belong to the Tier B Python state machines (DST_PLAN §8.8 oracles), not this tier, and are not implemented. |
+| 1d | All **first-tier CLI** mutants caught, incl. the three criticals | met | The three criticals were planted by hand and caught: `rm -r` through a symlinked directory (local blast-radius test), the bare-root refusal removed (`rm -r sim://`, sim test), `scheme()` slicing `&s[..n]` (local test, panic on `Grüße`); plus two misplaced-copy mutants added in review. Fixed cases for all three live in `crates/fsfast-cli/tests/blast_radius.rs`. `cargo test -p fsfast-cli --test blast_radius`: pass. The five CLI mutants are stored as patches (`cli-rm-follows-symlink`, `cli-rm-bare-root`, `cli-scheme-byte-slice`, `cli-cp-r-into-parent`, `cli-cp-file-into-parent`) and `scripts/dst/mutants.py run cli-` re-runs them (G-1). The other CLI mutants of §4.5 (fail-fast `cp` truncation, URL password echoed) need the backend worlds of later phases. |
 | 2 | Every §8.1 candidate has a reproducing seed or a written reason | met | `phase1-candidates.md` "Summary": candidates 1-8 each have a `-strict` seed or a reason (3c, 6, 7 not bugs). The fix stage then judged several reproduced findings "not a bug" against the reference/contract (F-p1-001, 002, 005, 007, 009, 010, 011, 013); the verdicts are recorded in `findings.md` "Fix-stage triage verdicts", status left open for the owner. The Python/CLI candidates C1, C3, C4, C6 are reproduced (F-p1-015..018). |
 | 3 | `sometimes!` counters non-zero for each fault class | met (across worlds) | `dst run --coverage` (seed base `critic1`): core 30k seeds hits 10 of 11 classes (`shutdown-panic` 0: the core defaults spawn no tasks); engine 10k hits `shutdown-panic` (390) but not `partial-effect`, `stream`, `concurrent-mutation`. Every class is non-zero in at least one Phase 1 world, as `phase1-candidates.md` "Coverage" states. "Stream" is only EOF-mid-read on unpinned handles until `SimNet`. |
-| 4 | Cancellation hit every await point of the core default methods | partly | `dst run --world core --seeds 30000 --coverage`: "0 expected await points never cancelled" (all 60 points of the 12 defaults). **But** the F-p1-003 fix added a new await (`current_size` inside `short_chunk_ends_copy`) to `cp_file`, `mv_file` and `get_file`, and `DEFAULT_AWAIT_POINTS` (`crates/fsfast-sim/src/cover.rs:72`) was not updated. The run shows `current_size` cancelled for `cp_file`/`mv_file` but never for `get_file`. Adding the label to the table will make the report show the `get_file` point as missing until the workload reaches it. |
+| 4 | Cancellation hit every await point of the core default methods | met (close-out) | `DEFAULT_AWAIT_POINTS` now lists the `current_size` await of the F-p1-003 fix for `cp_file`, `mv_file` and `get_file` (63 points of the 12 defaults; G-6). Every point is hit by cancellation: `dst run --world core --seeds 30000 --seed-base closeout2 --coverage` reports 9/9 for `cp_file` and `get_file` and 10/10 for `mv_file` (all others as before); the single seed `0xe929792502e933d9` cancels `get_file` at `current_size`. The `current_size` points are rare (an unpinned shrink during a copy plus a cancel at that poll), so a 30k-seed run at another base can report one of them missed (closeout1/3/5). |
 
-Overall: **Phase 1 is not closed.** Criteria 2, 3 and the Python/CLI mutants
-are met. Open: the engine mutants of the plan's table, the stored-patch
-mutant set, the testkit attribution miss, the new `current_size` await
-point, and the base-world failures below.
+Overall: **Phase 1 is not closed.** Criteria 1a, 1c, 1d, 2, 3 are met
+(1a and 1d since the close-out mutants track: stored patches, G-1/G-2).
+Criterion 4 is met since the close-out sim-worlds track (G-6), and the
+base-world failures of this review (G-3, G-4, G-5) plus the memory-world
+model gap (H-p1-001) are closed: see "Close-out runs (sim-worlds track)".
+Open: the testkit attribution miss.
+
+## Close-out runs (sim-worlds track)
+
+All runs use the final `dst` release binary, built with
+`RUSTFLAGS="--cfg tokio_unstable" CARGO_TARGET_DIR=target/sim`. That build
+includes G-3 to G-7 and the H-p1-001 fix. No `target/dst/cases` file was
+written during any of these runs.
+
+| Command | Result |
+|---|---|
+| `dst run --world core --seeds 30000 --seed-base closeout1` / `closeout2` | 0 failing / 0 failing |
+| `dst run --world engine --seeds 10000 --seed-base closeout1` / `closeout2` | 0 failing / 0 failing |
+| `dst run --world testkit --seeds 300 --seed-base closeout1` / `closeout2` | 0 failing / 0 failing |
+| `dst run --world memory --seeds 50000 --check-determinism --seed-base closeout1` / `closeout2` | 0 failing / 0 failing (115 and 103 failing before H-p1-001) |
+| dst.yml `dst canaries` | 17 expectations, 0 wrong |
+| dst.yml `dst selfcheck --seeds 20` | 0 divergences |
+| dst.yml seeded runs: `--time-budget 120s --seed-base closeout-final --jobs 2 --check-determinism` | 0 failing in every world: memory 72,932 seeds, net 238,335, core 115,633, engine 83,837, testkit 20,695 |
+| `dst run --world engine --time-budget 240s --seed-base closeout-ci --jobs 2 --check-determinism` | 301,408 seeds, 0 failing (this base found the second G-4 path, `0xcf68054096cc6b6`, before the heal-phase catch) |
+| `dst run --world core --seeds 30000 --seed-base closeout2 --coverage` | `get_file` 9/9, `cp_file` 9/9, `mv_file` 10/10 await points cancelled (G-6) |
+| `scripts/dst/mutants.py --work <scratch> run --no-models core- memory- engine- testkit-` | 9 of 9 caught; each base check had 0 failing |
+| `cargo fmt -p fsfast-sim --check`; clippy `-D warnings --all-targets`, plain and tokio_unstable | pass |
+| `cargo test -p fsfast-sim`, plain and tokio_unstable | pass (34 lib + integration; the ignored tests were already ignored) |
+
+Planted bugs. Each was reverted, and `git diff` shows no change under
+`crates/fsfast-core` or `crates/fsfast-engine`.
+
+| Item | Bug planted | Result |
+|---|---|---|
+| G-3 | `get_file` retries a short chunk | caught by `cost-exact-read`: core 30k at closeout1/2/3 had 15/14/19 failing, e.g. `wrote 87 bytes but read 110 ... reads [(0,64),(64,23),(64,23)]` |
+| G-7 | `read_ranges_coalesced_within` shifts pieces | caught: 4 failing at closeout1 (`returned pieces of [9, 0, 18, 5] bytes matching no version`), plus the `clamped_piece_is_the_range_cut_at_the_end_of_one_version` unit test |
+| G-4 | a real `assert!` panic in the uploader part task | 914 of 2000 engine seeds fail: the panic is not swallowed, because only `simulated panic of task` payloads are absorbed |
+| G-5 | `run_parts` stays pending forever after the third part | 909 of 2000 engine seeds fail liveness; 20 of them had stall extensions, e.g. at 87600 s = 86400 s + 1200 s |
 
 ## Workspace checks (this review)
 
@@ -41,6 +75,7 @@ point, and the base-world failures below.
 | `dst run --world engine --seeds 10000 --seed-base critic1 --coverage` | **4 failing** (see G-4, G-5) |
 | `dst run --world testkit --seeds 300 --seed-base critic1 --coverage` | 0 failing |
 | `dst run --world core-strict --seeds 30000 --seed-base critic1` | 1697 failing, all known tags; `unpinned-short-read-accepted` still fires on `cat_ranges` (`0x2a0f102f8cc00245`) |
+| `scripts/dst/mutants.py run` (close-out; all patches + models) | 34 of 34 caught: 20 patches (each base check 0 failing / pass) + 14 model mutants; `verify`: 20 patches, 0 stale |
 | `scripts/dst/py-sim.sh test --timeout=120` / `mutants` | 45 passed, 3 xfailed / 6 of 6 caught |
 | `cargo test -p fsfast-cli --test blast_radius --test knob_values --test knob_report` | pass |
 
@@ -63,48 +98,116 @@ point, and the base-world failures below.
 
 ## Open gaps (larger; not fixed here)
 
-- **G-1 Stored mutant set.** DST_PLAN §4.5 keeps mutants as patches under
-  `crates/fsfast-sim/mutants/`, run by the nightly job. That directory does
-  not exist. The engine, core, memory, testkit and CLI mutants of this phase
-  were planted by hand and reverted. Only the models' mutants
-  (`crates/fsfast-models/build.rs`, `crates/fsfast-sim/build.rs`) and the
-  Python mutants (`scripts/dst/py-sim.sh`) can be re-run.
-- **G-2 Plan-table engine mutants.** "Stale cached error in the reader" and
-  "budget not restored on cancel" (§4.5 table, Engine row) still need
-  planting. The engine world has the matching oracles (`reader-stale-error`,
-  `budget-leak`).
-- **G-3 `cost-exact-read` false positive after the F-p1-003 fix (harness).**
-  `short_chunk_ends_copy` deliberately drops later in-flight chunks when an
-  unpinned source shrinks. The core world's cost oracle
-  (`crates/fsfast-sim/src/worlds/core.rs`, `Op::Get` arm, "get_file wrote N
-  bytes but read M") still requires read == written, so the base `core`
-  world fails about 1 in 10k seeds. Replay:
-  `target/sim/debug/dst replay --world core --seed 0x2a0f102f8cbfe584`
-  (also `0x2a0f102f8cbff6ca`, `0x2a0f102f8cc020ef`). It is not a production
-  bug: the swarm has `unpinned: true` and the copy ends at the file's new
-  end. Proposed fix: skip the exact-read check when the op carries the
-  `unpinned-short` flag.
-- **G-4 Engine world: injected task panic reaches the world body
-  (harness, to triage).** 3 of 10k `engine` seeds fail with "panic in the
-  world body: simulated panic of task N" for a task spawned at
-  `crates/fsfast-engine/src/parallel.rs:251`. The engine re-raises spawned
-  panics in the owner by design. The world tolerates that only for reader
-  and uploader tasks (`task_failed`), not, it seems, on paths awaited
-  directly by the world body. Replay:
-  `target/sim/debug/dst replay --world engine --seed 0x2a0f102f8cbfdc1e --trace`
-  (also `0x2a0f102f8cbfe303`, `0x2a0f102f8cbff0da`).
-- **G-5 Engine world: liveness budget exceeded under stalls (harness,
-  likely).** Seed `0x2a0f102f8cbfdc2e` fails liveness (86,400 s virtual)
-  after 293 injected 600 s `read_at` stalls (stall probability 0.02) in
-  parallel reads. The trace shows steady progress (14k spawned reads), not
-  a wait cycle. The stall budget and the liveness limit need to agree.
-  Replay: `target/sim/debug/dst replay --world engine --seed 0x2a0f102f8cbfdc2e --trace`.
-- **G-6 `current_size` await point** missing from `DEFAULT_AWAIT_POINTS`
-  (criterion 4).
-- **G-7 Residual F-p1-003 scope.** The `cat_file`/`cat_ranges` defaults over
-  an unpinned handle still trip `unpinned-short-read-accepted`. This is
-  untriaged: fsspec reads ranges independently, so the oracle may be too
-  strict.
+- **G-1 Stored mutant set — closed (close-out).** 20 patches under
+  `crates/fsfast-sim/mutants/` (engine 5, core 2, memory 1, testkit 1, CLI 5,
+  Python 6; format in its `README.md`). `scripts/dst/mutants.py` (`list`,
+  `verify`, `run [ID|prefix]`) applies each to a clean snapshot of the tree
+  (`patch -p1 --fuzz=0`; a patch that no longer applies is reported STALE),
+  runs the unmutated base check first (it must pass, else INVALID), runs the
+  catching world/test and asserts the expected oracle tag or failing test
+  appears; with no selection it also runs `cargo test -p fsfast-models` and
+  checks that every model mutant of `crates/fsfast-models/build.rs` is
+  reported caught. `scripts/dst/py-sim.sh mutants` delegates to it.
+  `.github/workflows/dst.yml` job `mutants`: non-blocking
+  (`continue-on-error`, not on pull requests), writes the table to the step
+  summary. Not yet run on a CI runner.
+- **G-2 Plan-table engine mutants — closed (close-out).**
+  `engine-reader-stale-error.patch` (block cache keeps a failed block and the
+  pending fetch replays its error) is caught by `dst engine` 3000 seeds via
+  `[reader-heal]` (the reader must serve the range once the fault clears);
+  `engine-budget-not-restored-on-cancel.patch` (uploader part permit held
+  across `upload_part`, leaked when the part future is dropped) is caught via
+  `[budget-leak]` at 1000 seeds. The engine unit tests also catch both
+  (6 and 3 failures of 168 in `cargo test -p fsfast-engine --lib`).
+- **G-3 `cost-exact-read` false positive after the F-p1-003 fix — closed
+  (close-out, harness).** `short_chunk_ends_copy` drops later in-flight
+  chunks when an unpinned source shrinks, so read == written was the wrong
+  rule. Not skipped for flagged ops: the oracle now models the rule exactly
+  per `read_at` (`SimCtx` records `Cost::per_op_reads` = `(offset, bytes)`;
+  `crates/fsfast-sim/src/worlds/core.rs` `copy_read_cost`): the reads below
+  the written length `n` return exactly `n` bytes (a chunk or byte read
+  twice fails, shrink or not); without a short chunk nothing is read at or
+  past `n`; with one (`unpinned-short` flag) at most one empty read at `n`
+  (the empty short chunk) and at most `max_concurrency - 1` dropped chunks
+  strictly past `n` (what `buffered(max_concurrency)` can hold behind the
+  short chunk), each at most `request_size`. The three replays
+  (`0x2a0f102f8cbfe584`, `0x2a0f102f8cbff6ca`, `0x2a0f102f8cc020ef`; e.g.
+  "wrote 0 bytes but read 8": the 0..8 chunk read the old version, the
+  first chunk found the file empty) now PASS. Planted mutant: `get_file`
+  re-reads a short chunk once (a "retry short reads" bug, exactly in the
+  exempted situation): 15 / 14 / 19 failing of 30k `core` seeds at bases
+  closeout1/2/3, e.g. `[cost-exact-read] op 123: get_file wrote 87 bytes
+  but read 110 (the reads below offset 87 returned 110 bytes, not 87;
+  reads [(0, 64), (64, 23), (64, 23)])`; reverted. Unit tests
+  `worlds::core::tests::copy_read_cost_*`.
+- **G-4 Engine world: injected task panic reaches the world body — closed
+  (close-out, harness; no production change).** Decision: the panic must
+  stay a panic. The engine contract is explicit:
+  `crates/fsfast-engine/src/concurrency.rs` `join_error` documents "a panic
+  is re-raised on the joining task (it is a bug, not an I/O failure)", with
+  the unit test `join_error_propagates_panics`; `phase1-candidates.md`
+  lists it as "by design"; DST_PLAN section 10 says task panics are caught
+  and reported as findings, which a conversion to `Error` would hide
+  (Python would see an `OSError` instead of a crash with a backtrace). So
+  the world must catch only the *injected* panic, and only where the engine
+  re-raises it. Two paths reached the world body: (a) the scheduler chose a
+  task spawned in the heal phase (`parallel.rs:251` part tasks of heal
+  reads; seeds `0x2a0f102f8cbfdc1e`, `0x2a0f102f8cbfe303`,
+  `0x2a0f102f8cbff0da`); fix: panic injection is a fault and stops with
+  the other faults at the heal phase (`sim.set_perturb` with `panic_at:
+  None`); (b) found in the close-out CI-style run (1 of 150k seeds,
+  `0xcf68054096cc6b6`): a readahead prefetch task (`concurrency.rs:60`)
+  panicked in the faulty phase and was first joined by the heal phase's
+  read; fix: each reader's heal runs under `catch_unwind`, and
+  `owner_panicked` tolerates only a payload starting "simulated panic of
+  task" (counted `panic:propagated-to-owner`), resuming any other panic.
+  All four replays PASS. Planted mutant: a real `assert!` panic in the
+  `run_parts` part task: 914 of 2000 `engine` seeds fail (1104 "reader
+  task failed: MUTANT-G4 ...", 12 "panic in the world body: MUTANT-G4 ..."
+  from the heal phase); reverted.
+- **G-5 Engine world: liveness budget exceeded under stalls — closed
+  (close-out, harness).** The liveness bound is now a function of injected
+  stall time (`crates/fsfast-sim/src/world.rs` `run_on_this_thread`,
+  `Sim::grant_stall`; documented in `docs/dst/simulator.md`): the world body
+  must finish within `virtual_limit` (24 h) plus the stall time injected so
+  far (summed even when stalls overlap, an over-approximation of the delay
+  they cause), and stall injection is capped at a total of `virtual_limit`,
+  so the bound never exceeds 48 h and cannot be extended forever by a loop
+  that only progresses through stalls. Seed `0x2a0f102f8cbfdc2e` now PASSes
+  (45,664 s virtual). Planted real hang: `run_parts` awaits
+  `future::pending()` after its third part: 909 of 2000 `engine` seeds fail
+  liveness, 20 of them after an extension (e.g. "did not finish within
+  87600s of virtual time (86400s plus 1200s of injected stalls ...)");
+  reverted.
+- **G-6 `current_size` await point — closed (close-out).** Added to
+  `DEFAULT_AWAIT_POINTS` for `cp_file`, `mv_file` and `get_file`
+  (`crates/fsfast-sim/src/cover.rs`). Cancellation reaches it in `get_file`:
+  `dst run --world core --seeds 1 --seed-base 0xe929792502e933d9
+  --coverage` reports `get_file 1/9 hit ["current_size"]` (op 7 cancelled
+  at poll 9 inside `short_chunk_ends_copy`). It is a rare point (an unpinned
+  shrink during a copy, then a cancel at that poll): in 30k-seed runs the
+  `get_file` point was hit at bases closeout2 and closeout4, not at
+  closeout1/3/5, and the `cp_file` point at closeout2/5 (`mv_file` at all).
+- **G-7 Residual F-p1-003 scope — closed (close-out): not a bug; oracle
+  made precise; tag no longer known.** The `cat_file`/`cat_ranges` defaults
+  return what fsspec's `cat_file` (`f.size` taken at open, then `f.read`)
+  and per-range `cat_ranges` return: a range resolved at open, cut at the
+  end of the version read; a short merged read cuts its members and never
+  shifts them. The core world's read oracles now accept exactly that on an
+  unpinned substrate (`World::read_ok_clamped`, `clamped_piece_ok`) and
+  still reject shifted pieces, holes and short reads inside a version, so
+  `unpinned-short-read-accepted` was removed from `KNOWN`. Full reasoning,
+  replays and the planted mutant (shifted pieces of a short merged read in
+  `read_ranges_coalesced_within`, caught 4 times in 30k seeds) in
+  `findings.md` F-p1-003 "Close-out (G-7)".
+- **H-p1-001 Memory world failing on fresh seeds — closed (close-out,
+  harness).** Not in the original gap list: `dst run --world memory
+  --seeds 50000 --check-determinism` had 115 / 103 failing seeds (bases
+  closeout1/2; also at HEAD 29fba02) because `ModelFs` was not updated for
+  the F-p1-008 fix (a publish on a changed but not replaced file appends).
+  Fixed in `crates/fsfast-sim/src/model.rs` (file identity,
+  `Profile::shared_file_merges`); details in `findings.md` "Phase 1
+  close-out: harness defects".
 - **G-8 Python tier on real virtual time.** The Python `SimFileSystem` is
   `HostFs` (a real-time host runtime over memory), not `SimFs` under virtual
   time. The C reproductions are pinned by pause failpoints, not seeds. Lock

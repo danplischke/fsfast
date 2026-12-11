@@ -24,6 +24,7 @@ use fsfast_core::{
 };
 use fsfast_engine::budget::MemoryBudget;
 use fsfast_engine::parallel::{read_parallel, read_parallel_into};
+use fsfast_engine::tune::hints::{HintOverrides, HintsView};
 use fsfast_http_transport::{Method, RangeBody};
 use futures::{StreamExt, stream};
 
@@ -112,7 +113,7 @@ pub(crate) struct RangeReader {
     info: FileInfo,
     pin: Pin,
     extra: Option<Params>,
-    hints: IoHints,
+    hints: HintsView,
 }
 
 #[async_trait]
@@ -122,7 +123,7 @@ impl ReadHandle for RangeReader {
     }
 
     fn io_hints(&self) -> IoHints {
-        self.hints
+        self.hints.snapshot()
     }
 
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
@@ -217,11 +218,11 @@ impl ReadHandle for S3ReadHandle {
     }
 
     fn io_hints(&self) -> IoHints {
-        self.inner.hints
+        self.inner.hints.snapshot()
     }
 
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
-        let hints = self.inner.hints;
+        let hints = self.inner.hints.snapshot();
         let part = hints.request_size.max(1);
         let size = self.inner.info.size;
         let end = offset.saturating_add(len as u64).min(size);
@@ -301,10 +302,14 @@ impl S3FileSystem {
                 _ => Pin::None,
             },
         };
-        let mut hints = self.inner.hints;
-        if let Some(b) = opts.block_size.filter(|b| *b > 0) {
-            hints.request_size = b;
-        }
+        // A per-open `block_size` is an exact pin over the live hints.
+        let hints = HintsView::new(
+            self.inner.hints.clone(),
+            HintOverrides {
+                request_size: opts.block_size.filter(|b| *b > 0),
+                ..HintOverrides::default()
+            },
+        );
         Ok(S3ReadHandle {
             inner: Arc::new(RangeReader {
                 st: st.clone(),
@@ -335,7 +340,8 @@ impl S3FileSystem {
         extra: Option<&Params>,
         path: &str,
     ) -> Result<Bytes> {
-        let part = self.inner.hints.request_size.max(1) as u64;
+        let hints = self.inner.hints.snapshot();
+        let part = hints.request_size.max(1) as u64;
         let first_end = start.saturating_add(part).min(end.unwrap_or(u64::MAX));
         if first_end <= start {
             return Ok(Bytes::new());
@@ -425,7 +431,7 @@ impl S3FileSystem {
             info: FileInfo::file(path, total),
             pin,
             extra: extra.cloned(),
-            hints: self.inner.hints,
+            hints: HintsView::new(self.inner.hints.clone(), HintOverrides::default()),
         });
         let len = usize::try_from(want_end - start).map_err(|_| {
             Error::new(ErrorKind::Io, "object too large for memory").with_path(path)
@@ -441,7 +447,7 @@ impl S3FileSystem {
             start + data.len() as u64,
             &mut buf[data.len()..],
             part as usize,
-            self.inner.hints.max_concurrency,
+            hints.max_concurrency,
             Some(&st.budget),
         )
         .await?;
@@ -519,7 +525,8 @@ impl S3FileSystem {
         }
         let st = self.state().await?;
         let name = format!("{}/{}", sp.bucket, sp.key);
-        let part = self.inner.hints.request_size.max(1) as u64;
+        let hints = self.inner.hints.snapshot();
+        let part = hints.request_size.max(1) as u64;
         let first_pin = match &sp.version_id {
             Some(v) => Pin::Version(v.clone()),
             None => Pin::None,
@@ -586,7 +593,7 @@ impl S3FileSystem {
                     info: FileInfo::file(name.clone(), total),
                     pin,
                     extra: None,
-                    hints: self.inner.hints,
+                    hints: HintsView::new(self.inner.hints.clone(), HintOverrides::default()),
                 };
                 let reader = &reader;
                 // Parts are fetched concurrently and written at their offsets
@@ -612,8 +619,7 @@ impl S3FileSystem {
                         }
                     })
                     .collect();
-                let mut s =
-                    stream::iter(futs).buffer_unordered(self.inner.hints.max_concurrency.max(1));
+                let mut s = stream::iter(futs).buffer_unordered(hints.max_concurrency.max(1));
                 while let Some(r) = s.next().await {
                     r?;
                 }

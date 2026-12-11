@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use fsfast_core::{
-    CoalescedRange, Error, ErrorKind, FileInfo, IoHints, ReadHandle, Result, WriteHandle,
-    WriteMode, coalesce_ranges,
+    CoalescedRange, Error, ErrorKind, FileInfo, IoHints, RangePolicy, ReadHandle, Result,
+    WriteHandle, WriteMode, plan_ranges,
 };
 use futures::{StreamExt, stream};
 use tokio::task::JoinHandle;
@@ -227,11 +227,7 @@ impl ReadHandle for LocalReadHandle {
                 s..r.end.min(size).max(s)
             })
             .collect();
-        let groups = coalesce_ranges(
-            &clamped,
-            self.hints.coalesce_gap,
-            self.hints.max_coalesced.max(1),
-        );
+        let groups = plan_ranges(&clamped, &RangePolicy::plain(&self.hints));
         // Large merged ranges are read one after another, each split across
         // several blocking tasks by `read_parallel`; small ones are packed
         // into batches of about `request_size` bytes, one blocking task per

@@ -24,7 +24,7 @@ use bytes::Bytes;
 use futures::{StreamExt, stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::range::{ByteRange, coalesce_ranges, split_range};
+use crate::range::{ByteRange, RangePolicy, plan_ranges, split_range};
 use crate::{Error, ErrorKind, FileInfo, Options, Result, path};
 
 /// What a backend can do natively. The engine and the Python layer pick
@@ -522,7 +522,7 @@ pub async fn read_ranges_coalesced_within<H: ReadHandle + ?Sized>(
             s..r.end.min(size).max(s)
         })
         .collect();
-    let groups = coalesce_ranges(&clamped, hints.coalesce_gap, hints.max_coalesced.max(1));
+    let groups = plan_ranges(&clamped, &RangePolicy::plain(&hints));
     type Fetched = Result<(Vec<usize>, Range<u64>, Bytes)>;
     let fetched: Vec<Fetched> = stream::iter(groups.into_iter().map(|g| async move {
         let len = (g.range.end - g.range.start) as usize;

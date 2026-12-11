@@ -5,13 +5,13 @@
 #
 #   scripts/dst/py-sim.sh build          # target/sim/py/fsfast (+ sim _core)
 #   scripts/dst/py-sim.sh test [ARGS]    # pytest tests/python/test_dst_*.py
-#   scripts/dst/py-sim.sh mutants        # first Python mutants (overlay only)
+#   scripts/dst/py-sim.sh mutants        # first Python mutants (stored patches)
 #
 # The overlay is a *copy* of python/fsfast plus the sim build of `_core`,
 # put first on PYTHONPATH. The editable install (`maturin develop`) that
 # everybody else's pytest uses is never touched, and Python mutants are
-# applied to the overlay copy only, so concurrent test runs in this tree
-# are unaffected. Builds go to target/sim with the simulator's flags
+# applied to a private copy (scripts/dst/mutants.py), so concurrent test
+# runs in this tree are unaffected. Builds go to target/sim with the simulator's flags
 # (docs/dst/simulator.md), never to the normal target directory.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -44,37 +44,13 @@ run_tests() {
     PYTHONPATH="$OVERLAY" "$PY" -m pytest tests/python/test_dst_*.py -q -p no:cacheprovider "$@"
 }
 
-# Each mutant: (file in the overlay, python replacement old -> new, test
-# that must fail). Applied to a fresh overlay copy, then restored.
+# The first Python mutants are stored patches under crates/fsfast-sim/mutants
+# (py-*.patch, DST_PLAN section 4.5); scripts/dst/mutants.py applies each to
+# a private copy of the tree and runs its pytest node against an overlay of
+# that copy plus the sim `_core` built above. Neither this tree nor the
+# overlay above is modified.
 mutants() {
-    local failed=0
-    sync_python
-    while IFS='|' read -r file old new test; do
-        [ -z "$file" ] && continue
-        sync_python
-        "$PY" - "$OVERLAY/fsfast/$file" "$old" "$new" <<'EOF'
-import sys
-p, old, new = sys.argv[1:4]
-s = open(p).read()
-assert s.count(old) >= 1, f"mutant anchor not found in {p}: {old!r}"  # every occurrence is mutated
-open(p, "w").write(s.replace(old, new))
-EOF
-        if PYTHONPATH="$OVERLAY" "$PY" -m pytest "$test" -q -p no:cacheprovider -x >/dev/null 2>&1; then
-            echo "MISSED: $file: $old -> $new ($test)"
-            failed=1
-        else
-            echo "caught: $file: $old -> $new ($test)"
-        fi
-    done <<'MUTANTS'
-_objstore.py|            self._invalidate_paths(touched(self, args, kwargs))|            self._invalidate_paths(touched(self, args, {}))|tests/python/test_dst_listings.py::test_call_shapes_invalidate
-_objstore.py|    cp_file = _invalidating(FsfastFileSystem.cp_file, "path2")|    cp_file = FsfastFileSystem.cp_file|tests/python/test_dst_listings.py::test_listings_cache_machine
-_file.py|            raise ValueError("Cannot commit a file that was discarded")|            return|tests/python/test_dst_candidates.py::test_c6_discard_then_commit_raises
-_objstore.py|                p = self._parent(p)|                break|tests/python/test_dst_listings.py::test_listings_cache_machine
-_objstore.py|    makedirs = _invalidating(FsfastFileSystem.makedirs)|    makedirs = FsfastFileSystem.makedirs|tests/python/test_dst_listings.py
-_objstore.py|        for k in [k for k in self.dircache if k.startswith(prefix) and k != key]:|        for k in []:|tests/python/test_dst_listings.py::test_listings_cache_machine
-MUTANTS
-    sync_python
-    return $failed
+    "$PY" "$ROOT/scripts/dst/mutants.py" run py-
 }
 
 case "${1:-}" in

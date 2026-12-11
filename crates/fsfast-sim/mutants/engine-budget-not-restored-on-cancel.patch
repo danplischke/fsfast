@@ -1,0 +1,20 @@
+Mutant: engine-budget-not-restored-on-cancel
+Tier: simulator
+Source: DST_PLAN 4.5 table, Engine row: budget not restored on cancel (G-2)
+What: a part's budget reservation is released by hand after upload_part returns instead of by its guard: a part aborted mid-upload (a failed or cancelled upload) never gives its bytes back
+Check: dst engine 1000 [budget-leak]
+
+--- a/crates/fsfast-engine/src/upload.rs
++++ b/crates/fsfast-engine/src/upload.rs
+@@ -492,8 +492,10 @@
+         let sink = self.sink.clone();
+         let offset = self.next_offset;
+         fsfast_core::task::spawn_into(&mut self.in_flight, async move {
+-            let _guard = guard;
++            // MUTANT: released after the await, not by the guard's drop
++            let guard = std::mem::ManuallyDrop::new(guard);
+             let res = sink.upload_part(n, part).await;
++            drop(std::mem::ManuallyDrop::into_inner(guard));
+             (n, offset, len as u64, res)
+         });
+         tracing::trace!(part = n, len, offset, "part dispatched");

@@ -1145,3 +1145,48 @@ async fn random_ranges_match_the_source() {
         }
     }
 }
+
+/// ADR-0004 step 4: with live hints (`TunedHints` + `HintsView`) the
+/// filesystem's and a handle's `io_hints()` equal what the backend copied
+/// before: `block_size` (or 5 MiB) as `request_size`, the connection limit
+/// clamped to 1..=8 as `max_concurrency`, core's default coalescing, and
+/// an open-time `block_size` replacing `request_size` (`0` ignored).
+#[tokio::test]
+async fn live_hints_equal_the_copied_values() {
+    use fsfast_core::{IoHints, ReadOptions};
+    let s = start().await;
+    let url = s.url("/site/a.txt");
+    for (fs, rs, mc) in [
+        (fs_with(&[]), 5 << 20, 8),
+        (fs_with(&[("block_size", Value::Int(0))]), 5 << 20, 8),
+        (small_blocks(), 256 << 10, 8),
+        (fs_with(&[("limit_per_host", Value::Int(3))]), 5 << 20, 3),
+    ] {
+        let old = IoHints {
+            request_size: rs,
+            max_concurrency: mc,
+            ..IoHints::default()
+        };
+        assert_eq!(fs.io_hints(), old);
+        for (bs, want) in [(None, rs), (Some(0), rs), (Some(4096), 4096)] {
+            let h = fs
+                .open_read(
+                    &url,
+                    &ReadOptions {
+                        block_size: bs,
+                        ..ReadOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                h.io_hints(),
+                IoHints {
+                    request_size: want,
+                    ..old
+                },
+                "block_size {bs:?}"
+            );
+        }
+    }
+}

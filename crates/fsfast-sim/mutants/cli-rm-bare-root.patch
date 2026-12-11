@@ -1,0 +1,18 @@
+Mutant: cli-rm-bare-root
+Tier: simulator (blast radius)
+Source: docs/dst/phase1-candidates.md, Python bridge and CLI (critical 2)
+What: the refusal of a recursive delete of a bare root (rm -r sim://, abfs://) is removed
+Check: test-sim fsfast-cli --features sim --test blast_radius blast_radius_on_multi_root_simfs
+Expect: blast_radius_on_multi_root_simfs ... FAILED
+
+--- a/crates/fsfast-cli/src/ops.rs
++++ b/crates/fsfast-cli/src/ops.rs
+@@ -194,7 +194,7 @@
+ /// gcsfs refuse it.
+ pub async fn remove(fs: &dyn FileSystem, path: &str, recursive: bool) -> Result<Removed> {
+     let root = fspath::normalize(path);
+-    if recursive && root.trim_matches('/').is_empty() {
++    if false && recursive && root.trim_matches('/').is_empty() { // MUTANT
+         return Err(Error::invalid_input(
+             "refusing to recursively delete the filesystem root; name a directory, bucket or container",
+         )

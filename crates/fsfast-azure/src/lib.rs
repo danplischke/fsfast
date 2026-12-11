@@ -57,6 +57,7 @@ use fsfast_core::{
 };
 use fsfast_engine::budget::MemoryBudget;
 use fsfast_engine::stats::Stats;
+use fsfast_engine::tune::hints::TunedHints;
 use fsfast_engine::tune::pins::{Knob, KnobReport};
 use fsfast_engine::tune::registry::TuneContext;
 use fsfast_http_transport::{HttpClient, HttpConfig, ProxyConfig};
@@ -82,6 +83,9 @@ pub(crate) struct Shared {
     pub cfg: AzureConfig,
     pub budget: MemoryBudget,
     pub stats: Arc<Stats>,
+    /// Live hints (ADR-0004 section 2): every operation takes one
+    /// snapshot at its start; handles read them through a `HintsView`.
+    pub hints: Arc<TunedHints>,
     /// Back-reference used by handles that need filesystem operations.
     me: std::sync::Weak<Shared>,
 }
@@ -251,11 +255,18 @@ impl AzureBlobFileSystem {
             cred,
             server_timeout: cfg.server_timeout,
         };
+        let hints = TunedHints::new(IoHints {
+            request_size: cfg.request_size,
+            max_concurrency: cfg.max_concurrency,
+            coalesce_gap: 1 << 20,
+            max_coalesced: 32 << 20,
+        });
         let sh = Arc::new_cyclic(|me| Shared {
             client,
             cfg,
             budget: MemoryBudget::global().clone(),
             stats,
+            hints,
             me: me.clone(),
         });
         Ok(AzureBlobFileSystem { sh })
@@ -424,12 +435,7 @@ impl FileSystem for AzureBlobFileSystem {
     }
 
     fn io_hints(&self) -> IoHints {
-        IoHints {
-            request_size: self.sh.cfg.request_size,
-            max_concurrency: self.sh.cfg.max_concurrency,
-            coalesce_gap: 1 << 20,
-            max_coalesced: 32 << 20,
-        }
+        self.sh.hints.snapshot()
     }
 
     async fn info(&self, path: &str) -> Result<FileInfo> {

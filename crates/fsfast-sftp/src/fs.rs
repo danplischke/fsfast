@@ -14,6 +14,7 @@ use fsfast_core::{
     ReadOptions, Result, WriteHandle, WriteMode, WriteOptions, async_trait, path,
 };
 use fsfast_engine::stats::{OpKind, RequestRecord, Stats};
+use fsfast_engine::tune::hints::TunedHints;
 use fsfast_engine::tune::pins::{DEFAULT_CONCURRENCY_PINS, Knob, KnobReport};
 use fsfast_engine::tune::signals::SftpSignals;
 
@@ -54,6 +55,9 @@ struct FsInner {
     pool: Pool,
     stats: Arc<Stats>,
     windows: Arc<WindowStats>,
+    /// Live filesystem-level hints (ADR-0004 section 2). Handles report
+    /// the shape negotiated with the server instead (ADR-0004 A0b note 14).
+    hints: Arc<TunedHints>,
 }
 
 /// fsspec-compatible SFTP filesystem (`sftp://`, `ssh://`).
@@ -114,6 +118,12 @@ impl SftpFileSystem {
                 cfg,
                 stats: Arc::new(Stats::new()),
                 windows: Arc::default(),
+                hints: TunedHints::new(IoHints {
+                    request_size: 4 << 20,
+                    max_concurrency: 32,
+                    coalesce_gap: 256 << 10,
+                    max_coalesced: 8 << 20,
+                }),
             }),
         }
     }
@@ -628,12 +638,7 @@ impl FileSystem for SftpFileSystem {
     }
 
     fn io_hints(&self) -> IoHints {
-        IoHints {
-            request_size: 4 << 20,
-            max_concurrency: 32,
-            coalesce_gap: 256 << 10,
-            max_coalesced: 8 << 20,
-        }
+        self.inner.hints.snapshot()
     }
 
     async fn info(&self, p: &str) -> Result<FileInfo> {

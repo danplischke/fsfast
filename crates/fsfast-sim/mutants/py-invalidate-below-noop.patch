@@ -1,0 +1,17 @@
+Mutant: py-invalidate-below-noop
+Tier: python
+Source: scripts/dst/py-sim.sh (first Python tier)
+What: _invalidate_below is a no-op
+Check: pytest tests/python/test_dst_listings.py
+
+--- a/python/fsfast/_objstore.py
++++ b/python/fsfast/_objstore.py
+@@ -169,7 +169,7 @@
+         """Drop the cached listings of everything below ``path``."""
+         key = self._listing_key(path)
+         prefix = key + "/" if key else ""
+-        for k in [k for k in self.dircache if k.startswith(prefix) and k != key]:
++        for k in []:
+             self.dircache.pop(k, None)
+ 
+     def invalidate_cache(self, path: Any = None) -> None:

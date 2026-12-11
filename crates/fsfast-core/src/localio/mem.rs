@@ -15,7 +15,19 @@
 //! * yield points: every operation first returns `Pending` once (and wakes
 //!   itself), so every operation is a cancellation point;
 //! * a cap on the bytes moved per read or write call (short reads and
-//!   writes).
+//!   writes);
+//! * Unix ownership and permissions (ADR-0004 section 5): every node has an
+//!   owner and permission bits, new nodes are owned by the disk's current
+//!   uid ([`MemLocalIo::set_current_uid`], default `None`, which owns new
+//!   nodes as uid 0), creation modes are masked with a fixed umask of
+//!   `0o022`, and [`MemLocalIo::set_owner`]/[`MemLocalIo::set_mode`] plant
+//!   foreign-owned or group-writable files;
+//! * symlinks ([`MemLocalIo::insert_symlink`]): a final symlink is followed
+//!   by `open`, `metadata`, `read_dir` and the sync reads (up to 40 hops,
+//!   then `ELOOP`), not by `symlink_metadata`, `read_dir` entry kinds,
+//!   `remove_file` or `rename`; `open` with `no_follow` fails with `ELOOP`
+//!   on one. Symlinks in parent components are not modelled (an operation
+//!   through one fails with `Unsupported`).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -29,7 +41,7 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 
-use super::{FileKind, LocalFile, LocalIo, Metadata, OpenOptions};
+use super::{DirEntry, FileKind, LocalFile, LocalIo, Metadata, OpenOptions};
 
 /// The kind of a [`LocalOp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,6 +69,12 @@ pub enum LocalOpKind {
     Rename,
     /// Creating directories.
     CreateDir,
+    /// Listing a directory.
+    ReadDir,
+    /// Metadata of a path without following a final symlink.
+    SymlinkMetadata,
+    /// Creating directories with a mode.
+    CreateDirMode,
 }
 
 /// One operation on a [`MemLocalIo`], as passed to its fault hook.
@@ -77,15 +95,36 @@ type FaultHook = dyn Fn(&LocalOp<'_>) -> Option<io::Error> + Send + Sync;
 struct FileData {
     data: Vec<u8>,
     modified: SystemTime,
+    uid: u32,
+    mode: u32,
 }
 
 type FileRef = Arc<Mutex<FileData>>;
 
+/// Owner and permission bits of a directory or symlink (a file keeps its
+/// own in [`FileData`], so open handles see changes).
+#[derive(Debug, Clone, Copy)]
+struct Attrs {
+    modified: SystemTime,
+    uid: u32,
+    mode: u32,
+}
+
 #[derive(Debug, Clone)]
 enum Node {
     File(FileRef),
-    Dir(SystemTime),
+    Dir(Attrs),
+    Symlink(PathBuf, Attrs),
 }
+
+/// The fixed umask applied to creation modes.
+const UMASK: u32 = 0o022;
+/// Default permission bits before the umask (what `open(O_CREAT)` and
+/// `mkdir` get from `std`).
+const FILE_MODE: u32 = 0o666;
+const DIR_MODE: u32 = 0o777;
+/// Hops after which symlink resolution fails with `ELOOP` (Linux: 40).
+const MAX_HOPS: usize = 40;
 
 struct Shared {
     nodes: Mutex<BTreeMap<PathBuf, Node>>,
@@ -93,6 +132,7 @@ struct Shared {
     yields: AtomicBool,
     max_io: AtomicUsize,
     ops: AtomicU64,
+    current_uid: Mutex<Option<u32>>,
 }
 
 /// An in-memory local disk implementing [`LocalIo`] (feature `sim`).
@@ -156,6 +196,79 @@ fn err(kind: io::ErrorKind, p: &Path, what: &str) -> io::Error {
     io::Error::new(kind, format!("{}: {what}", p.display()))
 }
 
+/// `ELOOP`, as the real disk reports it (`raw_os_error()` is `ELOOP` on
+/// Unix, so callers' error mapping is exercised).
+fn eloop(_p: &Path) -> io::Error {
+    #[cfg(unix)]
+    {
+        io::Error::from_raw_os_error(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        err(
+            io::ErrorKind::Other,
+            _p,
+            "too many levels of symbolic links",
+        )
+    }
+}
+
+fn symlink_parent(p: &Path) -> io::Error {
+    err(
+        io::ErrorKind::Unsupported,
+        p,
+        "a symlink in a parent component is not modelled",
+    )
+}
+
+impl Node {
+    fn metadata(&self) -> Metadata {
+        match self {
+            Node::File(f) => {
+                let f = lock(f);
+                Metadata::new(FileKind::File, f.data.len() as u64, Some(f.modified))
+                    .with_unix(f.uid, f.mode)
+            }
+            Node::Dir(a) => {
+                Metadata::new(FileKind::Dir, 0, Some(a.modified)).with_unix(a.uid, a.mode)
+            }
+            Node::Symlink(t, a) => Metadata::new(
+                FileKind::Symlink,
+                t.as_os_str().len() as u64,
+                Some(a.modified),
+            )
+            .with_unix(a.uid, a.mode),
+        }
+    }
+
+    fn kind(&self) -> FileKind {
+        match self {
+            Node::File(_) => FileKind::File,
+            Node::Dir(_) => FileKind::Dir,
+            Node::Symlink(..) => FileKind::Symlink,
+        }
+    }
+}
+
+/// Follow `k` while it names a symlink: the key of the final non-symlink
+/// path (which may not exist). Relative targets resolve against the
+/// link's parent.
+fn resolve(nodes: &BTreeMap<PathBuf, Node>, k: &Path, shown: &Path) -> io::Result<PathBuf> {
+    let mut k = k.to_path_buf();
+    for _ in 0..MAX_HOPS {
+        match nodes.get(&k) {
+            Some(Node::Symlink(t, _)) => {
+                k = match k.parent() {
+                    Some(parent) => key(&parent.join(t)),
+                    None => key(t),
+                };
+            }
+            _ => return Ok(k),
+        }
+    }
+    Err(eloop(shown))
+}
+
 impl MemLocalIo {
     /// An empty disk (only the root directory exists).
     pub fn new() -> Self {
@@ -166,6 +279,7 @@ impl MemLocalIo {
                 yields: AtomicBool::new(false),
                 max_io: AtomicUsize::new(usize::MAX),
                 ops: AtomicU64::new(0),
+                current_uid: Mutex::new(None),
             }),
         }
     }
@@ -197,20 +311,116 @@ impl MemLocalIo {
         self.shared.ops.load(Ordering::Relaxed)
     }
 
-    /// Create a file with `data`, creating missing parent directories.
+    /// Set the uid [`super::current_uid`] reports while this disk is
+    /// installed, which also owns the nodes created from now on (`None`:
+    /// reported as `None`, new nodes owned by uid 0).
+    pub fn set_current_uid(&self, uid: Option<u32>) {
+        *lock(&self.shared.current_uid) = uid;
+    }
+
+    fn owner(&self) -> u32 {
+        lock(&self.shared.current_uid).unwrap_or(0)
+    }
+
+    fn attrs(&self, mode: u32) -> Attrs {
+        Attrs {
+            modified: now(),
+            uid: self.owner(),
+            mode: mode & !UMASK & 0o7777,
+        }
+    }
+
+    fn new_file(&self, data: Vec<u8>, mode: u32) -> FileRef {
+        Arc::new(Mutex::new(FileData {
+            data,
+            modified: now(),
+            uid: self.owner(),
+            mode: mode & !UMASK & 0o7777,
+        }))
+    }
+
+    /// Create a file with `data` (mode `0o644`, owned by the current uid),
+    /// creating missing parent directories.
     pub fn insert_file(&self, path: impl AsRef<Path>, data: impl Into<Vec<u8>>) {
         let k = key(path.as_ref());
+        let file = self.new_file(data.into(), FILE_MODE);
         let mut nodes = lock(&self.shared.nodes);
         if let Some(parent) = k.parent() {
-            mkdirs(&mut nodes, parent).expect("insert_file: a parent is a file");
+            self.mkdirs(&mut nodes, parent, DIR_MODE)
+                .expect("insert_file: a parent is a file");
         }
-        nodes.insert(
-            k,
-            Node::File(Arc::new(Mutex::new(FileData {
-                data: data.into(),
-                modified: now(),
-            }))),
-        );
+        nodes.insert(k, Node::File(file));
+    }
+
+    /// Create (or replace) a symlink at `path` pointing to `target` (which
+    /// need not exist), creating missing parent directories.
+    pub fn insert_symlink(&self, path: impl AsRef<Path>, target: impl AsRef<Path>) {
+        let k = key(path.as_ref());
+        let attrs = self.attrs(0o777 | UMASK);
+        let mut nodes = lock(&self.shared.nodes);
+        if let Some(parent) = k.parent() {
+            self.mkdirs(&mut nodes, parent, DIR_MODE)
+                .expect("insert_symlink: a parent is a file");
+        }
+        nodes.insert(k, Node::Symlink(target.as_ref().to_path_buf(), attrs));
+    }
+
+    /// Change the owner of the node at `path` (not following a symlink).
+    /// Returns whether it exists.
+    pub fn set_owner(&self, path: impl AsRef<Path>, uid: u32) -> bool {
+        self.update_attrs(path.as_ref(), |u, _| *u = uid)
+    }
+
+    /// Change the permission bits of the node at `path` (masked to
+    /// `0o7777`, no umask; not following a symlink). Returns whether it
+    /// exists.
+    pub fn set_mode(&self, path: impl AsRef<Path>, mode: u32) -> bool {
+        self.update_attrs(path.as_ref(), |_, m| *m = mode & 0o7777)
+    }
+
+    fn update_attrs(&self, path: &Path, f: impl FnOnce(&mut u32, &mut u32)) -> bool {
+        match lock(&self.shared.nodes).get_mut(&key(path)) {
+            Some(Node::File(file)) => {
+                let mut d = lock(file);
+                let d = &mut *d;
+                f(&mut d.uid, &mut d.mode);
+                true
+            }
+            Some(Node::Dir(a)) | Some(Node::Symlink(_, a)) => {
+                f(&mut a.uid, &mut a.mode);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Create `dir` and its missing ancestors with `mode` (before the
+    /// umask).
+    fn mkdirs(&self, nodes: &mut BTreeMap<PathBuf, Node>, dir: &Path, mode: u32) -> io::Result<()> {
+        if is_root(dir) {
+            return Ok(());
+        }
+        match nodes.get(dir) {
+            Some(Node::Dir(_)) => return Ok(()),
+            Some(Node::File(_)) => {
+                return Err(err(io::ErrorKind::NotADirectory, dir, "not a directory"));
+            }
+            Some(Node::Symlink(..)) => {
+                let r = resolve(nodes, dir, dir)?;
+                return match nodes.get(&r) {
+                    Some(Node::Dir(_)) => Ok(()),
+                    Some(_) => Err(err(io::ErrorKind::NotADirectory, dir, "not a directory")),
+                    // A dangling symlink: `mkdir` fails with EEXIST.
+                    None => Err(err(io::ErrorKind::AlreadyExists, dir, "file exists")),
+                };
+            }
+            None => {}
+        }
+        if let Some(parent) = dir.parent() {
+            self.mkdirs(nodes, parent, mode)?;
+        }
+        nodes.insert(dir.to_path_buf(), Node::Dir(self.attrs(mode)));
+        Ok(())
     }
 
     /// The contents of the file at `path`, if it is one.
@@ -228,6 +438,7 @@ impl MemLocalIo {
             .map(|(p, n)| match n {
                 Node::File(_) => p.display().to_string(),
                 Node::Dir(_) => format!("{}/", p.display()),
+                Node::Symlink(t, _) => format!("{} -> {}", p.display(), t.display()),
             })
             .collect()
     }
@@ -251,43 +462,34 @@ impl MemLocalIo {
         self.shared.max_io.load(Ordering::Relaxed)
     }
 
-    fn stat(&self, path: &Path) -> io::Result<Metadata> {
+    /// Metadata of `path`, following a final symlink when `follow`.
+    fn stat(&self, path: &Path, follow: bool) -> io::Result<Metadata> {
         let k = key(path);
         if is_root(&k) {
-            return Ok(Metadata::new(FileKind::Dir, 0, None));
+            return Ok(Metadata::new(FileKind::Dir, 0, None).with_unix(0, 0o755));
         }
-        match lock(&self.shared.nodes).get(&k) {
-            Some(Node::File(f)) => {
-                let f = lock(f);
-                Ok(Metadata::new(
-                    FileKind::File,
-                    f.data.len() as u64,
-                    Some(f.modified),
-                ))
-            }
-            Some(Node::Dir(t)) => Ok(Metadata::new(FileKind::Dir, 0, Some(*t))),
+        let nodes = lock(&self.shared.nodes);
+        no_symlink_parent(&nodes, &k)?;
+        let k = if follow {
+            resolve(&nodes, &k, path)?
+        } else {
+            k
+        };
+        match nodes.get(&k) {
+            Some(n) => Ok(n.metadata()),
             None => Err(not_found(path)),
         }
     }
 }
 
-/// Create `dir` and its missing ancestors.
-fn mkdirs(nodes: &mut BTreeMap<PathBuf, Node>, dir: &Path) -> io::Result<()> {
-    if is_root(dir) {
-        return Ok(());
+/// Refuse an operation whose parent component is a symlink (not modelled).
+/// Nothing else about the parent is checked: each operation keeps its own
+/// parent handling.
+fn no_symlink_parent(nodes: &BTreeMap<PathBuf, Node>, k: &Path) -> io::Result<()> {
+    match k.parent().map(|p| nodes.get(p)) {
+        Some(Some(Node::Symlink(..))) => Err(symlink_parent(k)),
+        _ => Ok(()),
     }
-    match nodes.get(dir) {
-        Some(Node::Dir(_)) => return Ok(()),
-        Some(Node::File(_)) => {
-            return Err(err(io::ErrorKind::NotADirectory, dir, "not a directory"));
-        }
-        None => {}
-    }
-    if let Some(parent) = dir.parent() {
-        mkdirs(nodes, parent)?;
-    }
-    nodes.insert(dir.to_path_buf(), Node::Dir(now()));
-    Ok(())
 }
 
 /// Whether the parent of `k` exists as a directory.
@@ -298,6 +500,7 @@ fn parent_ok(nodes: &BTreeMap<PathBuf, Node>, k: &Path) -> io::Result<()> {
         Some(p) => match nodes.get(p) {
             Some(Node::Dir(_)) => Ok(()),
             Some(Node::File(_)) => Err(err(io::ErrorKind::NotADirectory, p, "not a directory")),
+            Some(Node::Symlink(..)) => Err(symlink_parent(k)),
             None => Err(not_found(k)),
         },
     }
@@ -324,13 +527,23 @@ impl LocalIo for MemLocalIo {
             return Err(err(io::ErrorKind::IsADirectory, path, "is a directory"));
         }
         let mut nodes = lock(&self.shared.nodes);
+        no_symlink_parent(&nodes, &k)?;
+        // POSIX order: `O_CREAT|O_EXCL` fails on any existing name (a
+        // symlink included, dangling or not); `O_NOFOLLOW` fails on a final
+        // symlink; otherwise a final symlink is followed.
+        match nodes.get(&k) {
+            Some(_) if opts.create_new => {
+                return Err(err(io::ErrorKind::AlreadyExists, path, "file exists"));
+            }
+            Some(Node::Symlink(..)) if opts.no_follow => return Err(eloop(path)),
+            _ => {}
+        }
+        let k = resolve(&nodes, &k, path)?;
         let file = match nodes.get(&k) {
             Some(Node::Dir(_)) => {
                 return Err(err(io::ErrorKind::IsADirectory, path, "is a directory"));
             }
-            Some(Node::File(_)) if opts.create_new => {
-                return Err(err(io::ErrorKind::AlreadyExists, path, "file exists"));
-            }
+            Some(Node::Symlink(..)) => unreachable!("resolved above"),
             Some(Node::File(f)) => {
                 if opts.truncate {
                     let mut d = lock(f);
@@ -341,10 +554,7 @@ impl LocalIo for MemLocalIo {
             }
             None if opts.create || opts.create_new => {
                 parent_ok(&nodes, &k)?;
-                let f = Arc::new(Mutex::new(FileData {
-                    data: Vec::new(),
-                    modified: now(),
-                }));
+                let f = self.new_file(Vec::new(), opts.mode.unwrap_or(FILE_MODE));
                 nodes.insert(k, Node::File(f.clone()));
                 f
             }
@@ -366,7 +576,55 @@ impl LocalIo for MemLocalIo {
     async fn metadata(&self, path: &Path) -> io::Result<Metadata> {
         self.yield_point().await;
         self.check(LocalOpKind::Metadata, path, None)?;
-        self.stat(path)
+        self.stat(path, true)
+    }
+
+    async fn symlink_metadata(&self, path: &Path) -> io::Result<Metadata> {
+        self.yield_point().await;
+        self.check(LocalOpKind::SymlinkMetadata, path, None)?;
+        self.stat(path, false)
+    }
+
+    async fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        self.yield_point().await;
+        self.check(LocalOpKind::ReadDir, path, None)?;
+        let k = key(path);
+        let nodes = lock(&self.shared.nodes);
+        let dir = if is_root(&k) {
+            k
+        } else {
+            no_symlink_parent(&nodes, &k)?;
+            let r = resolve(&nodes, &k, path)?;
+            match nodes.get(&r) {
+                Some(Node::Dir(_)) => r,
+                Some(_) => return Err(err(io::ErrorKind::NotADirectory, path, "not a directory")),
+                None => return Err(not_found(path)),
+            }
+        };
+        let mut out: Vec<DirEntry> = nodes
+            .iter()
+            .filter(|(p, _)| p.parent() == Some(dir.as_path()))
+            .filter_map(|(p, n)| {
+                p.file_name()
+                    .map(|name| DirEntry::new(name.to_os_string(), n.kind()))
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.file_name()
+                .as_encoded_bytes()
+                .cmp(b.file_name().as_encoded_bytes())
+        });
+        Ok(out)
+    }
+
+    async fn create_dir_all_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+        self.yield_point().await;
+        self.check(LocalOpKind::CreateDirMode, path, None)?;
+        self.mkdirs(&mut lock(&self.shared.nodes), &key(path), mode)
+    }
+
+    fn current_uid(&self) -> Option<u32> {
+        *lock(&self.shared.current_uid)
     }
 
     async fn remove_file(&self, path: &Path) -> io::Result<()> {
@@ -378,8 +636,10 @@ impl LocalIo for MemLocalIo {
         self.check(LocalOpKind::Remove, path, None)?;
         let k = key(path);
         let mut nodes = lock(&self.shared.nodes);
+        no_symlink_parent(&nodes, &k)?;
         match nodes.get(&k) {
-            Some(Node::File(_)) => {
+            // `unlink` removes a symlink itself, never its target.
+            Some(Node::File(_)) | Some(Node::Symlink(..)) => {
                 nodes.remove(&k);
                 Ok(())
             }
@@ -394,6 +654,7 @@ impl LocalIo for MemLocalIo {
         self.check(LocalOpKind::Rename, from, Some(to))?;
         let (kf, kt) = (key(from), key(to));
         let mut nodes = lock(&self.shared.nodes);
+        no_symlink_parent(&nodes, &kf)?;
         let Some(src) = nodes.get(&kf).cloned() else {
             return Err(not_found(from));
         };
@@ -402,10 +663,10 @@ impl LocalIo for MemLocalIo {
             return Ok(());
         }
         match (&src, nodes.get(&kt)) {
-            (Node::File(_), Some(Node::Dir(_))) => {
+            (Node::File(_) | Node::Symlink(..), Some(Node::Dir(_))) => {
                 return Err(err(io::ErrorKind::IsADirectory, to, "is a directory"));
             }
-            (Node::Dir(_), Some(Node::File(_))) => {
+            (Node::Dir(_), Some(Node::File(_) | Node::Symlink(..))) => {
                 return Err(err(io::ErrorKind::NotADirectory, to, "not a directory"));
             }
             (Node::Dir(_), Some(Node::Dir(_)))
@@ -448,19 +709,23 @@ impl LocalIo for MemLocalIo {
     async fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         self.yield_point().await;
         self.check(LocalOpKind::CreateDir, path, None)?;
-        mkdirs(&mut lock(&self.shared.nodes), &key(path))
+        self.mkdirs(&mut lock(&self.shared.nodes), &key(path), DIR_MODE)
     }
 
     fn read_sync(&self, path: &Path) -> io::Result<Vec<u8>> {
         self.check(LocalOpKind::Open, path, None)?;
         let k = key(path);
-        match lock(&self.shared.nodes).get(&k) {
+        let nodes = lock(&self.shared.nodes);
+        no_symlink_parent(&nodes, &k)?;
+        let k = resolve(&nodes, &k, path)?;
+        match nodes.get(&k) {
             Some(Node::File(f)) => {
                 let f = f.clone();
                 self.check(LocalOpKind::Read, path, None)?;
                 Ok(lock(&f).data.clone())
             }
             Some(Node::Dir(_)) => Err(err(io::ErrorKind::IsADirectory, path, "is a directory")),
+            Some(Node::Symlink(..)) => unreachable!("resolved above"),
             None if is_root(&k) => Err(err(io::ErrorKind::IsADirectory, path, "is a directory")),
             None => Err(not_found(path)),
         }
@@ -468,7 +733,7 @@ impl LocalIo for MemLocalIo {
 
     fn metadata_sync(&self, path: &Path) -> io::Result<Metadata> {
         self.check(LocalOpKind::Metadata, path, None)?;
-        self.stat(path)
+        self.stat(path, true)
     }
 }
 
@@ -635,11 +900,10 @@ impl LocalFile for MemFile {
         self.io.yield_point().await;
         self.io.check(LocalOpKind::Metadata, &self.path, None)?;
         let f = lock(&self.file);
-        Ok(Metadata::new(
-            FileKind::File,
-            f.data.len() as u64,
-            Some(f.modified),
-        ))
+        Ok(
+            Metadata::new(FileKind::File, f.data.len() as u64, Some(f.modified))
+                .with_unix(f.uid, f.mode),
+        )
     }
 
     async fn set_len(&self, len: u64) -> io::Result<()> {

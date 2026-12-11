@@ -1,0 +1,17 @@
+Mutant: memory-cp-file-truncates
+Tier: simulator
+Source: docs/dst/phase1-candidates.md, Review: mutation check
+What: memory cp_file drops the last byte of the copy
+Check: dst memory 500 model equivalence (ModelFs)
+
+--- a/crates/fsfast-memory/src/store.rs
++++ b/crates/fsfast-memory/src/store.rs
+@@ -421,7 +421,7 @@
+     /// immutable buffer), directories become pseudo-directories at `dst`.
+     pub fn cp_file(&mut self, src: &str, dst: &str) -> Result<()> {
+         if let Some(f) = self.files.get(src) {
+-            let data = f.data.clone();
++            let data = f.data.slice(..f.data.len().saturating_sub(1)); // MUTANT
+             let nf = self.new_file(data);
+             self.files.insert(dst.to_owned(), nf);
+             Ok(())

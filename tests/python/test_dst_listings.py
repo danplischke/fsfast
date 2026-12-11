@@ -118,6 +118,21 @@ def test_call_shapes_invalidate(shape):
     assert _view(fs, probe) == _view(chk, probe)
 
 
+def test_recursive_copy_into_a_cached_tree():
+    """A recursive copy into an existing directory must drop the cached
+    listings *below* the destination, not only its own and its ancestors'.
+    A fixed case for what the state machine below finds only by chance
+    (about one run in three without its example database): the stored
+    mutant ``py-invalidate-below-noop`` (crates/fsfast-sim/mutants)."""
+    fs, chk = _pair("below")
+    fs.pipe_file("bkt/d/e/a", b"1")
+    fs.pipe_file("bkt/t/d/x", b"2")
+    probe = ["bkt/t/d/e/a", "bkt/t/d/x"]
+    _view(fs, probe)  # prime every listing, bkt/t/d included
+    fs.copy("bkt/d", "bkt/t", recursive=True)  # into bkt/t: bkt/t/d/e/a
+    assert _view(fs, probe) == _view(chk, probe)
+
+
 PATHS = st.sampled_from(["bkt/a", "bkt/d/a", "bkt/d/b", "bkt/d/e/a", "bkt/d/e/b", "bkt/t/d/a"])
 DATA = st.binary(min_size=0, max_size=8)
 

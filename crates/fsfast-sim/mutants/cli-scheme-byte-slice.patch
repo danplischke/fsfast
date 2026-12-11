@@ -1,0 +1,19 @@
+Mutant: cli-scheme-byte-slice
+Tier: simulator (blast radius)
+Source: docs/dst/phase1-candidates.md, Python bridge and CLI (critical 3)
+What: scheme() slices &s[..n] at a byte offset: panics inside a multi-byte local name (Grüße)
+Check: test fsfast-cli --test blast_radius
+Expect: blast_radius_on_a_real_temporary_directory ... FAILED
+
+--- a/crates/fsfast-cli/src/target.rs
++++ b/crates/fsfast-cli/src/target.rs
+@@ -55,8 +55,7 @@
+         // `get` (not `s[..n]`): byte n may fall inside a multi-byte
+         // character of a local name such as `Grüße` or `日本語`.
+         if s.len() > local.len()
+-            && s.get(..local.len())
+-                .is_some_and(|p| p.eq_ignore_ascii_case(local))
++            && s[..local.len()].eq_ignore_ascii_case(local) // MUTANT: byte slice
+         {
+             return Some(&s[..local.len() - 1]);
+         }

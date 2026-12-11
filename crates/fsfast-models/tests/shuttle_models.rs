@@ -155,6 +155,82 @@ fn elastic_catches_budget_underflow() {
     hunt("budget_underflow", elastic_scenario!(budget_underflow));
 }
 
+/// "A grant never overtakes outstanding debt" (REV-GAP-2 of the
+/// p1-concurrency review): an acquirer is admitted only while the permits
+/// held stay within the capacity.
+///
+/// Set up sequentially, so the capacity is fixed before anything runs
+/// concurrently: capacity 3, two permits held, a waiter `W` for 2 with a
+/// partial grant of 1, a waiter `A` for 1 queued behind it, then a shrink
+/// by 2 (capacity 1; nothing is free to forget, so all of it is debt).
+/// Then, concurrently, the holder releases its two permits one by one
+/// while `W` is cancelled: its partial grant bypasses `give` and goes to
+/// `A` while debt may still be outstanding (the path the module docs of
+/// `elastic.rs` describe). `A` must repay the debt with that grant and
+/// queue again; when it is admitted, the permits held (a ghost count,
+/// raised right after a grant and lowered right before a `give`, so it
+/// never exceeds the true count) must be at most the capacity.
+///
+/// Why the bound is exact for the production code: `A` is admitted only
+/// when its repay finds no debt, and with no debt the semaphore holds
+/// `capacity - held` (minus permits in transit); no shrink runs after the
+/// setup, so the bound cannot be lowered under `A`. The end-state checks
+/// of the other scenarios cannot see an overtaking acquirer: the debt is
+/// still repaid later and the counts end exact.
+macro_rules! elastic_no_overtake {
+    ($v:ident) => {
+        || {
+            use m::$v::elastic::ElasticSemaphore;
+            use futures::FutureExt as _;
+            const CAP: usize = 1;
+            block_on(async {
+                let s = Arc::new(ElasticSemaphore::new(3));
+                let held = Arc::new(AtomicUsize::new(0));
+                assert!(s.try_acquire(2));
+                held.store(2, Ordering::SeqCst);
+                let mut w = Box::pin(s.acquire(2));
+                assert!(w.as_mut().now_or_never().is_none(), "W waits");
+                let mut a = Box::pin(s.acquire(1));
+                assert!(a.as_mut().now_or_never().is_none(), "A waits behind W");
+                s.take(2);
+                assert_eq!((s.raw_available(), s.debt()), (0, 2));
+                let holder = {
+                    let (s, held) = (s.clone(), held.clone());
+                    spawn(async move {
+                        for _ in 0..2 {
+                            yield_now().await;
+                            held.fetch_sub(1, Ordering::SeqCst);
+                            s.give(1);
+                        }
+                    })
+                };
+                yield_now().await;
+                drop(w); // W cancelled: its partial grant goes on to A
+                a.await;
+                let now = held.fetch_add(1, Ordering::SeqCst) + 1;
+                assert!(
+                    now <= CAP,
+                    "acquirer admitted with {now} permits held on a capacity of {CAP} (overtook the debt)"
+                );
+                held.fetch_sub(1, Ordering::SeqCst);
+                s.give(1);
+                holder.await.expect("holder");
+                assert_eq!((s.raw_available(), s.debt()), (CAP, 0));
+            })
+        }
+    };
+}
+
+#[test]
+fn elastic_no_overtake_base() {
+    check(elastic_no_overtake!(base));
+}
+
+#[test]
+fn elastic_catches_overtake() {
+    hunt("elastic_overtake", elastic_no_overtake!(elastic_overtake));
+}
+
 // ---------------------------------------------------------------------------
 // Memory budget: resize-aware wait
 // ---------------------------------------------------------------------------
@@ -264,6 +340,11 @@ fn budget_catches_lost_wakeup_arm() {
     hunt("lost_wakeup_arm", budget_resize_wait!(lost_wakeup_arm));
 }
 
+#[test]
+fn budget_catches_no_reclamp() {
+    hunt("budget_no_reclamp", budget_resize_wait!(budget_no_reclamp));
+}
+
 // `budget_underflow` is not hunted here: this scenario reached it only
 // after ~20,000 schedules, too close to the budget to be reliable. loom
 // catches it every time (tests/loom_models.rs), and the elastic scenario
@@ -349,6 +430,142 @@ fn aimd_catches_lost_update() {
     hunt("aimd_lost_update", aimd_scenario!(aimd_lost_update));
 }
 
+/// Admission within the limit at acquisition (the review's gap: the
+/// scenario above only checks `in_flight <= MAX`). The same permit
+/// protocol, plus requests cancelled while they wait for a permit (a
+/// dropped `AimdLimiter::acquire`), whose grant bypasses `give`.
+///
+/// Checked at every admission: `in_flight <= limit`, unless a decrease ran
+/// (or was running) at any time since the request began to wait. Each
+/// decrease (its CAS and its `take`) is bracketed by a count of decreases
+/// running and a count of decreases started; the check is skipped when one
+/// was running at the start or at the check, or one started in between.
+/// (A single odd/even generation is not enough: two overlapping decreases
+/// leave it even while both run, and the started count must be read
+/// before the running count. The first versions of this scenario had both
+/// false positives; shuttle found them within 20,000 schedules.) This is exact for the production code: without a
+/// concurrent decrease, the limit only grew while the request waited; the
+/// elastic semaphore admits only when no debt is outstanding, so the
+/// permits held then are at most the limit; `in_flight` is raised after a
+/// grant and lowered before the `give`, so it never exceeds the permits
+/// held. A decrease *during* the wait may legitimately leave more requests
+/// in flight than the new limit (they drain), so those admissions are not
+/// judged. End: as above.
+macro_rules! aimd_admission {
+    ($v:ident) => {
+        || {
+            use m::$v::elastic::ElasticSemaphore;
+            use m::$v::window::Window;
+            struct Lim {
+                w: Window,
+                sem: ElasticSemaphore,
+                in_flight: AtomicUsize,
+                /// Decreases running now.
+                shrinking: AtomicUsize,
+                /// Decreases started so far.
+                shrinks: AtomicUsize,
+            }
+            const MAX: usize = 6;
+            impl Lim {
+                async fn admit(&self) {
+                    // Started count first: a decrease that starts after
+                    // this read changes it; one that is running at the
+                    // next read is seen there; one that ends in between
+                    // had all its effects before the wait began.
+                    let g0 = self.shrinks.load(Ordering::SeqCst);
+                    let quiet = self.shrinking.load(Ordering::SeqCst) == 0;
+                    self.sem.acquire(1).await;
+                    let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    let limit = self.w.limit();
+                    if quiet
+                        && self.shrinks.load(Ordering::SeqCst) == g0
+                        && self.shrinking.load(Ordering::SeqCst) == 0
+                    {
+                        assert!(
+                            in_flight <= limit,
+                            "admitted with {in_flight} in flight at limit {limit} (no decrease since the request began to wait)"
+                        );
+                    }
+                }
+                fn throttle(&self, epoch: u64) {
+                    self.shrinking.fetch_add(1, Ordering::SeqCst);
+                    self.shrinks.fetch_add(1, Ordering::SeqCst);
+                    self.w
+                        .decrease(epoch, 0.5, 1, |from, to| self.sem.take(from - to));
+                    self.shrinking.fetch_sub(1, Ordering::SeqCst);
+                }
+                fn done(&self) {
+                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    self.sem.give(1);
+                }
+            }
+            block_on(async {
+                let l = Arc::new(Lim {
+                    w: Window::new(3),
+                    sem: ElasticSemaphore::new(3),
+                    in_flight: AtomicUsize::new(0),
+                    shrinking: AtomicUsize::new(0),
+                    shrinks: AtomicUsize::new(0),
+                });
+                let mut tasks = Vec::new();
+                for t in 0..3usize {
+                    let l = l.clone();
+                    tasks.push(spawn(async move {
+                        for i in 0..3usize {
+                            l.admit().await;
+                            let epoch = l.w.epoch();
+                            let utilized = l.in_flight.load(Ordering::SeqCst) * 2 >= l.w.limit();
+                            yield_now().await;
+                            if (t + i) % 3 == 0 {
+                                l.throttle(epoch);
+                            } else if utilized {
+                                l.w.count_success(MAX, |_| l.sem.give(1));
+                            }
+                            l.done();
+                        }
+                    }));
+                }
+                {
+                    let l = l.clone();
+                    tasks.push(spawn(async move {
+                        for _ in 0..4 {
+                            let admit = pin!(l.admit());
+                            let cancel = pin!(async {
+                                yield_now().await;
+                                yield_now().await;
+                            });
+                            if let Either::Left(((), _)) = select(admit, cancel).await {
+                                l.done();
+                            }
+                        }
+                    }));
+                }
+                for t in tasks {
+                    t.await.expect("task");
+                }
+                let limit = l.w.limit();
+                assert!((1..=MAX).contains(&limit), "limit {limit}");
+                assert_eq!(l.in_flight.load(Ordering::SeqCst), 0);
+                assert_eq!(
+                    l.sem.raw_available() as isize - l.sem.debt() as isize,
+                    limit as isize,
+                    "permits do not match the limit"
+                );
+            })
+        }
+    };
+}
+
+#[test]
+fn aimd_admission_base() {
+    check(aimd_admission!(base));
+}
+
+#[test]
+fn aimd_admission_catches_overtake() {
+    hunt("elastic_overtake", aimd_admission!(elastic_overtake));
+}
+
 // ---------------------------------------------------------------------------
 // Part uploader scheduling over a shared budget
 // ---------------------------------------------------------------------------
@@ -364,8 +581,11 @@ fn aimd_catches_lost_update() {
 /// Two uploaders of three 2-byte parts each, concurrency 2, sharing a
 /// 7-byte budget (12 bytes wanted at most: they contend, and one upload
 /// alone could have all three parts in flight if the slot rule let it),
-/// plus a reader-like task that takes speculative bytes when free. Checked: never more than `concurrency`
-/// parts of one upload in flight, no deadlock, and the whole budget free
+/// plus a reader-like task that takes speculative bytes when free.
+/// Checked: never more than `concurrency` parts of one upload in flight;
+/// an upload over-commits only with none of its own parts running and so
+/// holds at most one over-committed part at a time (the review's
+/// "`reserve_step` over-commit bound"); no deadlock; the whole budget free
 /// at the end.
 macro_rules! upload_scenario {
     ($v:ident) => {
@@ -376,6 +596,8 @@ macro_rules! upload_scenario {
             const PART: usize = 2;
             async fn uploader(b: Arc<BudgetCore>) {
                 let live = Arc::new(AtomicUsize::new(0));
+                // Parts of this upload holding over-committed bytes.
+                let forced = Arc::new(AtomicUsize::new(0));
                 let mut in_flight: Vec<shuttle::future::JoinHandle<()>> = Vec::new();
                 for _part in 0..3 {
                     while must_wait_for_slot(in_flight.len(), CONCURRENCY) {
@@ -383,11 +605,23 @@ macro_rules! upload_scenario {
                         r.expect("part");
                         in_flight = rest;
                     }
+                    let mut over = false;
                     let held = loop {
                         let now = b.try_acquire(PART);
                         match reserve_step(now.is_some(), in_flight.len()) {
                             Reserve::Got => break now.expect("acquired"),
                             Reserve::Force => {
+                                // The over-commit bound (sm/upload.rs): only
+                                // with nothing of this upload in flight, so
+                                // at most one forced part per upload.
+                                let running = live.load(Ordering::SeqCst);
+                                assert_eq!(
+                                    running, 0,
+                                    "over-commit with {running} own parts in flight"
+                                );
+                                let f = forced.fetch_add(1, Ordering::SeqCst) + 1;
+                                assert!(f <= 1, "{f} over-committed parts of one upload");
+                                over = true;
                                 b.force_acquire(PART);
                                 break PART;
                             }
@@ -408,7 +642,7 @@ macro_rules! upload_scenario {
                             }
                         }
                     };
-                    let (b2, live2) = (b.clone(), live.clone());
+                    let (b2, live2, forced2) = (b.clone(), live.clone(), forced.clone());
                     in_flight.push(spawn(async move {
                         let now = live2.fetch_add(1, Ordering::SeqCst) + 1;
                         assert!(now <= CONCURRENCY, "{now} parts of one upload in flight");
@@ -418,6 +652,9 @@ macro_rules! upload_scenario {
                             yield_now().await;
                         }
                         live2.fetch_sub(1, Ordering::SeqCst);
+                        if over {
+                            forced2.fetch_sub(1, Ordering::SeqCst);
+                        }
                         b2.release(held);
                     }));
                 }
@@ -458,4 +695,9 @@ fn upload_base() {
 #[test]
 fn upload_catches_slot_overrun() {
     hunt("upload_slot", upload_scenario!(upload_slot));
+}
+
+#[test]
+fn upload_catches_force_with_part_in_flight() {
+    hunt("upload_force_busy", upload_scenario!(upload_force_busy));
 }

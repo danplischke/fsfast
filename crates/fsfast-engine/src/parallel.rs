@@ -233,6 +233,10 @@ where
     let concurrency = concurrency.max(1);
     let mut set: JoinSet<(u64, usize, Result<T>, BudgetGuard)> = JoinSet::new();
     let mut next = range.start;
+    // Parts run as their own tasks, which do not inherit task-locals: carry
+    // the caller's speculative flag over so a prefetch's parts are recorded
+    // as app-limited like the prefetch itself.
+    let speculative = crate::tune::signals::is_speculative();
     loop {
         while next < range.end && set.len() < concurrency {
             let len = (range.end - next).min(part_size) as usize;
@@ -248,7 +252,12 @@ where
             };
             let off = next;
             let fut = start(off, len);
-            fsfast_core::task::spawn_into(&mut set, async move { (off, len, fut.await, guard) });
+            let part = async move { (off, len, fut.await, guard) };
+            if speculative {
+                fsfast_core::task::spawn_into(&mut set, crate::tune::signals::speculative(part));
+            } else {
+                fsfast_core::task::spawn_into(&mut set, part);
+            }
             next += len as u64;
         }
         let Some(joined) = set.join_next().await else {

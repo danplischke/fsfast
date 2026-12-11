@@ -26,6 +26,7 @@
 
 use std::collections::BTreeMap;
 use std::io::SeekFrom;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,6 +36,7 @@ use fsfast_engine::{
     BlockCacheConfig, CacheMode, FileReader, MemoryBudget, PartSink, PartUploader, ReaderConfig,
     UploadConfig, UploadResult,
 };
+use futures::FutureExt;
 
 use crate::cover::{self, Cover, FAULT_CLASSES, sometimes};
 use crate::handles::{SimConfig, SimCtx, SimPartSink};
@@ -284,9 +286,28 @@ async fn run(sim: Sim, strict: bool) {
     }
 
     // Heal phase: no faults; every reader must read correctly and close.
+    // An injected task panic is a fault too (class `shutdown-panic`): the
+    // engine re-raises it on the task that joins the panicked one, by
+    // design (`concurrency::join_error`), which in this phase is the world
+    // body itself. A panic chosen for a task the heal phase spawns would
+    // therefore end the world instead of testing anything, so panic
+    // injection stops with the other faults (G-4). A real panic in the heal
+    // phase still fails the run ("panic in the world body").
     ctx.set_quiet(true);
+    sim.set_perturb(PerturbConfig {
+        panic_at: None,
+        ..swarm.perturb
+    });
     for mut r in readers {
-        heal(&w, &mut r).await;
+        // A prefetch task that a reader spawned in the faulty phase and that
+        // was panicked there is joined only now, by the heal phase's reads
+        // or close, so the engine re-raises that panic here (by design, as
+        // above). It ends this reader like it would have ended the reader
+        // task; any other panic still fails the run.
+        let idx = r.idx;
+        if let Err(p) = AssertUnwindSafe(heal(&w, &mut r)).catch_unwind().await {
+            owner_panicked(&sim, &format!("reader {idx} (heal phase)"), p);
+        }
     }
     // Let background fetches that outlived their reader finish.
     tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -304,13 +325,32 @@ fn task_failed(sim: &Sim, what: &str, e: tokio::task::JoinError) {
     } else {
         e.to_string()
     };
-    if msg.starts_with("simulated panic of task") {
+    if is_simulated_panic(&msg) {
         sometimes(sim, "panic:propagated-to-owner");
         sim.trace()
             .record_fmt(Tag::Note, format_args!("{what} ended by a re-raised {msg}"));
     } else {
         sim.fail(format!("{what} task failed: {msg}"));
     }
+}
+
+/// The world body itself, as the owner of `what`, caught the panic `p`: a
+/// re-raised simulated panic is tolerated as in [`task_failed`]; any other
+/// panic is resumed, so the run fails with "panic in the world body".
+fn owner_panicked(sim: &Sim, what: &str, p: Box<dyn std::any::Any + Send>) {
+    let msg = crate::world::panic_message(&*p);
+    if !is_simulated_panic(&msg) {
+        std::panic::resume_unwind(p);
+    }
+    sometimes(sim, "panic:propagated-to-owner");
+    sim.trace()
+        .record_fmt(Tag::Note, format_args!("{what} ended by a re-raised {msg}"));
+}
+
+/// Whether a panic message is the scheduler's injected panic
+/// (`sched::TaskGate`).
+fn is_simulated_panic(msg: &str) -> bool {
+    msg.starts_with("simulated panic of task")
 }
 
 /// A reader and what the world knows about it.

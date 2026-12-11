@@ -20,8 +20,8 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use fsfast_core::{
-    ByteRange, DynFileSystem, Error, ErrorKind, FindOptions, Options, ReadOptions, Result,
-    WriteMode, WriteOptions,
+    ByteRange, CoalescedRange, DynFileSystem, Error, ErrorKind, FindOptions, Options, RangePolicy,
+    ReadOptions, Result, WriteMode, WriteOptions, plan_ranges,
 };
 use fsfast_engine::tune::pins::{Knob as TKnob, KnobSource};
 use fsfast_engine::tune::signals::{CoalescingStats, OpenSources, ReadaheadStats};
@@ -65,13 +65,16 @@ impl FsInner {
         crate::runtime::watch_forks();
         let backend = crate::registry::lookup(protocol)?;
         let built = (backend.build)(options.clone())?;
+        // `fsfast.tuning.record`: a transparent decorator when recording.
+        // `any` stays the bare backend (backend-specific methods).
+        let fs = crate::record::wrap(backend.protocols[0], built.fs)?;
         Ok(FsInner {
             backend,
             protocol: protocol.to_owned(),
             options,
             slot: ArcSwap::from_pointee(FsSlot {
                 generation: crate::runtime::fork_generation(),
-                fs: built.fs,
+                fs,
                 any: built.any,
                 wire: built.wire,
                 tune: built.tune,
@@ -771,60 +774,16 @@ async fn read_group(
     Ok(out)
 }
 
-/// Gaps up to this size are always bridged when merging ranges (within
-/// the backend's own `coalesce_gap`): below it, a separate request costs
-/// more than the bytes.
-const MIN_BRIDGED_GAP: u64 = 64 << 10;
-
 /// Alignment of the requests [`read_ranges_guarded`] sends.
 const PAGE: u64 = 4096;
 
-/// Group `ranges` like [`fsfast_core::coalesce_ranges`] with the backend's
-/// `coalesce_gap`/`max_coalesced` (PLAN §4.5), plus a read-amplification
-/// guard: a gap is bridged only if it is no larger than the requested
-/// bytes it joins (or at most [`MIN_BRIDGED_GAP`]). Dense ranges merge
-/// exactly as before; small isolated ranges stay separate requests instead
-/// of being chained into one huge read (500 random 64 KiB reads of a
-/// 256 MiB object fetched 163 MiB for 31 MiB with a plain 1 MiB gap).
-/// Each group bridges only holes that pass both rules, spans at most
-/// `max_len` (unless it is a single range) and every non-empty range is in
-/// exactly one group. Groups need not lie within the plain rule's groups:
-/// when `max_len` binds, a group that starts later because a hole was not
-/// bridged can take in a range the plain rule pushed into its next group
-/// (F-a0-003). Empty ranges are not grouped.
-pub(crate) fn plan_ranges(
-    ranges: &[Range<u64>],
-    gap: u64,
-    max_len: u64,
-) -> Vec<(Range<u64>, Vec<usize>)> {
-    let mut order: Vec<usize> = (0..ranges.len())
-        .filter(|&i| ranges[i].end > ranges[i].start)
-        .collect();
-    order.sort_by_key(|&i| (ranges[i].start, ranges[i].end));
-    let max_len = max_len.max(1);
-    // (range, members, requested bytes)
-    let mut out: Vec<(Range<u64>, Vec<usize>, u64)> = Vec::new();
-    for i in order {
-        let r = &ranges[i];
-        let want = r.end - r.start;
-        if let Some((g, members, useful)) = out.last_mut() {
-            let hole = r.start.saturating_sub(g.end);
-            let new_end = g.end.max(r.end);
-            let bridged = hole <= gap && hole <= (*useful + want).max(MIN_BRIDGED_GAP.min(gap));
-            if bridged && new_end - g.start <= max_len {
-                g.end = new_end;
-                members.push(i);
-                *useful += want;
-                continue;
-            }
-        }
-        out.push((r.clone(), vec![i], want));
-    }
-    out.into_iter().map(|(r, m, _)| (r, m)).collect()
-}
-
-/// Read `ranges` of one file. When the backend's own coalescing would
-/// merge ranges that [`plan_ranges`] keeps apart, the planned groups are
+/// Read `ranges` of one file. When the backend's own coalescing (the plain
+/// rule, [`RangePolicy::plain`]) would merge ranges that the guarded rule
+/// ([`RangePolicy::guarded`]: a gap is bridged only if it is no larger than
+/// the requested bytes it joins, or at most
+/// [`fsfast_core::range::GUARD_MIN_BRIDGED`]; 500 random 64 KiB reads of a
+/// 256 MiB object fetched 163 MiB for 31 MiB with a plain 1 MiB gap) keeps
+/// apart, the planned groups are
 /// read through one handle (its `read_at`, concurrently); otherwise the
 /// backend's `cat_ranges` runs unchanged (it may save a metadata request
 /// or batch on the wire).
@@ -836,14 +795,13 @@ async fn read_ranges_guarded(
 ) -> Result<Vec<Bytes>> {
     let hints = b.io_hints();
     let open_ended = ranges.iter().any(|r| r.end == u64::MAX);
-    let plain_groups: Vec<Range<u64>> =
-        fsfast_core::coalesce_ranges(ranges, hints.coalesce_gap, hints.max_coalesced.max(1))
-            .into_iter()
-            .map(|g| g.range)
-            .filter(|g| g.end > g.start)
-            .collect();
+    let plain_groups: Vec<Range<u64>> = plan_ranges(ranges, &RangePolicy::plain(&hints))
+        .into_iter()
+        .map(|g| g.range)
+        .filter(|g| g.end > g.start)
+        .collect();
     let plain = plain_groups.len();
-    let plan = plan_ranges(ranges, hints.coalesce_gap, hints.max_coalesced);
+    let plan = plan_ranges(ranges, &RangePolicy::guarded(&hints));
     if open_ended || plan.len() <= plain {
         // Amplification signal: the backend's own grouping is assumed to
         // follow the plain rule (what `coalesce_ranges` gives with its
@@ -856,7 +814,7 @@ async fn read_ranges_guarded(
     {
         let spans: Vec<Range<u64>> = plan
             .iter()
-            .map(|(g, _)| (g.start & !(PAGE - 1))..g.end.div_ceil(PAGE).saturating_mul(PAGE))
+            .map(|c| (c.range.start & !(PAGE - 1))..c.range.end.div_ceil(PAGE).saturating_mul(PAGE))
             .collect();
         co.record_plan(ranges, &spans);
     }
@@ -868,8 +826,8 @@ async fn read_ranges_guarded(
         "cat_ranges: amplification guard split merged reads"
     );
     let h = b.open_read(path, &ReadOptions::default()).await?;
-    let fetched: Vec<Result<(Vec<usize>, u64, Bytes)>> =
-        stream::iter(plan.into_iter().map(|(g, members)| {
+    let fetched: Vec<Result<(Vec<usize>, u64, Bytes)>> = stream::iter(plan.into_iter().map(
+        |CoalescedRange { range: g, members }| {
             let h = &h;
             async move {
                 // Requests start and end on 4 KiB boundaries (at most 8 KiB
@@ -883,10 +841,11 @@ async fn read_ranges_guarded(
                 let data = h.read_at(start, (end - start) as usize).await?;
                 Ok((members, start, data))
             }
-        }))
-        .buffer_unordered(hints.max_concurrency.max(1))
-        .collect()
-        .await;
+        },
+    ))
+    .buffer_unordered(hints.max_concurrency.max(1))
+    .collect()
+    .await;
     let closed = h.close().await;
     let mut out = vec![Bytes::new(); ranges.len()];
     for item in fetched {
@@ -1440,6 +1399,24 @@ pub(crate) fn seek_target(offset: i64, whence: i32, pos: u64, size: u64) -> Resu
 mod tests {
     use super::*;
 
+    use fsfast_core::IoHints;
+    use fsfast_core::range::GUARD_MIN_BRIDGED as MIN_BRIDGED_GAP;
+
+    /// The guarded plan `read_ranges_guarded` uses, as (range, members)
+    /// pairs (the shape of the private planner these tests were written
+    /// against before ADR-0004 step 2 moved it to core).
+    fn plan_ranges(ranges: &[Range<u64>], gap: u64, max_len: u64) -> Vec<(Range<u64>, Vec<usize>)> {
+        let h = IoHints {
+            coalesce_gap: gap,
+            max_coalesced: max_len,
+            ..IoHints::default()
+        };
+        fsfast_core::plan_ranges(ranges, &RangePolicy::guarded(&h))
+            .into_iter()
+            .map(|c| (c.range, c.members))
+            .collect()
+    }
+
     fn r(s: Option<i64>, e: Option<i64>, size: Option<u64>, inv: bool) -> ByteRange {
         resolve_range(s, e, size, inv).unwrap()
     }
@@ -1599,6 +1576,17 @@ mod tests {
             }
         }
         assert_eq!(seen, [1, 1, 1]);
+    }
+
+    /// F-a0-015: `cat_ranges` with two open-ended ranges (`end=None` gives
+    /// `end == u64::MAX`) sharing a group overflowed the guarded planner's
+    /// requested-bytes sum (a panic in debug builds, before
+    /// `read_ranges_guarded` checked for open-ended ranges).
+    #[test]
+    fn f_a0_015_guarded_plan_of_open_ended_ranges() {
+        let r = [0..u64::MAX, 0..u64::MAX];
+        let plan = plan_ranges(&r, 1 << 20, 32 << 20);
+        assert_eq!(plan.len(), 2);
     }
 
     #[test]

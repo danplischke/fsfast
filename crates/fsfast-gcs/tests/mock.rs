@@ -1400,3 +1400,63 @@ async fn probes_and_uploads_ask_for_small_responses() {
         .unwrap();
     assert_eq!(rw.param("fields").as_deref(), Some("done,rewriteToken"));
 }
+
+/// ADR-0004 step 4: with live hints (`TunedHints` + `HintsView`) the
+/// filesystem's and a handle's `io_hints()` equal what the backend copied
+/// before: the construction-time value, with an open-time `block_size`
+/// replacing `request_size` (and `0` ignored).
+#[tokio::test]
+async fn live_hints_equal_the_copied_values() {
+    use fsfast_core::IoHints;
+    let mock = Mock::start(|s| {
+        if s.path == "/storage/v1/b/bkt/o/obj" {
+            return Reply::json(200, object("bkt", "obj", 100, 5));
+        }
+        Reply::new(500)
+    })
+    .await;
+    for (extra, rs, mc) in [
+        (vec![], 8 << 20, 16),
+        (
+            vec![
+                ("request_size", Value::Int(1 << 20)),
+                ("max_concurrency", Value::Int(3)),
+            ],
+            1 << 20,
+            3,
+        ),
+        (vec![("request_size", Value::Int(64 << 20))], 64 << 20, 16),
+    ] {
+        let mut pairs = vec![("token", Value::from("anon"))];
+        pairs.extend(extra);
+        let fs = fs_with(&mock.url(), &pairs, no_gce());
+        // What `with_options_in` built (and every handle copied) before.
+        let old = IoHints {
+            request_size: rs,
+            max_concurrency: mc,
+            coalesce_gap: 1 << 20,
+            max_coalesced: (rs as u64).max(32 << 20),
+        };
+        assert_eq!(fs.io_hints(), old);
+        for (bs, want) in [(None, rs), (Some(0), rs), (Some(4096), 4096)] {
+            let h = fs
+                .open_read(
+                    "bkt/obj",
+                    &ReadOptions {
+                        block_size: bs,
+                        ..ReadOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                h.io_hints(),
+                IoHints {
+                    request_size: want,
+                    ..old
+                },
+                "block_size {bs:?}"
+            );
+        }
+    }
+}

@@ -5,7 +5,8 @@
 //!   native fields for the Python `info()` dict.
 //! * [`Error`]/[`ErrorKind`]: one error model, mapped to Python exceptions.
 //! * [`OptionReader`]: strict `storage_options` parsing.
-//! * [`ByteRange`], [`coalesce_ranges`]: range arithmetic.
+//! * [`ByteRange`], [`plan_ranges`] ([`RangePolicy`]), [`coalesce_ranges`]:
+//!   range arithmetic and the one range planner.
 //! * [`blocking()`]: run blocking work inline (when the polling thread
 //!   allows it) or on tokio's blocking pool.
 //! * Determinism seams (docs/dst/contract.md): [`clock`] (wall clock),
@@ -45,7 +46,10 @@ pub use fs::{
 };
 pub use info::{FileInfo, FileType};
 pub use options::{EXPLICIT_KEYS_OPTION, OptionReader, OptionSource, OptionSources, Options};
-pub use range::{ByteRange, CoalescedRange, coalesce_ranges, split_range};
+pub use range::{
+    AmplificationGuard, ByteRange, CoalescedRange, EmptyRanges, RangePolicy, coalesce_ranges,
+    plan_ranges, split_range,
+};
 pub use value::Value;
 
 /// Shared, type-erased filesystem handle as used by the bindings.

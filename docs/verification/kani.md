@@ -377,3 +377,26 @@ satisfied; `name_decode_bounded` ran out of memory. Re-run alone
 10.5 GB`) it verified, 4/4 covers, 191 s, peak RSS 7.7 GB, the same as
 before the stub. So 21 of 21 verify, but `name_decode_bounded` needs about
 8 GB of free memory: keep `--jobs 1` for this crate on a 16 GB runner.
+
+## Range planner (`fsfast-core`)
+
+_Maintained by the autotuner track (ADR-0004 §9 step 2)._
+
+`crates/fsfast-core/src/range.rs` `kani_proofs` has `plan_ranges_two` and
+`plan_ranges_three`. They take fully symbolic ranges and a fully symbolic
+`RangePolicy`, and assert the step-2 properties: no panic or overflow;
+every index in exactly one group, or dropped if empty under `Drop`;
+groups sorted by start; members inside their group; and multi-range
+groups within `max_len`. Each harness also has `kani::cover!` points for
+a merge, a split, and a guarded merge plus split.
+
+**Status: not tractable, not in CI.** With Kani 0.68.0 / CBMC 6.11.0 on 4
+cores, `plan_ranges_three` did not finish in 50 min. `plan_ranges_two`
+did not finish in 24 CPU-min (kissat). A two-range variant with every
+value bounded to `0..=6` or `u64::MAX-2..=u64::MAX` did not finish in 28
+min. Bounding values did not help, so the cost is symbolic execution and
+not the solver. The likely cause is std `sort_by_key` on a
+symbolic-length `Vec`. The next step is a `#[kani::stub]` model of the
+sort for N ≤ 3, as the SMB2 and SFTP harnesses stub other std code. Until
+then, the same properties are checked by the proptests in
+`crates/fsfast-core/tests/range_planner.rs` (ADR-0004 A0b note 17).

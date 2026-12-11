@@ -393,6 +393,37 @@ every default.
   still to be triaged (fsspec's `cat_ranges` reads each range independently, so results
   from different versions may be acceptable and the oracle too strict), so
   `unpinned-short-read-accepted` stays in the `core` world's `KNOWN` list.
+- **Close-out (G-7, 2026-12-11): residual scope triaged, not a bug; tag no longer known.**
+  The `cat_file`/`cat_ranges` defaults over an unpinned handle return exactly what fsspec
+  returns. fsspec `AbstractFileSystem.cat_file` (`spec.py:845-867`) resolves a negative
+  start against `f.size`, taken at open, then `f.read`s, which returns what is there (short
+  after a shrink); `cat_ranges` (`spec.py:901-933`) is one independent `cat_file` per range.
+  Core's `cat_file` resolves the range against `h.size()` (at open) and reads once;
+  `read_ranges_coalesced_within` clamps each range to the size at open, reads each merged
+  group once, and slices each member with `.min(data.len())`. A short merged read therefore
+  cuts its members at the end of the version it read; it never shifts them (offsets are
+  relative to the group start), so the F-p1-003 failure mode (a hole shifted into the
+  result) cannot occur there. The two replays (`core-strict` `0x51e`: pieces `[0, 0, 4]`;
+  `0x4903`: `Suffix(7)` -> 0 bytes; and `0x2a0f102f8cc00245`: pieces `[8, 0, 0, 0]`) are each
+  a range resolved at open and cut at the end of one later version. The oracle was made
+  precise rather than dropped (`crates/fsfast-sim/src/worlds/core.rs`
+  `World::read_ok_clamped`, `clamped_piece_ok`): on an unpinned substrate a piece must be its
+  range, resolved against a version `a` alive at open, cut at the end of a version `b` no
+  older than `a`, read in one piece or torn across versions no older than `a`. A shifted
+  piece, a hole, a short read inside `b` or bytes of a version replaced before the open
+  still fail. Planted check: a mutant of `read_ranges_coalesced_within` that shifts the
+  pieces of a short merged read fails the base `core` world (`[unpinned-short-read-accepted]
+  ... read_ranges(...) returned pieces of [9, 0, 18, 5] bytes matching no version`, 4 of 30k
+  seeds at base `closeout1`); unit test `worlds::core::tests::
+  clamped_piece_is_the_range_cut_at_the_end_of_one_version`. With the oracle precise,
+  `unpinned-short-read-accepted` was removed from the core world's `KNOWN` list, so any
+  regression of F-p1-003 now fails the base world. Two attribution fixes came with it:
+  `check_no_partial` (cancelled copies) now attributes a partial target published by the
+  write handle's drop to `copy-cancel-publishes-partial` (F-p1-011, the mechanism that
+  published it) even if a read of the copy was short (base `closeout2` seed
+  `0xe929792502e94347` failed as `unpinned-short-read-accepted` before), and accepts a
+  target the cancelled copy committed explicitly when it is what a completed copy may commit
+  (a full or torn copy of a version, as when a copy ends early on a shrunk source).
 
 ## F-p1-004: a cancelled core `get_file` leaves a truncated local file
 
@@ -812,6 +843,74 @@ so the reproductions are deterministic (no seed needed).
 - **Found by:** independent review of track p1-python-cli (the builder's runs used seeds 2-9
   at 300 cases and seed 1 at the default 120; seed 1 at 400 cases hits it).
 - **Status:** open.
+
+## Phase 1 close-out: harness defects (sim-worlds track, 2026-12-11)
+
+Not production findings: defects of the DST harness itself that made base
+worlds fail (or would hide a bug). Details and evidence in
+`docs/dst/phase1-status.md` (G-3 to G-7).
+
+- **H-p1-001 memory world: `ModelFs` not updated for the F-p1-008 fix.** The
+  fix made a memory write handle whose file was changed by another writer, but
+  not replaced, append its unpublished bytes (`Inner::commit_append`, file
+  `identity`). The model still dropped such a publish as stale. `dst run --world
+  memory --seeds 50000 --check-determinism`: 115 failing (base `closeout1`) and
+  103 (`closeout2`) at HEAD 29fba02 (checked with a build of HEAD), all "model
+  equivalence (ModelFs): no linearization". Shrunk:
+  `dst replay --world memory --seed 0xe929762502e8dc1d --max-ops 13 --clients 2
+  --no-faults --no-cancel` (an `Overwrite` handle, an appending `pipe_file` to
+  the same file, then the handle's drop: memory `[83,222,175,194,220,187]`,
+  model `[83,222,175]`). fsspec gives memory's answer (its handles share one
+  `MemoryFile`). Fix: `crates/fsfast-sim/src/model.rs` gains
+  `FileE::identity`/`WriteH::identity` and `Profile::shared_file_merges`; a
+  publish on a changed but same-identity file appends and moves the handle's
+  abort point, as memory does. Unit test
+  `model::tests::handles_on_one_file_object_merge`. After: 0 failing on both
+  bases.
+- **H-p1-002 core world `cost-exact-read` false positive (G-3).** The oracle
+  required that the bytes read equal the bytes written. Since the F-p1-003
+  fix, a short chunk of an unpinned handle ends the copy, and `buffered`
+  drops later chunks that are already in flight. Those chunks were read but
+  never written. `SimFs` now records every read for each op
+  (`Cost::per_op_reads`), and `copy_read_cost` checks the rule exactly:
+  - the reads below the written length `n` sum to exactly `n`;
+  - at most one read sits at `n`, and it is the empty short chunk;
+  - past `n`, fewer than `window` reads are allowed, each at most
+    `request_size`, and only when the copy ended short.
+
+  A planted mutant (`get_file` retries a short chunk) is caught: 15, 14
+  and 19 failing of 30k seeds at closeout1/2/3. Seeds
+  `0x2a0f102f8cbfe584`, `0x2a0f102f8cbff6ca` and `0x2a0f102f8cc020ef` pass.
+- **H-p1-003 engine world: injected panic in the heal phase (G-4).**
+  `panic_at` remained active during the heal phase. A simulated panic of a
+  spawned part or prefetch task in that phase was re-raised by the engine's
+  `join_error` (`resume_unwind`, by design: a task panic is a bug, not an
+  I/O error, so converting it to `Error` would hide real assert failures).
+  The world now does two things:
+  - it turns `panic_at` off in the heal phase;
+  - it catches a panic that crosses an owner's await. It absorbs only
+    payloads that start with `simulated panic of task` and re-raises any
+    other payload.
+
+  A planted real `assert!` panic in a part task is still caught: 914 of
+  2000 seeds fail. Seeds `0x2a0f102f8cbfdc1e`, `..e303`, `..f0da` and
+  `0xcf68054096cc6b6` pass.
+- **H-p1-004 liveness bound independent of injected stalls (G-5).** The
+  24 h `virtual_limit` was exceeded by seeds that injected many 600 s
+  stalls. Two changes:
+  - `Sim::grant_stall` caps the total injected stall time at
+    `virtual_limit`;
+  - the liveness deadline is `virtual_limit` plus the stall time injected
+    so far, re-armed while stalls keep being granted, so the deadline is
+    at most 48 h.
+
+  A planted hang (`run_parts` stays pending forever) still fails liveness
+  on 909 of 2000 engine seeds. Seed `0x2a0f102f8cbfdc2e` passes.
+- **H-p1-005 `current_size` await point missing from the coverage table
+  (G-6).** The F-p1-003 fix added an await to `cp_file`, `mv_file` and
+  `get_file`. `DEFAULT_AWAIT_POINTS` now lists it. `--coverage` at
+  closeout2 shows `get_file` 9/9, and seed `0xe929792502e933d9` cancels
+  `get_file` at `current_size`.
 
 ## Fix-stage triage verdicts (Phase 1)
 

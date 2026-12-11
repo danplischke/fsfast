@@ -1,0 +1,17 @@
+Mutant: py-commit-after-discard
+Tier: python
+Source: scripts/dst/py-sim.sh (first Python tier)
+What: commit() after discard() returns instead of raising
+Check: pytest tests/python/test_dst_candidates.py::test_c6_discard_then_commit_raises
+
+--- a/python/fsfast/_file.py
++++ b/python/fsfast/_file.py
+@@ -504,7 +504,7 @@
+         if self._discarded:
+             # s3fs (whose discard drops the upload) raises here too; the
+             # data is gone, so committing must not report success.
+-            raise ValueError("Cannot commit a file that was discarded")
++            return
+         if self._spool is not None:
+             if self._committed:
+                 return

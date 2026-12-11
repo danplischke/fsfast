@@ -27,9 +27,12 @@ keeps testing everything else. The `-strict` twins (`core-strict`,
 reproduce. When a finding is fixed, its tag is removed from the world's
 `KNOWN` list, and the base world then fails on any regression.
 (Completeness review: `makedirs-race` (F-p1-006) and `memory-append-lost`
-(F-p1-008) were removed from the core world's `KNOWN` list after their fixes;
-`unpinned-short-read-accepted` stays because F-p1-003 fixed the copies but not
-the `cat_file`/`cat_ranges` defaults over an unpinned handle.)
+(F-p1-008) were removed from the core world's `KNOWN` list after their fixes.
+Close-out: `unpinned-short-read-accepted` was removed too. F-p1-003 fixed the
+copies, and the remaining hits on the `cat_file`/`cat_ranges` defaults were
+an over-strict oracle: they return what fsspec returns, a range resolved
+against the size at open and cut at the end of the version read (G-7 in
+`phase1-status.md`).)
 
 ## Summary
 

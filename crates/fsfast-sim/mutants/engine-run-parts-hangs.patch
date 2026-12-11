@@ -1,0 +1,19 @@
+Mutant: engine-run-parts-hangs
+Tier: simulator
+Source: docs/dst/phase1-status.md G-5 (planted mutant of the close-out); findings.md H-p1-004
+What: run_parts stays pending forever after its third part: the stall-extended liveness bound must still fail it
+Check: dst engine 300 liveness: the world body did not finish
+
+--- a/crates/fsfast-engine/src/parallel.rs
++++ b/crates/fsfast-engine/src/parallel.rs
+@@ -266,6 +266,10 @@
+         let (off, len, res, guard) = joined.map_err(join_error)?;
+         place((off - range.start) as usize, len, res?);
+         drop(guard);
++        if off == range.start + 2 * part_size {
++            // MUTANT: hangs forever after the third part
++            std::future::pending::<()>().await;
++        }
+     }
+ }
+ 

@@ -173,7 +173,9 @@ impl Blocks {
         let Some(guard) = ctx.budget.try_acquire(len) else {
             return;
         };
-        let fetch = Fetch::spawn(ctx, start, len, guard);
+        // Nobody waits for a prefetch: run it in the speculative scope so its
+        // requests (and a large block's parallel parts) are app-limited.
+        let fetch = Fetch::spawn_speculative(ctx, start, len, guard);
         let t = self.next_tick();
         self.map.insert(idx, Entry { tick: t, fetch });
         self.lru.insert(t, idx);

@@ -1724,3 +1724,61 @@ async fn reads_cut_mid_body_return_exact_bytes() {
         assert_eq!(got, big.slice((1 << 20)..(1 << 20) + 100_000), "{how:?}");
     }
 }
+
+/// ADR-0004 step 4: with live hints (`TunedHints` + `HintsView`) the
+/// filesystem's and a handle's `io_hints()` equal what the backend copied
+/// before: the construction-time value, with an open-time `block_size`
+/// replacing `request_size` (and `0` ignored).
+#[tokio::test]
+async fn live_hints_equal_the_copied_values() {
+    use fsfast_core::{IoHints, ReadOptions};
+    let f = fake().await;
+    for (extra, rs, mc) in [
+        (vec![], 8 << 20, 16),
+        (
+            vec![
+                ("request_size", Value::Int(1 << 20)),
+                ("max_concurrency", Value::Int(3)),
+            ],
+            1 << 20,
+            3,
+        ),
+    ] {
+        let fs = s3(&f, &extra);
+        // What `with_options_in` built (and every handle copied) before.
+        let old = IoHints {
+            request_size: rs,
+            max_concurrency: mc,
+            coalesce_gap: 1 << 20,
+            max_coalesced: (rs as u64).max(32 << 20),
+        };
+        assert_eq!(fs.io_hints(), old);
+        fs.pipe_file(
+            "b/h",
+            Bytes::from_static(b"0123456789"),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+        for (bs, want) in [(None, rs), (Some(0), rs), (Some(4096), 4096)] {
+            let h = fs
+                .open_read(
+                    "b/h",
+                    &ReadOptions {
+                        block_size: bs,
+                        ..ReadOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                h.io_hints(),
+                IoHints {
+                    request_size: want,
+                    ..old
+                },
+                "block_size {bs:?}"
+            );
+        }
+    }
+}

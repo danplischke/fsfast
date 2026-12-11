@@ -66,6 +66,7 @@ __all__ = [
     "reset_stats",
     "runtime_info",
     "stats",
+    "tuning",
     "uninstall",
 ]
 
@@ -181,3 +182,7 @@ def _install_from_env() -> None:
 
 
 _install_from_env()
+
+from . import tuning  # imports _core only
+
+tuning._record_from_env()

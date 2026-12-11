@@ -19,6 +19,7 @@ use bytes::{Bytes, BytesMut};
 use fsfast_core::{
     ByteRange, Error, ErrorKind, FileInfo, IoHints, ReadHandle, Result, async_trait,
 };
+use fsfast_engine::tune::hints::HintsView;
 use fsfast_http_transport::header::{HeaderValue, IF_MATCH};
 use fsfast_http_transport::{HttpClient, Request, Response};
 use tokio::sync::OnceCell;
@@ -80,7 +81,7 @@ pub struct HttpReadHandle {
     pin: Option<HeaderValue>,
     /// Treat a changed `Content-Range` total as `PreconditionFailed`.
     check_total: bool,
-    hints: IoHints,
+    hints: HintsView,
     /// Ranged GETs are used while this holds.
     ranged: AtomicBool,
     whole: OnceCell<Bytes>,
@@ -109,7 +110,7 @@ impl HttpReadHandle {
         etag: Option<&str>,
         pin: bool,
         ranged: bool,
-        hints: IoHints,
+        hints: HintsView,
     ) -> Self {
         let pin_value = etag
             .filter(|e| pin && crate::info::is_strong_etag(e))
@@ -132,7 +133,7 @@ impl HttpReadHandle {
         url: Arc<str>,
         info: FileInfo,
         data: Bytes,
-        hints: IoHints,
+        hints: HintsView,
     ) -> Self {
         HttpReadHandle {
             client,
@@ -303,7 +304,7 @@ impl ReadHandle for HttpReadHandle {
     }
 
     fn io_hints(&self) -> IoHints {
-        self.hints
+        self.hints.snapshot()
     }
 
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {

@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use crate::fs::IoHints;
 use crate::{Error, Result};
 
 /// A byte range request in the shapes remote protocols can express directly.
@@ -130,22 +131,130 @@ pub struct CoalescedRange {
 /// index appears in exactly one output member list. Empty ranges are attached
 /// to the first output (or produce an empty fetch if all are empty) so callers
 /// can return empty buffers for them without special casing.
+///
+/// This is [`plan_ranges`] with [`RangePolicy::coalesce`]; `max_len` is used
+/// as given (`0` never merges).
 pub fn coalesce_ranges(ranges: &[Range<u64>], max_gap: u64, max_len: u64) -> Vec<CoalescedRange> {
+    plan_ranges(ranges, &RangePolicy::coalesce(max_gap, max_len))
+}
+
+/// Gaps up to this size are always bridged by [`RangePolicy::guarded`]
+/// (within the policy's `gap`): below it, a separate request costs more
+/// than the bytes.
+pub const GUARD_MIN_BRIDGED: u64 = 64 << 10;
+
+/// The read-amplification guard of a [`RangePolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmplificationGuard {
+    /// Bridge any hole `<= gap` (the [`coalesce_ranges`] rule).
+    Off,
+    /// Bridge a hole only if it is `<= gap` and also no larger than the
+    /// requested bytes of the group plus the joining range, or at most
+    /// `min(min_bridged, gap)`. Requested bytes are counted per member, so
+    /// overlapping members count twice (fsfast-py's historical rule).
+    BridgedBytes {
+        /// Holes up to `min(min_bridged, gap)` are always bridged.
+        min_bridged: u64,
+    },
+}
+
+/// What [`plan_ranges`] does with empty ranges (`end <= start`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyRanges {
+    /// Attach them to the first group, or to one `0..0` group when no range
+    /// is non-empty (the [`coalesce_ranges`] rule).
+    AttachToFirst,
+    /// Leave them out of every group.
+    Drop,
+}
+
+/// How [`plan_ranges`] groups ranges into fetches (ADR-0004 section 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangePolicy {
+    /// Largest hole between two ranges that one fetch may bridge.
+    pub gap: u64,
+    /// Largest merged fetch; a single range longer than this stays whole.
+    /// Used as given (`0` never merges); the hint constructors clamp to 1.
+    pub max_len: u64,
+    /// Read-amplification guard.
+    pub guard: AmplificationGuard,
+    /// Treatment of empty ranges.
+    pub empties: EmptyRanges,
+}
+
+impl RangePolicy {
+    /// Exactly `coalesce_ranges(r, gap, max_len)`.
+    pub const fn coalesce(gap: u64, max_len: u64) -> Self {
+        RangePolicy {
+            gap,
+            max_len,
+            guard: AmplificationGuard::Off,
+            empties: EmptyRanges::AttachToFirst,
+        }
+    }
+
+    /// The plain rule with a backend's hints: exactly
+    /// `coalesce_ranges(r, h.coalesce_gap, h.max_coalesced.max(1))`, what
+    /// every coalescing `read_ranges` did before the planner existed.
+    pub fn plain(h: &IoHints) -> Self {
+        Self::coalesce(h.coalesce_gap, h.max_coalesced.max(1))
+    }
+
+    /// The guarded rule with a backend's hints (fsfast-py's `cat_ranges`
+    /// planner): bridged holes bounded by the requested bytes, with
+    /// `min_bridged` = [`GUARD_MIN_BRIDGED`], empty ranges dropped.
+    pub fn guarded(h: &IoHints) -> Self {
+        RangePolicy {
+            gap: h.coalesce_gap,
+            max_len: h.max_coalesced.max(1),
+            guard: AmplificationGuard::BridgedBytes {
+                min_bridged: GUARD_MIN_BRIDGED,
+            },
+            empties: EmptyRanges::Drop,
+        }
+    }
+}
+
+/// Group `ranges` into fetches under `policy`.
+///
+/// Non-empty ranges are visited in `(start, end)` order (stable for equal
+/// keys); each joins the current group if the hole to it is bridged (see
+/// [`AmplificationGuard`]) and the grown group spans at most
+/// `policy.max_len` bytes, else it starts a new group. Every non-empty input
+/// index is in exactly one group's `members`, each member lies within its
+/// group's `range`, and groups are sorted by start (they may overlap when
+/// `max_len` splits overlapping ranges). Empty ranges follow
+/// `policy.empties`.
+pub fn plan_ranges(ranges: &[Range<u64>], policy: &RangePolicy) -> Vec<CoalescedRange> {
     let mut order: Vec<usize> = (0..ranges.len())
         .filter(|&i| ranges[i].end > ranges[i].start)
         .collect();
     order.sort_by_key(|&i| (ranges[i].start, ranges[i].end));
 
     let mut out: Vec<CoalescedRange> = Vec::new();
+    // Requested bytes of the current group (members counted separately, so
+    // overlaps count twice); only the guard reads it. Saturating: lengths
+    // near `u64::MAX` must not wrap into a small budget (F-a0-015).
+    let mut useful: u64 = 0;
     for i in order {
         let r = &ranges[i];
+        let want = r.end - r.start;
         if let Some(last) = out.last_mut() {
-            let gap_ok = r.start <= last.range.end.saturating_add(max_gap);
+            // `hole <= gap` is the same test as the historical
+            // `start <= end.saturating_add(gap)`.
+            let hole = r.start.saturating_sub(last.range.end);
+            let bridged = hole <= policy.gap
+                && match policy.guard {
+                    AmplificationGuard::Off => true,
+                    AmplificationGuard::BridgedBytes { min_bridged } => {
+                        hole <= useful.saturating_add(want).max(min_bridged.min(policy.gap))
+                    }
+                };
             let new_end = last.range.end.max(r.end);
-            let len_ok = new_end - last.range.start <= max_len;
-            if gap_ok && len_ok {
+            if bridged && new_end - last.range.start <= policy.max_len {
                 last.range.end = new_end;
                 last.members.push(i);
+                useful = useful.saturating_add(want);
                 continue;
             }
         }
@@ -153,18 +262,21 @@ pub fn coalesce_ranges(ranges: &[Range<u64>], max_gap: u64, max_len: u64) -> Vec
             range: r.clone(),
             members: vec![i],
         });
+        useful = want;
     }
 
-    let empties: Vec<usize> = (0..ranges.len())
-        .filter(|&i| ranges[i].end <= ranges[i].start)
-        .collect();
-    if !empties.is_empty() {
-        match out.first_mut() {
-            Some(first) => first.members.extend(empties),
-            None => out.push(CoalescedRange {
-                range: 0..0,
-                members: empties,
-            }),
+    if policy.empties == EmptyRanges::AttachToFirst {
+        let empties: Vec<usize> = (0..ranges.len())
+            .filter(|&i| ranges[i].end <= ranges[i].start)
+            .collect();
+        if !empties.is_empty() {
+            match out.first_mut() {
+                Some(first) => first.members.extend(empties),
+                None => out.push(CoalescedRange {
+                    range: 0..0,
+                    members: empties,
+                }),
+            }
         }
     }
     out
@@ -262,5 +374,99 @@ mod tests {
     fn split() {
         assert_eq!(split_range(0..10, 4), vec![0..4, 4..8, 8..10]);
         assert!(split_range(5..5, 4).is_empty());
+    }
+}
+
+/// Kani proof harnesses for [`plan_ranges`] (ADR-0004 section 9, step 2;
+/// `docs/verification/kani.md`). Compiled only under `cargo kani`. For
+/// every input of up to [`kani_proofs::N`] fully symbolic ranges and
+/// every symbolic policy they prove: no panic or arithmetic overflow;
+/// every non-empty index is in exactly one group and every empty index in
+/// exactly one group under `AttachToFirst` and in none under `Drop`; each
+/// member lies within its group; groups are sorted by start; a group of
+/// more than one non-empty range spans at most `max_len`.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Ranges per input. Three is the smallest size with a merge followed
+    /// by a decision on a third range (F-a0-003 needs three).
+    pub(super) const N: usize = 3;
+
+    fn any_range() -> Range<u64> {
+        kani::any::<u64>()..kani::any::<u64>()
+    }
+
+    fn any_policy() -> RangePolicy {
+        RangePolicy {
+            gap: kani::any(),
+            max_len: kani::any(),
+            guard: if kani::any() {
+                AmplificationGuard::Off
+            } else {
+                AmplificationGuard::BridgedBytes {
+                    min_bridged: kani::any(),
+                }
+            },
+            empties: if kani::any() {
+                EmptyRanges::AttachToFirst
+            } else {
+                EmptyRanges::Drop
+            },
+        }
+    }
+
+    fn check(ranges: &[Range<u64>], p: &RangePolicy) {
+        let out = plan_ranges(ranges, p);
+        let mut seen = [0u8; N];
+        let mut prev_start = 0u64;
+        for g in &out {
+            assert!(g.range.start >= prev_start, "groups sorted by start");
+            prev_start = g.range.start;
+            let mut live = 0usize;
+            for &i in &g.members {
+                assert!(i < ranges.len());
+                seen[i] += 1;
+                let r = &ranges[i];
+                if r.end > r.start {
+                    live += 1;
+                    assert!(g.range.start <= r.start && r.end <= g.range.end);
+                }
+            }
+            assert!(!g.members.is_empty());
+            if live > 1 {
+                assert!(g.range.end - g.range.start <= p.max_len);
+            }
+        }
+        for (i, r) in ranges.iter().enumerate() {
+            let want = if r.end > r.start || p.empties == EmptyRanges::AttachToFirst {
+                1
+            } else {
+                0
+            };
+            assert!(seen[i] == want, "each index in exactly one group");
+        }
+        kani::cover!(out.iter().any(|g| g.members.len() > 1), "a merge");
+        kani::cover!(out.len() > 1, "a split");
+        kani::cover!(
+            p.guard != AmplificationGuard::Off
+                && out.len() > 1
+                && out.iter().any(|g| g.members.len() > 1),
+            "guarded merge and split"
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn plan_ranges_three() {
+        let ranges = [any_range(), any_range(), any_range()];
+        check(&ranges, &any_policy());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn plan_ranges_two() {
+        let ranges = [any_range(), any_range()];
+        check(&ranges, &any_policy());
     }
 }

@@ -89,6 +89,8 @@ pub const DEFAULT_AWAIT_POINTS: &[(&str, &[&str])] = &[
             "open_read",
             "open_write",
             "read_at",
+            // Only on a short chunk of an unpinned handle (F-p1-003).
+            "current_size",
             "write",
             "close",
             "read.close",
@@ -102,6 +104,8 @@ pub const DEFAULT_AWAIT_POINTS: &[(&str, &[&str])] = &[
             "open_read",
             "open_write",
             "read_at",
+            // Only on a short chunk of an unpinned handle (F-p1-003).
+            "current_size",
             "write",
             "close",
             "read.close",
@@ -128,6 +132,8 @@ pub const DEFAULT_AWAIT_POINTS: &[(&str, &[&str])] = &[
             "open_read",
             "local:open",
             "read_at",
+            // Only on a short chunk of an unpinned handle (F-p1-003).
+            "current_size",
             "local:write",
             "local:flush",
             "read.close",

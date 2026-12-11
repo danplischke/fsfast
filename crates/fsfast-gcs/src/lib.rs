@@ -98,6 +98,7 @@ use fsfast_core::{
 };
 use fsfast_engine::budget::MemoryBudget;
 use fsfast_engine::stats::Stats;
+use fsfast_engine::tune::hints::TunedHints;
 use fsfast_engine::tune::pins::{Knob, KnobReport};
 use fsfast_engine::tune::registry::TuneContext;
 use fsfast_http_transport::HttpClient;
@@ -138,7 +139,9 @@ impl std::fmt::Debug for GCSFileSystem {
 pub(crate) struct Inner {
     pub opts: GcsOptions,
     pub client: Client,
-    pub hints: IoHints,
+    /// Live hints (ADR-0004 section 2): every operation takes one
+    /// snapshot at its start; handles read them through a `HintsView`.
+    pub hints: Arc<TunedHints>,
     pub stats: Arc<Stats>,
     pub budget: MemoryBudget,
     /// The server rejected `objects.move` (emulators): use copy + delete.
@@ -200,7 +203,7 @@ impl GCSFileSystem {
             inner: Arc::new(Inner {
                 client: Client::new(http, location, creds, opts.requester_pays.clone()),
                 opts,
-                hints,
+                hints: TunedHints::new(hints),
                 stats,
                 budget: MemoryBudget::global().clone(),
                 move_unsupported: AtomicBool::new(false),
@@ -217,7 +220,7 @@ impl GCSFileSystem {
     /// every value is the one the options give; only sources are new.
     pub fn knobs(&self) -> KnobReport {
         let o = &self.inner.opts;
-        let h = &self.inner.hints;
+        let h = &self.inner.hints.snapshot();
         let d = options::gcs_http_defaults();
         KnobReport::build(
             options::PINS,
@@ -380,7 +383,7 @@ impl FileSystem for GCSFileSystem {
     }
 
     fn io_hints(&self) -> IoHints {
-        self.inner.hints
+        self.inner.hints.snapshot()
     }
 
     async fn info(&self, path: &str) -> Result<FileInfo> {

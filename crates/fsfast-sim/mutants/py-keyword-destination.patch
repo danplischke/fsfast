@@ -1,0 +1,26 @@
+Mutant: py-keyword-destination
+Tier: python
+Source: scripts/dst/py-sim.sh (first Python tier)
+What: the invalidation wrapper ignores a destination passed by keyword
+Check: pytest tests/python/test_dst_listings.py::test_call_shapes_invalidate
+
+--- a/python/fsfast/_objstore.py
++++ b/python/fsfast/_objstore.py
+@@ -60,7 +60,7 @@
+         try:
+             return method(self, *args, **kwargs)
+         finally:
+-            self._invalidate_paths(touched(self, args, kwargs))
++            self._invalidate_paths(touched(self, args, {}))
+ 
+     return wrapper
+ 
+@@ -74,7 +74,7 @@
+         try:
+             return await method(self, *args, **kwargs)
+         finally:
+-            self._invalidate_paths(touched(self, args, kwargs))
++            self._invalidate_paths(touched(self, args, {}))
+ 
+     return wrapper
+ 

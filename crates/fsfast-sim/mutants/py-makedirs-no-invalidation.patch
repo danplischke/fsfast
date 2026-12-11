@@ -1,0 +1,17 @@
+Mutant: py-makedirs-no-invalidation
+Tier: python
+Source: scripts/dst/py-sim.sh (first Python tier)
+What: makedirs does not invalidate the cached listings
+Check: pytest tests/python/test_dst_listings.py
+
+--- a/python/fsfast/_objstore.py
++++ b/python/fsfast/_objstore.py
+@@ -423,7 +423,7 @@
+     _touch = _ainvalidating(FsfastFileSystem._touch)
+     mkdir = _invalidating(FsfastFileSystem.mkdir)
+     _mkdir = _ainvalidating(FsfastFileSystem._mkdir)
+-    makedirs = _invalidating(FsfastFileSystem.makedirs)
++    makedirs = FsfastFileSystem.makedirs
+     _makedirs = _ainvalidating(FsfastFileSystem._makedirs)
+     rmdir = _invalidating(FsfastFileSystem.rmdir)
+     _rmdir = _ainvalidating(FsfastFileSystem._rmdir)

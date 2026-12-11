@@ -1,0 +1,24 @@
+Mutant: core-get-file-retries-short-chunk
+Tier: simulator
+Source: docs/dst/phase1-status.md G-3 (planted mutant of the close-out); findings.md H-p1-002
+What: get_file reads a short chunk a second time (a "retry short reads" bug, in exactly the situation the precise cost-exact-read rule exempts)
+Check: dst core 30000 [cost-exact-read]
+
+--- a/crates/fsfast-core/src/fs.rs
++++ b/crates/fsfast-core/src/fs.rs
+@@ -446,7 +446,14 @@
+             }))
+             .buffered(hints.max_concurrency.max(1));
+             while let Some((r, chunk)) = s.next().await {
+-                let chunk = chunk?;
++                let mut chunk = chunk?;
++                if (chunk.len() as u64) < r.end - r.start {
++                    // MUTANT: a short chunk is read again once (a "retry short reads" bug)
++                    let again = h.read_at(r.start, (r.end - r.start) as usize).await?;
++                    if again.len() > chunk.len() {
++                        chunk = again;
++                    }
++                }
+                 let last = short_chunk_ends_copy(&*h, remote, r, &chunk).await?;
+                 f.write_all(&chunk).await?;
+                 if last {

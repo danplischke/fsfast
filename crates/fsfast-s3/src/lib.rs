@@ -125,6 +125,7 @@ use fsfast_core::{
 };
 use fsfast_engine::budget::MemoryBudget;
 use fsfast_engine::stats::Stats;
+use fsfast_engine::tune::hints::TunedHints;
 use fsfast_engine::tune::pins::{Knob, KnobReport};
 use fsfast_engine::tune::registry::{RegistrySnapshot, TuneContext};
 use fsfast_http_transport::HttpClient;
@@ -166,7 +167,9 @@ impl std::fmt::Debug for S3FileSystem {
 pub(crate) struct Inner {
     pub opts: S3Options,
     state: OnceCell<Arc<State>>,
-    pub hints: IoHints,
+    /// Live hints (ADR-0004 section 2): every operation takes one
+    /// snapshot at its start; handles read them through a `HintsView`.
+    pub hints: Arc<TunedHints>,
     pub stats: Arc<Stats>,
     /// Result of the conditional-write probe (see `write.rs`).
     pub conditional_writes: OnceCell<bool>,
@@ -216,7 +219,7 @@ impl S3FileSystem {
             inner: Arc::new(Inner {
                 opts,
                 state: OnceCell::new(),
-                hints,
+                hints: TunedHints::new(hints),
                 stats: Arc::new(Stats::new()),
                 conditional_writes: OnceCell::new(),
                 tune,
@@ -228,6 +231,7 @@ impl S3FileSystem {
     /// every value is the one the options give; only sources are new.
     pub fn knobs(&self) -> KnobReport {
         let o = &self.inner.opts;
+        let hints = self.inner.hints.snapshot();
         let defaults = options::s3_http_defaults();
         KnobReport::build(
             options::PINS,
@@ -264,10 +268,10 @@ impl S3FileSystem {
                     o.http.max_connections_per_host as u64,
                     defaults.max_connections_per_host as u64,
                 ),
-                (Knob::CoalesceGap, self.inner.hints.coalesce_gap, 1 << 20),
+                (Knob::CoalesceGap, hints.coalesce_gap, 1 << 20),
                 (
                     Knob::MaxCoalesced,
-                    self.inner.hints.max_coalesced,
+                    hints.max_coalesced,
                     (options::DEFAULT_REQUEST_SIZE as u64).max(32 << 20),
                 ),
             ],
@@ -499,7 +503,7 @@ impl FileSystem for S3FileSystem {
     }
 
     fn io_hints(&self) -> IoHints {
-        self.inner.hints
+        self.inner.hints.snapshot()
     }
 
     async fn info(&self, path: &str) -> Result<FileInfo> {

@@ -204,7 +204,13 @@ impl Recorder {
         self.sink.lock().write_all(&s)
     }
 
+    /// Write an event, size or path line; dropped once [`Recorder::finish`]
+    /// wrote the end line (a trace ends with `End`; operations of handles
+    /// still open after the recording stopped are not part of it).
     fn write_logged(&self, line: &TraceLine) {
+        if self.ended.load(Ordering::Acquire) {
+            return;
+        }
         if let Err(e) = self.write(line) {
             tracing::warn!(target: "fsfast::tune", error = %e, "trace write failed");
         }
@@ -958,5 +964,45 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// Lines after the end line are dropped: a handle still open when the
+    /// recording stops (Python `fsfast.tuning.record`) cannot append
+    /// events after `End`.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_written_after_end() {
+        let buf = Buf::default();
+        let rec = Recorder::new(Box::new(buf.clone()), "memory", None, true).unwrap();
+        let p = rec.path_id("/a");
+        rec.ev(
+            fsfast_core::clock::monotonic_now(),
+            rec.call(),
+            TraceOp::Info,
+            p,
+            None,
+            None,
+            None,
+            None,
+        );
+        rec.finish().unwrap();
+        let q = rec.path_id("/late");
+        rec.size(q, 7);
+        rec.ev(
+            fsfast_core::clock::monotonic_now(),
+            rec.call(),
+            TraceOp::Info,
+            q,
+            None,
+            None,
+            None,
+            None,
+        );
+        let lines = parse(&String::from_utf8(buf.0.lock().clone()).unwrap()).unwrap();
+        assert_eq!(
+            lines.last(),
+            Some(&TraceLine::End { events: 1 }),
+            "{lines:?}"
+        );
+        assert_eq!(lines.len(), 4, "header, path, event, end: {lines:?}");
     }
 }

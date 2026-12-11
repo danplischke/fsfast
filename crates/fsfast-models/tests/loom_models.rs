@@ -268,6 +268,9 @@ fn aimd_mutants_are_caught() {
     expect_caught("aimd_double_grow", || {
         model(aimd_one_increase_per_window!(aimd_double_grow))
     });
+    expect_caught("aimd_epoch_ignored", || {
+        model(aimd_one_decrease_per_epoch!(aimd_epoch_ignored))
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -360,5 +363,8 @@ fn budget_mutants_are_caught() {
     });
     expect_caught("budget_underflow", || {
         model(budget_resize_vs_users!(budget_underflow))
+    });
+    expect_caught("resize_store_unlocked", || {
+        model(budget_resize_vs_resize!(resize_store_unlocked))
     });
 }

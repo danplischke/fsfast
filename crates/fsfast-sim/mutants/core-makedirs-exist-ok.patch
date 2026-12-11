@@ -1,0 +1,17 @@
+Mutant: core-makedirs-exist-ok
+Tier: simulator
+Source: docs/dst/phase1-candidates.md, Review: mutation check
+What: the default makedirs(exist_ok=True) fails on an existing directory whose path has 4 or more characters
+Check: dst core 500 [makedirs-exist-ok]
+
+--- a/crates/fsfast-core/src/fs.rs
++++ b/crates/fsfast-core/src/fs.rs
+@@ -330,7 +330,7 @@
+     async fn makedirs(&self, path: &str, exist_ok: bool) -> Result<()> {
+         match self.info(path).await {
+             Ok(i) if i.is_dir() => {
+-                if exist_ok {
++                if exist_ok && path.len() < 4 { // MUTANT
+                     Ok(())
+                 } else {
+                     Err(Error::already_exists(path))

@@ -84,11 +84,12 @@ fn body_strict(sim: Sim) -> Body {
 /// Tags of open findings (docs/dst/phase1-candidates.md). The tags of
 /// fixed findings (`makedirs-race`: F-p1-006, `memory-append-lost`:
 /// F-p1-008) are not listed, so the base world fails on a regression.
-/// `unpinned-short-read-accepted` stays: F-p1-003 fixed the copies, the
-/// `cat_file`/`cat_ranges` defaults over an unpinned handle are untriaged.
+/// Nor is `unpinned-short-read-accepted` (F-p1-003): the copies are fixed,
+/// and the `cat_file`/`cat_ranges` defaults over an unpinned handle return
+/// what fsspec returns (a range resolved at open, clamped to the end of the
+/// version read; G-7), which the read oracles now accept precisely.
 pub const KNOWN: &[&str] = &[
     "short-read-accepted",
-    "unpinned-short-read-accepted",
     "touch-truncates-existing",
     "copy-cancel-publishes-partial",
     "get-file-unbudgeted",
@@ -332,6 +333,38 @@ impl World {
             return true;
         }
         false
+    }
+
+    /// Whether `d` is what one read of the range `resolve` returns on an
+    /// unpinned substrate whose file may change during the call: the range
+    /// is resolved against the size of the version the handle saw at open
+    /// (`a`, the handle's `size()`), and the bytes are that range clamped to
+    /// the end of a version `b` alive when the read ran (`b` no older than
+    /// `a`; torn across versions no older than `a`, as [`Self::read_ok`]
+    /// allows). This is fsspec's `cat_file` (`f.seek(f.size + start)` with
+    /// `f.size` taken at open, then `f.read`, which returns what is there)
+    /// and, per range, its `cat_ranges` (one `cat_file` per range). A short
+    /// result is legitimate only when it ends exactly at `b`'s end: a hole,
+    /// a shifted piece or a short read inside `b` still fails (G-7).
+    fn read_ok_clamped(
+        &self,
+        path: &str,
+        t0: u64,
+        t1: u64,
+        d: &[u8],
+        resolve: impl Fn(u64) -> (u64, u64) + Copy,
+    ) -> bool {
+        let vs: Vec<Bytes> = self
+            .versions
+            .during(path, t0, t1)
+            .into_iter()
+            .flatten()
+            .collect();
+        vs.iter().enumerate().any(|(i, a)| {
+            let (s, e) = resolve(a.len() as u64);
+            let later = &vs[i..];
+            clamped_piece_ok(later, s, e, d)
+        })
     }
 
     fn fs(&self, def: bool) -> &dyn FileSystem {
@@ -760,6 +793,90 @@ impl ReadH {
         let n = v.len() as u64;
         piece(n) || piece(n.min(self.size))
     }
+}
+
+/// Whether `d` is `b[s..e]` clamped to the end of some `b` in `vs`, read
+/// in one piece from `b` or torn across the versions of `vs` (each byte at
+/// offset `s + j` is that byte of some version in `vs`).
+fn clamped_piece_ok(vs: &[Bytes], s: u64, e: u64, d: &[u8]) -> bool {
+    vs.iter().any(|b| {
+        let n = b.len() as u64;
+        let st = s.min(n);
+        let en = e.min(n).max(st);
+        if en - st != d.len() as u64 {
+            return false;
+        }
+        b.get(st as usize..en as usize) == Some(d)
+            || d.iter().enumerate().all(|(j, x)| {
+                let at = st as usize + j;
+                vs.iter().any(|u| u.get(at) == Some(x))
+            })
+    })
+}
+
+/// The read-cost oracle of a chunked copy (core's `get_file`) that wrote
+/// `n` bytes, given its `read_at` calls as `(offset, bytes returned)`.
+/// Returns why the cost is wrong, or `None`.
+///
+/// The copy plans chunks of `request_size` over `0..size`, keeps up to
+/// `window` (`max_concurrency`) of them in flight and writes them in
+/// order. So:
+/// - the reads below offset `n` return exactly `n` bytes together: a chunk
+///   read twice, or a written byte read by two overlapping requests, costs
+///   more (the bug class of this oracle);
+/// - without a shrink (`ended_short` false) nothing is read at or past `n`
+///   (`n` is the planned size);
+/// - with a shrink, the copy ends on the short chunk
+///   (`short_chunk_ends_copy`, F-p1-003) and drops the chunks after it
+///   that were already in flight. Those start strictly past `n` (the next
+///   chunk boundary after the short chunk), are at most `window - 1`
+///   requests (`buffered(window)` holds the short chunk itself) of at most
+///   `request_size` bytes each. An *empty* short chunk starts exactly at
+///   `n` (the file now ends there) and returned nothing.
+fn copy_read_cost(
+    reads: &[(u64, u64)],
+    n: u64,
+    ended_short: bool,
+    window: usize,
+    request_size: u64,
+) -> Option<String> {
+    let below: u64 = reads.iter().filter(|r| r.0 < n).map(|r| r.1).sum();
+    if below != n {
+        return Some(format!(
+            "the reads below offset {n} returned {below} bytes, not {n}"
+        ));
+    }
+    let at_end: Vec<&(u64, u64)> = reads.iter().filter(|r| r.0 == n).collect();
+    let past: Vec<&(u64, u64)> = reads.iter().filter(|r| r.0 > n).collect();
+    if at_end.is_empty() && past.is_empty() {
+        return None;
+    }
+    if !ended_short {
+        return Some(format!(
+            "{} read(s) at or past the {n} bytes written, and no short chunk ended the copy",
+            at_end.len() + past.len()
+        ));
+    }
+    if at_end.len() > 1 || at_end.iter().any(|r| r.1 != 0) {
+        return Some(format!(
+            "reads at offset {n}, where the copy ended: {at_end:?} (expected at most one, \
+             the empty short chunk)"
+        ));
+    }
+    if past.len() >= window {
+        return Some(format!(
+            "{} chunk(s) past the end were read, more than the {} that can be in flight behind the short chunk",
+            past.len(),
+            window - 1
+        ));
+    }
+    if let Some(r) = past.iter().find(|r| r.1 > request_size) {
+        return Some(format!(
+            "a dropped chunk at {} returned {} bytes, more than request_size {request_size}",
+            r.0, r.1
+        ));
+    }
+    None
 }
 
 struct Client {
@@ -1216,20 +1333,36 @@ impl Client {
             }
             Op::Put(l, p, _) => {
                 sometimes(&w.sim, "put-file:cancelled");
-                self.check_no_partial(w, id, "put-cancel-publishes-partial", p, t0, t1, |_| {
-                    local_before.clone().into_iter().collect()
-                });
+                self.check_no_partial(
+                    w,
+                    id,
+                    "put-cancel-publishes-partial",
+                    p,
+                    t0,
+                    t1,
+                    |_| local_before.clone().into_iter().collect(),
+                    |_| false,
+                );
                 let _ = l;
             }
             Op::Cp(s, t, true) | Op::Mv(s, t, true) => {
                 let src = strip(s);
-                self.check_no_partial(w, id, "copy-cancel-publishes-partial", t, t0, t1, |v| {
-                    v.during(&src, t0, t1)
-                        .into_iter()
-                        .flatten()
-                        .map(|b| b.to_vec())
-                        .collect()
-                });
+                self.check_no_partial(
+                    w,
+                    id,
+                    "copy-cancel-publishes-partial",
+                    t,
+                    t0,
+                    t1,
+                    |v| {
+                        v.during(&src, t0, t1)
+                            .into_iter()
+                            .flatten()
+                            .map(|b| b.to_vec())
+                            .collect()
+                    },
+                    |c| w.read_ok(&src, t0, t1, c, |n| (0, n)),
+                );
             }
             _ => {}
         }
@@ -1238,6 +1371,16 @@ impl Client {
     /// Nothing operation `id` published at `dst` may be a proper, non-empty
     /// prefix of a source content without being a full one.
     #[allow(clippy::too_many_arguments)]
+    ///
+    /// Attribution: a partial target published when the cancelled
+    /// operation dropped its write handle (`on_drop`) is the drop-publish
+    /// mechanism of `tag` (F-p1-011 for copies), whatever happened to the
+    /// reads before. A partial target the operation committed with an
+    /// explicit close before it was cancelled is attributed to the short
+    /// read it accepted, if any. A commit that `complete_ok` accepts (what
+    /// the oracle of the completed operation accepts: for a copy, a full or
+    /// torn copy of a source version, which is how a copy ends early on an
+    /// unpinned source that shrank, F-p1-003) is not partial.
     fn check_no_partial(
         &self,
         w: &World,
@@ -1247,6 +1390,7 @@ impl Client {
         t0: u64,
         t1: u64,
         sources: impl Fn(&Versions) -> Vec<Vec<u8>>,
+        complete_ok: impl Fn(&[u8]) -> bool,
     ) {
         let canon = strip(dst);
         let srcs = sources(&w.versions);
@@ -1256,12 +1400,14 @@ impl Client {
         // What this operation published: its own commits, plus (when no
         // other writer exists in the seed) any new version of the target,
         // which also catches a publish on drop.
-        let mut mine: Vec<Bytes> = w
+        // `(data, published on drop)`; versions seen without a record
+        // count as explicit commits.
+        let mut mine: Vec<(Bytes, bool)> = w
             .ctx
             .closes()
             .into_iter()
             .filter(|c| c.op == Some(id) && strip(&c.path) == canon)
-            .map(|c| Bytes::from(c.data))
+            .map(|c| (Bytes::from(c.data), c.on_drop))
             .collect();
         if w.swarm.clients == 1 && w.swarm.actor_ops == 0 {
             mine.extend(
@@ -1269,16 +1415,20 @@ impl Client {
                     .during(&canon, t0, t1)
                     .into_iter()
                     .skip(1)
-                    .flatten(),
+                    .flatten()
+                    .map(|v| (v, false)),
             );
         }
-        for v in &mine {
+        for (v, on_drop) in &mine {
             let partial = !v.is_empty()
                 && srcs.iter().any(|s| v.len() < s.len() && s.starts_with(v))
-                && !srcs.iter().any(|s| s[..] == v[..]);
+                && !srcs.iter().any(|s| s[..] == v[..])
+                && (*on_drop || !complete_ok(v));
             if partial {
                 let flags = w.ctx.flags_of(id);
-                let tag = if flags.contains("short-read") {
+                let tag = if *on_drop {
+                    tag
+                } else if flags.contains("short-read") {
                     "short-read-accepted"
                 } else if flags.contains("unpinned-short") {
                     "unpinned-short-read-accepted"
@@ -1337,7 +1487,9 @@ impl Client {
         match (op, out) {
             (Op::Cat(p, r, _), Res::Data(d)) => {
                 let canon = strip(p);
-                if !w.read_ok(&canon, t0, t1, d, |n| r.resolve(n)) {
+                let ok = w.read_ok(&canon, t0, t1, d, |n| r.resolve(n))
+                    || (!w.pinned && w.read_ok_clamped(&canon, t0, t1, d, |n| r.resolve(n)));
+                if !ok {
                     let (tag, m) = short_tag(&format!(
                         "op {id}: cat_file({p:?}, {r:?}) returned {} bytes that are not that range of any version during the call",
                         d.len()
@@ -1370,18 +1522,21 @@ impl Client {
                         .flatten()
                         .any(|v| (0..ds.len()).all(|i| fits(v, i)))
                 } else {
-                    // The handle's size at open (one version) clamps every
-                    // range; each byte may come from any version (torn).
-                    let all: Vec<&Bytes> = vs.iter().flatten().collect();
-                    all.iter().any(|sz| {
-                        let n = sz.len() as u64;
+                    // The handle's size at open (one version `a`) clamps
+                    // every range (`read_ranges_coalesced`). Each merged
+                    // read then returns what a version no older than `a`
+                    // holds there, cut at that version's end: a piece is
+                    // its range clamped to the end of the version it was
+                    // read from, in one piece or torn (G-7; fsspec reads
+                    // each range with its own `cat_file`, so ranges read at
+                    // different times may see different versions).
+                    let all: Vec<Bytes> = vs.iter().flatten().cloned().collect();
+                    all.iter().enumerate().any(|(k, a)| {
+                        let n = a.len() as u64;
                         (0..ds.len()).all(|i| {
                             let st = rs[i].0.min(n);
                             let en = rs[i].1.min(n).max(st);
-                            ds[i].len() as u64 == en - st
-                                && ds[i].iter().enumerate().all(|(j, b)| {
-                                    all.iter().any(|u| u.get(st as usize + j) == Some(b))
-                                })
+                            clamped_piece_ok(&all[k..], st, en, &ds[i])
                         })
                     })
                 };
@@ -1406,12 +1561,28 @@ impl Client {
                     ));
                     w.violation(tag, m);
                 } else if fault_free {
-                    let c = w.ctx.cost().per_op.get(&id).copied().unwrap_or_default();
+                    let (c, reads) = {
+                        let cost = w.ctx.cost();
+                        (
+                            cost.per_op.get(&id).copied().unwrap_or_default(),
+                            cost.per_op_reads.get(&id).cloned().unwrap_or_default(),
+                        )
+                    };
                     let n = got.as_ref().map_or(0, Vec::len) as u64;
-                    if c.1 != n {
+                    let hints = w.swarm.cfg.hints.unwrap_or_default();
+                    if let Some(why) = copy_read_cost(
+                        &reads,
+                        n,
+                        flags.contains("unpinned-short"),
+                        hints.max_concurrency.max(1),
+                        hints.request_size.max(1) as u64,
+                    ) {
                         w.violation(
                             "cost-exact-read",
-                            format!("op {id}: get_file wrote {n} bytes but read {}", c.1),
+                            format!(
+                                "op {id}: get_file wrote {n} bytes but read {} ({why}; reads {reads:?})",
+                                c.1
+                            ),
                         );
                     }
                     if c.2 > w.swarm.budget && n > w.swarm.budget {
@@ -1456,9 +1627,16 @@ impl Client {
                 }
             }
             (Op::Put(_, p, _), Res::Err(_)) => {
-                self.check_no_partial(w, id, "put-error-publishes-partial", p, t0, t1, |_| {
-                    local_before.clone().into_iter().collect()
-                });
+                self.check_no_partial(
+                    w,
+                    id,
+                    "put-error-publishes-partial",
+                    p,
+                    t0,
+                    t1,
+                    |_| local_before.clone().into_iter().collect(),
+                    |_| false,
+                );
             }
             (Op::Pipe(p, data, _, true), Res::Unit) => {
                 let rec = w.ctx.closes().into_iter().find(|c| c.op == Some(id));
@@ -1725,4 +1903,66 @@ fn summary(r: &Res) -> String {
 #[allow(dead_code)]
 fn _lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_read_cost_is_exact_below_the_end() {
+        // 10 bytes in chunks of 4, no shrink.
+        let full = [(0, 4), (4, 4), (8, 2)];
+        assert_eq!(copy_read_cost(&full, 10, false, 2, 4), None);
+        // A chunk read twice (the bug class), shrink or not.
+        let twice = [(0, 4), (4, 4), (4, 4), (8, 2)];
+        assert!(copy_read_cost(&twice, 10, false, 2, 4).is_some());
+        assert!(copy_read_cost(&twice, 10, true, 2, 4).is_some());
+        // A short chunk retried (the planted G-3 mutant).
+        assert!(copy_read_cost(&[(0, 4), (4, 2), (4, 2)], 6, true, 2, 4).is_some());
+        // Reads past the end without a shrink.
+        assert!(copy_read_cost(&[(0, 4), (4, 4), (8, 2)], 8, false, 4, 4).is_some());
+    }
+
+    #[test]
+    fn copy_read_cost_allows_the_dropped_in_flight_window() {
+        // Ended on a non-empty short chunk at 6; chunk 8.. was in flight.
+        let r = [(0, 4), (8, 4), (4, 2)];
+        assert_eq!(copy_read_cost(&r, 6, true, 2, 4), None);
+        // Ended on an empty short chunk at 4 (the file ends there).
+        let r = [(0, 4), (4, 0), (8, 4)];
+        assert_eq!(copy_read_cost(&r, 4, true, 2, 4), None);
+        // More dropped chunks than can be in flight behind the short one.
+        let r = [(0, 4), (8, 4), (12, 4), (4, 2)];
+        assert!(copy_read_cost(&r, 6, true, 2, 4).is_some());
+        assert_eq!(copy_read_cost(&r, 6, true, 3, 4), None);
+        // A dropped chunk larger than request_size, or two reads at the end.
+        assert!(copy_read_cost(&[(0, 4), (8, 5), (4, 2)], 6, true, 2, 4).is_some());
+        assert!(copy_read_cost(&[(0, 4), (4, 0), (4, 0)], 4, true, 4, 4).is_some());
+    }
+
+    #[test]
+    fn clamped_piece_is_the_range_cut_at_the_end_of_one_version() {
+        let old = Bytes::from_static(b"0123456789");
+        let new = Bytes::from_static(b"abcdef");
+        let vs = [old.clone(), new.clone()];
+        // Range 4..8 resolved at open (old, 10 bytes), read after the
+        // shrink to 6 bytes: "ef" (G-7: what fsspec returns).
+        assert!(clamped_piece_ok(&vs, 4, 8, b"ef"));
+        assert!(clamped_piece_ok(&vs, 4, 8, b"4567"));
+        assert!(clamped_piece_ok(&vs, 7, 9, b""));
+        // Torn across the two versions, cut at the new end: accepted, as
+        // for every unpinned read (`Versions::matches_torn`).
+        assert!(clamped_piece_ok(&vs, 4, 8, b"45"));
+        // A shifted piece (the planted G-7 mutant), a hole, a short read
+        // inside the version read: all rejected.
+        assert!(!clamped_piece_ok(&vs, 4, 8, b"cd"));
+        assert!(!clamped_piece_ok(&vs, 4, 8, b"56"));
+        assert!(!clamped_piece_ok(&vs, 4, 8, b"e"));
+        assert!(!clamped_piece_ok(&vs, 4, 8, b"456"));
+        assert!(!clamped_piece_ok(&vs, 7, 9, b"f"));
+        // Only versions from the one seen at open onward: a piece of a
+        // version replaced before the open does not count.
+        assert!(!clamped_piece_ok(&[new], 0, 4, b"0123"));
+    }
 }

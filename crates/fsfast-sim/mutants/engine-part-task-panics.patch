@@ -1,0 +1,22 @@
+Mutant: engine-part-task-panics
+Tier: simulator
+Source: docs/dst/phase1-status.md G-4 (planted mutant of the close-out); findings.md H-p1-003
+What: a real assert! panic in a run_parts part task: must surface (only injected "simulated panic of task" payloads may be absorbed by the engine world)
+Check: dst engine 300 MUTANT-G4
+
+--- a/crates/fsfast-engine/src/parallel.rs
++++ b/crates/fsfast-engine/src/parallel.rs
+@@ -252,7 +252,12 @@
+             };
+             let off = next;
+             let fut = start(off, len);
+-            let part = async move { (off, len, fut.await, guard) };
++            let third = off == range.start + 2 * part_size; // MUTANT
++            let part = async move {
++                let res = fut.await;
++                assert!(!third, "MUTANT-G4: a real panic in the third part task");
++                (off, len, res, guard)
++            };
+             if speculative {
+                 fsfast_core::task::spawn_into(&mut set, crate::tune::signals::speculative(part));
+             } else {

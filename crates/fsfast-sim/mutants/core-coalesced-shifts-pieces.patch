@@ -1,0 +1,23 @@
+Mutant: core-coalesced-shifts-pieces
+Tier: simulator
+Source: docs/dst/phase1-status.md G-7 (planted mutant of the close-out); findings.md F-p1-003 "Close-out (G-7)"
+What: read_ranges_coalesced_within shifts the members of a short merged read left by the missing bytes (the F-p1-003 failure mode: pieces matching no version)
+Check: dst core 30000 [unpinned-short-read-accepted]
+
+--- a/crates/fsfast-core/src/fs.rs
++++ b/crates/fsfast-core/src/fs.rs
+@@ -545,8 +545,12 @@
+             if r.end <= r.start {
+                 continue;
+             }
+-            let s = (r.start - range.start) as usize;
+-            let e = ((r.end - range.start) as usize).min(data.len());
++            // MUTANT: a short merged read shifts its members left by the missing bytes
++            let short = ((range.end - range.start) as usize).saturating_sub(data.len());
++            let s = ((r.start - range.start) as usize).saturating_sub(short);
++            let e = ((r.end - range.start) as usize)
++                .saturating_sub(short)
++                .min(data.len());
+             if s < e {
+                 out[i] = data.slice(s..e);
+             }

@@ -214,6 +214,11 @@ pub struct Cost {
     /// Per client operation: `(read_at calls, bytes returned by read_at,
     /// peak bytes requested by its read_at calls in flight)`.
     pub per_op: BTreeMap<u64, (u64, u64, u64)>,
+    /// Per client operation: every `read_at` that returned data, as
+    /// `(offset, bytes returned)` in completion order. The cost oracle of a
+    /// chunked copy needs the offsets to tell the chunks it wrote from the
+    /// in-flight chunks it legitimately dropped (F-p1-003, G-3).
+    pub per_op_reads: BTreeMap<u64, Vec<(u64, u64)>>,
 }
 
 /// State shared by a Phase 1 [`crate::simfs::SimFs`] and its handles.
@@ -456,7 +461,13 @@ impl SimCtx {
             sometimes(&self.sim, "fault:timing");
             tokio::time::sleep(d).await;
         }
-        if faults && self.cfg.stall.0 > 0.0 && lat.chance(self.cfg.stall.0) {
+        // A granted stall extends the liveness bound by its length; the
+        // stall budget keeps that extension bounded (`Sim::grant_stall`).
+        if faults
+            && self.cfg.stall.0 > 0.0
+            && lat.chance(self.cfg.stall.0)
+            && self.sim.grant_stall(self.cfg.stall.1)
+        {
             sometimes(&self.sim, "fault:hang");
             self.sim
                 .trace()
@@ -694,6 +705,10 @@ impl ReadHandle for SimReadHandle {
             c.bytes_read += b.len() as u64;
             if let Some(op) = op {
                 c.per_op.entry(op).or_default().1 += b.len() as u64;
+                c.per_op_reads
+                    .entry(op)
+                    .or_default()
+                    .push((offset, b.len() as u64));
             }
         }
         r

@@ -211,3 +211,65 @@ async fn server_timeout_and_secondary_location() {
     assert_eq!(s.path, "/acct-secondary/c/x");
     assert_eq!(s.query, "timeout=17");
 }
+
+/// ADR-0004 step 4: with live hints (`TunedHints` + `HintsView`) the
+/// filesystem's and a handle's `io_hints()` equal what the backend computed
+/// and copied before: `request_size`/`max_concurrency` from the options,
+/// 1 MiB / 32 MiB coalescing, and an open-time `block_size` replacing
+/// `request_size` (`0` counted as 1).
+#[tokio::test]
+async fn live_hints_equal_the_copied_values() {
+    use fsfast_core::{IoHints, ReadOptions};
+    let mock = Mock::start(|s: &Seen| {
+        if s.method == "HEAD" && s.path == "/acct/c/b" {
+            return Reply::new(200)
+                .header("content-length", "10")
+                .header("etag", "\"0x1\"")
+                .header("last-modified", "Wed, 09 Dec 2026 10:00:00 GMT")
+                .header("x-ms-blob-type", "BlockBlob");
+        }
+        Reply::new(500)
+    })
+    .await;
+    for (extra, rs, mc) in [
+        (vec![], 8 << 20, 16),
+        (
+            vec![
+                ("request_size", Value::Int(1 << 20)),
+                ("max_concurrency", Value::Int(3)),
+            ],
+            1 << 20,
+            3,
+        ),
+    ] {
+        let fs = fs(&mock, &extra);
+        let old = IoHints {
+            request_size: rs,
+            max_concurrency: mc,
+            coalesce_gap: 1 << 20,
+            max_coalesced: 32 << 20,
+        };
+        assert_eq!(fs.io_hints(), old);
+        for (bs, want) in [(None, rs), (Some(0), 1), (Some(4096), 4096)] {
+            let h = fs
+                .open_read(
+                    "c/b",
+                    &ReadOptions {
+                        block_size: bs,
+                        ..ReadOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(h.size(), 10);
+            assert_eq!(
+                h.io_hints(),
+                IoHints {
+                    request_size: want,
+                    ..old
+                },
+                "block_size {bs:?}"
+            );
+        }
+    }
+}

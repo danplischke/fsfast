@@ -1,0 +1,17 @@
+Mutant: engine-blocks-slice
+Tier: simulator
+Source: docs/dst/phase1-candidates.md, Review: mutation check
+What: block cache returns slice(0..n) of the cached block instead of slice(off..off+n)
+Check: dst engine 500 [reader-integrity]
+
+--- a/crates/fsfast-engine/src/reader/blocks.rs
++++ b/crates/fsfast-engine/src/reader/blocks.rs
+@@ -296,7 +296,7 @@
+         }
+         let off = (pos - first * bs) as usize;
+         let out = match self.block_data(first).await {
+-            Ok(b) => b.slice(off..off + n),
++            Ok(b) => b.slice(0..n), // MUTANT: offset ignored
+             Err(e) => {
+                 self.forget_failed(first, last);
+                 return Err(e);

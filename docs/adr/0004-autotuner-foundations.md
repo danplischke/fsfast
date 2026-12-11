@@ -1131,10 +1131,10 @@ accepted for A0b implementation.
 
 ## A0b implementation notes (deviations from this ADR, with reasons)
 
-A0b (track `a0b-signals`) implemented steps 1, 5, 6, 7 and 8 of §9. Steps
-2 (one range planner), 3 (`localio` extension) and 4 (`TunedHints`) were
-not part of this track and are not implemented; nothing below depends on
-them. Where the implementation differs from the text above:
+A0b (track `a0b-signals`) implemented steps 1, 5, 6, 7 and 8 of §9. Track
+`a0b-adr-steps` then implemented steps 2 (one range planner), 3 (`localio`
+extension) and 4 (`TunedHints`); notes 14-21 cover those. Where the
+implementation differs from the text above:
 
 1. **Waiter flag: a `speculative` scope instead of a `Demand` scope.**
    §7 has demand reads set a scope. The implementation inverts it: a
@@ -1143,10 +1143,15 @@ them. Where the implementation differs from the text above:
    request outside it counts as having a waiter. Reason: every entry point
    that is not a prefetch (`cat_file`, `cat_ranges`, `info`, uploads, ...)
    is a demand, and marking the one speculative site is smaller and cannot
-   miss a demand path. The block cache's prefetch in `reader/blocks.rs` is
-   not wrapped yet (that file belongs to the concurrent DST track), so its
-   requests count as demand; app-limited counts are a lower bound until
-   then.
+   miss a demand path. The block cache's background prefetch
+   (`reader/blocks.rs`, `maybe_prefetch`) uses the same
+   `Fetch::spawn_speculative`, and `parallel::run_parts` re-enters the
+   scope for each part it spawns when its caller is speculative (task-locals
+   are not inherited by spawned tasks), so a large prefetched block's
+   parallel parts count as app-limited too. App-limited counts are exact
+   for every engine prefetch (tests `tune::signals::tests::
+   block_cache_prefetch_is_speculative`,
+   `large_block_prefetch_parts_are_speculative`).
 2. **`EndpointEntry` has no `hints` field** (that is `TunedHints`, step 4).
 3. **`EndpointRegistry::after_fork` is an `unsafe fn` and is not called
    from fsfast-py.** A0b gives every client its own `legacy()` registry, so
@@ -1190,9 +1195,83 @@ them. Where the implementation differs from the text above:
     backend's hints (what the backend does today); planned splits record
     the page-aligned spans actually requested.
 13. **`fsf --record PATH`** writes one trace per filesystem built by the
-    command (`PATH`, then `PATH.2`, ...), with paths as ordinals. The
-    Python `--record` hook is not implemented (the CLI covers bench
-    workloads; Python recording waits for A1's tooling).
+    command (`PATH`, then `PATH.2`, ...), with paths as ordinals. Python
+    has the same hook: `fsfast.tuning.record(PATH, keep_paths=False)` (a
+    context manager; also `start_recording`/`stop_recording`, and
+    `FSFAST_RECORD=PATH` at import for unmodified programs) wraps every
+    filesystem *built* while it is active, with the same file naming.
+    Writer-side compression is gzip for a `.gz` path (`flate2`, pure-Rust
+    backend, already in the dependency tree), not zstd: zstd would add a
+    C library to every wheel. Stopping writes each `End` line; events of
+    handles still open after that are dropped (`Recorder` writes nothing
+    after `End`). A forked child neither writes to the parent's traces nor
+    records new filesystems.
+14. **SMB and SFTP handles keep negotiated hints (step 4).** Both
+    filesystems hold their fs-level `io_hints()` in a `TunedHints`, but
+    their handles still report the hints derived from the negotiated
+    shape (SMB `IoShape::hints()` from the negotiated read/write sizes and
+    credits; SFTP from the lease's chunk size). Those values come from the
+    server per connection, not from the client's knobs, so a live
+    `TunedHints` value would be wrong for them. They join the live path
+    when A1 tunes them, through a `HintOverrides` built from the
+    negotiated shape.
+15. **Range planner additions (step 2).** `RangePolicy::coalesce(gap,
+    max_len)` is a `const fn` with exactly `coalesce_ranges`'s semantics
+    (`max_len` not clamped), so the `coalesce_ranges` wrapper is
+    byte-identical even for `max_len == 0`. `RangePolicy::plain(&hints)`
+    clamps `max_coalesced` to at least 1, as every old call site did. The
+    guard's floor is the public constant `range::GUARD_MIN_BRIDGED` (64
+    KiB, the old fsfast-py `MIN_BRIDGED_GAP`).
+16. **The guard's byte budget saturates (F-a0-015).** The old fsfast-py
+    planner added `useful + want` unchecked and panicked in debug builds
+    (wrapped in release) for open-ended ranges such as `cat_ranges([p,
+    p], [0, 0], [None, None])` (two `0..u64::MAX` reads). `plan_ranges`
+    uses `saturating_add`. That is the only output difference from the
+    old function, and it applies only to inputs on which the old function
+    overflowed. The proptest oracle reproduces the old function with
+    `checked_add` and skips (`prop_assume`) exactly those inputs.
+17. **Kani (step 2): harnesses written, not tractable, not in CI.**
+    `range::kani_proofs` holds `plan_ranges_two` and `plan_ranges_three`,
+    which assert the §9 properties for fully symbolic ranges and policy.
+    With Kani 0.68 / CBMC 6.11 on a 4-core machine, neither finished:
+    `plan_ranges_three` ran more than 50 min, and `plan_ranges_two` more
+    than 24 CPU-min even with kissat. A variant that limited every value
+    to `0..=6` or the last three values below `u64::MAX` (two ranges) also
+    ran more than 28 min. Because bounding the values did not help, the
+    cost is symbolic execution and not the solver: most likely
+    `sort_by_key` over a `Vec` whose length is symbolic after the
+    empty-range filter. The same properties are covered by the
+    `range_planner.rs` proptests, which were checked by planting bugs.
+    Making Kani tractable (stub the sort with a verified small-N model
+    under `-Z stubbing`, as the SMB2 harnesses do for other std code) is
+    left open. `fsfast-core` is not in the Kani CI matrix.
+18. **`MemLocalIo` model choices (step 3).** The umask is a fixed 0o022.
+    New files are 0o666 and directories 0o777 before the umask, or the
+    `OpenOptions::mode` / `create_dir_all_mode` mode when one is given.
+    Only a symlink as the *final* path component is followed or refused
+    (`no_follow` gives `ELOOP`). A symlink anywhere in a parent component
+    gives `Unsupported`, so a world cannot silently depend on unmodelled
+    behaviour. Symlink chains stop after 40 hops with `ELOOP`. The root
+    reports owner 0 and mode 0o755. `MemLocalIo::set_current_uid`,
+    `set_owner` and `set_mode` let worlds model a foreign owner and
+    group-writable files.
+19. **The `localio::read_dir` seam sorts in both paths.** The real-disk
+    path and the sim path both sort by the name's encoded bytes, so
+    callers never depend on a `LocalIo` implementation's order. New
+    `LocalIo` methods have defaults: `read_dir` returns `Unsupported`,
+    `symlink_metadata` delegates to `metadata`, `create_dir_all_mode`
+    ignores the mode and `current_uid` returns `None`. Existing
+    implementers keep compiling. `fsfast-sim`'s `ProbedLocalIo` uses
+    these defaults for now (DST track follow-up: forward the four
+    methods).
+20. **Azure `cat_file` reads its part size from the hints snapshot.** The
+    old code read `cfg.request_size`, and the snapshot holds that same
+    value until A1 changes it, so the change has no effect in A0b.
+21. **Handles take one `HintsView::snapshot()` per operation.** Inside
+    `fetch_window`/`get_file`, the internal `RangeReader`s are built from
+    that one snapshot (`HintsView::new(base, HintOverrides::default())`),
+    so a whole operation sees one set of values. `TunedHints::set` is
+    `pub(crate)` with no caller until A1a.
 
 ## Appendix A: findings raised while writing this ADR
 

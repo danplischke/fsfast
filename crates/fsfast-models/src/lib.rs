@@ -168,12 +168,19 @@ pub fn expect_caught(mutant: &str, check: impl FnOnce()) -> String {
     // run in parallel threads that share the hook.
     // Nothing observes the model's state after a failure: unwind safety
     // is moot.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)) {
+    let msg = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)) {
         Ok(()) => panic!("mutant `{mutant}` survived: the model did not catch it"),
         Err(e) => e
             .downcast_ref::<String>()
             .cloned()
             .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_string()))
             .unwrap_or_else(|| "(non-string panic)".to_string()),
-    }
+    };
+    // One line per catch, for the mutant report of scripts/dst/mutants.py
+    // (shown with `--nocapture`).
+    eprintln!(
+        "fsfast-models: mutant `{mutant}` caught: {}",
+        msg.lines().next().unwrap_or_default()
+    );
+    msg
 }

@@ -52,6 +52,7 @@ use fsfast_core::{
 };
 use fsfast_engine::reader::CacheMode;
 use fsfast_engine::stats::OpKind;
+use fsfast_engine::tune::hints::{HintOverrides, HintsView, TunedHints};
 use fsfast_engine::tune::pins::{Knob, KnobReport, PinRule};
 use fsfast_engine::tune::registry::TuneContext;
 use fsfast_http_transport::header::CONTENT_TYPE;
@@ -106,7 +107,9 @@ struct Inner {
     cache_type: String,
     cache_options: Option<Options>,
     encoded: bool,
-    hints: IoHints,
+    /// Live hints (ADR-0004 section 2): every operation takes one
+    /// snapshot at its start; handles read them through a `HintsView`.
+    hints: Arc<TunedHints>,
     /// Where each supplied option came from (empty for `with_client`).
     sources: OptionSources,
 }
@@ -197,11 +200,14 @@ impl HttpFileSystem {
         inner.cache_type = cache_type;
         inner.cache_options = cache_options;
         inner.encoded = encoded;
-        inner.hints.request_size = if block_size > 0 {
-            block_size
-        } else {
-            DEFAULT_BLOCK_SIZE
-        };
+        inner.hints = TunedHints::new(IoHints {
+            request_size: if block_size > 0 {
+                block_size
+            } else {
+                DEFAULT_BLOCK_SIZE
+            },
+            ..inner.hints.snapshot()
+        });
         Ok(fs)
     }
 
@@ -230,11 +236,11 @@ impl HttpFileSystem {
                 cache_type: "bytes".to_owned(),
                 cache_options: None,
                 encoded: false,
-                hints: IoHints {
+                hints: TunedHints::new(IoHints {
                     request_size: DEFAULT_BLOCK_SIZE,
                     max_concurrency: concurrency,
                     ..IoHints::default()
-                },
+                }),
                 sources: OptionSources::default(),
             }),
         }
@@ -244,6 +250,7 @@ impl HttpFileSystem {
     /// every value is the one the options give; only sources are new.
     pub fn knobs(&self) -> KnobReport {
         let i = &self.inner;
+        let h = i.hints.snapshot();
         let d = IoHints::default();
         let conns = HttpConfig::default().max_connections_per_host;
         KnobReport::build(
@@ -253,12 +260,12 @@ impl HttpFileSystem {
             &[
                 (
                     Knob::RequestSize,
-                    i.hints.request_size as u64,
+                    h.request_size as u64,
                     DEFAULT_BLOCK_SIZE as u64,
                 ),
                 (
                     Knob::StreamsPerRead,
-                    i.hints.max_concurrency as u64,
+                    h.max_concurrency as u64,
                     conns.clamp(1, DEFAULT_CONCURRENCY) as u64,
                 ),
                 (
@@ -266,8 +273,8 @@ impl HttpFileSystem {
                     i.client.config().max_connections_per_host as u64,
                     conns as u64,
                 ),
-                (Knob::CoalesceGap, i.hints.coalesce_gap, d.coalesce_gap),
-                (Knob::MaxCoalesced, i.hints.max_coalesced, d.max_coalesced),
+                (Knob::CoalesceGap, h.coalesce_gap, d.coalesce_gap),
+                (Knob::MaxCoalesced, h.max_coalesced, d.max_coalesced),
             ],
         )
     }
@@ -440,7 +447,8 @@ impl HttpFileSystem {
         if range.is_empty() {
             return Ok(Bytes::new());
         }
-        let part = self.inner.hints.request_size.max(1) as u64;
+        let hints = self.inner.hints.snapshot();
+        let part = hints.request_size.max(1) as u64;
         let (start, want_end) = match range {
             ByteRange::Suffix(_) => return self.fetch_single(url, range).await,
             ByteRange::Full => (0, None),
@@ -520,7 +528,7 @@ impl HttpFileSystem {
             etag.as_deref(),
             true,
             true,
-            self.inner.hints,
+            HintsView::new(self.inner.hints.clone(), HintOverrides::default()),
         ));
         let len = usize::try_from(end - start)
             .map_err(|_| Error::new(ErrorKind::Io, "range does not fit in memory"))?;
@@ -531,7 +539,7 @@ impl HttpFileSystem {
             got_end,
             &mut buf[data.len()..],
             part as usize,
-            self.inner.hints.max_concurrency,
+            hints.max_concurrency,
             None,
         )
         .await?;
@@ -623,7 +631,8 @@ impl HttpFileSystem {
         remote: &str,
         w: &mut (impl tokio::io::AsyncWrite + Unpin),
     ) -> Result<()> {
-        let part = self.inner.hints.request_size.max(1) as u64;
+        let hints = self.inner.hints.snapshot();
+        let part = hints.request_size.max(1) as u64;
         let first = ByteRange::Bounded {
             start: 0,
             end: part,
@@ -645,7 +654,7 @@ impl HttpFileSystem {
                             etag.as_deref(),
                             true,
                             true,
-                            self.inner.hints,
+                            HintsView::new(self.inner.hints.clone(), HintOverrides::default()),
                         );
                         let handle = &handle;
                         // In-order writes with up to `max_concurrency` parts
@@ -656,7 +665,7 @@ impl HttpFileSystem {
                                     handle.read_at(r.start, (r.end - r.start) as usize).await
                                 },
                             ))
-                            .buffered(self.inner.hints.max_concurrency.max(1));
+                            .buffered(hints.max_concurrency.max(1));
                         while let Some(p) = parts.next().await {
                             w.write_all(&p?).await?;
                         }
@@ -740,7 +749,7 @@ impl FileSystem for HttpFileSystem {
     }
 
     fn io_hints(&self) -> IoHints {
-        self.inner.hints
+        self.inner.hints.snapshot()
     }
 
     async fn info(&self, path: &str) -> Result<FileInfo> {
@@ -765,6 +774,7 @@ impl FileSystem for HttpFileSystem {
     /// shadow each other in hash order), and a page is not listed again
     /// through `./` links (fsspec would recurse forever).
     async fn find(&self, path: &str, opts: &FindOptions) -> Result<Vec<FileInfo>> {
+        let hints = self.inner.hints.snapshot();
         let mut out: BTreeMap<String, FileInfo> = BTreeMap::new();
         let root = match self.ls_names(path).await {
             Ok(v) => Some(v),
@@ -810,7 +820,7 @@ impl FileSystem for HttpFileSystem {
                     Err(e) => Err(e),
                 }
             }))
-            .buffered(self.inner.hints.max_concurrency.max(1))
+            .buffered(hints.max_concurrency.max(1))
             .try_filter_map(|x| async move { Ok(x) })
             .try_collect()
             .await?;
@@ -857,10 +867,14 @@ impl FileSystem for HttpFileSystem {
         if opts.version.is_some() {
             return Err(Error::unsupported("reading a specific version over HTTP"));
         }
-        let mut hints = self.inner.hints;
-        if let Some(b) = opts.block_size.filter(|b| *b > 0) {
-            hints.request_size = b;
-        }
+        // A per-open `block_size` is an exact pin over the live hints.
+        let hints = HintsView::new(
+            self.inner.hints.clone(),
+            HintOverrides {
+                request_size: opts.block_size.filter(|b| *b > 0),
+                ..HintOverrides::default()
+            },
+        );
         let mut info = self.info_impl(path).await?;
         let url: Arc<str> = Arc::from(path);
         match known_size(&info) {
@@ -898,7 +912,9 @@ impl FileSystem for HttpFileSystem {
 
     async fn open_write(&self, path: &str, opts: &WriteOptions) -> Result<Box<dyn WriteHandle>> {
         let req = write::upload_request(path, opts, Method::PUT)?;
-        let threshold = opts.block_size.unwrap_or(self.inner.hints.request_size);
+        let threshold = opts
+            .block_size
+            .unwrap_or(self.inner.hints.snapshot().request_size);
         Ok(Box::new(HttpWriteHandle::new(
             self.client().clone(),
             req,

@@ -20,6 +20,16 @@ _ROOT_PATH = "/"
 #: adlfs ``_DEFAULT_BLOCK_SIZE`` (the ``blocksize`` attribute of the
 #: filesystem and of its files).
 _DEFAULT_BLOCK_SIZE = 50 * 2**20
+
+
+class _Omitted(int):
+    """adlfs's default ``blocksize`` when the caller gave none: equal to
+    ``_DEFAULT_BLOCK_SIZE`` (``fs.blocksize`` reads 50 MiB as in adlfs) but
+    distinguishable from an explicit 50 MiB, which is a user pin like any
+    other explicit value (F-a0-016)."""
+
+
+_BLOCKSIZE_OMITTED = _Omitted(_DEFAULT_BLOCK_SIZE)
 _STORAGE_SCOPE = "https://storage.azure.com/.default"
 
 
@@ -140,7 +150,7 @@ class AzureBlobFileSystem(ObjectStoreFileSystem):
         sas_token: str | None = None,
         request_session: Any = None,
         socket_timeout: Any = None,
-        blocksize: int = _DEFAULT_BLOCK_SIZE,
+        blocksize: int = _BLOCKSIZE_OMITTED,
         client_id: str | None = None,
         client_secret: str | None = None,
         tenant_id: str | None = None,
@@ -176,7 +186,10 @@ class AzureBlobFileSystem(ObjectStoreFileSystem):
             # Rust backend does for the connection).
             self.anon = os.getenv("AZURE_STORAGE_ANON", "false").lower() not in ("false", "0", "f", "")
         self.location_mode = location_mode
-        self.blocksize = blocksize
+        # The attribute is a plain int (pickles and compares as adlfs's);
+        # whether the caller gave it is kept separately.
+        self._blocksize_given = blocksize is not _BLOCKSIZE_OMITTED and blocksize is not None
+        self.blocksize = int(blocksize) if blocksize is _BLOCKSIZE_OMITTED else blocksize
         self.default_fill_cache = default_fill_cache
         self.default_cache_type = default_cache_type
         self.version_aware = version_aware
@@ -194,7 +207,7 @@ class AzureBlobFileSystem(ObjectStoreFileSystem):
             connection_string=connection_string,
             credential=_credential_option(credential),
             sas_token=sas_token,
-            blocksize=blocksize if blocksize != _DEFAULT_BLOCK_SIZE else None,
+            blocksize=blocksize if self._blocksize_given else None,
             client_id=client_id,
             client_secret=client_secret,
             tenant_id=tenant_id,
@@ -635,7 +648,10 @@ class AzureBlobFileSystem(ObjectStoreFileSystem):
         # reports adlfs's value. The caller's value travels as given and the
         # filesystem's separately (autotuner phase A0a): same effective
         # values as before.
-        instance_block = self.blocksize if self.blocksize != _DEFAULT_BLOCK_SIZE else None
+        # An explicit filesystem ``blocksize`` (even adlfs's default), or
+        # one assigned to the attribute later, pins the handle's size.
+        given = getattr(self, "_blocksize_given", False)
+        instance_block = self.blocksize if given or self.blocksize != _DEFAULT_BLOCK_SIZE else None
         f = FsfastFile(
             self,
             self._strip(path),

@@ -1,0 +1,17 @@
+Mutant: py-ancestors-not-walked
+Tier: python
+Source: scripts/dst/py-sim.sh (first Python tier)
+What: invalidate_cache does not walk the ancestors
+Check: pytest tests/python/test_dst_listings.py
+
+--- a/python/fsfast/_objstore.py
++++ b/python/fsfast/_objstore.py
+@@ -185,7 +185,7 @@
+                 self.dircache.pop("", None)
+             while p:
+                 self.dircache.pop(p, None)
+-                p = self._parent(p)
++                break
+         self._rfs.invalidate_cache(None if path is None else self._strip(path))
+ 
+     # ------------------------------------------------------------------

@@ -1,0 +1,17 @@
+Mutant: engine-uploader-offset
+Tier: simulator
+Source: docs/dst/phase1-candidates.md, Review: mutation check
+What: PartUploader reports part offsets one byte too far from part 2 on
+Check: dst engine 500 [uploader-parts]
+
+--- a/crates/fsfast-engine/src/upload.rs
++++ b/crates/fsfast-engine/src/upload.rs
+@@ -490,7 +490,7 @@
+         let len = part.len();
+         let guard = self.reserve(len).await?;
+         let sink = self.sink.clone();
+-        let offset = self.next_offset;
++        let offset = self.next_offset + u64::from(n > 1); // MUTANT: off by one
+         fsfast_core::task::spawn_into(&mut self.in_flight, async move {
+             let _guard = guard;
+             let res = sink.upload_part(n, part).await;

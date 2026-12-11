@@ -23,6 +23,7 @@ use fsfast_core::{
 };
 use fsfast_engine::parallel::{read_parallel, read_parallel_into};
 use fsfast_engine::stats::OpKind;
+use fsfast_engine::tune::hints::{HintOverrides, HintsView};
 use fsfast_http_transport::header::{HeaderName, HeaderValue, IF_MATCH};
 use fsfast_http_transport::{Method, RangeBody};
 
@@ -30,7 +31,6 @@ use crate::client::Query;
 use crate::info::BlobProps;
 use crate::path::split_path;
 use crate::{AzureBlobFileSystem, Shared};
-use fsfast_core::FileSystem as _;
 
 /// How a handle's reads are tied to the blob version it opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,7 +153,7 @@ pub(crate) struct BlobReader {
     path: String,
     info: FileInfo,
     pin: Pin,
-    hints: IoHints,
+    hints: HintsView,
 }
 
 #[async_trait]
@@ -163,7 +163,7 @@ impl ReadHandle for BlobReader {
     }
 
     fn io_hints(&self) -> IoHints {
-        self.hints
+        self.hints.snapshot()
     }
 
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
@@ -247,11 +247,11 @@ impl ReadHandle for AzureReadHandle {
     }
 
     fn io_hints(&self) -> IoHints {
-        self.inner.hints
+        self.inner.hints.snapshot()
     }
 
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
-        let hints = self.inner.hints;
+        let hints = self.inner.hints.snapshot();
         let part = hints.request_size.max(1);
         let size = self.inner.info.size;
         let end = offset.saturating_add(len as u64).min(size);
@@ -334,10 +334,14 @@ impl AzureBlobFileSystem {
             (None, Some(e)) if opts.pin_version => Pin::IfMatch(e.clone()),
             _ => Pin::None,
         };
-        let mut hints = self.io_hints();
-        if let Some(b) = opts.block_size {
-            hints.request_size = b.max(1);
-        }
+        // A per-open `block_size` is an exact pin over the live hints.
+        let hints = HintsView::new(
+            self.sh.hints.clone(),
+            HintOverrides {
+                request_size: opts.block_size.map(|b| b.max(1)),
+                ..HintOverrides::default()
+            },
+        );
         let info = props.to_info(p.container, self.sh.cfg.version_aware);
         Ok(AzureReadHandle {
             inner: Arc::new(BlobReader {
@@ -374,7 +378,10 @@ impl AzureBlobFileSystem {
                 return h.read_at(r.start, (r.end - r.start) as usize).await;
             }
         };
-        let part = self.sh.cfg.request_size as u64;
+        // One snapshot for the whole operation (`request_size` is
+        // `cfg.request_size` until a tuner moves it).
+        let hints = self.sh.hints.snapshot();
+        let part = hints.request_size as u64;
         let first_end = match end {
             Some(e) if e - start <= part * 2 => e,
             _ => start + part,
@@ -413,7 +420,6 @@ impl AzureBlobFileSystem {
             (_, Some(e)) => Pin::IfMatch(e.clone()),
             _ => Pin::None,
         };
-        let hints = self.io_hints();
         let reader: Arc<dyn ReadHandle> = Arc::new(BlobReader {
             sh: self.sh.clone(),
             container: p.container.to_owned(),
@@ -421,7 +427,7 @@ impl AzureBlobFileSystem {
             path: full,
             info: props.to_info(p.container, self.sh.cfg.version_aware),
             pin,
-            hints,
+            hints: HintsView::new(self.sh.hints.clone(), HintOverrides::default()),
         });
         let len = (want_end - start) as usize;
         // One buffer for the whole result: the first part is copied in, the

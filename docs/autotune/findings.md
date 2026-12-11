@@ -17,6 +17,8 @@ these is fixed there; a later stage fixes them test-first.
 | F-a0-012 | Python `HTTPFileSystem.open` ignored the filesystem's `cache_type` | low (parity) | fixed (`test_f_a0_012_instance_cache_type_is_used_by_open`) |
 | F-a0-013 | Invalid filesystem-level `cache_options`/`block_size` raise `ValueError` instead of pyo3's `TypeError`/`OverflowError` | low (A0a error-path behaviour change) | fixed (`test_f_a0_013_invalid_default_cache_options_raise_as_before`, `test_f_a0_013_invalid_default_block_size_raises_as_before`) |
 | F-a0-014 | SMB `pipe_file` through a handle counts `bytes_written` twice | low (stats) | open |
+| F-a0-015 | Guarded `cat_ranges` planner overflows on open-ended ranges (debug panic, release wrap) | low | fixed (`f_a0_015_guarded_plan_of_open_ended_ranges`, `range_planner::f_a0_015_*`) |
+| F-a0-016 | Python Azure drops an explicit `blocksize` equal to adlfs's default (50 MiB) | low (parity; pin provenance for A1a) | fixed (`test_azure_explicit_blocksize_is_user_pinned[52428800]`) |
 
 F-a0-001 through F-a0-003 were raised while writing ADR-0004 and moved here
 from its appendix A when this file was created (A0b).
@@ -396,6 +398,65 @@ twice.**
   correct, because the outer `pipe_file` record carries 0 bytes on the
   handle path.
 - *Severity:* low (observation only).
+
+**F-a0-015: the guarded `cat_ranges` planner overflows its requested-bytes
+sum on open-ended ranges.**
+
+- *Location:* fsfast-py's private `ops::plan_ranges` (before ADR-0004
+  step 2) computed `*useful + want` and `*useful += want` with plain `+`.
+  `read_ranges_guarded` builds that plan *before* it checks for open-ended
+  ranges, and fsspec's `end=None` reaches it as `end == u64::MAX`.
+- *Evidence:* `fs.cat_ranges([p, p], [0, 0], [None, None])` on any
+  filesystem (local file of 10 KiB) with the pre-change debug wheel raises
+  `PanicException: attempt to add with overflow`; the post-change wheel
+  returns both 10240-byte results. Rust: the unit test
+  `ops::tests::f_a0_015_guarded_plan_of_open_ended_ranges` failed on the old
+  function (`ops.rs:813: attempt to add with overflow`) and passes on the
+  core planner. In release builds the sum wraps instead; the wrapped budget
+  can refuse a hole the rule bridges only when a group's members sum above
+  `u64::MAX` within `max_len`, i.e. with `max_coalesced` near 2^62 or more
+  (`range_planner::f_a0_015_saturating_budget` pins such a case). No
+  backend's hints come near that, so release wheels were not affected.
+- *Fix:* the one range planner (`fsfast_core::plan_ranges`, ADR-0004
+  step 2) saturates. The property test `guarded_equals_old_py` compares it
+  with a verbatim copy of the old function on every input on which the old
+  function did not overflow; `f_a0_015_open_ended_ranges_do_not_overflow`
+  covers the overflow case.
+- *Severity:* low (debug builds, e.g. `maturin develop`, and absurd hint
+  values only).
+
+**F-a0-016: Python Azure drops an explicit `blocksize` equal to adlfs's
+default (50 MiB).**
+
+- *Location:* `python/fsfast/_azure.py`, `AzureBlobFileSystem.__init__`
+  (`blocksize=blocksize if blocksize != _DEFAULT_BLOCK_SIZE else None`) and
+  `_open` (`instance_block = self.blocksize if self.blocksize !=
+  _DEFAULT_BLOCK_SIZE else None`). The class default doubled as the
+  "omitted" sentinel.
+- *Evidence:* with the pre-fix package, `AzureBlobFileSystem(account_name=
+  "devstoreaccount1", anon=True, blocksize=50 * 2**20)` reports
+  `stats()["tuner"]["knobs"]["upload_chunk_size"] == {"value": 8388608,
+  "source": "default", ...}` and its handles get no block size, while
+  `blocksize=49 * 2**20` reports `{"value": 51380224, "source":
+  "user-pinned"}` and sizes the handles. adlfs uses the explicit value in
+  both cases. `tests/python/test_a0b_closeout.py::
+  test_azure_explicit_blocksize_is_user_pinned[52428800]` failed before the
+  fix (`source == "default"`) and passes after it; the `[51380224]` case
+  and `test_azure_omitted_blocksize_keeps_backend_defaults` passed before
+  and after.
+- *Fix:* the signature default is `_BLOCKSIZE_OMITTED`, an `int` subclass
+  equal to 50 MiB, so `fs.blocksize` still reads 50 MiB (a plain `int`)
+  when omitted; an explicit value of any size, 50 MiB included, is
+  forwarded and pins the handles' block size, exactly as a 49 MiB value
+  already did. A `blocksize` assigned to the attribute after construction
+  still applies as before.
+- *Behaviour change:* only for callers that pass `blocksize=50 * 2**20`
+  explicitly: their uploads use 50 MiB blocks and their handles a 50 MiB
+  block size (adlfs parity, and what any other explicit value does), and
+  the knob is reported `user-pinned`, so A1a's safety rule 1 leaves it
+  alone. Omitted `blocksize` is unchanged (8 MiB backend defaults, wire
+  baselines of `test_wire_identical[azure]` unchanged).
+- *Severity:* low.
 
 ## Fix-stage triage verdicts (not bugs)
 

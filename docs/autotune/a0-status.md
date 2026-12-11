@@ -40,13 +40,16 @@ Behaviour changes after A0b, made on purpose in the fix stage:
   the A0b no-change rule.
 - F-a0-013 restores the pre-A0a exception types.
 
-ADR steps not implemented in A0b (ADR "A0b implementation notes"): step 2
-(one range planner, `RangePolicy`), step 3 (`localio` extension:
-`read_dir`, no-follow, owner/mode) and step 4 (`TunedHints`). The PLAN A0b
-row does not list them, but the ADR table assigns them to A0b. They are
-needed before A1a/A1b (loop 6 at every coalescing site, live `io_hints()`)
-and A3. `EndpointRegistry::after_fork` is not wired: registries are
+ADR steps 2, 3 and 4 (track `a0b-adr-steps`; ADR "A0b implementation
+notes" 14-21). `EndpointRegistry::after_fork` is not wired: registries are
 per-client until A2b, so no registry is shared across a fork yet.
+
+| ADR §9 step | Status | Evidence |
+|---|---|---|
+| 2: one range planner (`range::{RangePolicy, AmplificationGuard, EmptyRanges, plan_ranges}`); all five sites moved (core `read_ranges_coalesced_within`, local handles, GCS `cat_ranges`, fsfast-py plain count and guarded plan); `coalesce_ranges` is a wrapper; fsfast-py's private planner deleted | met | `crates/fsfast-core/tests/range_planner.rs` has the old `coalesce_ranges` and the old fsfast-py `plan_ranges` copied verbatim as oracles. Each proptest runs 4,096 cases over overlapping, unsorted, empty, inverted, `u64::MAX`-ended and random inputs and edge `gap`/`max_len` values: wrapper == old, plain == old call sites, guarded == old fsfast-py, the §3 structure properties, small-gap guard == plain, plus `max_len == 0` and F-a0-003 cases. The tests were checked by planting bugs: hole `<` instead of `<=` failed 3 tests; no `useful` reset failed 2; `useful` = group hull failed 2. Each was reverted. Kani harnesses are written but not tractable (ADR note 17). F-a0-015 (debug panic, release wrap in the old guarded plan for open-ended ranges) was found and fixed test-first. |
+| 3: `localio` extension (sorted `read_dir`, `symlink_metadata`, `create_dir_all_mode`, `current_uid` behind the seam, `OpenOptions::no_follow`/`mode`, Unix owner/mode in `Metadata`; `MemLocalIo` implements all, new `LocalOpKind`s `ReadDir`, `SymlinkMetadata`, `CreateDirMode`) | met | `localio::tests::extension_on_the_real_disk` (Unix temp dir): `ELOOP` with no-follow, 0600 on create, sorted `read_dir`, 0700 `create_dir_all_mode`, `current_uid == getuid()`. `sim::extension_on_mem_local_io`: the same on `MemLocalIo`, plus a foreign owner, group-writable files, symlink loops, symlinked parents (`Unsupported`), the fault hook seeing the new kinds, and cancellation. `sim::defaulted_methods_for_old_implementers`. No production caller yet. |
+| 4: live hints (`fsfast-engine::tune::hints::{TunedHints, HintOverrides, HintsView}`) in S3, GCS, Azure, HTTP (fs and handles) and SMB, SFTP (fs level; ADR note 14) | met | One new test per HTTP backend, `live_hints_equal_the_copied_values` (S3 `tests/requests.rs`, GCS and Azure `tests/mock.rs`, HTTP `tests/http.rs`): `fs.io_hints()` and `handle.io_hints()` equal the old copied values for default options, for non-default `request_size`/`max_concurrency`, and for an open-time `block_size` of None, 0 and 4096. Planting "per-open `block_size` ignored" in S3 makes it fail; reverted. `knob_values`/`knob_report`: pass. |
+| No behaviour change: request transcripts | met | A recording proxy in front of RustFS (S3), fake-gcs, Azurite and a local HTTP server (with and without options). It captured every request (method, path, query, range and relevant headers) from the HEAD wheel and from the new wheel. Scenarios: `cat_ranges` dense, sparse, shuffled, mixed-empty and overlapping; `cat_file` full, range and suffix; `open` sequential, random, blockcache, readahead and random2, each with default options, `block_size=1 MiB` and `cache_options={"request_size": 256 KiB}`. Result: 115 scenarios, 1,943 requests, byte-identical before/after (HEAD run twice to show determinism). The scenarios are sensitive to hint changes (the `request_size` variant changes 4 scenarios per backend). Planting "per-open `block_size` ignored" in S3 left all 115 transcripts unchanged, so no Python scenario here reaches the S3 handle's per-open request-size split; the Rust test above covers that override. `pytest tests/python/test_a0a_explicit_knobs.py` with the new wheel: 20 passed, including `test_wire_identical[http, http+opts, s3, gcs, azure]`. |
 
 ## Workspace checks (this review)
 
@@ -65,7 +68,16 @@ per-client until A2b, so no registry is shared across a fork yet.
 |---|---|
 | F-a0-002, 003, 004, 005, 006, 011, 012, 013 | fixed, each checked red/green by an independent verifier |
 | F-a0-014 (SMB `pipe_file` counts `bytes_written` twice) | open, low |
+| F-a0-015 (guarded range plan overflows on open-ended ranges) | fixed test-first in `a0b-adr-steps` |
 | F-a0-001; unpickled-file provenance; NOTE-a0a-1/2/3; REV-GAP-2; OBS-1/2/3 | judged not bugs; recorded in `findings.md` "Fix-stage triage verdicts" |
+
+## Closed in the close-out (track `a0b-small`, 2026-12-11)
+
+| Gap | Status | Evidence |
+|---|---|---|
+| Block-cache prefetch not in the speculative scope (app-limited counts a lower bound; ADR A0b note 1) | closed | `reader/blocks.rs::maybe_prefetch` now uses `Fetch::spawn_speculative`; `parallel::run_parts` re-enters the scope for each part it spawns when its caller is speculative (task-locals are not inherited by `JoinSet` tasks), so a large prefetched block's parts count too, and so does a large readahead chunk. Requests are unchanged (same `read_at` calls; only the recorded `waiter` flag differs). Tests `tune::signals::tests::block_cache_prefetch_is_speculative` (1000-byte blocks) and `large_block_prefetch_parts_are_speculative` (4000-byte blocks, 1000-byte requests: block 0 in 4 demand parts, blocks 1 and 2 in 4 speculative parts each; every request is classified and each block is fetched exactly once). Planted bugs: prefetch back on `Fetch::spawn` fails both tests; parts not re-scoped in `run_parts` fails the large-block test; both reverted. `cargo test -p fsfast-engine` (with and without `--features sim`): pass. |
+| Python `--record` hook | closed | `fsfast.tuning.record(path, keep_paths=False)` (context manager), `start_recording`/`stop_recording`/`recording`, `read_trace`, and `FSFAST_RECORD=PATH` (plus `FSFAST_RECORD_KEEP_PATHS=1`) at import. Rust side `crates/fsfast-py/src/record.rs`: wraps every backend built while active in `RecordingFileSystem` (ADR-0004 §8 schema 1), one file per filesystem (`path`, `path.2`, ... as `fsf --record`), gzip when the path ends in `.gz` (writer-side, `flate2`), fork-safe (a child neither writes to nor adds to the parent's recording). The engine `Recorder` now writes nothing after `End` (`trace::tests::nothing_is_written_after_end`). Python tests (`tests/python/test_a0b_closeout.py`): `test_record_round_trips_a_trace` (results identical with and without recording; header, `ev`, `size`, `path` and `end` lines; first-appearance path ordinals; `cat_file` range recorded as `off`/`len`/`ret`, no payload; `rec.files` event counts equal the `end` line), `test_record_gzip_numbered_files_and_ordinal_paths` (complete gzip streams, `path.2`), `test_record_covers_only_filesystems_built_while_active`, `test_record_refuses_a_second_recording`, `test_record_env_hook` (subprocess). |
+| Python Azure drops an explicit `blocksize` equal to adlfs's default | closed (F-a0-016) | `_azure.py` tells an omitted `blocksize` (an `int` subclass sentinel equal to 50 MiB) from an explicit one. `test_azure_explicit_blocksize_is_user_pinned[52428800]` was red before the fix (`source: default`, value 8 MiB) and is green after (`user-pinned`, 50 MiB, handles get `defaults.block_size = 50 MiB`, as 49 MiB always did); `test_azure_omitted_blocksize_keeps_backend_defaults` (`default`, 8 MiB, no handle block size) green before and after; attribute stays a plain `int`; a later `fs.blocksize = ...` assignment still applies. Behaviour change only for an explicit 50 MiB (findings.md F-a0-016). `test_a0a_explicit_knobs.py`, `test_a0b_signals.py`: pass. |
 
 ## Open gaps
 
@@ -75,15 +87,12 @@ per-client until A2b, so no registry is shared across a fork yet.
   the fix-stage changes.
 - **`sch_netem` validation** on a runner that has it, before the netem
   backend is used in CI. `bench/netem/test_netem.py` is not in `ci.yml`.
-- **ADR steps 2, 3 and 4** (range planner, `localio` extension, live hints)
-  are not implemented.
-- **The block cache prefetch in `reader/blocks.rs` is not wrapped in the
-  speculative scope**, so app-limited counts are a lower bound (ADR A0b
-  note 1).
-- **Python `--record` hook** is not implemented (CLI `fsf --record` is).
-- **Python Azure sends `blocksize=None`** when the user explicitly passes
-  adlfs's default (50 MiB), so Rust sees it as a default and not a pin.
-  This becomes relevant with decision 8 / safety rule 1 in A1a.
+- **`fsfast-sim`'s `ProbedLocalIo`** uses the defaulted new `LocalIo`
+  methods (`read_dir` unsupported, `symlink_metadata` follows), so DST
+  worlds over it cannot use the step-3 extension yet (ADR note 19).
+- **Kani for the range planner is not tractable yet.** The harnesses exist
+  (`range::kani_proofs`), but none finished in 24-50 min of CBMC; they
+  need a stubbed sort (ADR note 17). The proptests cover the properties.
 - Open owner decisions 6-12 (PLAN §13) are not decided. A0a/A0b do not
   depend on their answers (ADR §13): both pin kinds sit behind one switch
   (`ConcurrencyPins`, now `exact`).
