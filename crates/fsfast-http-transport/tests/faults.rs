@@ -322,6 +322,76 @@ async fn read_timeout_does_not_cut_off_large_uploads_to_slow_readers() {
     assert_eq!(c.stats().snapshot().bytes_written, len as u64);
 }
 
+/// The S3 regression: a 16 MiB in-memory body (S3's default part size) to a
+/// slow reader. Bodies up to 16 MiB used to go to reqwest as one opaque
+/// buffer whose progress the idle clock could not see, so the read timeout
+/// became a deadline for the whole upload: every part whose transfer took
+/// longer than `read_timeout` (16 streams sharing 100 Mbit/s) failed once.
+/// Here the server takes ~4 s to read the body; the timeout is 1 s.
+#[tokio::test]
+async fn read_timeout_does_not_cut_off_16_mib_uploads_to_slow_readers() {
+    let addr = throttled_server(Some(Duration::from_millis(10))).await;
+    let url = format!("http://{addr}/up");
+    let len = 16 << 20;
+    let body = bytes::Bytes::from(vec![4u8; len]);
+    for max_redirects in [None, Some(10)] {
+        // `None`: redirects disabled, as the S3 client configures it.
+        let c = HttpClient::new(HttpConfig {
+            read_timeout: Some(Duration::from_secs(1)),
+            max_retries: 0,
+            max_redirects,
+            ..HttpConfig::default()
+        })
+        .unwrap();
+        let started = std::time::Instant::now();
+        let resp = c
+            .send(Request::put(&url).unwrap().body(body.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("redirects {max_redirects:?}: {e:?}"));
+        assert_eq!(resp.bytes().await.unwrap(), format!("got {len}").as_bytes());
+        assert!(
+            started.elapsed() > Duration::from_secs(1),
+            "the upload must outlast the timeout: {:?}",
+            started.elapsed()
+        );
+        let s = c.stats().snapshot();
+        assert_eq!((s.errors, s.retries), (0, 0), "{max_redirects:?}: {s:?}");
+    }
+}
+
+/// A server that stops reading mid-body and never answers is still a
+/// timeout (and counted as an error), whatever the body's size.
+#[tokio::test]
+async fn read_timeout_detects_a_server_that_stops_reading_the_body() {
+    let addr = silent_server().await;
+    let c = HttpClient::new(HttpConfig {
+        read_timeout: Some(Duration::from_millis(500)),
+        max_retries: 1,
+        max_redirects: None,
+        ..HttpConfig::default()
+    })
+    .unwrap();
+    let started = std::time::Instant::now();
+    let e = c
+        .send(
+            Request::put(&format!("http://{addr}/x"))
+                .unwrap()
+                .body(bytes::Bytes::from(vec![1u8; 16 << 20])),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Timeout, "{e:?}");
+    // Two attempts, each cut off once the buffers between client and
+    // server are full and nothing moves for 500 ms.
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let s = c.stats().snapshot();
+    assert_eq!((s.errors, s.retries), (2, 1), "{s:?}");
+}
+
 /// 12 chunks of 1000 bytes, one every 100 ms: 1.2 s in total, never idle
 /// for long.
 fn slow_upload() -> impl futures::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static {

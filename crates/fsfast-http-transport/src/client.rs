@@ -326,7 +326,10 @@ impl HttpClient {
         record.limit_at_issue = u32::try_from(permit.limit_at_issue()).unwrap_or(u32::MAX);
         record.waiter = !is_speculative();
         let activity = Activity::new();
-        let (body, explicit_len) = req.body.to_reqwest(&inner.stats, &activity)?;
+        let follows_redirects = inner.config.max_redirects.is_some_and(|n| n > 0);
+        let (body, explicit_len) =
+            req.body
+                .to_reqwest(&inner.stats, &activity, follows_redirects)?;
         // hyper sends no Content-Length for an empty body, but RFC 9110 §8.6
         // wants one when the method gives the content a meaning (aiohttp
         // and curl send `Content-Length: 0`; S3-style servers reject an

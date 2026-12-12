@@ -21,13 +21,28 @@ use crate::idle::{self, Activity, Tracked};
 /// Read size used when streaming a local file as a request body.
 const FILE_CHUNK: usize = 1 << 20;
 
-/// In-memory bodies up to this size go to reqwest as one reusable buffer,
-/// which its redirect logic can resend on 307/308. Larger ones are fed in
-/// slices (still without copies) so that the read timeout sees their
-/// progress: only a stream body makes upload progress observable, and a
-/// stream cannot be resent, so a redirect is then returned to the caller.
-/// 16 MiB leave the client within the default read timeout above ~140 kB/s.
+/// In-memory bodies up to this size go to reqwest as one reusable buffer
+/// *when the client follows redirects*, so that its redirect logic can
+/// resend them on 307/308 (a stream cannot be resent: a redirect is then
+/// returned to the caller). Larger bodies, and every body of a client that
+/// does not follow redirects (S3), are fed in zero-copy slices instead, so
+/// that the read timeout sees their progress.
+///
+/// hyper takes a reusable buffer in one piece, so its upload progress is
+/// invisible: see [`UNTRACKED_MIN_RATE`] for how the read timeout treats it.
 const REUSABLE_BYTES_MAX: usize = 16 << 20;
+
+/// The slowest upload rate a reusable (untracked) body must survive: the
+/// read timeout's idle clock starts `len / UNTRACKED_MIN_RATE` late for it.
+///
+/// Without this allowance the idle timeout was, for such a body, a deadline
+/// for the whole transfer: a 16 MiB part needs at least 1.1 MB/s to leave
+/// within the default 15 s, more than a flow gets when 16 streams share a
+/// 100 Mbit/s link (the 2026-12 `rtt80-100m` sweep retried every part).
+/// 64 KiB/s (~0.5 Mbit/s per stream) gives a 16 MiB body 256 s, a 1 MiB one
+/// 16 s; a server that stops reading such a body is detected that much
+/// later. Tracked (sliced) bodies get no allowance and need none.
+const UNTRACKED_MIN_RATE: u64 = 64 << 10;
 
 type OneShot = Arc<Mutex<Option<BoxStream<'static, io::Result<Bytes>>>>>;
 
@@ -137,12 +152,22 @@ impl RequestBody {
     /// stream body marks `activity` (the read timeout measures idleness, see
     /// [`crate::idle`]); chunks above [`idle::SLICE`] are handed over in
     /// zero-copy slices so progress stays visible.
+    ///
+    /// `follows_redirects` says whether the client may resend the body on a
+    /// 307/308; only then is a small in-memory body sent as one reusable
+    /// buffer (see [`REUSABLE_BYTES_MAX`]).
     pub(crate) fn to_reqwest(
         &self,
         stats: &Arc<Stats>,
         activity: &Activity,
+        follows_redirects: bool,
     ) -> Result<(Option<reqwest::Body>, Option<u64>)> {
-        fn tracked<S>(s: S, stats: &Arc<Stats>, activity: &Activity) -> reqwest::Body
+        fn tracked<S>(
+            s: S,
+            stats: &Arc<Stats>,
+            activity: &Activity,
+            len: Option<u64>,
+        ) -> reqwest::Body
         where
             S: futures::Stream<Item = io::Result<Bytes>> + Send + 'static,
         {
@@ -152,18 +177,23 @@ impl RequestBody {
                 .try_flatten()
                 .inspect_ok(move |b| stats.add_bytes_written(b.len() as u64))
                 .boxed();
-            reqwest::Body::wrap_stream(Tracked::new(sliced, activity.clone()))
+            reqwest::Body::wrap_stream(Tracked::new(sliced, activity.clone(), len))
         }
         Ok(match self {
             RequestBody::Empty => (None, None),
-            RequestBody::Bytes(b) if b.len() <= REUSABLE_BYTES_MAX => {
-                // One reusable buffer: the redirect logic can resend it.
+            RequestBody::Bytes(b) if follows_redirects && b.len() <= REUSABLE_BYTES_MAX => {
+                // One reusable buffer: the redirect logic can resend it. Its
+                // progress is invisible, so the idle clock starts late.
                 stats.add_bytes_written(b.len() as u64);
+                activity.defer(Duration::from_secs_f64(
+                    b.len() as f64 / UNTRACKED_MIN_RATE as f64,
+                ));
                 (Some(reqwest::Body::from(b.clone())), None)
             }
             RequestBody::Bytes(b) => {
                 let s = futures::stream::iter(std::iter::once(Ok::<_, io::Error>(b.clone())));
-                (Some(tracked(s, stats, activity)), Some(b.len() as u64))
+                let len = Some(b.len() as u64);
+                (Some(tracked(s, stats, activity, len)), len)
             }
             RequestBody::Chunks(c) => {
                 let len = self.len();
@@ -171,7 +201,7 @@ impl RequestBody {
                 let s = futures::stream::iter(
                     (0..chunks.len()).map(move |i| Ok::<_, io::Error>(chunks[i].clone())),
                 );
-                (Some(tracked(s, stats, activity)), len)
+                (Some(tracked(s, stats, activity, len)), len)
             }
             RequestBody::File { path, len } => {
                 let path = path.clone();
@@ -179,7 +209,12 @@ impl RequestBody {
                     .map_ok(|f| tokio_util::io::ReaderStream::with_capacity(f, FILE_CHUNK))
                     .try_flatten();
                 (
-                    Some(tracked(length_checked(s, *len), stats, activity)),
+                    Some(tracked(
+                        length_checked(s, *len),
+                        stats,
+                        activity,
+                        Some(*len),
+                    )),
                     Some(*len),
                 )
             }
@@ -193,10 +228,10 @@ impl RequestBody {
                 })?;
                 match *len {
                     Some(n) => (
-                        Some(tracked(length_checked(s, n), stats, activity)),
+                        Some(tracked(length_checked(s, n), stats, activity, Some(n))),
                         Some(n),
                     ),
-                    None => (Some(tracked(s, stats, activity)), None),
+                    None => (Some(tracked(s, stats, activity, None)), None),
                 }
             }
         })
@@ -658,8 +693,8 @@ mod tests {
         );
         let stats = Arc::new(Stats::new());
         let activity = Activity::new();
-        assert!(b.to_reqwest(&stats, &activity).is_ok());
-        let e = b.to_reqwest(&stats, &activity).unwrap_err();
+        assert!(b.to_reqwest(&stats, &activity, true).is_ok());
+        let e = b.to_reqwest(&stats, &activity, true).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidInput);
         assert!(!e.is_retryable());
     }
