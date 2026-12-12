@@ -42,7 +42,7 @@ TINY = replace(
 NAMES = {(w, n) for w, n, _ in benchcfg.WORKLOADS}
 
 
-def worker(target: str, impl: str, root: str) -> dict:
+def worker(target: str, impl: str, root: str, env: dict | None = None) -> dict:
     out = subprocess.run(
         [
             sys.executable,
@@ -60,6 +60,7 @@ def worker(target: str, impl: str, root: str) -> dict:
         text=True,
         timeout=300,
         check=True,
+        env=env,
     )
     return json.loads(out.stdout)
 
@@ -91,6 +92,123 @@ def test_worker_local_cleans_up(tmp_path: Path) -> None:
     assert not doc.get("error"), doc
     assert all(not r.get("error") for r in doc["results"]), doc["results"]
     assert not root.exists()
+
+
+@pytest.fixture(scope="module")
+def moto_s3() -> dict:
+    """An in-process moto S3 server and the FSFAST_TEST_S3_* variables a
+    worker reads for it (credentials are moto's dummies)."""
+    server_mod = pytest.importorskip("moto.server")
+    srv = server_mod.ThreadedMotoServer(ip_address="127.0.0.1", port=0)
+    srv.start()
+    host, port = srv.get_host_and_port()
+    env = dict(os.environ)
+    env.update(
+        FSFAST_TEST_S3_ENDPOINT=f"http://{host}:{port}",
+        FSFAST_TEST_S3_KEY="testing",
+        FSFAST_TEST_S3_SECRET="testing",
+        NO_PROXY="127.0.0.1,localhost",
+        no_proxy="127.0.0.1,localhost",
+    )
+    yield env
+    srv.stop()
+
+
+def buckets(env: dict) -> set[str]:
+    import boto3
+
+    c = boto3.client(
+        "s3",
+        endpoint_url=env["FSFAST_TEST_S3_ENDPOINT"],
+        aws_access_key_id="testing",
+        aws_secret_access_key="testing",
+        region_name="us-east-1",
+    )
+    return {b["Name"] for b in c.list_buckets()["Buckets"]}
+
+
+@pytest.mark.parametrize(
+    "impl,module", [("boto3", "boto3"), ("obstore", "obstore"), ("reference", "s3fs")]
+)
+def test_worker_s3_baselines(moto_s3: dict, impl: str, module: str) -> None:
+    """Every workload runs and verifies through the S3 baselines, and the
+    scratch bucket is gone afterwards."""
+    pytest.importorskip(module)
+    if impl == "obstore":
+        pytest.importorskip("fsfast")  # creates and removes its bucket
+    root = f"fsbench-test-{os.getpid()}-{impl}"
+    doc = worker("s3", impl, root, env=moto_s3)
+    assert not doc.get("error"), doc
+    assert {(r["workload"], r["name"]) for r in doc["results"]} == NAMES
+    for r in doc["results"]:
+        assert not r.get("error"), r
+        assert not r.get("unsupported"), r
+        assert r["iterations"] == TINY.repeat
+    w7 = next(r for r in doc["results"] if r["name"] == "copy")
+    assert w7["method"] == "copy(list, list)"
+    assert root not in buckets(moto_s3)
+
+
+def test_boto3_writer_reports_a_failed_upload(moto_s3: dict) -> None:
+    """open('wb') to a missing bucket: the upload thread's error surfaces
+    in write()/close() instead of blocking the writer for good."""
+    pytest.importorskip("boto3")
+    from boto3fs import Boto3FileSystem
+
+    fs = Boto3FileSystem(
+        key="testing",
+        secret="testing",
+        endpoint_url=moto_s3["FSFAST_TEST_S3_ENDPOINT"],
+    )
+    chunk = b"x" * (4 << 20)
+    # botocore's error types vary: any exception, as long as it surfaces.
+    with (
+        pytest.raises(Exception) as e,
+        fs.open(f"no-such-bucket-{os.getpid()}/k", "wb") as f,
+    ):
+        for _ in range(16):  # 64 MiB: more than the queue holds
+            f.write(chunk)
+    assert "NoSuchBucket" in str(e.value) or "does not exist" in str(e.value), e.value
+    # Round trip through the stream reader and the ranged/whole reads.
+    bucket = f"boto3fs-{os.getpid()}"
+    fs.mkdir(bucket)
+    data = os.urandom(9 << 20)  # above the 8 MiB multipart threshold
+    with fs.open(f"{bucket}/obj", "wb") as f:
+        for i in range(0, len(data), 3 << 20):
+            f.write(data[i : i + (3 << 20)])
+    assert fs.cat_file(f"{bucket}/obj") == data
+    assert fs.cat_file(f"{bucket}/obj", 5, 105) == data[5:105]
+    with fs.open(f"{bucket}/obj", "rb") as f:
+        assert f.read(10) == data[:10]
+    assert fs.info(f"{bucket}/obj")["size"] == len(data)
+    assert fs.info(bucket)["type"] == "directory"
+    fs.rm(bucket, recursive=True)
+    assert bucket not in buckets(moto_s3)
+
+
+def test_report_columns_for_s3_baselines() -> None:
+    doc = {
+        "runs": [
+            {
+                "target": "s3",
+                "impl": impl,
+                "results": [result("W1", "seq-read", impl, med, med)],
+            }
+            for impl, med in [
+                ("fsfast", 300.0),
+                ("reference", 100.0),
+                ("obstore", 200.0),
+                ("boto3", 150.0),
+            ]
+        ]
+    }
+    text = run.report(doc)
+    assert (
+        "| workload | unit | fsfast | reference | obstore | boto3 "
+        "| fsfast / ref | fsfast / obstore | fsfast / boto3 |" in text
+    ), text
+    assert "| 3.00x | 1.50x | 2.00x |" in text
+    assert run.speedups(doc, "obstore").splitlines()[2] == "| W1 seq-read | 1.50x |"
 
 
 def test_fsf_groups_cover_the_workloads() -> None:

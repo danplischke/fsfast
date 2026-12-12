@@ -167,9 +167,14 @@ TARGET_ENV: dict[str, list[str]] = {
     ],
 }
 
+#: Every Python implementation ``pyworker.py`` can run.
+PY_IMPL_NAMES = ("fsfast", "reference", "sshfs", "obstore", "boto3")
+
 #: Python implementations per target: impl name -> reference description.
-#: ``fsfast`` is always available; the others are the reference
-#: implementations fsfast replaces (sshfs is a second SFTP reference).
+#: ``fsfast`` is always available; ``reference`` is the implementation
+#: fsfast replaces (sshfs is a second SFTP reference); ``obstore`` and
+#: ``boto3`` are further S3 baselines (obstore's own fsspec class; boto3
+#: through the adapter in ``bench/boto3fs.py``).
 PY_IMPLS: dict[str, dict[str, str]] = {
     "local": {
         "fsfast": "fsfast.LocalFileSystem",
@@ -183,7 +188,12 @@ PY_IMPLS: dict[str, dict[str, str]] = {
         "fsfast": "fsfast.HTTPFileSystem",
         "reference": "fsspec HTTPFileSystem (aiohttp)",
     },
-    "s3": {"fsfast": "fsfast.S3FileSystem", "reference": "s3fs.S3FileSystem"},
+    "s3": {
+        "fsfast": "fsfast.S3FileSystem",
+        "reference": "s3fs.S3FileSystem",
+        "obstore": "obstore.fsspec.FsspecStore (Rust object_store)",
+        "boto3": "boto3 (S3Transfer, thread pool; bench/boto3fs.py)",
+    },
     "gcs": {"fsfast": "fsfast.GCSFileSystem", "reference": "gcsfs.GCSFileSystem"},
     "azure": {
         "fsfast": "fsfast.AzureBlobFileSystem",
@@ -209,6 +219,25 @@ def smb_share(target: str) -> str:
     if target == "smb-enc":
         return os.environ.get("FSFAST_TEST_SMB_ENC_SHARE", "enc")
     return os.environ.get("FSFAST_TEST_SMB_SHARE", "data")
+
+
+def obstore_options(target: str) -> dict[str, Any]:
+    """``FsspecStore`` arguments for the target (s3 only): obstore takes
+    object_store's configuration keys, not s3fs's option names."""
+    if target != "s3":
+        raise ValueError(f"no obstore configuration for {target!r}")
+    e = os.environ
+    endpoint = e["FSFAST_TEST_S3_ENDPOINT"]
+    return {
+        "config": {
+            "endpoint": endpoint,
+            "access_key_id": e["FSFAST_TEST_S3_KEY"],
+            "secret_access_key": e["FSFAST_TEST_S3_SECRET"],
+            "region": e.get("FSFAST_TEST_S3_REGION", "us-east-1"),
+        },
+        # A client option, not an S3 one (obstore panics on unknown S3 keys).
+        "client_options": {"allow_http": endpoint.startswith("http://")},
+    }
 
 
 def storage_options(target: str) -> dict[str, Any]:

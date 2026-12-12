@@ -36,7 +36,14 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from benchcfg import WORKLOADS, Params, smb_share, storage_options
+from benchcfg import (
+    PY_IMPL_NAMES,
+    WORKLOADS,
+    Params,
+    obstore_options,
+    smb_share,
+    storage_options,
+)
 
 #: Targets with real directories (parents must exist before writing).
 HIERARCHICAL = {"local", "memory", "smb", "smb-enc", "sftp"}
@@ -55,8 +62,20 @@ def log(msg: str) -> None:
 
 
 def make_fs(target: str, impl: str) -> Any:
-    """The filesystem instance for ``impl`` (fsfast / reference / sshfs)."""
+    """The filesystem instance for ``impl`` (see ``PY_IMPL_NAMES``)."""
     opts = storage_options(target)
+    if impl == "obstore":
+        from obstore.fsspec import FsspecStore
+
+        # No skip_instance_cache: obstore passes unknown keywords on to the
+        # store configuration. Each worker is a fresh process anyway.
+        return FsspecStore("s3", **obstore_options(target))
+    if impl == "boto3":
+        if target != "s3":
+            raise SystemExit(f"boto3: no adapter for target {target!r}")
+        from boto3fs import Boto3FileSystem
+
+        return Boto3FileSystem(**opts)
     if impl == "fsfast":
         import fsfast
 
@@ -172,6 +191,7 @@ class Worker:
         )
         self._large: str | None = None
         self._small: list[str] | None = None
+        self._admin: Any = None
         self.tmpdir = Path(
             tempfile.mkdtemp(
                 prefix="fsbench-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None
@@ -189,20 +209,34 @@ class Worker:
         elif self.disk_root is not None:
             (self.disk_root / rel).mkdir(parents=True, exist_ok=True)
 
+    def bucket_admin(self) -> Any:
+        """Creates and removes the scratch bucket where the implementation
+        cannot (obstore's ``mkdir`` is fsspec's no-op): fsfast, untimed."""
+        if self.impl != "obstore":
+            return self.fs
+        if self._admin is None:
+            self._admin = make_fs(self.target, "fsfast")
+        return self._admin
+
     def create_root(self) -> None:
         if self.target in BUCKETS:
-            self.fs.mkdir(self.root)
+            self.bucket_admin().mkdir(self.root)
         elif self.target in HIERARCHICAL:
             self.fs.makedirs(self.root, exist_ok=True)
         elif self.disk_root is not None:
             self.disk_root.mkdir(parents=True, exist_ok=True)
 
     def cleanup(self) -> None:
-        try:
-            if self.disk_root is None:
-                self.fs.rm(self.root, recursive=True)
-        except Exception as e:  # noqa: BLE001 - run.py sweeps leftovers with fsf
-            log(f"cleanup of {self.root} failed: {type(e).__name__}: {e}")
+        # The objects through the implementation, then the bucket through
+        # whoever created it (the admin's recursive rm removes the bucket).
+        removers = [] if self.disk_root is not None else [self.fs]
+        if self.target in BUCKETS and self.bucket_admin() is not self.fs:
+            removers.append(self.bucket_admin())
+        for fs in removers:
+            try:
+                fs.rm(self.root, recursive=True)
+            except Exception as e:  # noqa: BLE001 - run.py sweeps leftovers with fsf
+                log(f"cleanup of {self.root} failed: {type(e).__name__}: {e}")
         for f in self.tmpdir.iterdir():
             f.unlink()
         self.tmpdir.rmdir()
@@ -723,7 +757,7 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("--target", required=True)
-    ap.add_argument("--impl", required=True, choices=["fsfast", "reference", "sshfs"])
+    ap.add_argument("--impl", required=True, choices=list(PY_IMPL_NAMES))
     ap.add_argument("--root", required=True, help="scratch root (created and removed)")
     ap.add_argument("--disk-root", help="http: server directory that serves --root")
     ap.add_argument("--params", required=True, help="JSON Params")

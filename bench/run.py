@@ -8,6 +8,9 @@ the same workloads (W1-W8, ``bench/benchcfg.py``) run through
 * ``reference`` - the fsspec implementation fsfast replaces (fsspec's
   local/memory/http/smb/sftp, s3fs, gcsfs, adlfs),
 * ``sshfs``     - a second SFTP reference (asyncssh), sftp only,
+* ``obstore``   - obstore's fsspec class (Rust object_store), s3 only,
+* ``boto3``     - boto3 through ``bench/boto3fs.py`` (S3Transfer, a thread
+  pool), s3 only,
 * ``fsf``       - the ``fsf bench`` CLI: the Rust engine without Python,
 * ``native``    - native tools where they exist (coreutils, smbclient,
   OpenSSH sftp, curl).
@@ -59,6 +62,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 from benchcfg import (
     PROFILES,
+    PY_IMPL_NAMES,
     PY_IMPLS,
     TARGET_ENV,
     TARGETS,
@@ -67,14 +71,24 @@ from benchcfg import (
     smb_share,
 )
 
-IMPLS = ["fsfast", "reference", "sshfs", "fsf", "native"]
+IMPLS = ["fsfast", "reference", "sshfs", "obstore", "boto3", "fsf", "native"]
+
+#: The implementations fsfast's speedup is reported against, in report
+#: order, with their column label.
+OTHERS = {
+    "reference": "ref",
+    "sshfs": "sshfs",
+    "obstore": "obstore",
+    "boto3": "boto3",
+    "fsf": "fsf",
+}
 
 #: Python package each Python implementation needs, per target.
 NEEDS: dict[str, dict[str, str]] = {
     "local": {"reference": "fsspec"},
     "memory": {"reference": "fsspec"},
     "http": {"reference": "aiohttp"},
-    "s3": {"reference": "s3fs"},
+    "s3": {"reference": "s3fs", "obstore": "obstore", "boto3": "boto3"},
     "gcs": {"reference": "gcsfs"},
     "azure": {"reference": "adlfs"},
     "smb": {"reference": "smbprotocol"},
@@ -161,7 +175,8 @@ def py_versions(python: str) -> dict[str, str | None]:
         "import importlib.metadata as m, json\n"
         "out = {}\n"
         "for p in ['fsfast', 'fsspec', 's3fs', 'gcsfs', 'adlfs', 'smbprotocol', 'paramiko', 'sshfs',\n"
-        "          'asyncssh', 'aiohttp', 'aiobotocore', 'botocore', 'azure-storage-blob', 'cryptography']:\n"
+        "          'asyncssh', 'aiohttp', 'aiobotocore', 'botocore', 'azure-storage-blob', 'cryptography',\n"
+        "          'obstore', 'boto3', 's3transfer']:\n"
         "    try: out[p] = m.version(p)\n"
         "    except Exception: out[p] = None\n"
         "print(json.dumps(out))\n"
@@ -1198,7 +1213,7 @@ def sweep(fsf: str | None, target: Target, impls: list[str]) -> list[str]:
     if not fsf or target.name in ("memory", "http"):
         return left
     for impl in impls:
-        if impl not in ("fsfast", "reference", "sshfs"):
+        if impl not in PY_IMPL_NAMES:
             continue
         root, _ = target.py_root(impl)
         url = {
@@ -1329,12 +1344,9 @@ def report(doc: dict[str, Any]) -> str:
         cols = [i for i in IMPLS if i in impls]
         lines.append(f"### {target}\n")
         head = ["workload", "unit", *cols]
-        if "fsfast" in cols and "reference" in cols:
-            head.append("fsfast / ref")
-        if "fsfast" in cols and "sshfs" in cols:
-            head.append("fsfast / sshfs")
-        if "fsfast" in cols and "fsf" in cols:
-            head.append("fsfast / fsf")
+        for other, label in OTHERS.items():
+            if "fsfast" in cols and other in cols:
+                head.append(f"fsfast / {label}")
         lines.append("| " + " | ".join(head) + " |")
         lines.append("|" + "---|" * len(head))
         for key in ROWS:
@@ -1365,7 +1377,7 @@ def report(doc: dict[str, Any]) -> str:
             if not any(cells.values()):
                 continue
             row = [f"{key[0]} {key[1]}", unit, *(cells[c] for c in cols)]
-            for other in ("reference", "sshfs", "fsf"):
+            for other in OTHERS:
                 if "fsfast" in cols and other in cols:
                     a, b = med.get("fsfast"), med.get(other)
                     row.append(f"{a / b:.2f}x" if a and b else "")
@@ -1666,7 +1678,7 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             ran: list[str] = []
             for impl in impls:
-                if impl in ("fsfast", "reference", "sshfs"):
+                if impl in PY_IMPL_NAMES:
                     if impl not in PY_IMPLS[name]:
                         continue
                     pkg = "fsfast" if impl == "fsfast" else NEEDS[name][impl]
@@ -1677,7 +1689,7 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                 log(f"== {name} / {impl}")
                 load0 = list(os.getloadavg())
-                if impl in ("fsfast", "reference", "sshfs"):
+                if impl in PY_IMPL_NAMES:
                     run = run_python(
                         a.python, target, impl, p, workloads, a.timeout, a.full_size
                     )

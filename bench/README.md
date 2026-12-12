@@ -10,6 +10,7 @@ Markdown summary. Method, environment, results and caveats are in
 |---|---|
 | `run.py` | the harness: targets × implementations × workloads, JSON + Markdown output, `--report` re-renders the tables of a document |
 | `pyworker.py` | one Python implementation against one target, in a fresh interpreter (started by `run.py`) |
+| `boto3fs.py` | the boto3 adapter: the fsspec calls of the workloads on boto3 |
 | `benchcfg.py` | profiles (workload parameters shared by every implementation), targets, storage options |
 | `test_bench.py` | harness tests without services (`.venv/bin/python -m pytest bench/test_bench.py`) |
 | `compare.py` | compare a document with a baseline document or with the trailing median of a history directory; exit 1 on a regression beyond the threshold (default 5%) |
@@ -23,6 +24,8 @@ Markdown summary. Method, environment, results and caveats are in
 | `fsfast` | `fsfast.<Name>FileSystem` from Python |
 | `reference` | the implementation fsfast replaces: fsspec's local/memory/http/smb/sftp, s3fs, gcsfs, adlfs |
 | `sshfs` | sshfs (asyncssh), a second SFTP reference |
+| `obstore` | `obstore.fsspec.FsspecStore` (Rust `object_store`), s3 only; its scratch bucket is created and removed with fsfast (obstore's `mkdir` is fsspec's no-op) |
+| `boto3` | boto3 through `boto3fs.py`, s3 only: each fsspec call the workloads make, written as a boto3 user would (S3Transfer for whole-object reads and `open('wb')`, a thread pool as wide as botocore's 10-connection pool for many-object calls, `delete_objects`, server-side `copy_object`), all defaults |
 | `fsf` | `fsf bench --json` (crates/fsfast-cli), the Rust engine without Python |
 | `native` | coreutils (local), `smbclient`, OpenSSH `sftp`, `curl` (http) |
 
