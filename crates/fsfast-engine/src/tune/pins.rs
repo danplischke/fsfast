@@ -66,11 +66,17 @@ pub enum Knob {
     SmbWriteChunk,
     /// Fan-out of batch operations.
     BatchFanOut,
+    /// Upload part size of a file opened for writing when `open()` gives
+    /// no `block_size`: a filesystem-level default the Python class
+    /// forwards per open (S3's `default_block_size`), which can differ
+    /// from the backend's own [`Knob::PartSize`] used by `put`/`pipe`.
+    /// Reported by fsfast-py, not by the backends (ADR-0004 note 22).
+    OpenPartSize,
 }
 
 impl Knob {
     /// Every knob, in declaration order.
-    pub const ALL: [Knob; 20] = [
+    pub const ALL: [Knob; 21] = [
         Knob::RequestSize,
         Knob::StreamsPerRead,
         Knob::EndpointConcurrency,
@@ -91,6 +97,7 @@ impl Knob {
         Knob::SmbReadChunk,
         Knob::SmbWriteChunk,
         Knob::BatchFanOut,
+        Knob::OpenPartSize,
     ];
 
     /// snake_case name, the `stats()["tuner"]["knobs"]` key.
@@ -116,6 +123,7 @@ impl Knob {
             Knob::SmbReadChunk => "smb_read_chunk",
             Knob::SmbWriteChunk => "smb_write_chunk",
             Knob::BatchFanOut => "batch_fan_out",
+            Knob::OpenPartSize => "open_part_size",
         }
     }
 }

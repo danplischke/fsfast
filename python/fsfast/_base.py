@@ -196,6 +196,7 @@ class FsfastFileSystem(AsyncFileSystem):
         self._rfs = _core.make_filesystem(
             self._rust_protocol, self._rust_options(dict(storage_options))
         )
+        self._sync_open_part_size()
 
     def _rust_options(self, storage_options: dict[str, Any]) -> dict[str, Any]:
         """Translate ``storage_options`` into the backend's options (the
@@ -347,9 +348,31 @@ class FsfastFileSystem(AsyncFileSystem):
         if exc is not None:
             raise exc
 
+    def _open_part_size(self) -> tuple[int, int, bool] | None:
+        """``(value, class default, user given)`` of the part size that
+        ``open(mode="wb")`` forwards per open when the caller gives no
+        ``block_size``, for a class whose forwarded default can differ from
+        the backend's own upload knob (S3); ``None``: no such default, the
+        backend's upload knob is the ``open('wb')`` size."""
+        return None
+
+    def _sync_open_part_size(self) -> None:
+        """Bring ``stats()["tuner"]["knobs"]["open_part_size"]`` up to date
+        with :meth:`_open_part_size` (report only; called at construction,
+        by :meth:`stats` and by write ``open()`` of the classes that have
+        one, so a later attribute assignment is reported too)."""
+        knob = self._open_part_size()
+        if knob != getattr(self, "_open_part_size_sent", None):
+            if knob is None:
+                self._rfs.set_open_part_size(None)
+            else:
+                self._rfs.set_open_part_size(knob[0], knob[1], knob[2])
+            self._open_part_size_sent = knob
+
     def stats(self) -> dict[str, Any]:
         """Request counters and latency quantiles of this instance (see
         ``fsfast._core.RustFileSystem.stats``)."""
+        self._sync_open_part_size()
         return self._rfs.stats()
 
     def reset_stats(self) -> None:

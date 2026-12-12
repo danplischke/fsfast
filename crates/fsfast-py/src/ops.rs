@@ -23,7 +23,7 @@ use fsfast_core::{
     ByteRange, CoalescedRange, DynFileSystem, Error, ErrorKind, FindOptions, Options, RangePolicy,
     ReadOptions, Result, WriteMode, WriteOptions, plan_ranges,
 };
-use fsfast_engine::tune::pins::{Knob as TKnob, KnobSource};
+use fsfast_engine::tune::pins::{Knob as TKnob, KnobSource, KnobState};
 use fsfast_engine::tune::signals::{CoalescingStats, OpenSources, ReadaheadStats};
 use fsfast_engine::{CacheMode, FileReader, OpKind, ReaderConfig, Stats};
 use futures::stream::{self, FuturesOrdered, StreamExt};
@@ -57,6 +57,11 @@ pub(crate) struct FsInner {
     pub coalescing: Arc<CoalescingStats>,
     /// Per-open knob sources (`stats()["tuner"]["opens"]`).
     pub opens: Arc<OpenSources>,
+    /// The `open('wb')` part size a Python class forwards per open when the
+    /// caller gives no `block_size` (`stats()["tuner"]["knobs"]
+    /// ["open_part_size"]`; `None`: the class forwards none, the backend's
+    /// own upload knob applies). Set by `set_open_part_size`; report only.
+    pub open_part_size: std::sync::Mutex<Option<KnobState>>,
 }
 
 impl FsInner {
@@ -83,6 +88,7 @@ impl FsInner {
             readahead: Arc::default(),
             coalescing: Arc::default(),
             opens: Arc::default(),
+            open_part_size: std::sync::Mutex::new(None),
         })
     }
 
@@ -1264,6 +1270,15 @@ fn note_open_sources(opens: &OpenSources, k: &ReadKnobs) {
     opens.add(TKnob::StreamsPerRead, src(k.concurrency.source));
 }
 
+/// Count the source of one write open's part size (`opens["open_part_size"]`).
+fn note_write_sources(opens: &OpenSources, k: &WriteKnobs) {
+    let src = match k.block_size.source {
+        crate::knobs::Source::Explicit => KnobSource::UserPinned,
+        crate::knobs::Source::Default => KnobSource::Default,
+    };
+    opens.add(TKnob::OpenPartSize, src);
+}
+
 /// Options of [`open_read`].
 #[derive(Debug, Clone)]
 pub(crate) struct OpenReadOptions {
@@ -1346,6 +1361,7 @@ pub(crate) async fn open_write(
         .get()
         .map(|n| n.max(1))
         .unwrap_or_else(|| default_write_buffer(&b, block_size));
+    note_write_sources(&fs.opens, &knobs);
     Ok(PyOut::Writer(Box::new(RustWriter::new(
         handle,
         path,

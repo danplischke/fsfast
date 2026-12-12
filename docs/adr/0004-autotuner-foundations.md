@@ -810,6 +810,7 @@ pub fn resolve(table: &[PinRule], sources: &OptionSources, policy: ConcurrencyPi
 | Python, per open | `block_size`, `cache_options.request_size` | RequestSize | WireShaping |
 | Python, per open | `cache_options.concurrency` | StreamsPerRead | Concurrency |
 | Python, per open | `cache_type`, `cache_options.maxblocks` | CacheStrategy, BlockCacheBlocks | WireShaping (exact; the classifier never overrides them) |
+| Python, per open (write) | `block_size`; class/filesystem `default_block_size` (S3) | OpenPartSize (note 22) | WireShaping |
 
 Semantic options (`fixed_upload_size`, `verify_crc32c`, `copy_threshold`,
 SSE, ...) are not knobs and are not in any table. The tuner can never
@@ -1280,6 +1281,34 @@ implementation differs from the text above:
     differ if A1a changes the base mid-operation. (Review correction: an
     earlier wording said the readers were built from the snapshot.) `TunedHints::set` is
     `pub(crate)` with no caller until A1a.
+22. **`open_part_size`: the `open('wb')` part size is its own knob**
+    (A0c follow-up, 2026-12-12). Since A0c, a default Python
+    `S3FileSystem` uploads `open('wb')` in 32 MiB parts (the class
+    `default_block_size`, forwarded per open as a default), while the
+    backend's `part_size` (16 MiB) sizes only `put`/`put_file`/`pipe_file`.
+    `knobs["part_size"]` therefore described the wrong size for
+    `open('wb')`. The fix is report-only and additive:
+    `Knob::OpenPartSize` (`"open_part_size"`) in `tune::pins`; the Python
+    class registers the value it forwards with
+    `RustFileSystem.set_open_part_size(value, default, user_pinned)` at
+    construction, on every write `open()` and in `fs.stats()` (so a later
+    `fs.default_block_size = ...` is reported too), and `stats()` lists it
+    under `tuner.knobs` with `value`, `default` (the class default the
+    instance started from) and source `user-pinned` when the user gave the
+    filesystem the size (constructor option or a later assignment; the
+    per-open label for that case is `instance`, which the Rust side counts
+    as `default`, as for reads) or `default`. `open_write` also counts its
+    per-open source in `tuner.opens["open_part_size"]` (`user-pinned` for
+    `open(..., block_size=...)`). `part_size` keeps its meaning. GCS and
+    Azure were checked and have no such mismatch, so they register
+    nothing: GCS forwards its class default (16 MiB), equal to the
+    backend's `upload_chunk_size`, and the constructor `block_size` sets
+    both; Azure forwards a size only when `blocksize` was given, which the
+    backend's `upload_chunk_size` reports as `user-pinned`. (Only a
+    post-construction attribute assignment or a subclass attribute can make
+    them diverge; they can opt in through the same `_open_part_size` hook.)
+    No effective value or request changes
+    (`tests/python/test_a0c_s3_block_size.py`).
 
 ## Appendix A: findings raised while writing this ADR
 

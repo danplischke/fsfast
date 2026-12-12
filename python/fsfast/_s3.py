@@ -155,6 +155,10 @@ class S3FileSystem(ObjectStoreFileSystem):
         # A size the user gave counts as theirs even when it equals the class
         # default (reported ``instance``, as F-a0-016 does for Azure).
         self._default_block_size_given = bool(default_block_size)
+        # The class default this instance started from (a later change of
+        # the class attribute does not change existing instances, as in
+        # s3fs); the reference for ``open_part_size``'s source.
+        self._class_block_size = type(self).default_block_size
         self.default_fill_cache = default_fill_cache
         self.default_cache_type = default_cache_type
         self.version_aware = version_aware
@@ -593,6 +597,14 @@ class S3FileSystem(ObjectStoreFileSystem):
         finally:
             self.invalidate_cache(path)
 
+    def _open_part_size(self) -> tuple[int, int, bool] | None:
+        # ``open('wb')`` uploads ``default_block_size`` parts (32 MiB by
+        # default), while the backend's ``part_size`` knob (16 MiB) sizes
+        # ``put``/``pipe`` parts: report the former as ``open_part_size``.
+        base = getattr(self, "_class_block_size", type(self).default_block_size)
+        user = getattr(self, "_default_block_size_given", False) or self.default_block_size != base
+        return (self.default_block_size, base, user)
+
     def _open(
         self,
         path: Any,
@@ -629,6 +641,8 @@ class S3FileSystem(ObjectStoreFileSystem):
             raise ValueError("Attempt to open non key-like path: %s" % path)
         if mode != "rb" and (block_size or self.default_block_size) < 5 * 2**20:
             raise ValueError("Block size must be >=5MB")
+        if mode != "rb":
+            self._sync_open_part_size()
         # The caller's values travel as given (``None``: not supplied) and
         # the class/instance defaults separately, exactly where the older
         # ``block_size or self.default_block_size`` /

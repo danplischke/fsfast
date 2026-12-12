@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fsfast_core::{Error, Result};
+use fsfast_engine::tune::pins::{KnobSource, KnobState};
 use fsfast_engine::tune::signals::keys;
 use fsfast_engine::{OpKind, PriceClass, SizeBucket, StatsSnapshot};
 use pyo3::prelude::*;
@@ -1078,6 +1079,31 @@ impl RustFileSystem {
         Ok(d)
     }
 
+    /// Record the part size `open(mode="wb")` uploads in when the caller
+    /// gives no `block_size`: the default the Python class forwards per open
+    /// (S3's `default_block_size`). Reported as
+    /// `stats()["tuner"]["knobs"]["open_part_size"]` with `value`, `default`
+    /// (the class default; `value` when omitted) and source `user-pinned`
+    /// when `user_pinned` (a value the user gave the filesystem), else
+    /// `default`. `value=None` removes the entry. Report only: the size each
+    /// `open_write` uses is still the one it is passed.
+    #[pyo3(signature = (value, default=None, user_pinned=false))]
+    fn set_open_part_size(&self, value: Option<u64>, default: Option<u64>, user_pinned: bool) {
+        let state = value.map(|v| {
+            let source = if user_pinned {
+                KnobSource::UserPinned
+            } else {
+                KnobSource::Default
+            };
+            KnobState::fixed(v, default.unwrap_or(v), source)
+        });
+        *self
+            .inner
+            .open_part_size
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = state;
+    }
+
     /// Zero the counters returned by `stats()` (wire and call counters).
     /// The wire counters belong to the backend instance, which fsspec's
     /// instance cache shares between equal filesystems.
@@ -1267,6 +1293,21 @@ fn add_signals<'py>(py: Python<'py>, d: &Bound<'py, PyDict>, fs: &ops::FsInner) 
         e.set_item("last_change", py.None())?;
         e.set_item("reason", py.None())?;
         knobs.set_item(k.name(), e)?;
+    }
+    // The per-open write default a Python class registered (S3: the class
+    // `default_block_size`, which `open('wb')` uploads in, while the
+    // backend's `part_size` above sizes `put`/`pipe` parts).
+    let open_part = *fs.open_part_size.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(st) = open_part {
+        let e = PyDict::new(py);
+        e.set_item("value", st.value)?;
+        e.set_item("default", st.default)?;
+        e.set_item("source", st.source.as_str())?;
+        e.set_item("lo", st.lo)?;
+        e.set_item("hi", st.hi)?;
+        e.set_item("last_change", py.None())?;
+        e.set_item("reason", py.None())?;
+        knobs.set_item(fsfast_engine::tune::pins::Knob::OpenPartSize.name(), e)?;
     }
     tuner.set_item("knobs", knobs)?;
     let opens = PyDict::new(py);

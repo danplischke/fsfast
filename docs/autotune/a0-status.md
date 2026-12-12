@@ -168,5 +168,11 @@ the release note now separates the exact restores (class attribute,
 `default_block_size=0` is no longer forwarded as a pin; an explicit GCS
 `block_size` equal to the class default is reported `instance`;
 `blockcache_waste.py` runs both arms explicitly. The owner confirmed
-the "fewer bytes wasted" reading on 2026-12-12. Open: the tuner's S3 `part_size` knob shows
-the put/pipe part size (16 MiB), not the `open('wb')` part size.
+the "fewer bytes wasted" reading on 2026-12-12. Closed (same day): the
+tuner's S3 `part_size` knob shows the put/pipe part size (16 MiB), not the
+`open('wb')` part size. `stats()["tuner"]["knobs"]["open_part_size"]` now
+reports the `open('wb')` part size (32 MiB, source `default`; the user's
+`default_block_size` as `user-pinned`), and `tuner.opens["open_part_size"]`
+counts write opens by source. Report only, no value or wire change; GCS
+and Azure checked, no mismatch (ADR-0004 note 22;
+`tests/python/test_a0c_s3_block_size.py`).

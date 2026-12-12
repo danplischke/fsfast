@@ -54,7 +54,8 @@ Not run again for this page; these figures come from the latest reports:
   [dev/ci.md](dev/ci.md). The per-crate runs after the review fixes are in
   the fix reports.
 - `tests/compliance/run.sh`: run after the performance fixes on 2026-11-26,
-  with the same counts as [dev/compliance.md](dev/compliance.md).
+  and again after autotuner phase A0c on 2026-12-12, with the counts in
+  [dev/compliance.md](dev/compliance.md).
 - The benchmarks in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Per backend
@@ -71,7 +72,7 @@ Evidence keys:
 | local | fsfast-local | `LocalFileSystem` (subclass of fsspec's) | yes | `fsspec_differential.rs` | `test_parity.py` (incl. hypothesis stateful) | 137/137 | fsspec `implementations/tests` (local part of 533 passed) | yes | **done** |
 | memory | fsfast-memory | `MemoryFileSystem` | yes, plus `testkit_detects_faults.rs` | `fsspec_differential.rs` | `test_parity.py` (incl. hypothesis stateful) | 137/137 | fsspec (memory part) | yes | **done** |
 | HTTP(S) | fsfast-http, fsfast-http-transport | `HTTPFileSystem` | yes (read-only) | `fsspec_differential.rs` | `test_net_http.py` | not run (the suite needs `makedirs`/`rm`, which fsspec's HTTP lacks) | fsspec http tests (part of 533; 20 xfails documented) | yes | **done**; the 44 ms nginx mid-page stall is avoided (see "Fixed: HTTP mid-page stall") |
-| S3 | fsfast-s3 | `S3FileSystem` | `rustfs.rs`, `moto.rs` | `s3fs_differential.rs` | `test_net_s3.py` | 137/137 | s3fs: 307 passed, 48 skipped, 27 xfailed | yes | **done** for the s3fs surface; S3 Express, SigV4a and SSO not done |
+| S3 | fsfast-s3 | `S3FileSystem` | `rustfs.rs`, `moto.rs` | `s3fs_differential.rs` | `test_net_s3.py` | 137/137 | s3fs: 306 passed, 48 skipped, 28 xfailed | yes | **done** for the s3fs surface; S3 Express, SigV4a and SSO not done |
 | SMB 2/3 | fsfast-smb, fsfast-smb-proto | `SMBFileSystem` | yes (both shares) | `fsspec_differential.rs` | `test_net_smb.py` (both shares) | 137/137 per share | fsspec `test_smb.py` (part of 23) | yes | **done** for SMB-1 and most of SMB-2; SMB-3/4 not done |
 | SFTP | fsfast-sftp | `SFTPFileSystem` | yes | `fsspec_differential.rs` | `test_net_sftp.py` | 137/137 | fsspec `test_sftp.py` (part of 23) | yes | **done** (reads follow size changes under an open handle; see "Fixed: SFTP reads bounded by the size at open") |
 | GCS | fsfast-gcs | `GCSFileSystem` | yes | `gcsfs_differential.rs` | `test_net_gcs.py` | 137/137 | gcsfs: 272 passed, 118 skipped, 3 xfailed | yes | **done** on the emulator; zonal/HNS buckets not done |
@@ -176,7 +177,7 @@ review findings. Status: **done**.
 | spreading connections over resolved IPs | not done | no per-IP spreading in fsfast-s3 or the transport |
 | parallel ranged GETs, concurrent multipart from `open('wb')`, native batch delete | done | fsfast-engine `read_parallel`, part uploader; `tests/budget.rs` (memory budget) |
 | HEAD+LIST race for `info` | done (opt-in) | `speculative_info` option (`options.rs`, `list.rs`) |
-| s3fs directory semantics, `version_aware`, `info()` keys, transactions | done | s3fs suite (307 passed), `test_net_s3.py` |
+| s3fs directory semantics, `version_aware`, `info()` keys, transactions | done | s3fs suite (306 passed), `test_net_s3.py` |
 | compatibility matrix (AWS, MinIO, Ceph, R2, ...) | not done | only RustFS and moto |
 
 ### GCS and Azure (§6.4)

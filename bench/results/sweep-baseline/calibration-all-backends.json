@@ -1,0 +1,562 @@
+{
+ "s3 all cells": {
+  "sd_pair": 0.03939726734300147,
+  "df": 56,
+  "sd_pair_upper80": 0.043024748495767214,
+  "at_sd": {
+   "deadband_n1": 0.06811221827797875,
+   "deadband_n8": 0.023570111818936423,
+   "deadband_n32": 0.01171641867617046,
+   "pairs_to_detect_5pct": 5,
+   "pairs_for_3pct_halfwidth_90": 5
+  },
+  "at_upper": {
+   "deadband_n1": 0.07461219906991734,
+   "deadband_n8": 0.02576805040931407,
+   "deadband_n32": 0.012802078596461985,
+   "pairs_to_detect_5pct": 5,
+   "pairs_for_3pct_halfwidth_90": 6
+  },
+  "cells": 20
+ },
+ "s3 rtt20-1g": {
+  "sd_pair": 0.04690335988967104,
+  "df": 34,
+  "sd_pair_upper80": 0.052693684541740546,
+  "at_sd": {
+   "deadband_n1": 0.08253988868799356,
+   "deadband_n8": 0.028437160066417944,
+   "deadband_n32": 0.014118908248149209,
+   "pairs_to_detect_5pct": 6,
+   "pairs_for_3pct_halfwidth_90": 8
+  },
+  "at_upper": {
+   "deadband_n1": 0.09319109506525702,
+   "deadband_n8": 0.032003409682745954,
+   "deadband_n32": 0.01587568613622503,
+   "pairs_to_detect_5pct": 8,
+   "pairs_for_3pct_halfwidth_90": 10
+  },
+  "cells": 10
+ },
+ "s3 rtt80-100m": {
+  "sd_pair": 0.023474014652001125,
+  "df": 22,
+  "sd_pair_upper80": 0.027259504231457822,
+  "at_sd": {
+   "deadband_n1": 0.041131676683047624,
+   "deadband_n8": 0.014353157718276055,
+   "deadband_n32": 0.007151010384379264,
+   "pairs_to_detect_5pct": 2,
+   "pairs_for_3pct_halfwidth_90": 2
+  },
+  "at_upper": {
+   "deadband_n1": 0.04792131747892503,
+   "deadband_n8": 0.01668700372755616,
+   "deadband_n32": 0.008308982270591736,
+   "pairs_to_detect_5pct": 3,
+   "pairs_for_3pct_halfwidth_90": 3
+  },
+  "cells": 10
+ },
+ "s3 writes (W1w, W4w)": {
+  "sd_pair": 0.059599632132034855,
+  "df": 13,
+  "sd_pair_upper80": 0.07313288956031103,
+  "at_sd": {
+   "deadband_n1": 0.11131831184247498,
+   "deadband_n8": 0.0380214946325943,
+   "deadband_n32": 0.018833398859987582,
+   "pairs_to_detect_5pct": 11,
+   "pairs_for_3pct_halfwidth_90": 13
+  },
+  "at_upper": {
+   "deadband_n1": 0.13827445127729088,
+   "deadband_n8": 0.0468544738101655,
+   "deadband_n32": 0.02315906574206017,
+   "pairs_to_detect_5pct": 16,
+   "pairs_for_3pct_halfwidth_90": 20
+  },
+  "cells": 4
+ },
+ "s3 reads + metadata": {
+  "sd_pair": 0.030781522619687227,
+  "df": 43,
+  "sd_pair_upper80": 0.034086729064449706,
+  "at_sd": {
+   "deadband_n1": 0.05310813046073348,
+   "deadband_n8": 0.018463321748750205,
+   "deadband_n32": 0.009189437989097327,
+   "pairs_to_detect_5pct": 3,
+   "pairs_for_3pct_halfwidth_90": 4
+  },
+  "at_upper": {
+   "deadband_n1": 0.05897578622045874,
+   "deadband_n8": 0.020466001992510696,
+   "deadband_n32": 0.010181172855894483,
+   "pairs_to_detect_5pct": 4,
+   "pairs_for_3pct_halfwidth_90": 4
+  },
+  "cells": 16
+ },
+ "gcs all cells": {
+  "sd_pair": 0.04475571473147021,
+  "df": 49,
+  "sd_pair_upper80": 0.04920787030523605,
+  "at_sd": {
+   "deadband_n1": 0.07792212916638719,
+   "deadband_n8": 0.02688398663567404,
+   "deadband_n32": 0.013352844095122718,
+   "pairs_to_detect_5pct": 6,
+   "pairs_for_3pct_halfwidth_90": 7
+  },
+  "at_upper": {
+   "deadband_n1": 0.0859981292279759,
+   "deadband_n8": 0.029597529223386543,
+   "deadband_n32": 0.014690854015835919,
+   "pairs_to_detect_5pct": 7,
+   "pairs_for_3pct_halfwidth_90": 8
+  },
+  "cells": 20
+ },
+ "gcs rtt20-1g": {
+  "sd_pair": 0.056343028050360185,
+  "df": 27,
+  "sd_pair_upper80": 0.06434364683063402,
+  "at_sd": {
+   "deadband_n1": 0.10072431212195543,
+   "deadband_n8": 0.03451215042384792,
+   "deadband_n32": 0.017109704222630917,
+   "pairs_to_detect_5pct": 9,
+   "pairs_for_3pct_halfwidth_90": 11
+  },
+  "at_upper": {
+   "deadband_n1": 0.11582695110691321,
+   "deadband_n8": 0.03950845626847421,
+   "deadband_n32": 0.019562875093279475,
+   "pairs_to_detect_5pct": 12,
+   "pairs_for_3pct_halfwidth_90": 14
+  },
+  "cells": 10
+ },
+ "gcs rtt80-100m": {
+  "sd_pair": 0.023777502916004285,
+  "df": 22,
+  "sd_pair_upper80": 0.027611933917620887,
+  "at_sd": {
+   "deadband_n1": 0.04167438632884002,
+   "deadband_n8": 0.01454006788051787,
+   "deadband_n32": 0.007243797638147642,
+   "pairs_to_detect_5pct": 2,
+   "pairs_for_3pct_halfwidth_90": 2
+  },
+  "at_upper": {
+   "deadband_n1": 0.04855568273359978,
+   "deadband_n8": 0.016904558209532183,
+   "deadband_n32": 0.008416857360849628,
+   "pairs_to_detect_5pct": 3,
+   "pairs_for_3pct_halfwidth_90": 3
+  },
+  "cells": 10
+ },
+ "gcs writes (W1w, W4w)": {
+  "sd_pair": 0.07719037174728925,
+  "df": 12,
+  "sd_pair_upper80": 0.09569793175884131,
+  "at_sd": {
+   "deadband_n1": 0.14748826805365867,
+   "deadband_n8": 0.04984261547859581,
+   "deadband_n32": 0.02461827793505411,
+   "pairs_to_detect_5pct": 18,
+   "pairs_for_3pct_halfwidth_90": 22
+  },
+  "at_upper": {
+   "deadband_n1": 0.1859702700811361,
+   "deadband_n8": 0.06215780301099949,
+   "deadband_n32": 0.030610403116036577,
+   "pairs_to_detect_5pct": 28,
+   "pairs_for_3pct_halfwidth_90": 34
+  },
+  "cells": 4
+ },
+ "gcs reads + metadata": {
+  "sd_pair": 0.026838044884533008,
+  "df": 37,
+  "sd_pair_upper80": 0.02998788464048703,
+  "at_sd": {
+   "deadband_n1": 0.04631900399577038,
+   "deadband_n8": 0.016137113685187332,
+   "deadband_n32": 0.008036266056528074,
+   "pairs_to_detect_5pct": 2,
+   "pairs_for_3pct_halfwidth_90": 3
+  },
+  "at_upper": {
+   "deadband_n1": 0.05189402109996166,
+   "deadband_n8": 0.018048035884492997,
+   "deadband_n32": 0.008983664825398918,
+   "pairs_to_detect_5pct": 3,
+   "pairs_for_3pct_halfwidth_90": 3
+  },
+  "cells": 16
+ },
+ "azure all cells": {
+  "sd_pair": 0.05544837429608882,
+  "df": 50,
+  "sd_pair_upper80": 0.0608997748968073,
+  "at_sd": {
+   "deadband_n1": 0.09738075559000214,
+   "deadband_n8": 0.03340004075608949,
+   "deadband_n32": 0.016562856274067173,
+   "pairs_to_detect_5pct": 9,
+   "pairs_for_3pct_halfwidth_90": 10
+  },
+  "at_upper": {
+   "deadband_n1": 0.10745239607155055,
+   "deadband_n8": 0.036743396367932446,
+   "deadband_n32": 0.018205969520868948,
+   "pairs_to_detect_5pct": 10,
+   "pairs_for_3pct_halfwidth_90": 12
+  },
+  "cells": 20
+ },
+ "azure rtt20-1g": {
+  "sd_pair": 0.0597702481711038,
+  "df": 26,
+  "sd_pair_upper80": 0.0684569873814871,
+  "at_sd": {
+   "deadband_n1": 0.10732279580748272,
+   "deadband_n8": 0.03670049970269429,
+   "deadband_n32": 0.01818490447594745,
+   "pairs_to_detect_5pct": 10,
+   "pairs_for_3pct_halfwidth_90": 12
+  },
+  "at_upper": {
+   "deadband_n1": 0.12385131917870851,
+   "deadband_n8": 0.04214533610537852,
+   "deadband_n32": 0.02085519840248562,
+   "pairs_to_detect_5pct": 13,
+   "pairs_for_3pct_halfwidth_90": 16
+  },
+  "cells": 10
+ },
+ "azure rtt80-100m": {
+  "sd_pair": 0.05034943059783937,
+  "df": 24,
+  "sd_pair_upper80": 0.05803895948539957,
+  "at_sd": {
+   "deadband_n1": 0.0899610248077869,
+   "deadband_n8": 0.030924295841167515,
+   "deadband_n32": 0.015344422273135594,
+   "pairs_to_detect_5pct": 8,
+   "pairs_for_3pct_halfwidth_90": 9
+  },
+  "at_upper": {
+   "deadband_n1": 0.10439515682750566,
+   "deadband_n8": 0.035730608301901334,
+   "deadband_n32": 0.017708508514054477,
+   "pairs_to_detect_5pct": 10,
+   "pairs_for_3pct_halfwidth_90": 12
+  },
+  "cells": 10
+ },
+ "azure writes (W1w, W4w)": {
+  "sd_pair": 0.0501054387234037,
+  "df": 11,
+  "sd_pair_upper80": 0.06286136911446369,
+  "at_sd": {
+   "deadband_n1": 0.09415633582364591,
+   "deadband_n8": 0.03232548081761766,
+   "deadband_n32": 0.016034192740390862,
+   "pairs_to_detect_5pct": 8,
+   "pairs_for_3pct_halfwidth_90": 10
+  },
+  "at_upper": {
+   "deadband_n1": 0.1195107712288217,
+   "deadband_n8": 0.04072050968079499,
+   "deadband_n32": 0.020157100490309166,
+   "pairs_to_detect_5pct": 12,
+   "pairs_for_3pct_halfwidth_90": 15
+  },
+  "cells": 4
+ },
+ "azure reads + metadata": {
+  "sd_pair": 0.056864662930470676,
+  "df": 39,
+  "sd_pair_upper80": 0.0633329806464818,
+  "at_sd": {
+   "deadband_n1": 0.10054978102411938,
+   "deadband_n8": 0.034454153211049166,
+   "deadband_n32": 0.017081193027896457,
+   "pairs_to_detect_5pct": 9,
+   "pairs_for_3pct_halfwidth_90": 11
+  },
+  "at_upper": {
+   "deadband_n1": 0.11260950700343453,
+   "deadband_n8": 0.03844773222576081,
+   "deadband_n32": 0.019042556631351237,
+   "pairs_to_detect_5pct": 11,
+   "pairs_for_3pct_halfwidth_90": 14
+  },
+  "cells": 16
+ },
+ "smb all cells": {
+  "sd_pair": 0.02554098384609721,
+  "df": 46,
+  "sd_pair_upper80": 0.028177122010360628,
+  "at_sd": {
+   "deadband_n1": 0.04380703343922332,
+   "deadband_n8": 0.015273946202424504,
+   "deadband_n32": 0.007608032025561373,
+   "pairs_to_detect_5pct": 2,
+   "pairs_for_3pct_halfwidth_90": 3
+  },
+  "at_upper": {
+   "deadband_n1": 0.048436303386644175,
+   "deadband_n8": 0.016863623766694147,
+   "deadband_n32": 0.008396560766990246,
+   "pairs_to_detect_5pct": 3,
+   "pairs_for_3pct_halfwidth_90": 3
+  },
+  "cells": 20
+ },
+ "smb rtt20-1g": {
+  "sd_pair": 0.030413531944828775,
+  "df": 24,
+  "sd_pair_upper80": 0.035058385514881496,
+  "at_sd": {
+   "deadband_n1": 0.0534115229156511,
+   "deadband_n8": 0.018567048738365344,
+   "deadband_n32": 0.009240827918869599,
+   "pairs_to_detect_5pct": 3,
+   "pairs_for_3pct_halfwidth_90": 4
+  },
+  "at_upper": {
+   "deadband_n1": 0.06181612075366938,
+   "deadband_n8": 0.021432855988620325,
+   "deadband_n32": 0.010659614305736698,
+   "pairs_to_detect_5pct": 4,
+   "pairs_for_3pct_halfwidth_90": 5
+  },
+  "cells": 10
+ },
+ "smb rtt80-100m": {
+  "sd_pair": 0.018839194104801654,
+  "df": 22,
+  "sd_pair_upper80": 0.021877258706291078,
+  "at_sd": {
+   "deadband_n1": 0.032878553235832886,
+   "deadband_n8": 0.011502972658443245,
+   "deadband_n32": 0.005735040981690753,
+   "pairs_to_detect_5pct": 1,
+   "pairs_for_3pct_halfwidth_90": 2
+  },
+  "at_upper": {
+   "deadband_n1": 0.038280948809484405,
+   "deadband_n8": 0.0133703262321756,
+   "deadband_n32": 0.006662965561053946,
+   "pairs_to_detect_5pct": 2,
+   "pairs_for_3pct_halfwidth_90": 2
+  },
+  "cells": 10
+ },
+ "smb writes (W1w, W4w)": {
+  "sd_pair": 0.042778626419978094,
+  "df": 10,
+  "sd_pair_upper80": 0.054420803895402464,
+  "at_sd": {
+   "deadband_n1": 0.0806196183029908,
+   "deadband_n8": 0.027791802482741046,
+   "deadband_n32": 0.0138006719679864,
+   "pairs_to_detect_5pct": 6,
+   "pairs_for_3pct_halfwidth_90": 7
+  },
+  "at_upper": {
+   "deadband_n1": 0.10366404152580477,
+   "deadband_n8": 0.03548813934194395,
+   "deadband_n32": 0.017589376586619077,
+   "pairs_to_detect_5pct": 10,
+   "pairs_for_3pct_halfwidth_90": 12
+  },
+  "cells": 4
+ },
+ "smb reads + metadata": {
+  "sd_pair": 0.018033623368141356,
+  "df": 36,
+  "sd_pair_upper80": 0.02018500853320741,
+  "at_sd": {
+   "deadband_n1": 0.030914348155551608,
+   "deadband_n8": 0.010822474610721056,
+   "deadband_n32": 0.005396675253464878,
+   "pairs_to_detect_5pct": 1,
+   "pairs_for_3pct_halfwidth_90": 2
+  },
+  "at_upper": {
+   "deadband_n1": 0.03466562177136168,
+   "deadband_n8": 0.012121375402806445,
+   "deadband_n32": 0.006042432207909565,
+   "pairs_to_detect_5pct": 2,
+   "pairs_for_3pct_halfwidth_90": 2
+  },
+  "cells": 16
+ },
+ "sftp all cells": {
+  "sd_pair": 0.017546345540907945,
+  "df": 43,
+  "sd_pair_upper80": 0.019430407452996283,
+  "at_sd": {
+   "deadband_n1": 0.029935982541375195,
+   "deadband_n8": 0.010483207500099567,
+   "deadband_n32": 0.005227938081756367,
+   "pairs_to_detect_5pct": 1,
+   "pairs_for_3pct_halfwidth_90": 2
+  },
+  "at_upper": {
+   "deadband_n1": 0.03320320962162282,
+   "deadband_n8": 0.011615369146753984,
+   "deadband_n32": 0.005790917212297186,
+   "pairs_to_detect_5pct": 2,
+   "pairs_for_3pct_halfwidth_90": 2
+  },
+  "cells": 20
+ },
+ "sftp rtt20-1g": {
+  "sd_pair": 0.023901637912479304,
+  "df": 23,
+  "sd_pair_upper80": 0.027650168726602958,
+  "at_sd": {
+   "deadband_n1": 0.04181495030735971,
+   "deadband_n8": 0.01458846809925829,
+   "deadband_n32": 0.00726782342098975,
+   "pairs_to_detect_5pct": 2,
+   "pairs_for_3pct_halfwidth_90": 2
+  },
+  "at_upper": {
+   "deadband_n1": 0.048529636855870084,
+   "deadband_n8": 0.016895627495429277,
+   "deadband_n32": 0.008412429264648358,
+   "pairs_to_detect_5pct": 3,
+   "pairs_for_3pct_halfwidth_90": 3
+  },
+  "cells": 10
+ },
+ "sftp rtt80-100m": {
+  "sd_pair": 0.002224428201552735,
+  "df": 20,
+  "sd_pair_upper80": 0.002605420794789344,
+  "at_sd": {
+   "deadband_n1": 0.003843880731568383,
+   "deadband_n8": 0.0013573321325837107,
+   "deadband_n32": 0.0006784359286371444,
+   "pairs_to_detect_5pct": 1,
+   "pairs_for_3pct_halfwidth_90": 2
+  },
+  "at_upper": {
+   "deadband_n1": 0.004503728211064928,
+   "deadband_n8": 0.0015899961525069894,
+   "deadband_n32": 0.0007946823162616745,
+   "pairs_to_detect_5pct": 1,
+   "pairs_for_3pct_halfwidth_90": 2
+  },
+  "cells": 10
+ },
+ "sftp writes (W1w, W4w)": {
+  "sd_pair": 0.03002375036235809,
+  "df": 10,
+  "sd_pair_upper80": 0.038194695982836674,
+  "at_sd": {
+   "deadband_n1": 0.05592470461279042,
+   "deadband_n8": 0.019425539968858097,
+   "deadband_n32": 0.00966605368748441,
+   "pairs_to_detect_5pct": 3,
+   "pairs_for_3pct_halfwidth_90": 4
+  },
+  "at_upper": {
+   "deadband_n1": 0.07167881144507082,
+   "deadband_n8": 0.024777206028447907,
+   "deadband_n32": 0.012312800486316,
+   "pairs_to_detect_5pct": 5,
+   "pairs_for_3pct_halfwidth_90": 6
+  },
+  "cells": 4
+ },
+ "sftp reads + metadata": {
+  "sd_pair": 0.011314159191498018,
+  "df": 33,
+  "sd_pair_upper80": 0.012736212305741488,
+  "at_sd": {
+   "deadband_n1": 0.019332125533209066,
+   "deadband_n8": 0.006792677192047236,
+   "deadband_n32": 0.0033905905439053363,
+   "pairs_to_detect_5pct": 1,
+   "pairs_for_3pct_halfwidth_90": 2
+  },
+  "at_upper": {
+   "deadband_n1": 0.02178823126064322,
+   "deadband_n8": 0.0076496923059234945,
+   "deadband_n32": 0.003817559273558313,
+   "pairs_to_detect_5pct": 1,
+   "pairs_for_3pct_halfwidth_90": 2
+  },
+  "cells": 16
+ },
+ "all backends, reference profiles": {
+  "sd_pair": 0.03956956709472625,
+  "df": 244,
+  "sd_pair_upper80": 0.04118443389888039,
+  "at_sd": {
+   "deadband_n1": 0.06751573145273904,
+   "deadband_n8": 0.023367979860414723,
+   "deadband_n32": 0.011616518182861135,
+   "pairs_to_detect_5pct": 5,
+   "pairs_for_3pct_halfwidth_90": 5
+  },
+  "at_upper": {
+   "deadband_n1": 0.07036589253292114,
+   "deadband_n8": 0.02433315817187398,
+   "deadband_n32": 0.012093453279821365,
+   "pairs_to_detect_5pct": 5,
+   "pairs_for_3pct_halfwidth_90": 6
+  },
+  "cells": 100
+ },
+ "all backends, writes (W1w, W4w)": {
+  "sd_pair": 0.0555183723399776,
+  "df": 56,
+  "sd_pair_upper80": 0.06063019513576029,
+  "at_sd": {
+   "deadband_n1": 0.09730340048919017,
+   "deadband_n8": 0.03337428555217126,
+   "deadband_n32": 0.016550188407916888,
+   "pairs_to_detect_5pct": 9,
+   "pairs_for_3pct_halfwidth_90": 10
+  },
+  "at_upper": {
+   "deadband_n1": 0.106725165888226,
+   "deadband_n8": 0.036502646911217296,
+   "deadband_n32": 0.018087740281365727,
+   "pairs_to_detect_5pct": 10,
+   "pairs_for_3pct_halfwidth_90": 12
+  },
+  "cells": 20
+ },
+ "all backends, reads + metadata": {
+  "sd_pair": 0.03337687239212882,
+  "df": 188,
+  "sd_pair_upper80": 0.03494391750019295,
+  "at_sd": {
+   "deadband_n1": 0.0567222923574644,
+   "deadband_n8": 0.019697716100859797,
+   "deadband_n32": 0.0098008299168999,
+   "pairs_to_detect_5pct": 3,
+   "pairs_for_3pct_halfwidth_90": 4
+  },
+  "at_upper": {
+   "deadband_n1": 0.05946309390525628,
+   "deadband_n8": 0.02063200126807896,
+   "deadband_n32": 0.010263332635644495,
+   "pairs_to_detect_5pct": 4,
+   "pairs_for_3pct_halfwidth_90": 4
+  },
+  "cells": 80
+ }
+}

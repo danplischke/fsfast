@@ -19,6 +19,13 @@ The extension was a release build (`maturin develop --release`). The services
 were RustFS for S3, Samba 4.19 (`data` and `enc` shares), OpenSSH,
 fake-gcs-server and Azurite. The s3fs suite uses its own moto server.
 
+Re-run on 2026-12-12 after autotuner phase A0c, the upload idle-timeout fix
+(F-a0-017) and the `open_part_size` knob: every fsfast run gave the counts
+below and per-test outcomes identical to 2026-11-25, except s3fs's
+`test_change_defaults_only_subsequent`, now an expected failure (A0c's
+32 MiB S3 `default_block_size`; see the xfail table). The `--ref` runs were
+repeated for s3fs only and were unchanged.
+
 ## Reproducing
 
 ```sh
@@ -112,7 +119,7 @@ counts as passed.
 |---|---|---|---:|---:|---:|---:|---:|
 | abstract | 8 backends (table below) | fsfast | 1096 | 0 | 0 | 0 | 0 |
 | abstract | | reference | 825 | 271 | 0 | 0 | 0 |
-| s3fs `s3fs/tests` | S3 on moto | fsfast | 307 | 0 | 0 | 48 | 27 |
+| s3fs `s3fs/tests` | S3 on moto | fsfast | 306 | 0 | 0 | 48 | 28 |
 | | | s3fs | 377 | 0 | 0 | 1 | 4 |
 | fsspec `implementations/tests` (local, memory, http, http_sync) + `tests/abstract/mv.py` | local, memory, http | fsfast | 533 | 0 | 0 | 41 | 20 |
 | | | fsspec | 575 | 2 | 0 | 17 | 0 |
@@ -156,7 +163,7 @@ fsfast passes all of these: they are fsspec's documented semantics.
 
 | Suite | Upstream skip / xfail | Triage: reference internals | Triage: emulator | Triage: deviation (xfail) |
 |---|---:|---:|---:|---:|
-| s3fs | 1 / 3 | 47 | 0 | 24 |
+| s3fs | 1 / 3 | 47 | 0 | 25 |
 | fsspec (local, memory, http, mv) | 17 / 0 | 24 (2 of them `skip-root`) | 0 | 20 |
 | fsspec-net (smb, sftp) | 0 / 0 | 9 | 0 | 0 |
 | gcsfs | 25 / 0 | 75 | 18 | 3 |
@@ -206,6 +213,7 @@ Each item is documented in [python-parity.md](python-parity.md).
 | s3fs | `test_versions*`, `test_fsspec_versions_multiple`, `test_versioned_file_fullpath`, `test_touch_versions`, `test_version_sizes` | write handles do not expose `version_id`; `pipe_file` returns `None` |
 | s3fs | `test_multi_checksum`, `test_xattr_setxattr_in_write_mode`, `test_async_stream` | no `ChecksumAlgorithm=`; files have no `setxattr`; no `open_async` |
 | s3fs | `test_with_size`, `test_url`, `test_raise_exception_when_file_has_changed_during_reading*` | `open(size=)` is ignored; presigning uses SigV4; a changed object raises `fsfast.PreconditionFailed` (`OSError`), not `s3fs.utils.FileExpired` |
+| s3fs | `test_change_defaults_only_subsequent` | asserts s3fs's literal 50 MiB class `default_block_size`; fsfast's is 32 MiB since autotuner phase A0c ([a0c.md](../autotune/a0c.md)). The rest of the test is covered by `tests/python/test_a0c_s3_block_size.py::test_class_attribute_change_only_affects_later_instances` |
 | fsspec memory | `test_no_rewind_append_mode`, `test_append_creates_missing_file[a/ab]` | write handles stream and are not seekable |
 | fsspec http | `test_list_invalid_args` | unknown options raise `ValueError` at construction |
 | fsspec http | `test_list_cache_*` | HTTP listings are not cached |

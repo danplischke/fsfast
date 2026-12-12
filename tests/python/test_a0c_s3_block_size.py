@@ -53,7 +53,8 @@ def test_class_default_is_32mib():
     # Not supplied by the user: the backend reports its knobs as defaults.
     # ``part_size`` is the backend's own part size (16 MiB), used by
     # ``put``/``put_file``/``pipe_file``; ``open('wb')`` parts are the Python
-    # class default above, forwarded per open, so the two differ on purpose.
+    # class default above, forwarded per open, so the two differ on purpose;
+    # the tuner reports that one as ``open_part_size`` (tests below).
     knobs = fs.rust.stats()["tuner"]["knobs"]
     assert knobs["part_size"]["source"] == "default", knobs["part_size"]
     assert knobs["part_size"]["value"] == 16 * MiB, knobs["part_size"]
@@ -288,3 +289,120 @@ def test_put_and_pipe_parts_per_restore_option():
                 os.unlink(src)
         finally:
             fs.rm(bucket, recursive=True)
+
+
+# ---------------------------------------------------------------------------
+# The tuner report names the ``open('wb')`` part size (open item of A0c,
+# docs/autotune/a0-status.md): ``knobs["part_size"]`` is the backend's
+# put/pipe part size; ``knobs["open_part_size"]`` is the part size a
+# default ``open('wb')`` uploads (the Python class default forwarded per
+# open). Report only: no effective value changes.
+
+
+def _open_part_size(fs):
+    return fs.rust.stats()["tuner"]["knobs"].get("open_part_size")
+
+
+def _fixed(value, default, source):
+    return {
+        "value": value,
+        "default": default,
+        "source": source,
+        "lo": value,
+        "hi": value,
+        "last_change": None,
+        "reason": None,
+    }
+
+
+def test_default_open_part_size_is_reported():
+    fs = _s3()
+    assert _open_part_size(fs) == _fixed(32 * MiB, 32 * MiB, "default")
+    # What open('wb') actually forwards, as a default (not a pin).
+    kw = _call(fs, "wb")
+    assert kw["block_size"] is None and kw["defaults"]["block_size"] == 32 * MiB
+    # The put/pipe part size is a separate knob and keeps its meaning.
+    knobs = fs.rust.stats()["tuner"]["knobs"]
+    assert knobs["part_size"]["value"] == 16 * MiB
+    assert knobs["part_size"]["source"] == "default"
+    # Through the fsspec-level method as well.
+    assert fs.stats()["tuner"]["knobs"]["open_part_size"]["value"] == 32 * MiB
+
+
+@pytest.mark.parametrize("size", [50 * MiB, 32 * MiB, 8 * MiB])
+def test_constructor_default_block_size_pins_open_part_size(size):
+    fs = _s3(default_block_size=size)
+    assert _open_part_size(fs) == _fixed(size, 32 * MiB, "user-pinned")
+    assert _call(fs, "wb")["defaults"]["block_size"] == size
+
+
+def test_zero_default_block_size_reports_default_open_part_size():
+    assert _open_part_size(_s3(default_block_size=0)) == _fixed(32 * MiB, 32 * MiB, "default")
+
+
+def test_class_attribute_sets_the_open_part_size_default():
+    old = fsfast.S3FileSystem.default_block_size
+    try:
+        fsfast.S3FileSystem.default_block_size = 64 * MiB
+        fs = _s3()
+    finally:
+        fsfast.S3FileSystem.default_block_size = old
+    assert _open_part_size(fs) == _fixed(64 * MiB, 64 * MiB, "default")
+    # A later change of the class attribute leaves existing instances (and
+    # their report) alone, as s3fs's ``test_change_defaults_only_subsequent``.
+    fs2 = _s3()
+    fsfast.S3FileSystem.default_block_size = 1024 * MiB
+    try:
+        assert _open_part_size(fs2) == _fixed(32 * MiB, 32 * MiB, "default")
+        assert fs2.stats()["tuner"]["knobs"]["open_part_size"]["source"] == "default"
+    finally:
+        fsfast.S3FileSystem.default_block_size = old
+
+
+def test_instance_attribute_assignment_is_reported():
+    fs = _s3()
+    fs.default_block_size = 8 * MiB
+    # ``fs.stats()`` and every ``open()`` bring the report up to date.
+    assert fs.stats()["tuner"]["knobs"]["open_part_size"] == _fixed(8 * MiB, 32 * MiB, "user-pinned")
+    fs.default_block_size = 32 * MiB
+    assert _call(fs, "wb")["defaults"]["block_size"] == 32 * MiB
+    assert _open_part_size(fs) == _fixed(32 * MiB, 32 * MiB, "default")
+
+
+def test_open_write_sources_are_counted():
+    """Per-open provenance of the write part size (``tuner.opens``), next to
+    the read knobs that A0b counts."""
+    fs = fsfast.MemoryFileSystem(global_store=False, skip_instance_cache=True)
+    with fs.open("/w/a", "wb") as f:
+        f.write(b"x")
+    assert fs.rust.stats()["tuner"]["opens"]["open_part_size"] == {"default": 1}
+    with fs.open("/w/b", "wb", block_size=8 * MiB) as f:
+        f.write(b"x")
+    assert fs.rust.stats()["tuner"]["opens"]["open_part_size"] == {
+        "default": 1,
+        "user-pinned": 1,
+    }
+    # Backends without a forwarded per-open default report no fs-level knob.
+    assert "open_part_size" not in fs.rust.stats()["tuner"]["knobs"]
+
+
+def test_gcs_and_azure_open_part_size_is_their_upload_knob():
+    """The check for the analogous classes: GCS forwards its class default
+    (16 MiB) per open and the backend's ``upload_chunk_size`` is the same
+    value from the same constructor option; Azure forwards nothing unless
+    ``blocksize`` is given, and then the backend reports that value. Neither
+    has the S3 mismatch, so neither reports ``open_part_size``."""
+    gcs = fsfast.GCSFileSystem(
+        endpoint_url="http://127.0.0.1:9", token="anon", project="p", skip_instance_cache=True
+    )
+    knobs = gcs.rust.stats()["tuner"]["knobs"]
+    assert "open_part_size" not in knobs
+    assert knobs["upload_chunk_size"]["value"] == gcs.default_block_size == 16 * MiB
+    key = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
+    for kw, want in (({}, 8 * MiB), ({"blocksize": 4 * MiB}, 4 * MiB)):
+        az = fsfast.AzureBlobFileSystem(
+            account_name="devstoreaccount1", account_key=key, skip_instance_cache=True, **kw
+        )
+        knobs = az.rust.stats()["tuner"]["knobs"]
+        assert "open_part_size" not in knobs
+        assert knobs["upload_chunk_size"]["value"] == want

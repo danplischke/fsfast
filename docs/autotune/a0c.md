@@ -262,6 +262,8 @@ in 9.
   before A0c). The tuner's knob table has no entry for the Python
   per-open default; per-open values are in `f._knobs`. The A0c test now
   asserts the 16 MiB value with that explanation.
+  Fixed afterwards (report only): the `open('wb')` part size is reported
+  as its own knob, `knobs["open_part_size"]` (ADR-0004 note 22).
 
 ## GCS: no change (16 MiB)
 
