@@ -52,6 +52,8 @@ registry! {
     put_get_large => write::put_get_large,
     open_read_errors => data::open_read_errors,
     read_at_eof => data::read_at_eof,
+    read_start => data::read_start,
+    cat_spans => data::cat_spans,
     concurrent_read_at => data::concurrent_read_at,
     read_ranges_large => data::read_ranges_large,
     special_names => meta::special_names,

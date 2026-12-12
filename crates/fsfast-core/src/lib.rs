@@ -40,9 +40,9 @@ pub use bytes::Bytes;
 pub use blocking::{Attempt, blocking, blocking_deferrable};
 pub use error::{Detail, Error, ErrorKind, Result};
 pub use fs::{
-    Capabilities, FileSystem, FindOptions, IoHints, ReadHandle, ReadOptions, WriteHandle,
-    WriteMode, WriteOptions, copy_via_stream, find_bfs, read_ranges_coalesced,
-    read_ranges_coalesced_within,
+    Capabilities, FileSystem, FindOptions, IoHints, ReadHandle, ReadOptions, ReadStart,
+    WriteHandle, WriteMode, WriteOptions, cat_spans_via_handle, copy_via_stream, find_bfs,
+    read_ranges_coalesced, read_ranges_coalesced_within,
 };
 pub use info::{FileInfo, FileType};
 pub use options::{EXPLICIT_KEYS_OPTION, OptionReader, OptionSource, OptionSources, Options};

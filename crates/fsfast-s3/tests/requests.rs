@@ -623,6 +623,105 @@ async fn small_cat_is_one_request_and_large_is_parallel_and_pinned() {
 }
 
 #[tokio::test]
+async fn read_start_keeps_its_probe_and_pins_the_rest_without_a_head() {
+    let f = fake().await;
+    let fs = s3(&f, &[("request_size", Value::Int(1 << 20))]);
+    let w = WriteOptions::default();
+    fs.pipe_file("b/small", Bytes::from_static(b"tiny"), &w)
+        .await
+        .unwrap();
+    let big = Bytes::from((0..(5u32 << 20) + 7).map(|i| i as u8).collect::<Vec<_>>());
+    fs.pipe_file("b/big", big.clone(), &w).await.unwrap();
+    f.clear();
+
+    let small = fs.read_start("b/small", 0, None, 16 << 20).await.unwrap();
+    assert_eq!(&small.head[..], b"tiny");
+    assert!(small.rest.is_none());
+    assert_eq!(f.ops(), vec!["GetObject"]);
+    f.clear();
+
+    // The probe is one `request_size` GET (capped by `probe`), kept as
+    // the head; the handle knows the size from `Content-Range` (no HEAD)
+    // and every later GET is pinned to the probe's ETag.
+    let start = 100u64;
+    let st = fs.read_start("b/big", start, None, 16 << 20).await.unwrap();
+    assert_eq!(st.head.len(), 1 << 20);
+    assert_eq!(st.head, big.slice(100..100 + (1 << 20)));
+    let rest = st.rest.expect("a large object has a rest");
+    assert_eq!(rest.size(), big.len() as u64);
+    assert_eq!(f.ops(), vec!["GetObject"], "no HEAD to open the rest");
+    let from = start + st.head.len() as u64;
+    let tail = rest.read_at(from, big.len() - from as usize).await.unwrap();
+    assert_eq!(tail, big.slice(from as usize..));
+    rest.close().await.unwrap();
+    let etag = etag_of(&big);
+    let gets = f.requests("GetObject");
+    assert!(gets[0].h("if-match").is_none());
+    assert!(
+        gets[1..]
+            .iter()
+            .all(|g| g.h("if-match") == Some(etag.as_str()))
+    );
+    f.clear();
+
+    // A window that ends inside the probe needs no handle.
+    let st = fs.read_start("b/big", 0, Some(10), 16 << 20).await.unwrap();
+    assert_eq!(st.head, big.slice(..10));
+    assert!(st.rest.is_none());
+    // An overwrite between the probe and the rest is caught, not mixed in.
+    let st = fs.read_start("b/big", 0, None, 1 << 20).await.unwrap();
+    let rest = st.rest.unwrap();
+    fs.pipe_file("b/big", big.slice(1..), &w).await.unwrap();
+    let err = rest.read_at(1 << 20, 1 << 20).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+    // Directories (bucket only) are refused like `cat_file`.
+    assert!(fs.read_start("b", 0, None, 1 << 20).await.is_err());
+}
+
+#[tokio::test]
+async fn cat_ranges_sends_no_head() {
+    let f = fake().await;
+    let fs = s3(&f, &[]);
+    let w = WriteOptions::default();
+    let data = Bytes::from(
+        (0..(8u32 << 20))
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    fs.pipe_file("b/r", data.clone(), &w).await.unwrap();
+    f.clear();
+    // Far apart, one across the end, one past it, one empty.
+    let ranges = [
+        0..100,
+        (4 << 20)..(4 << 20) + 10,
+        (8 << 20) - 5..(8 << 20) + 50,
+        (9 << 20)..(9 << 20) + 10,
+        7..7,
+    ];
+    let out = fs.cat_ranges("b/r", &ranges).await.unwrap();
+    assert_eq!(out[0], data.slice(0..100));
+    assert_eq!(out[1], data.slice(4 << 20..(4 << 20) + 10));
+    assert_eq!(out[2], data.slice((8 << 20) - 5..));
+    assert!(out[3].is_empty());
+    assert!(out[4].is_empty());
+    let ops = f.ops();
+    assert!(ops.iter().all(|o| *o == "GetObject"), "{ops:?}");
+    // The two ranges at the end are under 1 MiB apart: one GET.
+    assert_eq!(ops.len(), 3);
+    let spans = fs
+        .cat_spans("b/r", &[0..10, (1 << 20)..(1 << 20) + 3])
+        .await
+        .unwrap();
+    assert_eq!(spans[0], data.slice(0..10));
+    assert_eq!(spans[1], data.slice(1 << 20..(1 << 20) + 3));
+    // A missing object fails, also when every range is empty.
+    for r in [vec![0..10, 100..110], vec![3..3]] {
+        let e = fs.cat_ranges("b/missing", &r).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{r:?}");
+    }
+}
+
+#[tokio::test]
 async fn additional_kwargs_are_filtered_per_operation() {
     let f = fake().await;
     let fs = s3(

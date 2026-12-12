@@ -17,7 +17,7 @@
 //! | `limit_per_host` | 256 | upper bound of the adaptive per-host concurrency |
 //! | `http2`, `ca_bundle`, `user_agent`, `rotate_dns` | off, none, fsfast, on | transport settings |
 //! | `request_size` | 8 MiB | size of ranged GETs for large reads |
-//! | `part_size` | 16 MiB | multipart upload part size (when `default_block_size` is not given) |
+//! | `part_size` | 8 MiB | multipart upload part size (when `default_block_size` is not given) |
 //! | `speculative_info` | false | race `HEAD` and `LIST` in `info()` (one round trip, one extra request) |
 //! | `strict_delete` | true | `rm_file`/`rm_files` report missing keys as `NotFound` (S3 itself deletes them silently; costs a check) |
 //! | `probe_conditional_writes` | true | verify once that the server enforces `If-None-Match: *` before relying on it for `xb` writes |
@@ -42,7 +42,7 @@ pub const S3FS_DEFAULT_BLOCK_SIZE: usize = 50 << 20;
 /// Default ranged-GET size for large reads.
 pub const DEFAULT_REQUEST_SIZE: usize = 8 << 20;
 /// Default multipart part size.
-pub const DEFAULT_PART_SIZE: usize = 16 << 20;
+pub const DEFAULT_PART_SIZE: usize = 8 << 20;
 /// Default per-file transfer concurrency (s3fs: 10).
 pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
 /// s3fs `MANAGED_COPY_THRESHOLD`: larger objects are copied in parts.

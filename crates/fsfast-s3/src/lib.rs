@@ -64,7 +64,7 @@
 //! # Tuning
 //!
 //! `max_concurrency` (default 16) bounds the parallel requests of one
-//! transfer; `request_size` (8 MiB) and `part_size` (16 MiB) size ranged
+//! transfer; `request_size` (8 MiB) and `part_size` (8 MiB) size ranged
 //! GETs and upload parts; `config_kwargs={"max_pool_connections": n}` caps
 //! the connections per host (default 256, adaptive, starting at 64). On
 //! HTTPS endpoints object bodies are sent with `UNSIGNED-PAYLOAD`; on plain
@@ -532,6 +532,24 @@ impl FileSystem for S3FileSystem {
 
     async fn cat_file(&self, path: &str, range: ByteRange) -> Result<Bytes> {
         self.cat_file_impl(path, range).await
+    }
+
+    async fn cat_spans(&self, path: &str, spans: &[std::ops::Range<u64>]) -> Result<Vec<Bytes>> {
+        self.cat_spans_impl(path, spans).await
+    }
+
+    async fn cat_ranges(&self, path: &str, ranges: &[std::ops::Range<u64>]) -> Result<Vec<Bytes>> {
+        self.cat_ranges_impl(path, ranges).await
+    }
+
+    async fn read_start(
+        &self,
+        path: &str,
+        start: u64,
+        end: Option<u64>,
+        probe: u64,
+    ) -> Result<fsfast_core::ReadStart> {
+        self.read_start_impl(path, start, end, probe).await
     }
 
     async fn pipe_file(&self, path: &str, data: Bytes, opts: &WriteOptions) -> Result<()> {

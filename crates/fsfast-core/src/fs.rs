@@ -144,6 +144,21 @@ pub struct FindOptions {
     pub withdirs: bool,
 }
 
+/// The result of [`FileSystem::read_start`]: the first bytes of a window
+/// and, when the file goes on past them, a handle for the rest.
+#[derive(Debug)]
+pub struct ReadStart {
+    /// Bytes at the window's start. With `rest: None` this is the whole
+    /// window (the file ended inside it, or the window was this short);
+    /// otherwise a prefix of it, possibly empty, of the same version of
+    /// the file that `rest` reads.
+    pub head: Bytes,
+    /// A read handle for the rest of the window, from `start +
+    /// head.len()` to the window's end or [`ReadHandle::size`], whichever
+    /// comes first. The caller closes it.
+    pub rest: Option<Arc<dyn ReadHandle>>,
+}
+
 /// An open file for reading.
 ///
 /// Implementations must be safe to use concurrently: the engine issues many
@@ -276,6 +291,74 @@ pub trait FileSystem: Send + Sync + fmt::Debug + 'static {
         let out = out?;
         closed?;
         Ok(out)
+    }
+
+    /// Start reading the window `[start, end)` of a file (`end` `None`: to
+    /// the end of the file) that may be large: read up to `probe` bytes and,
+    /// if the file goes on, open a handle for the rest (see [`ReadStart`]).
+    ///
+    /// This lets a caller read a small file with one request and a large
+    /// one straight into its final buffer. The default reads the probe
+    /// with [`FileSystem::cat_file`] and then calls
+    /// [`FileSystem::open_read`]; when the backend pins its handles to a
+    /// version (`Capabilities::pinned_reads`) the probe cannot be proven to
+    /// be of that version, so it is dropped and the handle reads the whole
+    /// window. Backends whose first read already reveals the size and
+    /// version (object stores) override this to keep the probe and skip
+    /// the metadata request that opening costs.
+    async fn read_start(
+        &self,
+        path: &str,
+        start: u64,
+        end: Option<u64>,
+        probe: u64,
+    ) -> Result<ReadStart> {
+        let probe_end = start
+            .saturating_add(probe.max(1))
+            .min(end.unwrap_or(u64::MAX));
+        if probe_end <= start {
+            return Ok(ReadStart {
+                head: Bytes::new(),
+                rest: None,
+            });
+        }
+        let head = self
+            .cat_file(
+                path,
+                ByteRange::Bounded {
+                    start,
+                    end: probe_end,
+                },
+            )
+            .await?;
+        if (head.len() as u64) < probe_end - start || end == Some(probe_end) {
+            return Ok(ReadStart { head, rest: None });
+        }
+        let rest = self.open_read(path, &ReadOptions::default()).await?;
+        let head = if self.capabilities().pinned_reads {
+            Bytes::new()
+        } else {
+            head
+        };
+        Ok(ReadStart {
+            head,
+            rest: Some(rest),
+        })
+    }
+
+    /// Read each of `spans` of one file exactly as given (no coalescing),
+    /// concurrently, all from the same version of the file. Buffers
+    /// correspond 1:1 to `spans`; empty spans give empty buffers and spans
+    /// past the end are truncated. For callers that plan their own
+    /// coalescing.
+    ///
+    /// The default opens a read handle (the version pin, and on object
+    /// stores a metadata request) and reads every span through it; see
+    /// [`cat_spans_via_handle`]. Object stores override this to skip that
+    /// request: the ranged GETs go out at once and their ETags are
+    /// compared instead.
+    async fn cat_spans(&self, path: &str, spans: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        cat_spans_via_handle(self, path, spans).await
     }
 
     /// Read many ranges of one file (fsspec `cat_ranges` for a single path).
@@ -552,6 +635,47 @@ pub async fn read_ranges_coalesced_within<H: ReadHandle + ?Sized>(
             }
         }
     }
+    Ok(out)
+}
+
+/// Default [`FileSystem::cat_spans`]: open a read handle and read every
+/// span through it, up to the handle's `max_concurrency` at a time.
+pub async fn cat_spans_via_handle<F: FileSystem + ?Sized>(
+    fs: &F,
+    path: &str,
+    spans: &[Range<u64>],
+) -> Result<Vec<Bytes>> {
+    let h = fs.open_read(path, &ReadOptions::default()).await?;
+    let conc = h.io_hints().max_concurrency.max(1);
+    let size = h.size();
+    let h2 = &h;
+    let jobs: Vec<(usize, u64, u64)> = spans
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let start = r.start.min(size);
+            (i, start, r.end.min(size).max(start))
+        })
+        .collect();
+    let mut fetched: Vec<(usize, Result<Bytes>)> =
+        stream::iter(jobs.into_iter().map(|(i, start, end)| async move {
+            let data = if end > start {
+                h2.read_at(start, (end - start) as usize).await
+            } else {
+                Ok(Bytes::new())
+            };
+            (i, data)
+        }))
+        .buffer_unordered(conc)
+        .collect()
+        .await;
+    let closed = h.close().await;
+    fetched.sort_unstable_by_key(|(i, _)| *i);
+    let out = fetched
+        .into_iter()
+        .map(|(_, d)| d)
+        .collect::<Result<Vec<Bytes>>>()?;
+    closed?;
     Ok(out)
 }
 

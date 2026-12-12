@@ -20,7 +20,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use fsfast_core::{
-    ByteRange, Error, ErrorKind, FileInfo, IoHints, ReadHandle, ReadOptions, Result,
+    ByteRange, Error, ErrorKind, FileInfo, IoHints, ReadHandle, ReadOptions, ReadStart, Result,
 };
 use fsfast_engine::budget::MemoryBudget;
 use fsfast_engine::parallel::{read_parallel, read_parallel_into};
@@ -453,6 +453,221 @@ impl S3FileSystem {
         .await?;
         buf.truncate(data.len() + got);
         Ok(Bytes::from(buf))
+    }
+
+    /// [`FileSystem::read_start`]: one GET of the window's first
+    /// `request_size` bytes (at most `probe`) tells a small object from a
+    /// large one and, through `Content-Range` and the ETag, gives the size
+    /// and version that the handle for the rest is pinned to. The probe is
+    /// kept and no HEAD is sent, so a large read costs no extra round trip
+    /// and no byte is fetched twice.
+    ///
+    /// [`FileSystem::read_start`]: fsfast_core::FileSystem::read_start
+    pub(crate) async fn read_start_impl(
+        &self,
+        path: &str,
+        start: u64,
+        end: Option<u64>,
+        probe: u64,
+    ) -> Result<ReadStart> {
+        let sp = split_path(path, self.inner.opts.version_aware);
+        if sp.key.is_empty() {
+            return Err(Error::is_a_directory(path));
+        }
+        let hints = self.inner.hints.snapshot();
+        let part = (hints.request_size.max(1) as u64).min(probe.max(1));
+        let first_end = start.saturating_add(part).min(end.unwrap_or(u64::MAX));
+        if first_end <= start {
+            return Ok(ReadStart {
+                head: Bytes::new(),
+                rest: None,
+            });
+        }
+        let st = self.state().await?;
+        let name = format!("{}/{}", sp.bucket, sp.key);
+        let version = sp.version_id.as_deref();
+        let first_pin = match version {
+            Some(v) => Pin::Version(v.to_owned()),
+            None => Pin::None,
+        };
+        let first = get_range(
+            &st,
+            &sp.bucket,
+            &sp.key,
+            ByteRange::Bounded {
+                start,
+                end: first_end,
+            },
+            &first_pin,
+            None,
+            &name,
+        )
+        .await?;
+        let data = first.body.data;
+        let short = (data.len() as u64) < first_end - start;
+        let total = match first.body.total {
+            Some(t) if first.body.ranged => t,
+            // The server ignored the range or sent no size: if it was all,
+            // it was all; otherwise read the window the plain way (rare,
+            // and not the S3 protocol).
+            _ if short => {
+                return Ok(ReadStart {
+                    head: data,
+                    rest: None,
+                });
+            }
+            _ => {
+                let window = match end {
+                    Some(e) => ByteRange::Bounded { start, end: e },
+                    None => ByteRange::From(start),
+                };
+                return Ok(ReadStart {
+                    head: self.cat_file_impl(path, window).await?,
+                    rest: None,
+                });
+            }
+        };
+        let want_end = end.unwrap_or(total).min(total);
+        if start + data.len() as u64 >= want_end {
+            return Ok(ReadStart {
+                head: data,
+                rest: None,
+            });
+        }
+        let pin = match (version, &first.version_id, &first.etag) {
+            (Some(v), _, _) => Pin::Version(v.to_owned()),
+            (None, Some(v), _) if self.inner.opts.version_aware && v != "null" => {
+                Pin::Version(v.clone())
+            }
+            (None, _, Some(e)) if self.inner.opts.local_expiry_check => Pin::Local(e.clone()),
+            (None, _, Some(e)) => Pin::IfMatch(e.clone()),
+            _ => Pin::None,
+        };
+        let mut info = FileInfo::file(name.clone(), total)
+            .with_version(first.etag.clone().filter(|e| !e.is_empty()));
+        info.set("ETag", first.etag.clone().unwrap_or_default());
+        Ok(ReadStart {
+            head: data,
+            rest: Some(Arc::new(S3ReadHandle {
+                inner: Arc::new(RangeReader {
+                    st: st.clone(),
+                    bucket: sp.bucket,
+                    key: sp.key,
+                    path: name,
+                    info,
+                    pin,
+                    extra: None,
+                    hints: HintsView::new(self.inner.hints.clone(), HintOverrides::default()),
+                }),
+                budget: st.budget.clone(),
+            })),
+        })
+    }
+
+    /// [`FileSystem::cat_spans`] without the `HEAD` that opening a handle
+    /// costs: every span's ranged GET goes out at once, unpinned, and the
+    /// responses' ETags are compared. If they differ (the object was
+    /// overwritten while they were in flight) or a server cut a range short,
+    /// the spans are read again through a pinned handle, so the result is
+    /// always one version of the object. Saves a round trip per
+    /// `cat_ranges` call (25% of a W6 random-read op at 20 ms RTT).
+    ///
+    /// [`FileSystem::cat_spans`]: fsfast_core::FileSystem::cat_spans
+    pub(crate) async fn cat_spans_impl(
+        &self,
+        path: &str,
+        spans: &[Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        let sp = split_path(path, self.inner.opts.version_aware);
+        if sp.key.is_empty() || spans.iter().all(|r| r.end <= r.start) {
+            // Nothing to fetch: let the handle report a missing object or
+            // a directory, as `cat_ranges` always has.
+            return fsfast_core::cat_spans_via_handle(self, path, spans).await;
+        }
+        let st = self.state().await?;
+        let name = format!("{}/{}", sp.bucket, sp.key);
+        let pin = match &sp.version_id {
+            Some(v) => Pin::Version(v.clone()),
+            None => Pin::None,
+        };
+        let conc = self.inner.hints.snapshot().max_concurrency.max(1);
+        let (st2, sp2, name2, pin2) = (&st, &sp, &name, &pin);
+        let jobs: Vec<(usize, u64, u64)> = spans
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, r.start, r.end))
+            .collect();
+        let fetched: Vec<(usize, Result<Option<Fetched>>)> =
+            stream::iter(jobs.into_iter().map(|(i, start, end)| async move {
+                if end <= start {
+                    return (i, Ok(None));
+                }
+                let range = if end == u64::MAX {
+                    ByteRange::From(start)
+                } else {
+                    ByteRange::Bounded { start, end }
+                };
+                let f = get_range(st2, &sp2.bucket, &sp2.key, range, pin2, None, name2).await;
+                (i, f.map(Some))
+            }))
+            .buffer_unordered(conc)
+            .collect()
+            .await;
+        let mut out = vec![Bytes::new(); spans.len()];
+        let mut etag: Option<String> = None;
+        let mut consistent = true;
+        for (i, f) in fetched {
+            let Some(f) = f? else { continue };
+            if let Some(e) = f.etag.filter(|e| !e.is_empty()) {
+                match &etag {
+                    None => etag = Some(e),
+                    Some(seen) if *seen != e => consistent = false,
+                    Some(_) => {}
+                }
+            }
+            let r = &spans[i];
+            let got = f.body.data.len() as u64;
+            let at_eof = f.body.total.is_some_and(|t| r.start + got >= t);
+            if got < r.end.saturating_sub(r.start) && !at_eof {
+                // A short answer that is not the end of the object.
+                consistent = false;
+            }
+            out[i] = f.body.data;
+        }
+        if !consistent {
+            tracing::debug!(path, "cat_spans: responses disagree, rereading pinned");
+            return fsfast_core::cat_spans_via_handle(self, path, spans).await;
+        }
+        Ok(out)
+    }
+
+    /// `cat_ranges` with the plain coalescing rule over [`Self::cat_spans_impl`]
+    /// (no `HEAD`; ranges past the end come back truncated or empty).
+    pub(crate) async fn cat_ranges_impl(
+        &self,
+        path: &str,
+        ranges: &[Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        let hints = self.inner.hints.snapshot();
+        let groups = fsfast_core::plan_ranges(ranges, &fsfast_core::RangePolicy::plain(&hints));
+        let spans: Vec<Range<u64>> = groups.iter().map(|g| g.range.clone()).collect();
+        let data = self.cat_spans_impl(path, &spans).await?;
+        let mut out = vec![Bytes::new(); ranges.len()];
+        for (g, d) in groups.iter().zip(data) {
+            for &i in &g.members {
+                let r = &ranges[i];
+                let s = ((r.start - g.range.start) as usize).min(d.len());
+                let e = (r.end.saturating_sub(g.range.start)).min(d.len() as u64) as usize;
+                if s < e {
+                    out[i] = d.slice(s..e);
+                }
+            }
+        }
+        if groups.is_empty() {
+            // Only empty ranges: still fail for a missing object.
+            fsfast_core::cat_spans_via_handle(self, path, &[]).await?;
+        }
+        Ok(out)
     }
 
     pub(crate) async fn cat_file_impl(&self, path: &str, range: ByteRange) -> Result<Bytes> {

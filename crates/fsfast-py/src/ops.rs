@@ -20,8 +20,8 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use fsfast_core::{
-    ByteRange, CoalescedRange, DynFileSystem, Error, ErrorKind, FindOptions, Options, RangePolicy,
-    ReadOptions, Result, WriteMode, WriteOptions, plan_ranges,
+    ByteRange, DynFileSystem, Error, ErrorKind, FindOptions, Options, RangePolicy, ReadOptions,
+    Result, WriteMode, WriteOptions, plan_ranges,
 };
 use fsfast_engine::tune::pins::{Knob as TKnob, KnobSource};
 use fsfast_engine::tune::signals::{CoalescingStats, OpenSources, ReadaheadStats};
@@ -562,17 +562,15 @@ impl DirectCat {
 
 /// First phase of the sync `cat_file(path, start, end)`.
 ///
-/// Small results come back complete. For a result of at least
-/// [`DIRECT_CAT_MIN`] bytes, the first `DIRECT_CAT_MIN` bytes are read
-/// with the backend's `cat_file` (which also tells a small file from a
-/// large one without a metadata request), then a read handle is opened and
-/// the caller reads the rest straight into the final Python `bytes`
-/// object: no second full-size buffer and no copy of it.
+/// Small results come back complete. For a larger one, the backend's
+/// [`FileSystem::read_start`] reads up to [`DIRECT_CAT_MIN`] bytes (which
+/// also tells a small file from a large one without a metadata request)
+/// and opens a read handle for the rest, which the caller reads straight
+/// into the final Python `bytes` object: no second full-size buffer and no
+/// copy of it. Object stores keep the probe and pin the handle to the
+/// version it read, so a large read costs no HEAD and reads no byte twice.
 ///
-/// Backends whose handles pin reads to the version seen at open time
-/// (object stores, http) read the first part again through the handle, so
-/// the result is one consistent version, as their own `cat_file` is; the
-/// cost is `DIRECT_CAT_MIN` bytes more per large read.
+/// [`FileSystem::read_start`]: fsfast_core::FileSystem::read_start
 pub(crate) async fn cat_file_start(
     fs: Arc<FsInner>,
     path: String,
@@ -632,35 +630,25 @@ pub(crate) async fn cat_file_start(
             conc: hints.max_concurrency.max(1),
         }));
     }
-    let probe_end = s.saturating_add(DIRECT_CAT_MIN as u64);
-    let head = fs
+    let started = fs
         .stats
         .measure(
             OpKind::Read,
-            b.cat_file(
-                &path,
-                ByteRange::Bounded {
-                    start: s,
-                    end: probe_end,
-                },
-            ),
+            b.read_start(&path, s, e, DIRECT_CAT_MIN as u64),
         )
         .await?;
-    if head.len() < DIRECT_CAT_MIN || e == Some(probe_end) {
+    let head = started.head;
+    let Some(handle) = started.rest else {
         fs.stats.add_bytes_read(head.len() as u64);
         return Ok(CatStart::Done(head));
-    }
-    let handle = fs
-        .stats
-        .measure(OpKind::Open, b.open_read(&path, &ReadOptions::default()))
-        .await?;
+    };
     let size = handle.size();
     let want_end = e.unwrap_or(size).min(size);
-    let reuse_head = !b.capabilities().pinned_reads;
-    if reuse_head && want_end <= s + head.len() as u64 {
-        // The file shrank between the two calls: what was read is all.
+    if want_end <= s + head.len() as u64 {
+        // The file ended within what was read (it shrank, or the window
+        // was this short).
         let _ = handle.close().await;
-        let n = want_end.saturating_sub(s) as usize;
+        let n = (want_end.saturating_sub(s) as usize).min(head.len());
         fs.stats.add_bytes_read(n as u64);
         return Ok(CatStart::Done(head.slice(..n)));
     }
@@ -672,7 +660,7 @@ pub(crate) async fn cat_file_start(
         handle,
         offset: s,
         len,
-        head: if reuse_head { head } else { Bytes::new() },
+        head,
         part: hints.request_size.max(256 << 10),
         conc: hints.max_concurrency.max(1),
     }))
@@ -812,11 +800,11 @@ async fn read_ranges_guarded(
         return b.cat_ranges(path, ranges).await;
     }
     {
-        let spans: Vec<Range<u64>> = plan
+        let aligned: Vec<Range<u64>> = plan
             .iter()
             .map(|c| (c.range.start & !(PAGE - 1))..c.range.end.div_ceil(PAGE).saturating_mul(PAGE))
             .collect();
-        co.record_plan(ranges, &spans);
+        co.record_plan(ranges, &aligned);
     }
     tracing::debug!(
         path,
@@ -825,32 +813,25 @@ async fn read_ranges_guarded(
         planned = plan.len(),
         "cat_ranges: amplification guard split merged reads"
     );
-    let h = b.open_read(path, &ReadOptions::default()).await?;
-    let fetched: Vec<Result<(Vec<usize>, u64, Bytes)>> = stream::iter(plan.into_iter().map(
-        |CoalescedRange { range: g, members }| {
-            let h = &h;
-            async move {
-                // Requests start and end on 4 KiB boundaries (at most 8 KiB
-                // more per request): servers read whole pages anyway, which
-                // makes the amplification cheap to bound. (The nginx ~44 ms
-                // mid-page stall is now avoided inside fsfast-http for every
-                // read, see `fsfast_http::handle::wire_start`; this alignment
-                // is no longer needed for it.)
-                let start = g.start & !(PAGE - 1);
-                let end = g.end.div_ceil(PAGE).saturating_mul(PAGE);
-                let data = h.read_at(start, (end - start) as usize).await?;
-                Ok((members, start, data))
-            }
-        },
-    ))
-    .buffer_unordered(hints.max_concurrency.max(1))
-    .collect()
-    .await;
-    let closed = h.close().await;
+    // Requests start and end on 4 KiB boundaries (at most 8 KiB more per
+    // request): servers read whole pages anyway, which makes the
+    // amplification cheap to bound. `cat_spans` reads them as planned, from
+    // one version of the file (on S3 without a `HEAD`).
+    let spans: Vec<Range<u64>> = plan
+        .iter()
+        .map(|c| (c.range.start & !(PAGE - 1))..c.range.end.div_ceil(PAGE).saturating_mul(PAGE))
+        .collect();
+    let data = b.cat_spans(path, &spans).await?;
+    if data.len() != spans.len() {
+        return Err(Error::protocol(format!(
+            "backend returned {} buffers for {} spans",
+            data.len(),
+            spans.len()
+        )));
+    }
     let mut out = vec![Bytes::new(); ranges.len()];
-    for item in fetched {
-        let (members, base, data) = item?;
-        for i in members {
+    for ((c, base), data) in plan.iter().zip(spans.iter().map(|s| s.start)).zip(data) {
+        for &i in &c.members {
             let r = &ranges[i];
             let s = ((r.start - base) as usize).min(data.len());
             let e = ((r.end - base) as usize).min(data.len());
@@ -859,7 +840,6 @@ async fn read_ranges_guarded(
             }
         }
     }
-    closed?;
     Ok(out)
 }
 

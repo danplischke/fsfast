@@ -293,6 +293,91 @@ pub(crate) async fn open_read_errors(ctx: &Ctx) -> CheckResult {
     )
 }
 
+/// `FileSystem::read_start`: the head plus what the handle reads after it
+/// is exactly the window, for windows inside, across and at the end of the
+/// file, with probes smaller and larger than it.
+pub(crate) async fn read_start(ctx: &Ctx) -> CheckResult {
+    const N: u64 = 1000;
+    let p = ctx.path("start.bin");
+    let data = ctx.pattern(&p, N as usize);
+    ctx.put(&p, data.clone()).await?;
+    let cases: [(u64, Option<u64>, u64); 7] = [
+        (0, None, 4096),         // probe covers the file
+        (0, None, 100),          // probe smaller than the file
+        (0, None, N),            // probe exactly the file
+        (10, Some(500), 64),     // window inside the file
+        (10, Some(74), 64),      // window exactly the probe
+        (900, None, 50),         // window to the end
+        (995, Some(N + 100), 3), // window past the end
+    ];
+    for (start, end, probe) in cases {
+        let what = format!("read_start({p:?}, {start}, {end:?}, {probe})");
+        let got = ctx.fs.read_start(&p, start, end, probe).await.ctx(&what)?;
+        let want_end = end.unwrap_or(N).min(N);
+        let mut out = got.head.to_vec();
+        ensure!(
+            start + out.len() as u64 <= want_end,
+            "{what}: head of {} bytes is longer than the window",
+            out.len()
+        );
+        if let Some(h) = got.rest {
+            ensure_eq!(h.size(), N, "{what}: rest.size()");
+            let from = start + out.len() as u64;
+            let rest = h
+                .read_at(from, (want_end - from) as usize)
+                .await
+                .ctx(format_args!("{what}: rest.read_at({from})"))?;
+            out.extend_from_slice(&rest);
+            h.close().await.ctx("ReadHandle::close")?;
+        }
+        compare_bytes(&what, start, &data[start as usize..want_end as usize], &out)?;
+    }
+    let empty = ctx.path("start_empty.bin");
+    ctx.put(&empty, Bytes::new()).await?;
+    let got = ctx
+        .fs
+        .read_start(&empty, 0, None, 10)
+        .await
+        .ctx("read_start of an empty file")?;
+    ensure!(
+        got.head.is_empty(),
+        "read_start of an empty file: head of {} bytes",
+        got.head.len()
+    );
+    if let Some(h) = got.rest {
+        ensure_eq!(h.size(), 0, "read_start of an empty file: rest.size()");
+        h.close().await.ctx("ReadHandle::close")?;
+    }
+    Ok(())
+}
+
+/// `FileSystem::cat_spans`: each span exactly as given, truncated at the
+/// end of the file, empty spans empty, overlapping spans independent.
+pub(crate) async fn cat_spans(ctx: &Ctx) -> CheckResult {
+    const N: u64 = 1000;
+    let p = ctx.path("spans.bin");
+    let data = ctx.pattern(&p, N as usize);
+    ctx.put(&p, data.clone()).await?;
+    let spans = [0..10, 5..15, 990..1100, 2000..2010, 7..7, 0..N, 100..101];
+    let got = ctx
+        .fs
+        .cat_spans(&p, &spans)
+        .await
+        .ctx(format_args!("cat_spans({p:?})"))?;
+    ensure_eq!(got.len(), spans.len(), "cat_spans: number of buffers");
+    for (r, g) in spans.iter().zip(&got) {
+        let s = r.start.min(N) as usize;
+        let e = (r.end.min(N) as usize).max(s);
+        compare_bytes(&format!("cat_spans({p:?}, {r:?})"), r.start, &data[s..e], g)?;
+    }
+    expect_err(
+        "cat_spans of a missing file",
+        ctx.fs.cat_spans(&ctx.path("no_such_file"), &[0..10]).await,
+        &[ErrorKind::NotFound],
+    )?;
+    Ok(())
+}
+
 pub(crate) async fn read_at_eof(ctx: &Ctx) -> CheckResult {
     const N: u64 = 1000;
     let p = ctx.path("eof.bin");
