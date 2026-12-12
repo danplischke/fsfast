@@ -85,7 +85,20 @@ class S3FileSystem(ObjectStoreFileSystem):
     connect_timeout = 5
     retries = 5
     read_timeout = 15
-    default_block_size = 50 * 2**20
+    #: Size of ``open()`` upload parts and of ``blockcache``/``background``
+    #: read blocks when the caller gives none. s3fs uses 50 MiB; fsfast uses
+    #: 32 MiB since autotuner phase A0c (docs/autotune/a0c.md): no worse in
+    #: any read or write cell of the netem confirmation sweep, 2-3% faster
+    #: uploads where the link is not the limit, fewer bytes fetched by
+    #: sparse ``blockcache`` reads, at 25% more PUT requests. Ranged GETs
+    #: are not sized by it (the backend's 8 MiB ``request_size``,
+    #: F-a0-011), nor are ``put``/``put_file``/``pipe_file`` parts (the
+    #: backend's 16 MiB ``part_size``). Setting this class attribute to
+    #: ``50 * 2**20``, or ``open(..., block_size=50 * 2**20)``, restores the
+    #: old ``open()`` sizes exactly; the constructor option
+    #: ``default_block_size=50 * 2**20`` also sizes put/pipe parts at 50 MiB
+    #: and pins the backend's ``part_size``.
+    default_block_size = 32 * 2**20
     _rust_protocol = "s3"
     # s3fs's append files start at the existing object's size (tell()).
     _append_tell_from_end = True
@@ -139,6 +152,9 @@ class S3FileSystem(ObjectStoreFileSystem):
         self.token = token
         self.kwargs = kwargs
         self.default_block_size = default_block_size or self.default_block_size
+        # A size the user gave counts as theirs even when it equals the class
+        # default (reported ``instance``, as F-a0-016 does for Azure).
+        self._default_block_size_given = bool(default_block_size)
         self.default_fill_cache = default_fill_cache
         self.default_cache_type = default_cache_type
         self.version_aware = version_aware
@@ -163,7 +179,9 @@ class S3FileSystem(ObjectStoreFileSystem):
             use_ssl=use_ssl,
             client_kwargs=_botocore_to_options(self.client_kwargs),
             requester_pays=requester_pays,
-            default_block_size=default_block_size,
+            # ``0`` means "not given" (s3fs: ``x or class default``); do not
+            # forward it, or the backend would report a user pin.
+            default_block_size=default_block_size or None,
             default_fill_cache=default_fill_cache,
             default_cache_type=default_cache_type,
             version_aware=version_aware,
@@ -618,7 +636,7 @@ class S3FileSystem(ObjectStoreFileSystem):
         # effective values are unchanged (autotuner phase A0a).
         cls = type(self)
         instance = set()
-        if self.default_block_size != cls.default_block_size:
+        if getattr(self, "_default_block_size_given", False) or self.default_block_size != cls.default_block_size:
             instance.add("block_size")
         if self.default_cache_type != "readahead":
             instance.add("cache_type")

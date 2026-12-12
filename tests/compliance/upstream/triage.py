@@ -84,6 +84,7 @@ TABLE: dict[str, dict[str, tuple[str, str]]] = {
         "::test_with_size": ("xfail", "open(size=) is ignored: fsfast always reads the object's real size"),
         "::test_url": ("xfail", "url() presigns with SigV4 (X-Amz-Expires), botocore's default for moto is SigV2 (Expires)"),
         "::test_raise_exception_when_file_has_changed_during_reading*": ("xfail", "raises fsfast.PreconditionFailed (OSError), not s3fs.utils.FileExpired"),
+        "::test_change_defaults_only_subsequent": ("xfail", "asserts s3fs's 50 MiB class default_block_size; fsfast's is 32 MiB since A0c (docs/autotune/a0c.md); the rest of the test (existing instances keep their size, new ones take the new class value) is tests/python/test_a0c_s3_block_size.py::test_class_attribute_change_only_affects_later_instances"),
     },
     "fsspec": {
         # --- environment

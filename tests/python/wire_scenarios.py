@@ -168,6 +168,11 @@ class Backend:
     cleanup: Callable[[Any, str], None]
     writes: bool = True
     extra_variants: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: The class default before a deliberate change of it (autotuner phase
+    #: A0c moved S3 from s3fs's 50 MiB to 32 MiB); when set, the variant
+    #: ``explicit_previous`` opens with it, so the tests can show that an
+    #: explicit old value still gives the old requests.
+    previous_default: int | None = None
 
 
 @contextlib.contextmanager
@@ -224,7 +229,8 @@ def backends() -> dict[str, Backend]:
     if s3:
         out["s3"] = Backend(
             name="s3",
-            class_default=50 * MiB,  # s3fs S3FileSystem.default_block_size
+            class_default=32 * MiB,  # fsfast S3FileSystem.default_block_size (A0c)
+            previous_default=50 * MiB,  # s3fs's, fsfast's before A0c
             read_size=56 * MiB,
             write_size=56 * MiB,
             upstream=lambda: _fixed(s3),
@@ -291,6 +297,8 @@ def variants(b: Backend) -> dict[str, dict[str, Any]]:
     v: dict[str, dict[str, Any]] = {"default": {}, "none": {"block_size": None}}
     if b.class_default is not None:
         v["explicit_default"] = {"block_size": b.class_default}
+    if b.previous_default is not None:
+        v["explicit_previous"] = {"block_size": b.previous_default}
     v["explicit_small"] = {"block_size": 6 * MiB}
     v.update(b.extra_variants)
     return v

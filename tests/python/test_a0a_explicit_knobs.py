@@ -9,6 +9,13 @@ value is visible (``f._option_sources``, ``f._knobs``).
 The baselines in ``data/`` were recorded from the commit before A0a
 (d45cbfe) with ``knob_probe.py`` and ``wire_scenarios.py``. A deliberate
 behaviour change (phase A0c) must re-record them and say so.
+
+Phase A0c (docs/autotune/a0c.md) changed one value on purpose: the Python
+S3 class default ``default_block_size`` went from s3fs's 50 MiB to 32 MiB.
+The baselines are kept as recorded before A0a and the change is applied to
+them here, narrowly (:data:`A0C_S3_BLOCK_SIZE`, :func:`_a0c_effective`,
+``test_wire_identical``): every other value and request must still match,
+and an explicit 50 MiB must still give exactly the old requests.
 """
 
 from __future__ import annotations
@@ -31,12 +38,36 @@ def _load(name: str) -> dict:
         return json.load(fh)
 
 
+#: A0c: (old, new) class default of ``fsfast.S3FileSystem.default_block_size``.
+A0C_S3_BLOCK_SIZE = (50 * MiB, 32 * MiB)
+#: A0c: the S3 wire scenarios the block size acts on (upload parts and
+#: block-cache blocks); sequential and random readahead reads use the
+#: backend's 8 MiB request size and must not change (F-a0-011).
+A0C_S3_WIRE_CHANGED = ("read/blockcache/", "write/")
+
+
+def _a0c_effective(baseline: dict) -> dict:
+    """The pre-A0a effective values with the one A0c change applied: S3
+    values that came from the class default (50 MiB) are now 32 MiB."""
+    old, new = A0C_S3_BLOCK_SIZE
+    out = json.loads(json.dumps(baseline))
+    changed = []
+    for key, v in out.items():
+        if key.startswith("s3/") and v.get("block_size") == old:
+            v["block_size"] = new
+            changed.append(key)
+    # Every s3 open without an explicit size took the class default; none
+    # of the probe's cases passes 50 MiB explicitly.
+    assert sorted(changed) == sorted(k for k in out if k.startswith("s3/") and "7MiB" not in k), changed
+    return out
+
+
 # ---------------------------------------------------------------------------
 # effective values (every backend class, no services except SMB/SFTP)
 
 
 def test_effective_values_identical_to_before():
-    baseline = _load("a0a_effective_baseline.json")
+    baseline = _a0c_effective(_load("a0a_effective_baseline.json"))
     now = knob_probe.probe()
     # SMB/SFTP are only probed when their services are configured.
     expected = {k: v for k, v in baseline.items() if k.split("/")[0] in {n.split("/")[0] for n in now}}
@@ -83,7 +114,8 @@ def test_s3_class_default_travels_separately():
     assert kind == "read"
     assert kw["block_size"] is None
     assert kw["cache_type"] is None
-    assert kw["defaults"]["block_size"] == 50 * MiB
+    # A0c: the class default is 32 MiB (s3fs: 50 MiB).
+    assert kw["defaults"]["block_size"] == 32 * MiB
     assert kw["defaults"]["cache_type"] == "readahead"
     kind, _args, kw = _calls(_s3(), "b/k", block_size=50 * MiB)
     assert kw["block_size"] == 50 * MiB
@@ -91,7 +123,7 @@ def test_s3_class_default_travels_separately():
     kind, _args, kw = _calls(_s3(), "b/k", "wb")
     assert kind == "write"
     assert kw["block_size"] is None
-    assert kw["defaults"] == {"block_size": 50 * MiB}
+    assert kw["defaults"] == {"block_size": 32 * MiB}
 
 
 def test_gcs_class_default_travels_separately():
@@ -271,10 +303,34 @@ def _wire(name: str):
 def test_wire_identical(name):
     b, now = _wire(name)
     baseline = _load("a0a_wire_baseline.json")[name]
+    if b.previous_default is not None:
+        # A0c (S3 50 -> 32 MiB): an explicit old value gives exactly the old
+        # default's requests; the block-size scenarios of the defaulted
+        # spellings changed on purpose and are checked below, against the
+        # explicit new value; everything else is compared as before.
+        prev = {k: v for k, v in now.items() if k.endswith("/explicit_previous")}
+        assert prev, sorted(now)
+        for key, rows in prev.items():
+            assert rows == baseline[key.rsplit("/", 1)[0] + "/default"], key
+        now = {k: v for k, v in now.items() if k not in prev}
+        changed = [k for k in baseline if k.startswith(A0C_S3_WIRE_CHANGED) and not k.endswith("/explicit_small")]
+        for key in changed:
+            if key.endswith("/explicit_default"):
+                continue  # recorded with 50 MiB; now the class default is 32 MiB
+            assert now[key] != baseline[key], key
+        baseline = {k: v for k, v in baseline.items() if k not in changed}
+        now_cmp = {k: v for k, v in now.items() if k not in changed}
+        assert sorted(now_cmp) == sorted(baseline)
+        for key in baseline:
+            assert now_cmp[key] == baseline[key], key
+        # The new default uploads 32 MiB parts (56 MiB object: 32 + 24).
+        parts = sorted(r[4] for r in now["write/default"] if r[0] == "PUT" and r[4])
+        assert parts == [24 * MiB, 32 * MiB], parts
     # 1. Same requests as before A0a, scenario by scenario.
-    assert sorted(now) == sorted(baseline)
-    for key in baseline:
-        assert now[key] == baseline[key], key
+    else:
+        assert sorted(now) == sorted(baseline)
+        for key in baseline:
+            assert now[key] == baseline[key], key
     # 2. Defaulted spellings and the explicit class default agree.
     for scenario in [k.rsplit("/", 1)[0] for k in now if k.endswith("/default")]:
         assert now[f"{scenario}/none"] == now[f"{scenario}/default"], scenario

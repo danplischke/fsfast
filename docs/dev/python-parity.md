@@ -90,6 +90,7 @@ Each item below is either a reference bug or a limitation that fsfast does not c
 - **Not subclasses of the references.** The classes are not subclasses of the reference classes, unlike `fsfast.LocalFileSystem`. s3fs, gcsfs and adlfs are optional dependencies; importing fsspec's smb/sftp/http modules would pull in smbprotocol, paramiko and aiohttp.
 
 ### s3
+- **`default_block_size` is 32 MiB** (s3fs: 50 MiB) since autotuner phase A0c (2026-12-12, docs/autotune/a0c.md, CHANGELOG.md). It sizes `open('wb')` upload parts and `blockcache`/`background` read blocks; ranged GETs stay 8 MiB either way (F-a0-011). Setting `S3FileSystem.default_block_size = 50 * 2**20` or passing `open(..., block_size=50 * 2**20)` restores s3fs's `open()` sizes exactly. The constructor option `S3FileSystem(default_block_size=50 * 2**20)` restores them too, but is also forwarded to the backend, where it sizes `put`/`put_file`/`pipe_file` parts (otherwise the backend's 16 MiB `part_size`) and pins `part_size`. An explicit value is never changed. s3fs's `test_change_defaults_only_subsequent` (asserts the literal 50 MiB) is an expected failure.
 - **Recursive mv of a directory.** s3fs `mv(dir, dir2, recursive=True)` copies the tree, then raises `FileNotFoundError` copying the directory entry, and leaves the source in place. fsfast moves the tree.
 - **open of a prefix.** s3fs opens it as an empty file; fsfast raises `FileNotFoundError`.
 - **cat_file past EOF** returns `b""`.

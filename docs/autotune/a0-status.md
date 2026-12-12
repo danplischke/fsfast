@@ -132,3 +132,41 @@ Final state of the exit criteria:
   sweep and netem run, with a release note) were decided on 2026-12-11.
   Decisions 6, 7 and 9-11 (PLAN §13) are open; A0a/A0b do not depend on
   them (ADR §13).
+
+## Benchmark sweep infrastructure (PLAN §9.1), 2026-12-12
+
+Done for S3: `bench/sweep.py`, `bench/sweepstats.py`, tests in
+`bench/test_sweep.py`, design in [sweep.md](sweep.md). The S3 baseline
+covers every W1-W6 cell at rtt20-1g and rtt80-100m with noise estimates
+(`bench/results/sweep-baseline/`, docs/BENCHMARKS.md "Baseline sweep").
+Remaining: GCS (only a small rtt20 grid on fake-gcs-server; no 80 ms, no
+W3c-W6), Azure, SMB and SFTP baselines; `max_concurrency` and the
+intermediate ladder points; `sch_netem` validation (every run used the
+validated toxiproxy backend).
+
+## A0c (Python S3 and GCS `open()` size defaults), 2026-12-12
+
+| Exit criterion (PLAN §9.1) | Status | Evidence |
+|---|---|---|
+| Lower 90% bound of new ÷ old ≥ 0.95 in every read cell | met for S3 `default_block_size` 50 → 32 MiB | Confirmation run on fresh rounds, `bench/results/a0c/sweep-20261212T121853Z-a0c-confirm.*`. Read cells W1r/W2/W3/W3c at rtt20-1g and rtt80-100m: bounds 0.976-0.999, identical requests and bytes. Write cells W1w: 1.007 and 1.003, no retries. Extra 512 MiB W1w cells: 0.985 and 1.001 (`...114853Z-a0c-w1w-512m.*`). |
+| Fewer bytes wasted on random reads | met as interpreted in a0c.md; **owner confirmation pending** (strict reading: outcome (b)) | The default `readahead` path is unchanged (W2 3.0, W3 1.1-1.3, W3c 3.0 MiB wasted, both arms). Sparse `blockcache` reads waste fewer bytes with 32 MiB blocks: -28% at 4 reads, -6% at 16 reads, equal at 64 (`bench/results/a0c/blockcache-waste.json`). |
+| Its own netem run | met (toxiproxy) | The confirmation run is that netem run. `sch_netem` is not validated here (see A0a). |
+| Release note | met | `CHANGELOG.md`, "Unreleased". |
+| Rejected | - | S3 `default_block_size` 8 MiB: passed the speed bounds in the baseline but 4.25× PUTs, a cost judgement outside the written gate. `request_size` 16/32 MiB: uncapped rtt20 W1r lower 0.935/0.858, and no change in wasted bytes. GCS 32 MiB chunks: emulator-bound evidence and no 80 ms run, so GCS stays at 16 MiB. |
+
+Verdict, data and limitations: [a0c.md](a0c.md). Explicit user values are
+unchanged. `S3FileSystem(default_block_size=...)` is now reported `instance`
+on `open()` even when it equals the class default. Tests:
+`tests/python/test_a0c_s3_block_size.py`, plus the A0c deltas applied in
+`test_a0a_explicit_knobs.py` to the kept pre-A0a baselines.
+
+Verification follow-up (same day; a0c.md "Follow-up from verification"):
+the release note now separates the exact restores (class attribute,
+`open(block_size=)`) from the constructor option, which also sets
+`put`/`pipe` parts to 50 MiB and pins `part_size`; the rest of s3fs's
+`test_change_defaults_only_subsequent` is covered again;
+`default_block_size=0` is no longer forwarded as a pin; an explicit GCS
+`block_size` equal to the class default is reported `instance`;
+`blockcache_waste.py` runs both arms explicitly. Open: owner confirmation
+of the "fewer bytes wasted" reading; the tuner's S3 `part_size` knob shows
+the put/pipe part size (16 MiB), not the `open('wb')` part size.

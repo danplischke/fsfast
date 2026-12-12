@@ -369,6 +369,145 @@ per-client host map (same lock pattern), a byte counter per HTTP body
 chunk, and a read of the speculative-scope task-local per request. None of
 this shows at the resolution of these measurements.
 
+## Baseline sweep (2026-12-12)
+
+The static S3 baseline of docs/PLAN.md §9.1 ("Benchmark sweep
+infrastructure"), measured with `bench/sweep.py` (method:
+docs/autotune/sweep.md) through the Python `fsfast.S3FileSystem` (the path
+A0c changes) against RustFS, at the toxiproxy reference profiles
+`rtt20-1g` (20 ms, 1 Gbit/s) and `rtt80-100m` (80 ms, 100 Mbit/s), plus an
+exploratory uncapped W1 run, a small GCS (fake-gcs-server) grid and a Rust
+`fsf` reference. Full report with every cell, config and the list of
+reduced cells: [`bench/results/sweep-baseline/baseline-report.md`](../bench/results/sweep-baseline/baseline-report.md);
+raw documents next to it. 1 h 45 min of sweeps on an otherwise idle 4-core
+VM (load 0.0-2.3 in read cells, up to 4.6 in the 20 ms small-file and
+listing cells from RustFS's own work); every cell passed the TTFB network
+check.
+
+**Current Python S3 defaults (the baseline):** 8 MiB ranged GETs, readahead
+maximum 64 MiB, `default_block_size` 50 MiB (upload parts), 10 streams.
+Every S3 W1-W6 cell ran at both profiles; W6 was reduced to 500 / 250 calls
+and W5d to 16 leaf directories at 80 ms. Not swept: intermediate ladder
+points (11.25, 22.75 MiB), `max_concurrency`, W2 thread concurrency, GCS at
+80 ms and GCS W3c-W6.
+
+### Defaults: throughput and noise per cell (S3)
+
+CV and IQR are of the default's per-iteration throughput; A/A σ is the
+per-pair sd of log(A/A ÷ default) from blocks of mirrored rounds (80%
+upper limit, df); "±3%" is the rounds a 3% CI half-width at 90% needs;
+LB = link-bound (≥ 85% of the profile's rate).
+
+| profile | cell | default | CV | IQR/med | A/A σ (upper, df) | rounds ±3% | requests / iter | bytes moved / asked |
+|---|---|---|---|---|---|---|---|---|
+| rtt20-1g | W1r (LB) | 114.4 MB/s | 1.2% | 2.0% | 0.020 (0.035, 3) | 6 | 33 GET | 256.0 / 256.0 MiB |
+| rtt20-1g | W1w | 100.5 MB/s | 6.0% | 9.7% | 0.064 (0.093, 5) | 18 | 8 PUT | 256.0 / 256.0 MiB |
+| rtt20-1g | W2 (LB) | 107.0 MB/s | 1.8% | 1.7% | 0.023 (0.040, 3) | 6 | 28 GET | 130.5 / 128.0 MiB |
+| rtt20-1g | W3 | 5.2 MB/s | 0.8% | 0.6% | 0.009 (0.020, 2) | 6 | 201 GET | 26.4 / 25.3 MiB |
+| rtt20-1g | W3c | 34.7 MB/s | 2.3% | 2.5% | 0.026 (0.038, 5) | 8 | 198 GET | 27.9 / 25.1 MiB |
+| rtt20-1g | W4r | 2,312 files/s | 1.5% | 1.4% | 0.014 (0.030, 2) | 6 | 500 GET | 7.8 / 7.8 MiB |
+| rtt20-1g | W4w | 1,269 files/s | 9.5% | 13.1% | 0.072 (0.105, 5) | 20 | 500 PUT | 7.8 / 7.8 MiB |
+| rtt20-1g | W5 | 9.2 (ls+find)/s | 3.3% | 3.7% | 0.066 (0.096, 5) | 18 | 4 LIST | resp 0.8 MiB |
+| rtt20-1g | W5d | 6.4 /s | 1.6% | 2.7% | 0.010 (0.021, 2) | 6 | 1 GET + 79 LIST | resp 1.2 MiB |
+| rtt20-1g | W6 | 34.7 calls/s | 0.4% | 0.7% | 0.002 (0.005, 2) | 4 | 500 GET + 125 LIST | - |
+| rtt80-100m | W1r (LB) | 11.8 MB/s | 0.3% | 0.5% | 0.004 (0.009, 2) | 4 | 33 GET | 256.0 / 256.0 MiB |
+| rtt80-100m | W1w (LB) | 11.7 MB/s | 0.1% | 0.1% | 0.002 (0.004, 4) | 4 | 8 PUT | 256.0 / 256.0 MiB |
+| rtt80-100m | W2 (LB) | 11.5 MB/s | 0.8% | 1.4% | 0.001 (0.003, 2) | 4 | 26 GET | 130.1 / 128.0 MiB |
+| rtt80-100m | W3 | 1.5 MB/s | 0.4% | 0.5% | 0.003 (0.006, 2) | 4 | 201 GET | 26.4 / 25.3 MiB |
+| rtt80-100m | W3c | 6.1 MB/s | 3.8% | 5.4% | 0.047 (0.068, 5) | 12 | 198 GET | 27.9 / 25.1 MiB |
+| rtt80-100m | W4r | 579 files/s | 1.0% | 1.2% | 0.020 (0.042, 2) | 6 | 500 GET | 7.8 / 7.8 MiB |
+| rtt80-100m | W4w | 554 files/s | 0.9% | 1.0% | 0.004 (0.009, 2) | 4 | 500 PUT | 7.8 / 7.8 MiB |
+| rtt80-100m | W5 | 4.1 (ls+find)/s | 3.1% | 3.0% | 0.013 (0.027, 2) | 6 | 4 LIST | resp 0.8 MiB |
+| rtt80-100m | W5d (16 dirs) | 3.6 /s | 0.5% | 0.4% | 0.003 (0.007, 2) | 4 | 1 GET + 27 LIST | resp 1.2 MiB |
+| rtt80-100m | W6 (250) | 9.6 calls/s | 0.3% | 0.3% | 0.004 (0.009, 2) | 4 | 250 GET + 62 LIST | - |
+
+W1-W3 use a 256 MiB object; W4 500 × 16 KiB; W5 2000 keys. LIST is billed
+in the PUT class. The 125 / 62 LISTs of W6 are the missing-key probes.
+
+### Candidates against the current defaults (lower 90% bound of candidate ÷ default)
+
+| cell | `request_size` 16 MiB | `request_size` 32 MiB | GETs 8 → 16 → 32 MiB |
+|---|---|---|---|
+| rtt20-1g W1r (LB) | 0.995 (**0.984**) | 0.995 (**0.986**) | 33 → 17 → 10 |
+| rtt20-1g W2 (LB) | 1.003 (**0.996**) | 0.996 (**0.994**) | 28, same wire |
+| rtt20-1g W3 | 0.999 (**0.986**) | 0.996 (**0.987**) | 201, same wire |
+| rtt20-1g W3c | 1.001 (**0.986**) | 0.995 (**0.982**) | 198, same wire |
+| rtt80-100m W1r (LB) | 1.001 (**0.998**) | 1.000 (**0.997**) | 33 → 17 → 10 |
+| rtt80-100m W2 (LB) | 1.000 (**0.999**) | 1.000 (**0.999**) | 26, same wire |
+| rtt80-100m W3 | 0.998 (**0.998**) | 0.999 (**0.998**) | 201, same wire |
+| rtt80-100m W3c | 0.994 (**0.972**) | 0.986 (**0.964**) | 198, same wire |
+| uncapped rtt20 W1r (128 MiB) | 0.954 (**0.935**) | 0.875 (**0.858**) | 17 → 9 → 6 |
+| uncapped rtt80 W1r (128 MiB) | 0.990 (**0.964**) | 0.944 (**0.931**) | 17 → 9 → 6 |
+
+| cell | `default_block_size` 8 MiB | 16 MiB | 32 MiB | PUTs 50 → 8 / 16 / 32 MiB |
+|---|---|---|---|---|
+| rtt20-1g W1w | 1.105 (**1.071**) | 1.115 (**1.088**) | 1.067 (**1.036**) | 8 → 34 / 18 / 10 |
+| rtt80-100m W1w (LB) | 0.981 (**0.966**) | 0.447 (**0.392**), 25 retries/iter | 1.004 (**1.003**) | 8 → 34 / 43 / 10 |
+| uncapped rtt20 W1w (128 MiB) | 1.423 (**1.121**) | 1.360 (**1.182**) | 1.218 (**1.005**) | 5 → 18 / 10 / 6 |
+| uncapped rtt80 W1w (128 MiB) | 1.248 (**1.181**) | 1.175 (**1.050**) | 1.084 (**0.992**) | 5 → 18 / 10 / 6 |
+
+GCS (rtt20-1g, 128 MiB): `request_size` 16 / 32 MiB on W1r (LB) 0.993 /
+0.984, W2 0.988 / 0.985, W3 0.999 / 0.997 (lower bounds; W2/W3 same
+wire); upload chunk (`open.block_size`, default 16 MiB) 8 MiB 0.873
+(**0.823**), 32 MiB 1.352 (**1.297**), PUTs 10 → 18 / 6; fake-gcs uploads
+are server-bound (26.8 MB/s).
+
+Rust `fsf` reference (rtt20-1g, `bench/run.py`, fsf built 2026-12-11):
+`cat_file` 256 MiB 103 (Python) vs 115 MB/s (Rust); 256 MiB write 104 vs
+111 MB/s (Rust default 16 MiB parts, 16 streams); `cat_ranges` 500 ×
+64 KiB 37.1 vs 67.5 MB/s (Python `max_concurrency=10` vs `fsf -c 32`).
+
+What this means for A0c (exploratory; the confirmatory run is still due):
+
+* **Reads: keep 8 MiB.** Larger ranged GETs change nothing on the wire for
+  W2/W3/W3c, are equal in link-bound W1r (half or a third of the GETs) and
+  slower when the link is not the limit (up to −12.5% at 32 MiB). The
+  pre-specified candidate `request_size=16M` passes the A0c read rule in all
+  8 reference read cells (min lower bound 0.972) but not in the uncapped
+  W1r cell (0.935).
+* **Bytes wasted on random reads do not move with any size candidate** (W2
+  2.1-2.5 MiB per 128 MiB, W3 1.1 MiB per 25.3 MiB, W3c 2.8 MiB per
+  25.1 MiB, identical for every candidate). "Fewer bytes wasted" needs the
+  coalescing/readahead loops, not a size default.
+* **Uploads: 32 MiB parts are the only candidate that is no worse in every
+  write cell** (lower bounds 1.036, 1.003, 1.005, 0.992) at +25% PUT
+  requests; 16 MiB is faster at 20 ms but 2.25× the PUTs and collapses at
+  80 ms (below); 8 MiB is 4.25× the PUTs. A 32 MiB part default needs a
+  `--candidate default_block_size=32M` confirmation sweep and its netem
+  run (decision 12) before it can change.
+* **16 MiB upload parts hit the S3 backend's 15 s idle `read_timeout` at
+  80 ms / 100 Mbit/s:** every part failed once and was re-sent (512 MiB
+  sent per 256 MiB, 2.2× the time). The Rust/CLI default (16 MiB parts,
+  16 streams) reproduces it with `fsf cp` (15 errors, 41.3 s vs 22.9 s with
+  32 MiB parts). Open; needs its own investigation.
+
+### Deadband and sample-count calibration (§13 decision 10)
+
+| pool (S3 reference cells) | σ per pair | df | 80% upper | deadband n = 1 / 8 / 32 | pairs to detect 5% (σ / upper) |
+|---|---|---|---|---|---|
+| all 20 cells | 0.038 | 59 | 0.042 | 6.6 / 2.3 / 1.1% | 4 / 5 |
+| reads and metadata | 0.031 | 43 | 0.034 | 5.3 / 1.8 / 0.9% | 3 / 4 |
+| writes (W1w, W4w) | 0.054 | 16 | 0.064 | 9.8 / 3.4 / 1.7% | 9 / 12 |
+| rtt20-1g | 0.047 | 34 | 0.053 | 8.3 / 2.8 / 1.4% | 6 / 8 |
+| rtt80-100m | 0.022 | 25 | 0.025 | 3.8 / 1.3 / 0.7% | 2 / 2 |
+| worst cell (rtt20-1g W4w) | 0.072 | 5 | 0.105 | 15.6 / 5.2 / 2.6% (3.8% at upper) | 19 / 40 |
+
+* The 5% deadband stands: the 32-pair deadband is ≤ 2.6% in every
+  reference cell (3.8% at the worst cell's upper σ limit).
+* 32 samples suffice to detect a 5% gain everywhere at the point σ; the
+  three noisiest cells (rtt20-1g W4w, W5, W1w) need 32-40 at their upper
+  limits. Recommendation: 32 samples for reads and metadata, 40 (or a
+  per-endpoint deadband from measured σ) for writes.
+* These σ are per whole iteration (0.2-26 s). A sub-epoch of 1/k of that
+  has about √k × σ; at k = 4 the worst cell's 32-sample deadband is ≈ 7.6%.
+  Confirm against A1a's sub-epoch samples before fixing the constants.
+* Rounds for a ±3% half-width: 4-8 for most cells, 12 for rtt80-100m W3c,
+  18-20 for rtt20-1g W1w/W4w/W5: plan future sweeps with these.
+* 4 of 28 A/A controls had a lower bound above 1.0 (rtt20-1g W1w 1.016,
+  W4w 1.017, W5d 1.011; rtt80-100m W4w 1.003), roughly the chance rate of
+  a 90% bound; the rtt20-1g W1w ratios above may be inflated by up to ~4%
+  for that reason. None of the 20 S3 reference A/A controls fell below 0.95.
+
 ## Method
 
 `bench/run.py` (see [bench/README.md](../bench/README.md)) runs each

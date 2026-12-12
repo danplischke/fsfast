@@ -412,6 +412,12 @@ still visible on the wire as the block-cache block size and as the upload
 part size (PUT bodies of 50 MiB). Phases A0a and A0b keep all of this
 unchanged; any change to Python defaults is a separately benchmarked step
 (§9.1, A0c).
+*Status (A0c, 2026-12-12):* the Python S3 class default is now 32 MiB
+(upload parts and block-cache blocks); ranged GETs are still 8 MiB and GCS
+keeps 16 MiB; `put`/`pipe` parts keep the backend's 16 MiB. The pass on
+"fewer bytes wasted" rests on reading it as the `blockcache` path (default
+reads are wire-identical), which awaits owner confirmation (§13, decision
+12). Evidence and gate: [autotune/a0c.md](autotune/a0c.md).
 
 #### Goals and non-goals
 
@@ -1524,6 +1530,26 @@ about 15–20 ed. The total is about 130–160 ed.
 | **A4: `fsf tune`** | Trace replay (synthetic scratch objects under per-run sub-prefixes, and in-place), storage-class and requester-pays checks, stale-upload cleanup at start, successive halving with seeded sampling, optional BO refinement, held-out validation with the paired test, budgets and `--plan` (including synthetic object creation), burst-credit detection, pinned `storage_options` and profile output, `--explain`; the `fsfast-sim` workload driver for recorded traces | On netem benchmarks the emitted configuration is ≥ the online tuner's steady state and ≥ the defaults (one-sided test); it never exceeds its request, byte, time or cost budget; it leaves no objects or open multipart uploads behind after being killed mid-run by the fault proxy and restarted | 18–20 ed | A1b, A3; a small real-cloud budget to validate on real endpoints (owner decision, §13) |
 | **A5: default on** | Flip the default to `autotune=True` after the A2 and A3 acceptance, with release notes and the kill switch documented | The acceptance criteria of §4.9 hold for every backend; one release cycle with it opt-in and no regressions reported | 2–3 ed | A2a, A2b, A3; owner decision |
 
+**Benchmark sweep infrastructure status (2026-12-12): done for S3.**
+`bench/sweep.py` + `bench/sweepstats.py` ([autotune/sweep.md](autotune/sweep.md));
+the S3 baseline (every W1-W6 cell at rtt20-1g and rtt80-100m, with noise
+estimates) is in `bench/results/sweep-baseline/` and docs/BENCHMARKS.md.
+Remaining: GCS beyond a small rtt20 grid (no 80 ms, no W3c-W6), Azure, SMB
+and SFTP baselines; `max_concurrency` and intermediate ladder points; and
+validating the `sch_netem` backend on a runner that has it (all runs so far
+use toxiproxy).
+
+**A0c status (2026-12-12): done.** A fresh confirmation run at 20 and
+80 ms (toxiproxy; `sch_netem` not validated) passed the gate for Python S3
+`default_block_size` 50 → 32 MiB in all 10 read and write cells (lowest
+lower bound 0.976), plus two 512 MiB upload cells. Default reads are
+wire-identical, and sparse `blockcache` reads fetch fewer bytes. Larger
+ranged GETs (`request_size` 16/32 MiB) failed. GCS is unchanged (emulator-only
+evidence). The release note is in `CHANGELOG.md`; data and limitations are in
+[autotune/a0c.md](autotune/a0c.md). Open: the owner should confirm the
+reading of "fewer bytes wasted" (§13, decision 12); 8 MiB parts were
+rejected on PUT cost, outside the written gate.
+
 Release engineering: maturin wheels for manylinux and musllinux
 (x86_64/aarch64), macOS (x86_64/arm64) and Windows (x86_64/arm64); abi3 for
 3.10+, plus wheels for free-threaded 3.13t/3.14t. A conda-forge feedstock
@@ -1643,6 +1669,13 @@ follows from v0.2.
     supports. Is that drop-in behaviour change acceptable before the
     autotuner is on by default? *Recommendation: yes, if its netem run passes, with a release
     note.*
+    *Applied in A0c (2026-12-12), status note only; the decision text above
+    is unchanged:* S3 `default_block_size` 50 → 32 MiB. The A0c gate's
+    "fewer bytes wasted on random reads" was read as "identical on the
+    default read path, fewer on `blockcache`", where a block size acts; the
+    change rests on that reading. **Owner to confirm**; read strictly, A0c
+    is outcome (b) and the class default returns to 50 MiB
+    ([autotune/a0c.md](autotune/a0c.md), "Gate").
 
 ---
 

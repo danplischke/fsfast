@@ -75,7 +75,7 @@ class FsfastFile(io.RawIOBase):
     ``block_size``, ``cache_type`` and ``cache_options`` are what the
     *caller* of ``open()`` supplied (``None``, ``"default"`` or a
     non-positive block size: not supplied). The values a filesystem class
-    uses when the caller gives none (s3fs's 50 MiB ``default_block_size``,
+    uses when the caller gives none (S3's 32 MiB ``default_block_size``,
     ``default_cache_type``, ...) go in ``default_block_size``,
     ``default_cache_type`` and ``default_cache_options`` instead; the
     effective values are the same, but the Rust reader/writer learns which

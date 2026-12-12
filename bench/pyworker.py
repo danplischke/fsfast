@@ -54,9 +54,12 @@ def log(msg: str) -> None:
     print(f"[pyworker] {msg}", file=sys.stderr, flush=True)
 
 
-def make_fs(target: str, impl: str) -> Any:
-    """The filesystem instance for ``impl`` (fsfast / reference / sshfs)."""
-    opts = storage_options(target)
+def make_fs(target: str, impl: str, extra: dict[str, Any] | None = None) -> Any:
+    """The filesystem instance for ``impl`` (fsfast / reference / sshfs).
+
+    ``extra`` storage options are added to the target's (``bench/sweep.py``
+    sweeps knobs this way)."""
+    opts = {**storage_options(target), **(extra or {})}
     if impl == "fsfast":
         import fsfast
 

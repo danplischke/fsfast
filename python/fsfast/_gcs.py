@@ -117,6 +117,10 @@ class GCSFileSystem(ObjectStoreFileSystem):
             )
         if block_size is not None:
             self.default_block_size = block_size
+        # A size the user gave counts as theirs even when it equals the class
+        # default: the backend pins it (``upload_chunk_size`` user-pinned),
+        # and per-open provenance reports it ``instance`` (F-a0-016 pattern).
+        self._block_size_given = block_size is not None
         self.project = project
         self.access = access
         self.requester_pays = requester_pays
@@ -565,7 +569,12 @@ class GCSFileSystem(ObjectStoreFileSystem):
         # class/instance default separately, where the older
         # ``block_size or self.default_block_size`` used it: same
         # effective values (autotuner phase A0a).
-        instance = frozenset({"block_size"}) if self.default_block_size != GCSFileSystem.default_block_size else frozenset()
+        given = getattr(self, "_block_size_given", False)
+        instance = (
+            frozenset({"block_size"})
+            if given or self.default_block_size != GCSFileSystem.default_block_size
+            else frozenset()
+        )
         return FsfastFile(
             self,
             self._strip(path),

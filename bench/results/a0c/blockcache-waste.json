@@ -1,0 +1,226 @@
+{
+ "object": 209715200,
+ "cases": [
+  {
+   "reads": 4,
+   "seed": 0,
+   "asked": 483259,
+   "50MiB": {
+    "fetched": 157286400,
+    "gets": 21
+   },
+   "32MiB": {
+    "fetched": 100663296,
+    "gets": 12
+   }
+  },
+  {
+   "reads": 4,
+   "seed": 1,
+   "asked": 569249,
+   "50MiB": {
+    "fetched": 104857600,
+    "gets": 14
+   },
+   "32MiB": {
+    "fetched": 100663296,
+    "gets": 12
+   }
+  },
+  {
+   "reads": 4,
+   "seed": 2,
+   "asked": 364451,
+   "50MiB": {
+    "fetched": 157286400,
+    "gets": 21
+   },
+   "32MiB": {
+    "fetched": 100663296,
+    "gets": 12
+   }
+  },
+  {
+   "reads": 4,
+   "seed": 3,
+   "asked": 765941,
+   "50MiB": {
+    "fetched": 209715200,
+    "gets": 28
+   },
+   "32MiB": {
+    "fetched": 134217728,
+    "gets": 16
+   }
+  },
+  {
+   "reads": 4,
+   "seed": 4,
+   "asked": 716851,
+   "50MiB": {
+    "fetched": 157286400,
+    "gets": 21
+   },
+   "32MiB": {
+    "fetched": 134217728,
+    "gets": 16
+   }
+  },
+  {
+   "reads": 16,
+   "seed": 0,
+   "asked": 2164315,
+   "50MiB": {
+    "fetched": 209715200,
+    "gets": 28
+   },
+   "32MiB": {
+    "fetched": 201326592,
+    "gets": 24
+   }
+  },
+  {
+   "reads": 16,
+   "seed": 1,
+   "asked": 2257757,
+   "50MiB": {
+    "fetched": 209715200,
+    "gets": 28
+   },
+   "32MiB": {
+    "fetched": 209715200,
+    "gets": 25
+   }
+  },
+  {
+   "reads": 16,
+   "seed": 2,
+   "asked": 2364902,
+   "50MiB": {
+    "fetched": 209715200,
+    "gets": 28
+   },
+   "32MiB": {
+    "fetched": 201326592,
+    "gets": 24
+   }
+  },
+  {
+   "reads": 16,
+   "seed": 3,
+   "asked": 2350766,
+   "50MiB": {
+    "fetched": 209715200,
+    "gets": 28
+   },
+   "32MiB": {
+    "fetched": 201326592,
+    "gets": 24
+   }
+  },
+  {
+   "reads": 16,
+   "seed": 4,
+   "asked": 2143756,
+   "50MiB": {
+    "fetched": 209715200,
+    "gets": 28
+   },
+   "32MiB": {
+    "fetched": 176160768,
+    "gets": 21
+   }
+  },
+  {
+   "reads": 64,
+   "seed": 0,
+   "asked": 9067213,
+   "50MiB": {
+    "fetched": 209715200,
+    "gets": 28
+   },
+   "32MiB": {
+    "fetched": 209715200,
+    "gets": 25
+   }
+  },
+  {
+   "reads": 64,
+   "seed": 1,
+   "asked": 9290424,
+   "50MiB": {
+    "fetched": 209715200,
+    "gets": 28
+   },
+   "32MiB": {
+    "fetched": 209715200,
+    "gets": 25
+   }
+  },
+  {
+   "reads": 64,
+   "seed": 2,
+   "asked": 8788003,
+   "50MiB": {
+    "fetched": 209715200,
+    "gets": 28
+   },
+   "32MiB": {
+    "fetched": 209715200,
+    "gets": 25
+   }
+  },
+  {
+   "reads": 64,
+   "seed": 3,
+   "asked": 9273217,
+   "50MiB": {
+    "fetched": 209715200,
+    "gets": 28
+   },
+   "32MiB": {
+    "fetched": 209715200,
+    "gets": 25
+   }
+  },
+  {
+   "reads": 64,
+   "seed": 4,
+   "asked": 9615115,
+   "50MiB": {
+    "fetched": 209715200,
+    "gets": 28
+   },
+   "32MiB": {
+    "fetched": 209715200,
+    "gets": 25
+   }
+  }
+ ],
+ "summary": {
+  "4": {
+   "asked_MiB": 2.76541805267334,
+   "fetched_50_MiB": 750.0,
+   "fetched_32_MiB": 544.0,
+   "wasted_50_MiB": 747.2345819473267,
+   "wasted_32_MiB": 541.2345819473267,
+   "cases_32_le_50": "5/5"
+  },
+  "16": {
+   "asked_MiB": 10.758872985839844,
+   "fetched_50_MiB": 1000.0,
+   "fetched_32_MiB": 944.0,
+   "wasted_50_MiB": 989.2411270141602,
+   "wasted_32_MiB": 933.2411270141602,
+   "cases_32_le_50": "5/5"
+  },
+  "64": {
+   "asked_MiB": 43.90141677856445,
+   "fetched_50_MiB": 1000.0,
+   "fetched_32_MiB": 1000.0,
+   "wasted_50_MiB": 956.0985832214355,
+   "wasted_32_MiB": 956.0985832214355,
+   "cases_32_le_50": "5/5"
+  }
+ }
+}
