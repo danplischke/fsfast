@@ -46,7 +46,7 @@ docs/BENCHMARKS.md "Baseline sweep (2026-12-12)"):
      judgement outside the written gate**, which has no request-cost term;
      8 MiB was not taken to a confirmation run. PLAN §8 does report requests
      by price class, and 4.25× PUTs for a ≤ 7% gain at 20 ms was judged not
-     worth a default change. The owner may overrule it.
+     worth a default change. The owner agreed on 2026-12-12.
    - 32 MiB was the only size no worse in every write cell (1.036 / 1.003 /
      1.005 / 0.992).
 
@@ -72,7 +72,7 @@ current defaults:
 - A release note.
 
 **How "fewer bytes wasted" applies to a block-size candidate.** This is how
-I read the clause; the owner should confirm it. A block size does not act on
+I read the clause; the owner confirmed this reading on 2026-12-12. A block size does not act on
 the default `readahead` read path. There, wasted bytes must stay the same,
 and the run shows they do: identical requests and bytes. The block size does
 act on `blockcache` reads, and there the wasted bytes must fall. They do (see
@@ -84,10 +84,9 @@ and 7) can.
 Support for this reading: the PLAN §9.1 A0c row itself frames the question
 as "whether the forwarded class default ... should keep sizing block-cache
 blocks and upload parts", which is the `blockcache` path. **The change
-rests on this reading, and the owner has not confirmed it yet** (recorded
-under decision 12 in PLAN §13). Under the strict reading the verdict is
-(b): the class default goes back to 50 MiB (one line in
-`python/fsfast/_s3.py` plus the A0c test expectations and release note).
+rests on this reading, which the owner confirmed on 2026-12-12** (recorded
+under decision 12 in PLAN §13). Under the strict reading the verdict would
+have been (b), with the class default staying at 50 MiB.
 
 **Netem.** Delay and rate shaping use the validated **toxiproxy** backend of
 `bench/netem/`.

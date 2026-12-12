@@ -416,8 +416,8 @@ unchanged; any change to Python defaults is a separately benchmarked step
 (upload parts and block-cache blocks); ranged GETs are still 8 MiB and GCS
 keeps 16 MiB; `put`/`pipe` parts keep the backend's 16 MiB. The pass on
 "fewer bytes wasted" rests on reading it as the `blockcache` path (default
-reads are wire-identical), which awaits owner confirmation (§13, decision
-12). Evidence and gate: [autotune/a0c.md](autotune/a0c.md).
+reads are wire-identical), which the owner confirmed on 2026-12-12 (§13,
+decision 12). Evidence and gate: [autotune/a0c.md](autotune/a0c.md).
 
 #### Goals and non-goals
 
@@ -1673,8 +1673,8 @@ follows from v0.2.
     is unchanged:* S3 `default_block_size` 50 → 32 MiB. The A0c gate's
     "fewer bytes wasted on random reads" was read as "identical on the
     default read path, fewer on `blockcache`", where a block size acts; the
-    change rests on that reading. **Owner to confirm**; read strictly, A0c
-    is outcome (b) and the class default returns to 50 MiB
+    change rests on that reading. **Confirmed by the owner on 2026-12-12**,
+    together with rejecting 8 MiB parts on PUT cost
     ([autotune/a0c.md](autotune/a0c.md), "Gate").
 
 ---
