@@ -14,9 +14,21 @@
 //!   [`Bytes::slice`]s) so progress stays visible. While hyper waits for the *caller* to produce the next
 //!   body chunk (a streaming upload fed by a slow computation), the clock is
 //!   stopped: only waits on the server count.
+//! * Once the whole body has been handed over, its tail may still sit in
+//!   hyper's write queue and the kernel's socket send buffer (up to
+//!   `net.ipv4.tcp_wmem`'s 4 MiB), draining at the connection's share of the
+//!   link with no further progress visible here. The idle clock therefore
+//!   starts that much later: by the time it took to hand over the last
+//!   [`TAIL`] bytes, which in steady state (handover paced by the drain) is
+//!   about how long the buffered tail needs. See [`Tracked`].
+//! * In-memory bodies sent as one reusable buffer (redirect-following
+//!   clients only, see `request::REUSABLE_BYTES_MAX`) report no progress at
+//!   all; their idle clock starts after an allowance for their size
+//!   ([`Activity::defer`]).
 //! * Response-body reads time out when no chunk arrives for `read_timeout`
 //!   ([`crate::Response`], [`crate::BodyStream`]).
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -33,6 +45,14 @@ use tokio::time::Instant;
 /// upload progress is observed at least this often. hyper buffers a few
 /// hundred KiB before it polls the body again, so this tracks the socket.
 pub(crate) const SLICE: usize = 1 << 20;
+
+/// An upper estimate of the body bytes that can still be buffered between
+/// hyper's body poll and the wire after the last one was handed over:
+/// Linux's default maximum socket send buffer (`net.ipv4.tcp_wmem`, 4 MiB)
+/// plus hyper's write queue (up to a [`SLICE`] and its own ~400 KiB).
+/// Overestimating only delays the detection of a server that has received
+/// the body but never answers; underestimating cuts off slow uploads.
+pub(crate) const TAIL: u64 = 6 << 20;
 
 /// When a request last made progress (shared with its body stream).
 #[derive(Debug, Clone)]
@@ -60,6 +80,13 @@ impl Activity {
         self.last.fetch_max(nanos, Ordering::Relaxed);
     }
 
+    /// Count `d` from now as progress: the idle clock starts only after it.
+    /// Later touches cannot shorten it.
+    pub(crate) fn defer(&self, d: Duration) {
+        let nanos = u64::try_from((self.base.elapsed() + d).as_nanos()).unwrap_or(u64::MAX);
+        self.last.fetch_max(nanos, Ordering::Relaxed);
+    }
+
     fn waiting_for_producer(&self) -> bool {
         self.producer_wait.load(Ordering::Relaxed)
     }
@@ -72,18 +99,74 @@ impl Activity {
 /// A request body stream that records progress in an [`Activity`]: every
 /// item (and the end) counts as progress, and a pending poll means hyper is
 /// waiting for the producer, which stops the idle clock.
+///
+/// When the last byte has been handed over (`len` reached, or the end of a
+/// stream of unknown length), the idle clock is deferred by the time it took
+/// to hand over the final [`TAIL`] bytes: hyper takes the next chunk only
+/// once the previous ones have drained far enough, so that time estimates
+/// how long the bytes still buffered below hyper need to reach the server.
+/// (A body shorter than what the buffers hold is absorbed at once and gets
+/// next to no allowance; botocore's `read_timeout` likewise starts once the
+/// last byte is in the kernel.)
 pub(crate) struct Tracked<S> {
     inner: S,
     activity: Activity,
+    /// The body's length, when known (hyper stops polling once it is sent).
+    len: Option<u64>,
+    sent: u64,
+    /// `(when, bytes handed over by then)`, oldest first: the newest sample
+    /// at least [`TAIL`] bytes behind `sent`, and every one after it.
+    history: VecDeque<(Instant, u64)>,
+    done: bool,
 }
 
 impl<S> Tracked<S> {
-    pub(crate) fn new(inner: S, activity: Activity) -> Self {
-        Tracked { inner, activity }
+    pub(crate) fn new(inner: S, activity: Activity, len: Option<u64>) -> Self {
+        Tracked {
+            inner,
+            activity,
+            len,
+            sent: 0,
+            history: VecDeque::new(),
+            done: false,
+        }
+    }
+
+    /// Record that `n` more bytes were handed over at `now`.
+    fn handed_over(&mut self, n: u64, now: Instant) {
+        if self.history.is_empty() {
+            // The first poll: handover starts now, not when the body was
+            // built (connecting does not count).
+            self.history.push_back((now, 0));
+        }
+        self.sent += n;
+        self.history.push_back((now, self.sent));
+        let behind = self.sent.saturating_sub(TAIL);
+        while self.history.len() > 1 && self.history[1].1 <= behind {
+            self.history.pop_front();
+        }
+    }
+
+    /// How long handing over the last [`TAIL`] bytes took (the time since
+    /// the last moment at least that much was still to go).
+    fn tail_time(&self, now: Instant) -> Duration {
+        self.history
+            .front()
+            .map_or(Duration::ZERO, |&(t, _)| now.saturating_duration_since(t))
+    }
+
+    fn finish(&mut self, now: Instant) {
+        if !self.done {
+            self.done = true;
+            self.activity.defer(self.tail_time(now));
+        }
     }
 }
 
-impl<S: Stream + Unpin> Stream for Tracked<S> {
+impl<S, E> Stream for Tracked<S>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+{
     type Item = S::Item;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
@@ -91,6 +174,18 @@ impl<S: Stream + Unpin> Stream for Tracked<S> {
         let waiting = polled.is_pending();
         if !waiting {
             self.activity.touch();
+            let now = Instant::now();
+            match &polled {
+                Poll::Ready(Some(Ok(b))) => {
+                    let n = b.len() as u64;
+                    self.handed_over(n, now);
+                    if self.len.is_some_and(|len| self.sent >= len) {
+                        self.finish(now);
+                    }
+                }
+                Poll::Ready(None) => self.finish(now),
+                _ => {}
+            }
         }
         self.activity
             .producer_wait
@@ -153,6 +248,7 @@ impl Elapsed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
 
     #[test]
     fn slices_cover_the_buffer_without_copies() {
@@ -164,6 +260,54 @@ mod tests {
         );
         assert_eq!(parts[1].as_ptr(), b[SLICE..].as_ptr());
         assert_eq!(slices(Bytes::new()).count(), 1);
+    }
+
+    /// Hand over `chunks` MiB, one per `every`, through a [`Tracked`]
+    /// stream of known (or unknown) length; returns the activity.
+    async fn hand_over(chunks: u64, every: Duration, known_len: bool) -> Activity {
+        let a = Activity::new();
+        let items = (0..chunks).map(|_| Ok::<_, io::Error>(Bytes::from(vec![0u8; SLICE])));
+        let len = known_len.then_some(chunks * SLICE as u64);
+        let mut t = Tracked::new(futures::stream::iter(items), a.clone(), len);
+        let mut n = 0;
+        while n < chunks {
+            tokio::time::sleep(every).await;
+            t.next().await.unwrap().unwrap();
+            n += 1;
+        }
+        if !known_len {
+            assert!(t.next().await.is_none());
+        }
+        a
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_clock_waits_for_the_buffered_tail_to_drain() {
+        let mib = TAIL / SLICE as u64;
+        for known_len in [true, false] {
+            // 16 MiB, one MiB per 100 ms: the last TAIL bytes took
+            // `mib` * 100 ms to hand over, so the clock starts that late.
+            let a = hand_over(16, Duration::from_millis(100), known_len).await;
+            let deferred = a.last() - Instant::now();
+            assert_eq!(
+                deferred,
+                Duration::from_millis(100) * mib as u32,
+                "{known_len}"
+            );
+            // A body the buffers absorb at once gets no allowance.
+            let a = hand_over(2, Duration::ZERO, known_len).await;
+            assert_eq!(a.last(), Instant::now());
+        }
+        // A short body that trickles out gets the time from its first
+        // handover to its last.
+        let a = hand_over(3, Duration::from_millis(300), true).await;
+        assert_eq!(a.last() - Instant::now(), Duration::from_millis(600));
+        // Deferral never moves the clock back.
+        let a = Activity::new();
+        a.defer(Duration::from_secs(5));
+        a.touch();
+        a.defer(Duration::from_secs(1));
+        assert_eq!(a.last() - Instant::now(), Duration::from_secs(5));
     }
 
     #[tokio::test(start_paused = true)]
