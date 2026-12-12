@@ -8,6 +8,11 @@ Generated from the sweep documents in this directory. Method: docs/autotune/swee
 |---|---|---|---|---|---|
 | `sweep-20261212T154023Z-sftp-noise-rtt20` | rtt20-1g | W1r W1w W2 W3 W3c W4r W4w W5 W5d W6 | - | size=134217728, w2_ranges=32, w3_reads=100, w4_files=200, w5_entries=1000, w6_ops=250, w5d_fanout=8 | 7.7 min |
 | `sweep-20261212T154804Z-sftp-noise-rtt80` | rtt80-100m | W1r W1w W2 W3 W3c W4r W4w W5 W5d W6 | - | size=67108864, w2_ranges=16, w3_reads=50, w4_files=200, w5_entries=1000, w6_ops=100, w5d_fanout=4 | 17.3 min |
+| `sweep-20261212T170536Z-sftp-rchunk-rtt20` | rtt20-1g | W1r W2 | read_chunk_size=64K,128K | size=134217728, w2_ranges=32, w3_reads=100, w4_files=200, w5_entries=1000, w6_ops=250, w5d_fanout=8 | 1.6 min |
+| `sweep-20261212T170711Z-sftp-wchunk-rtt20` | rtt20-1g | W1w | write_chunk_size=64K,128K | size=134217728, w2_ranges=32, w3_reads=100, w4_files=200, w5_entries=1000, w6_ops=250, w5d_fanout=8 | 0.9 min |
+| `sweep-20261212T170805Z-sftp-inflight-rtt20` | rtt20-1g | W1r W1w | max_inflight=16,32,128 | size=134217728, w2_ranges=32, w3_reads=100, w4_files=200, w5_entries=1000, w6_ops=250, w5d_fanout=8 | 2.4 min |
+| `sweep-20261212T171030Z-sftp-conn-rtt20` | rtt20-1g | W2 W4r W4w | connections=1,2,8 | size=134217728, w2_ranges=32, w3_reads=100, w4_files=200, w5_entries=1000, w6_ops=250, w5d_fanout=8 | 2.4 min |
+| `sweep-20261212T171252Z-sftp-conn-rtt80` | rtt80-100m | W4r W4w | connections=1,2,8 | size=67108864, w2_ranges=16, w3_reads=50, w4_files=200, w5_entries=1000, w6_ops=100, w5d_fanout=4 | 3.0 min |
 
 ## Noise (A/A controls)
 
@@ -42,6 +47,33 @@ ratio = throughput config ÷ default (geometric mean over blocks); lower = one-s
 
 | profile | cell | config | ratio | lower 90% | adj | requests/iter (default → config) | notes |
 |---|---|---|---|---|---|---|---|
+| rtt20-1g | W1r | `read_chunk_size=64K` | 0.699 | **0.696** | 0.694 | 34 GET + 1 PUT → 128 GET + 1 PUT | LB |
+| rtt20-1g | W1r | `read_chunk_size=128K` | 0.832 | **0.828** | 0.825 | 34 GET + 1 PUT → 64 GET + 1 PUT | LB |
+| rtt20-1g | W2 | `read_chunk_size=64K` | 0.995 | **0.994** | 0.993 | 32 GET + 1 PUT → 32 GET + 1 PUT | same wire, LB |
+| rtt20-1g | W2 | `read_chunk_size=128K` | 0.998 | **0.994** | 0.992 | 32 GET + 1 PUT → 32 GET + 1 PUT | same wire, LB |
+| rtt20-1g | W1w | `write_chunk_size=64K` | 0.989 | **0.987** | 0.986 | 516 PUT → 2049 PUT |  |
+| rtt20-1g | W1w | `write_chunk_size=128K` | 0.990 | **0.975** | 0.967 | 516 PUT → 1025 PUT |  |
+| rtt20-1g | W1r | `max_inflight=16` | 0.835 | **0.831** | 0.828 | 34 GET + 1 PUT → 34 GET + 1 PUT | same wire, LB |
+| rtt20-1g | W1r | `max_inflight=32` | 0.834 | **0.829** | 0.825 | 34 GET + 1 PUT → 34 GET + 1 PUT | same wire, LB |
+| rtt20-1g | W1r | `max_inflight=128` | 1.007 | **1.006** | 1.005 | 34 GET + 1 PUT → 34 GET + 1 PUT | same wire, LB |
+| rtt20-1g | W1w | `max_inflight=16` | 1.012 | **1.004** | 0.998 | 516 PUT → 516 PUT | same wire |
+| rtt20-1g | W1w | `max_inflight=32` | 1.015 | **1.002** | 0.992 | 516 PUT → 516 PUT | same wire |
+| rtt20-1g | W1w | `max_inflight=128` | 1.014 | **1.007** | 1.002 | 516 PUT → 516 PUT | same wire |
+| rtt20-1g | W2 | `connections=1` | 1.015 | **0.997** | 0.983 | 32 GET + 1 PUT → 32 GET + 1 PUT | same wire, LB, capped |
+| rtt20-1g | W2 | `connections=2` | 1.018 | **1.001** | 0.989 | 32 GET + 1 PUT → 32 GET + 1 PUT | same wire, LB, capped |
+| rtt20-1g | W2 | `connections=8` | 1.016 | **0.999** | 0.986 | 32 GET + 1 PUT → 32 GET + 1 PUT | same wire, LB, capped |
+| rtt20-1g | W4r | `connections=1` | 0.995 | **0.970** | 0.952 | 200 GET → 200 GET | same wire, capped |
+| rtt20-1g | W4r | `connections=2` | 1.005 | **1.004** | 1.004 | 200 GET → 200 GET | same wire, capped |
+| rtt20-1g | W4r | `connections=8` | 1.003 | **0.990** | 0.981 | 200 GET → 200 GET | same wire, capped |
+| rtt20-1g | W4w | `connections=1` | 0.990 | **0.983** | 0.978 | 400 PUT → 400 PUT | same wire |
+| rtt20-1g | W4w | `connections=2` | 0.995 | **0.983** | 0.974 | 400 PUT → 400 PUT | same wire |
+| rtt20-1g | W4w | `connections=8` | 0.998 | **0.994** | 0.992 | 400 PUT → 400 PUT | same wire |
+| rtt80-100m | W4r | `connections=1` | 1.001 | **1.000** | 1.000 | 200 GET → 200 GET | same wire |
+| rtt80-100m | W4r | `connections=2` | 1.000 | **0.999** | 0.998 | 200 GET → 200 GET | same wire |
+| rtt80-100m | W4r | `connections=8` | 1.001 | **0.998** | 0.995 | 200 GET → 200 GET | same wire |
+| rtt80-100m | W4w | `connections=1` | 1.003 | **1.001** | 0.999 | 400 PUT → 400 PUT | same wire |
+| rtt80-100m | W4w | `connections=2` | 0.997 | **0.993** | 0.989 | 400 PUT → 400 PUT | same wire |
+| rtt80-100m | W4w | `connections=8` | 1.002 | **1.001** | 1.001 | 400 PUT → 400 PUT | same wire |
 
 ## Calibration (pooled A/A σ, df-weighted)
 

@@ -24,7 +24,17 @@ Re-run on 2026-12-12 after autotuner phase A0c, the upload idle-timeout fix
 below and per-test outcomes identical to 2026-11-25, except s3fs's
 `test_change_defaults_only_subsequent`, now an expected failure (A0c's
 32 MiB S3 `default_block_size`; see the xfail table). The `--ref` runs were
-repeated for s3fs only and were unchanged.
+repeated for s3fs only and were unchanged. The local
+`tests/compliance/reports/summary.md` of that day combines the regenerated
+`s3fs.xml`/`s3fs-ref.xml` with the 2026-11-25 reports of the other suites
+(their re-runs were written elsewhere). The `fsspec` run prints "fsfast
+triage: 6 entries matched no collected test": the `test_sftp.py` entries
+`test_host_key_policy_by_name*`, `test_host_key_policy_default`,
+`test_host_key_policy_not_passed_to_connect`,
+`test_host_key_policy_passed_through*`, `test_makedirs_exist_ok[/a/b/c]`
+and `test_mkdir_create_parent[/a/b/c]` are stale (the upstream tests were
+renamed or are collected under other ids); they hide nothing, but should
+be pruned from `tests/compliance/upstream/triage.py`.
 
 ## Reproducing
 

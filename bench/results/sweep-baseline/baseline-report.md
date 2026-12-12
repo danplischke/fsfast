@@ -78,7 +78,13 @@ Total measured wall time 1 h 45 min (sweeps) + 1.5 min (fsf reference) +
   `open()` reads, F-a0-011), `max_concurrency` and W2 at thread
   concurrency 16/64/256 (`w2_concurrency`; W2 here is one `cat_ranges`).
 * **GCS:** rtt20-1g only (rtt80-100m dropped for time), W1r/W1w/W2/W3 only
-  (W3c, W4-W6 dropped), 128 MiB object.
+  (W3c, W4-W6 dropped), 128 MiB object. *Completed in the second pass*
+  (rtt80-100m W1-W6 and rtt20-1g W3c-W6, `gcs/`), together with Azure,
+  SMB and SFTP (`azure/`, `smb/`, `sftp/`; each directory has a
+  `summary.md`/`summary.json`) and the S3 W1w re-check (`s3/`). Results,
+  pooled noise and the second pass's dropped cells: docs/BENCHMARKS.md,
+  "Other backends"; pooled calibration over all five backends:
+  `calibration-all-backends.json`.
 * **Rust/fsf reference:** rtt20-1g only, `bench/run.py`'s W1/W2/W6 (its
   W6 = random ranged reads), with the existing `target/release/fsf`
   (built 2026-12-11 03:56, before the A0b close-out; A0b claims no wire
@@ -237,15 +243,46 @@ MiB`) sends every in-memory body of a client that does not follow
 redirects (S3) as tracked slices, gives untracked bodies of
 redirect-following clients a `len / 64 KiB/s` allowance, and defers the
 idle clock after the last handover by the time the last 6 MiB took to drain
-(a later review limited that to drain-paced time, so a slow body producer
-cannot stretch it). Re-run with `fsf cp` of 256 MiB under `rtt80-100m`
+(a later review counted only drain-paced time, so a slow body producer
+cannot stretch it; a second review found that this cut off a producer a
+little faster than a slow link, and the allowance is now the wall-clock tail
+time capped at the drain-paced time plus two `read_timeout`s).
+Residual: tracked bodies still need roughly 1.1-1.5 MB of drain per
+`read_timeout` to show progress (Linux signals the socket writable only
+after about a third of the send buffer has drained), i.e. a floor of about
+75-100 KB/s per stream at 15 s; see F-a0-017. Re-run with `fsf cp` of 256 MiB under `rtt80-100m`
 (release builds): the Rust/CLI default (16 MiB, 16 streams) went from
 *failed after 76.0 s with 54 retries* (pre-fix binary, this run) to 22.8 s
 with 0 retries; `part_size=16M max_concurrency=10` from 38.3 s / 11 retries
 / 432 MiB sent to 22.9 s / 0 retries; 8, 32 and 50 MiB parts take 22.8-23.0
-s with 0 retries (the link's line rate). The 16 MiB cells of this sweep
-should be re-measured before 16 MiB is compared against 32 MiB again. See
+s with 0 retries (the link's line rate). See
 `docs/autotune/findings.md` F-a0-017.
+
+**Sweep re-check with the fixed build (2026-12-12 14:28,
+`s3/sweep-20261212T142837Z-s3-w1w-recheck-rtt80`):** the same cell
+(rtt80-100m W1w, 256 MiB, Python path, fresh instances) with the release
+`_core.abi3.so` built at 14:12 from the tree that contains 19900b0 and the
+drain-paced follow-up. The default arm is now the A0c default of 32 MiB
+parts. 4 rounds (2 blocks; the pilot already met the ±3% target):
+
+| config | ratio vs default (32 MiB) | lower 90% | PUT / iter | retries / iter | bytes sent / iter | old run (default 50 MiB) |
+|---|---|---|---|---|---|---|
+| `default_block_size=16M` | 1.003 | 1.003 (n = 2 blocks, df 1: degenerate; ≈ 0.95 with the pooled S3 write σ 0.054, df 16) | 18 | 0 | 256.0 MiB | 0.447 (lower 0.392), 43 PUT, 25 retries, 512 MiB |
+| `default_block_size=50M` | 0.996 | **0.994** | 8 | 0 | 256.0 MiB | (was the default arm) |
+| `default-aa` | 1.000 | 0.997 | 10 | 0 | 256.0 MiB | 1.000 (0.999) |
+
+Every arm ran at 11.7-11.8 MB/s (93-94% of the 100 Mbit/s link, 22.8-23.0 s
+per 256 MiB) with no retry and no error. The bounds rest on 2 blocks
+(df 1) whose two ratios agree almost exactly, so the printed lower bounds
+are degenerate; read the 16 MiB arm as "no regression, n = 2" (PUT 18,
+0 retries and 268,437,136 bytes sent in every round). In the pooled
+calibration (docs/BENCHMARKS.md, "Combined noise") this run's A/A cell
+(df 1) *replaces* the first pass's rtt80-100m W1w cell (df 4), which is why
+that pool's df is 56, not 59. **The 16 MiB part timeout is gone**
+in the sweep as well as in the `fsf cp` re-run; at 80 ms / 100 Mbit/s part
+sizes 16, 32 and 50 MiB are now equal (link-bound), so the 16 vs 32 MiB
+choice rests on the 20 ms and uncapped cells and on the request count
+(18 vs 10 PUTs).
 
 ## Noise and calibration of the deadband and sample counts
 

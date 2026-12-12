@@ -1521,3 +1521,70 @@ async fn stale_name_deleted_keeps_the_newer_tree() {
         ),
     }
 }
+
+/// A write handle's WRITE latency (the `ttfb` signal) runs from sending the
+/// WRITE to its reply, not from when the handle starts waiting for it: the
+/// handle only waits once its window is full or it closes, by which time
+/// the reply may long have arrived (the sweep's SMB write TTFB used to
+/// track chunk transmission time and contain no RTT at all).
+#[tokio::test]
+async fn write_latency_is_measured_from_sending_the_write() {
+    use fsfast_core::WriteHandle;
+    let (ctx, mut server) = handle_ctx(8).await;
+    let fid = FileId::new(0xF5, 0xF5);
+    let stats = Arc::new(fsfast_engine::stats::Stats::new());
+    let mut h = crate::handle::SmbWriteHandle::new(
+        ctx.clone(),
+        fid,
+        "f.bin".into(),
+        shape(),
+        0,
+        crate::handle::Undo::Delete,
+        stats.clone(),
+        Box::new(|| Box::pin(async { Ok(()) })),
+    );
+    // One whole chunk: sent at once, not waited for.
+    h.write(Bytes::from(vec![1u8; 64 << 10])).await.unwrap();
+    let w = server.next().await;
+    let wh = *w.msgs[0].header();
+    assert_eq!(wh.command, Command::WRITE);
+    // The server takes 300 ms to answer; the reply then sits until close.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let body = fsfast_smb_proto::msg::WriteResponse {
+        count: 64 << 10,
+        remaining: 0,
+    };
+    server.send(
+        vec![encode_message(&resp(&wh, NtStatus::SUCCESS, 1), &body).unwrap()],
+        false,
+        false,
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut close = Box::pin(h.close());
+    let c = tokio::select! {
+        r = &mut close => panic!("close finished without a CLOSE reply: {r:?}"),
+        inc = server.next() => inc,
+    };
+    assert_close_of(&c, fid);
+    let ch = *c.msgs[0].header();
+    server.send(
+        vec![
+            encode_message(
+                &resp(&ch, NtStatus::SUCCESS, 1),
+                &fsfast_smb_proto::msg::CloseResponse::default(),
+            )
+            .unwrap(),
+        ],
+        false,
+        false,
+    );
+    close.await.unwrap();
+    let s = stats.snapshot();
+    let ttfb = s.ttfb(fsfast_engine::OpKind::Write);
+    assert_eq!(ttfb.count, 1, "{s:?}");
+    assert!(
+        (300_000..500_000).contains(&ttfb.min_us),
+        "WRITE latency {} us, expected the server's 300 ms",
+        ttfb.min_us
+    );
+}

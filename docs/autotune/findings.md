@@ -19,7 +19,8 @@ these is fixed there; a later stage fixes them test-first.
 | F-a0-014 | SMB `pipe_file` through a handle counts `bytes_written` twice | low (stats) | open |
 | F-a0-015 | Guarded `cat_ranges` planner overflows on open-ended ranges (debug panic, release wrap) | low | fixed (`f_a0_015_guarded_plan_of_open_ended_ranges`, `range_planner::f_a0_015_*`) |
 | F-a0-016 | Python Azure drops an explicit `blocksize` equal to adlfs's default (50 MiB) | low (parity; pin provenance for A1a) | fixed (`test_azure_explicit_blocksize_is_user_pinned[52428800]`) |
-| F-a0-017 | S3 uploads of 16 MiB parts hit the 15 s idle `read_timeout` at 80 ms / 100 Mbit/s | high (the Rust/CLI S3 upload default failed or retried every part) | fixed in 19900b0 (`read_timeout_does_not_cut_off_16_mib_uploads_to_slow_readers`); follow-up gap fixed (`a_slow_producer_does_not_delay_detecting_a_server_that_never_answers`, `idle::tests::producer_pauses_do_not_stretch_the_tail_allowance`) |
+| F-a0-017 | S3 uploads of 16 MiB parts hit the 15 s idle `read_timeout` at 80 ms / 100 Mbit/s | high (the Rust/CLI S3 upload default failed or retried every part) | fixed in 19900b0 (`read_timeout_does_not_cut_off_16_mib_uploads_to_slow_readers`); follow-up gap fixed (`a_slow_producer_does_not_delay_detecting_a_server_that_never_answers`, `idle::tests::producer_pauses_do_not_stretch_the_tail_allowance`), its regression fixed (`a_producer_slightly_faster_than_the_link_is_not_cut_off`, `idle::tests::producer_paced_time_counts_up_to_the_credit`); residual: ~75-100 KB/s per-stream floor for tracked uploads at 15 s |
+| F-a0-018 | SMB WRITE latency (`ttfb` signal) measured from when the handle waits for the reply, not from sending the WRITE | medium (signals: SMB write TTFB has no RTT; sweep network check of SMB W1w cells meaningless) | fixed (`tests::write_latency_is_measured_from_sending_the_write`) |
 
 F-a0-001 through F-a0-003 were raised while writing ADR-0004 and moved here
 from its appendix A when this file was created (A0b).
@@ -499,6 +500,21 @@ hit the 15 s idle timeout".)
   (failed with 4.71 s, passes) and
   `idle::tests::producer_pauses_do_not_stretch_the_tail_allowance` (failed
   with a 6 s deferral, passes).
+- *Second review (this stage):* leaving producer-paced time out entirely
+  cut off a producer a little *faster* than a slow link: the kernel's send
+  buffer absorbs the backlog, hyper never waits on the socket, so every
+  drain-paced gap is ~0 and the allowance after the last chunk was 0 while
+  several MiB still had to drain (6 MiB at 1 MiB per 200/250/350 ms to a
+  reader at ~2-3 MB/s, `read_timeout` 1 s: timed out at exactly 6 x P + 1 s;
+  19900b0 passed all three). Now the allowance is the wall-clock tail time
+  (19900b0's rule) capped at the drain-paced tail time plus two
+  `read_timeout`s (`Activity::for_idle_timeout`): the faster-producer cases
+  pass again, and a slow producer delays detecting a server that never
+  answers by at most 2 x `read_timeout` (the 700 ms/MiB black-hole test
+  still passes with a 0.5 s timeout). Tests:
+  `faults.rs::a_producer_slightly_faster_than_the_link_is_not_cut_off`
+  (failed: "no progress for 1s" at 200 ms/MiB; passes) and
+  `idle::tests::producer_paced_time_counts_up_to_the_credit`.
 - *Evidence (`fsf cp` of 256 MiB to RustFS through `netem.py exec
   rtt80-100m`, release builds; "before" is the pre-19900b0 binary):*
 
@@ -520,12 +536,58 @@ hit the 15 s idle timeout".)
   tracked). Removing it needs the transport to resend 307/308 itself so
   that every body can be tracked. Tracked bodies: a server that stops
   reading is detected `read_timeout` after the last handover; one that
-  takes the whole body and never answers, after the time the last 6 MiB
-  took to drain plus `read_timeout` (at most about 7 x `read_timeout` with
-  1 MiB slices).
+  takes the whole body and never answers, after the tail allowance plus
+  `read_timeout`: at most (chunks in the last 6 MiB + 3) x `read_timeout`,
+  about 9 x with 1 MiB slices but up to ~99 x for a stream of 64 KiB
+  chunks (an `open_write` fed by small writes; slices only split large
+  chunks, they do not merge small ones).
+- *Residual (minimum rate of tracked uploads, measured, not changed):*
+  progress is seen only when hyper takes the next chunk, and hyper comes
+  back only once the socket is writable again, which Linux signals after
+  about a third of the autotuned send buffer has drained. A steady upload
+  that drains less than ~1.1-1.5 MB per `read_timeout` is therefore cut
+  off: a 24 MiB / 8 MiB in-memory body with a 1 s timeout failed against a
+  reader at 64 KiB per 40 ms (~1.1 MB/s) and passed at 64 KiB per 30 ms
+  (8 MiB in 5.5 s); 256 KiB and 64 KiB slices gave the same results, so a
+  smaller `SLICE` does not help. At S3's 15 s that is a floor of about
+  75-100 KB/s per stream (16 streams on an uplink below ~10-13 Mbit/s).
+  s3fs/aiohttp has no such floor (body writes are not timed). 19900b0 is a
+  strict improvement (before, the floor for a 16 MiB part was 1.1 MB/s);
+  the netem reference point (~780 KB/s per stream) is far above it.
+  Removing it needs the socket's own drain (`TCP_INFO` bytes acked), which
+  reqwest does not expose.
 - *Severity:* high (the Rust/CLI default S3 upload failed outright at the
   80 ms reference point; Python's 50 MiB parts and now 32 MiB were not
   affected).
+
+**F-a0-018: SMB WRITE latency is measured from the wait, not the send.**
+
+(Raised by the review of the second baseline pass: the `smb-wchunk-rtt20`
+W1w network check failed with a minimum write TTFB of 8.45 ms at 20 ms
+RTT.)
+
+- *Location:* `crates/fsfast-smb/src/handle.rs` (`SmbWriteHandle::
+  complete_one`, `dispatch`), `crates/fsfast-smb/src/conn.rs`
+  (`Delivered::Msg`, `Response::recv_timed`).
+- *Cause:* the write handle pipelines WRITEs and waits for the oldest one
+  only when its window is full or it closes. The latency recorded for the
+  `ttfb` signal started at that wait, so it measured how long the handle
+  waited (about one chunk's transmission time once the pipe is full), not
+  the request's round trip. Per-arm minima at 20 ms / 1 Gbit/s were 8.5 /
+  17.6 / 36.5 / 70 ms for 1/2/4/8 MiB chunks (transmission 8.4 / 16.8 /
+  33.5 / 67 ms) and 179.7 ms at 80 ms / 100 Mbit/s for 2 MiB (168 ms):
+  no RTT in any of them.
+- *Fix:* each in-flight WRITE records when it was handed to the
+  connection; the connection's reader stamps every routed reply with its
+  arrival time (`Response::recv_timed`); the latency is arrival − send.
+  Test (failed with 33 µs, passes): `tests::write_latency_is_measured_from_sending_the_write`
+  (the mock server answers after 300 ms; the handle collects the reply
+  200 ms later).
+- *Consequences:* the second baseline pass's SMB W1w network checks are
+  not evidence (the `wchunk` failure is this artefact, the passes are
+  chance); the A0b `ttfb` signals for SMB writes had the same bias. Reads
+  were already measured from the send.
+- *Severity:* medium (signals and sweep validity; no data or wire change).
 
 ## Fix-stage triage verdicts (not bugs)
 

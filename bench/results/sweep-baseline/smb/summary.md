@@ -8,6 +8,11 @@ Generated from the sweep documents in this directory. Method: docs/autotune/swee
 |---|---|---|---|---|---|
 | `sweep-20261212T151743Z-smb-noise-rtt20` | rtt20-1g | W1r W1w W2 W3 W3c W4r W4w W5 W5d W6 | - | size=134217728, w2_ranges=32, w3_reads=100, w4_files=200, w5_entries=1000, w6_ops=250, w5d_fanout=8 | 6.4 min |
 | `sweep-20261212T152406Z-smb-noise-rtt80` | rtt80-100m | W1r W1w W2 W3 W3c W4r W4w W5 W5d W6 | - | size=67108864, w2_ranges=16, w3_reads=50, w4_files=200, w5_entries=1000, w6_ops=100, w5d_fanout=4 | 16.3 min |
+| `sweep-20261212T163559Z-smb-rchunk-rtt20` | rtt20-1g | W1r W2 | read_chunk_size=1M,4M,8M | size=134217728, w2_ranges=32, w3_reads=100, w4_files=200, w5_entries=1000, w6_ops=250, w5d_fanout=8 | 1.9 min |
+| `sweep-20261212T163756Z-smb-wchunk-rtt20` | rtt20-1g | W1w | write_chunk_size=1M,4M,8M | size=134217728, w2_ranges=32, w3_reads=100, w4_files=200, w5_entries=1000, w6_ops=250, w5d_fanout=8 | 1.1 min |
+| `sweep-20261212T163900Z-smb-inflight-rtt20` | rtt20-1g | W1r W1w | max_inflight=8,32 | size=134217728, w2_ranges=32, w3_reads=100, w4_files=200, w5_entries=1000, w6_ops=250, w5d_fanout=8 | 1.5 min |
+| `sweep-20261212T164033Z-smb-rchunk-rtt80` | rtt80-100m | W1r W2 | read_chunk_size=1M,4M,8M | size=67108864, w2_ranges=16, w3_reads=50, w4_files=200, w5_entries=1000, w6_ops=100, w5d_fanout=4 | 7.8 min |
+| `sweep-20261212T164819Z-smb-wchunk-rtt80` | rtt80-100m | W1w | write_chunk_size=1M,4M,8M | size=67108864, w2_ranges=16, w3_reads=50, w4_files=200, w5_entries=1000, w6_ops=100, w5d_fanout=4 | 3.9 min |
 
 ## Noise (A/A controls)
 
@@ -42,6 +47,28 @@ ratio = throughput config ÷ default (geometric mean over blocks); lower = one-s
 
 | profile | cell | config | ratio | lower 90% | adj | requests/iter (default → config) | notes |
 |---|---|---|---|---|---|---|---|
+| rtt20-1g | W1r | `read_chunk_size=1M` | 0.817 | **0.808** | 0.800 | 64 GET + 2 PUT → 128 GET + 2 PUT | LB |
+| rtt20-1g | W1r | `read_chunk_size=4M` | 1.001 | **0.993** | 0.986 | 64 GET + 2 PUT → 32 GET + 2 PUT | LB |
+| rtt20-1g | W1r | `read_chunk_size=8M` | 1.018 | **1.011** | 1.005 | 64 GET + 2 PUT → 16 GET + 2 PUT | LB |
+| rtt20-1g | W2 | `read_chunk_size=1M` | 1.011 | **1.004** | 1.000 | 64 GET + 2 PUT → 128 GET + 2 PUT | LB, capped |
+| rtt20-1g | W2 | `read_chunk_size=4M` | 0.995 | **0.971** | 0.954 | 64 GET + 2 PUT → 32 GET + 2 PUT | LB, capped |
+| rtt20-1g | W2 | `read_chunk_size=8M` | 0.959 | **0.941** | 0.927 | 64 GET + 2 PUT → 16 GET + 2 PUT | LB, capped |
+| rtt20-1g | W1w | `write_chunk_size=1M` | 1.002 | **0.968** | 0.944 | 65 PUT → 129 PUT | capped |
+| rtt20-1g | W1w | `write_chunk_size=4M` | 0.991 | **0.977** | 0.968 | 65 PUT → 33 PUT | capped |
+| rtt20-1g | W1w | `write_chunk_size=8M` | 1.003 | **0.976** | 0.957 | 65 PUT → 17 PUT | capped |
+| rtt20-1g | W1r | `max_inflight=8` | 1.002 | **0.991** | 0.985 | 64 GET + 2 PUT → 64 GET + 2 PUT | same wire, LB |
+| rtt20-1g | W1r | `max_inflight=32` | 1.000 | **0.995** | 0.992 | 64 GET + 2 PUT → 64 GET + 2 PUT | same wire, LB |
+| rtt20-1g | W1w | `max_inflight=8` | 1.011 | **0.983** | 0.971 | 65 PUT → 65 PUT | same wire, LB, capped |
+| rtt20-1g | W1w | `max_inflight=32` | 0.997 | **0.973** | 0.963 | 65 PUT → 65 PUT | same wire, LB, capped |
+| rtt80-100m | W1r | `read_chunk_size=1M` | 0.938 | **0.931** | 0.925 | 32 GET + 2 PUT → 64 GET + 2 PUT | LB |
+| rtt80-100m | W1r | `read_chunk_size=4M` | 1.003 | **0.995** | 0.987 | 32 GET + 2 PUT → 16 GET + 2 PUT | LB |
+| rtt80-100m | W1r | `read_chunk_size=8M` | 1.011 | **0.996** | 0.982 | 32 GET + 2 PUT → 8 GET + 2 PUT | LB |
+| rtt80-100m | W2 | `read_chunk_size=1M` | 1.000 | **0.999** | 0.998 | 32 GET + 2 PUT → 64 GET + 2 PUT | LB |
+| rtt80-100m | W2 | `read_chunk_size=4M` | 0.997 | **0.993** | 0.989 | 32 GET + 2 PUT → 16 GET + 2 PUT | LB |
+| rtt80-100m | W2 | `read_chunk_size=8M` | 0.997 | **0.996** | 0.996 | 32 GET + 2 PUT → 8 GET + 2 PUT | LB |
+| rtt80-100m | W1w | `write_chunk_size=1M` | 1.002 | **0.990** | 0.980 | 33 PUT → 65 PUT | LB |
+| rtt80-100m | W1w | `write_chunk_size=4M` | 0.997 | **0.993** | 0.989 | 33 PUT → 17 PUT | LB |
+| rtt80-100m | W1w | `write_chunk_size=8M` | 1.003 | **0.997** | 0.992 | 33 PUT → 9 PUT | LB |
 
 ## Calibration (pooled A/A σ, df-weighted)
 

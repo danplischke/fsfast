@@ -1530,14 +1530,19 @@ about 15–20 ed. The total is about 130–160 ed.
 | **A4: `fsf tune`** | Trace replay (synthetic scratch objects under per-run sub-prefixes, and in-place), storage-class and requester-pays checks, stale-upload cleanup at start, successive halving with seeded sampling, optional BO refinement, held-out validation with the paired test, budgets and `--plan` (including synthetic object creation), burst-credit detection, pinned `storage_options` and profile output, `--explain`; the `fsfast-sim` workload driver for recorded traces | On netem benchmarks the emitted configuration is ≥ the online tuner's steady state and ≥ the defaults (one-sided test); it never exceeds its request, byte, time or cost budget; it leaves no objects or open multipart uploads behind after being killed mid-run by the fault proxy and restarted | 18–20 ed | A1b, A3; a small real-cloud budget to validate on real endpoints (owner decision, §13) |
 | **A5: default on** | Flip the default to `autotune=True` after the A2 and A3 acceptance, with release notes and the kill switch documented | The acceptance criteria of §4.9 hold for every backend; one release cycle with it opt-in and no regressions reported | 2–3 ed | A2a, A2b, A3; owner decision |
 
-**Benchmark sweep infrastructure status (2026-12-12): done for S3.**
-`bench/sweep.py` + `bench/sweepstats.py` ([autotune/sweep.md](autotune/sweep.md));
-the S3 baseline (every W1-W6 cell at rtt20-1g and rtt80-100m, with noise
-estimates) is in `bench/results/sweep-baseline/` and docs/BENCHMARKS.md.
-Remaining: GCS beyond a small rtt20 grid (no 80 ms, no W3c-W6), Azure, SMB
-and SFTP baselines; `max_concurrency` and intermediate ladder points; and
-validating the `sch_netem` backend on a runner that has it (all runs so far
-use toxiproxy).
+**Benchmark sweep infrastructure status (2026-12-12): baselines done for
+every backend.** `bench/sweep.py` + `bench/sweepstats.py`
+([autotune/sweep.md](autotune/sweep.md)); S3, GCS, Azure, SMB and SFTP
+baselines (every W1-W6 cell at rtt20-1g and rtt80-100m with A/A noise; a
+pooled calibration: σ 0.040 per pair, 32-pair deadband 1.2%, writes 1.7×
+noisier) are in `bench/results/sweep-baseline/` and docs/BENCHMARKS.md.
+The 16 MiB S3 upload timeout it found is fixed (F-a0-017; residual
+~75-100 KB/s per-stream floor for tracked uploads). Remaining (reasons in
+[autotune/a0-status.md](autotune/a0-status.md)): validating the
+`sch_netem` backend on a runner whose kernel has it (all runs use
+toxiproxy); re-running GCS rtt20-1g W1 with the fixed build and checking
+the GCS 32 MiB upload-chunk flag on a non-emulator server; SMB W1w network
+checks after F-a0-018; intermediate ladder points and 2-knob grids.
 
 **A0c status (2026-12-12): done.** A fresh confirmation run at 20 and
 80 ms (toxiproxy; `sch_netem` not validated) passed the gate for Python S3
@@ -1546,9 +1551,10 @@ lower bound 0.976), plus two 512 MiB upload cells. Default reads are
 wire-identical, and sparse `blockcache` reads fetch fewer bytes. Larger
 ranged GETs (`request_size` 16/32 MiB) failed. GCS is unchanged (emulator-only
 evidence). The release note is in `CHANGELOG.md`; data and limitations are in
-[autotune/a0c.md](autotune/a0c.md). Open: the owner should confirm the
-reading of "fewer bytes wasted" (§13, decision 12); 8 MiB parts were
-rejected on PUT cost, outside the written gate.
+[autotune/a0c.md](autotune/a0c.md). The owner confirmed the reading of
+"fewer bytes wasted" (§13, decision 12) and the rejection of 8 MiB parts
+on PUT cost (outside the written gate) on 2026-12-12. Closed afterwards:
+the `open('wb')` part size is reported as the `open_part_size` knob.
 
 Release engineering: maturin wheels for manylinux and musllinux
 (x86_64/aarch64), macOS (x86_64/arm64) and Windows (x86_64/arm64); abi3 for

@@ -41,7 +41,8 @@ const REUSABLE_BYTES_MAX: usize = 16 << 20;
 /// 100 Mbit/s link (the 2026-12 `rtt80-100m` sweep retried every part).
 /// 64 KiB/s (~0.5 Mbit/s per stream) gives a 16 MiB body 256 s, a 1 MiB one
 /// 16 s; a server that stops reading such a body is detected that much
-/// later. Tracked (sliced) bodies get no allowance and need none.
+/// later. Tracked (sliced) bodies get no such allowance (see `crate::idle`
+/// for their own limits).
 const UNTRACKED_MIN_RATE: u64 = 64 << 10;
 
 type OneShot = Arc<Mutex<Option<BoxStream<'static, io::Result<Bytes>>>>>;

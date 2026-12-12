@@ -8,6 +8,10 @@ Generated from the sweep documents in this directory. Method: docs/autotune/swee
 |---|---|---|---|---|---|
 | `sweep-20261212T145456Z-azure-noise-rtt20` | rtt20-1g | W1r W1w W2 W3 W3c W4r W4w W5 W5d W6 | - | size=134217728, w2_ranges=32, w3_reads=100, w4_files=200, w5_entries=1000, w6_ops=250, w5d_fanout=8 | 7.7 min |
 | `sweep-20261212T150241Z-azure-noise-rtt80` | rtt80-100m | W1r W1w W2 W3 W3c W4r W4w W5 W5d W6 | - | size=67108864, w2_ranges=16, w3_reads=50, w4_files=200, w5_entries=1000, w6_ops=100, w5d_fanout=4 | 15.0 min |
+| `sweep-20261212T161158Z-azure-bs-rtt20` | rtt20-1g | W1r W1w | blocksize=4M,16M,32M | size=134217728, w2_ranges=32, w3_reads=100, w4_files=200, w5_entries=1000, w6_ops=250, w5d_fanout=8 | 3.1 min |
+| `sweep-20261212T162510Z-azure-mc-rtt20` | rtt20-1g | W1r W2 W4r | max_concurrency=8,32 | size=134217728, w2_ranges=32, w3_reads=100, w4_files=200, w5_entries=1000, w6_ops=250, w5d_fanout=8 | 4.8 min |
+| `sweep-20261212T162959Z-azure-mc-rtt80` | rtt80-100m | W1r W2 W4r | max_concurrency=8,32 | size=67108864, w2_ranges=16, w3_reads=50, w4_files=200, w5_entries=1000, w6_ops=100, w5d_fanout=4 | 6.0 min |
+| `sweep-20261212T170157Z-azure-bs-rtt80` | rtt80-100m | W1w | blocksize=4M,16M,32M | size=67108864, w2_ranges=16, w3_reads=50, w4_files=200, w5_entries=1000, w6_ops=100, w5d_fanout=4 | 3.6 min |
 
 ## Noise (A/A controls)
 
@@ -42,6 +46,27 @@ ratio = throughput config ÷ default (geometric mean over blocks); lower = one-s
 
 | profile | cell | config | ratio | lower 90% | adj | requests/iter (default → config) | notes |
 |---|---|---|---|---|---|---|---|
+| rtt20-1g | W1r | `blocksize=4M` | 1.005 | **0.996** | 0.990 | 17 GET → 17 GET | same wire, LB |
+| rtt20-1g | W1r | `blocksize=16M` | 0.998 | **0.987** | 0.979 | 17 GET → 17 GET | same wire, LB |
+| rtt20-1g | W1r | `blocksize=32M` | 0.999 | **0.989** | 0.982 | 17 GET → 17 GET | same wire, LB |
+| rtt20-1g | W1w | `blocksize=4M` | 1.060 | **1.022** | 0.996 | 17 PUT → 33 PUT | capped |
+| rtt20-1g | W1w | `blocksize=16M` | 0.992 | **0.960** | 0.937 | 17 PUT → 9 PUT | capped |
+| rtt20-1g | W1w | `blocksize=32M` | 0.936 | **0.904** | 0.882 | 17 PUT → 5 PUT | capped |
+| rtt20-1g | W1r | `max_concurrency=8` | 1.000 | **0.989** | 0.984 | 17 GET → 17 GET | same wire, LB |
+| rtt20-1g | W1r | `max_concurrency=32` | 0.996 | **0.990** | 0.987 | 17 GET → 17 GET | same wire, LB |
+| rtt20-1g | W2 | `max_concurrency=8` | 1.011 | **0.998** | 0.993 | 17 GET → 17 GET | same wire, capped |
+| rtt20-1g | W2 | `max_concurrency=32` | 1.007 | **0.994** | 0.988 | 17 GET → 17 GET | same wire, capped |
+| rtt20-1g | W4r | `max_concurrency=8` | 1.002 | **0.958** | 0.939 | 200 GET → 200 GET | same wire, capped |
+| rtt20-1g | W4r | `max_concurrency=32` | 1.039 | **1.008** | 0.994 | 200 GET → 200 GET | same wire, capped |
+| rtt80-100m | W1r | `max_concurrency=8` | 1.003 | **0.997** | 0.993 | 9 GET → 9 GET | same wire, LB |
+| rtt80-100m | W1r | `max_concurrency=32` | 1.001 | **1.000** | 0.999 | 9 GET → 9 GET | same wire, LB |
+| rtt80-100m | W2 | `max_concurrency=8` | 1.001 | **0.999** | 0.998 | 9 GET → 9 GET | same wire, LB |
+| rtt80-100m | W2 | `max_concurrency=32` | 1.000 | **0.999** | 0.999 | 9 GET → 9 GET | same wire, LB |
+| rtt80-100m | W4r | `max_concurrency=8` | 1.001 | **0.999** | 0.998 | 200 GET → 200 GET | same wire |
+| rtt80-100m | W4r | `max_concurrency=32` | 0.997 | **0.994** | 0.993 | 200 GET → 200 GET | same wire |
+| rtt80-100m | W1w | `blocksize=4M` | 1.030 | **1.017** | 1.005 | 9 PUT → 17 PUT | LB |
+| rtt80-100m | W1w | `blocksize=16M` | 0.974 | **0.967** | 0.960 | 9 PUT → 5 PUT | LB |
+| rtt80-100m | W1w | `blocksize=32M` | 0.936 | **0.923** | 0.912 | 9 PUT → 3 PUT | LB |
 
 ## Calibration (pooled A/A σ, df-weighted)
 

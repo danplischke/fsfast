@@ -139,10 +139,43 @@ Done for S3: `bench/sweep.py`, `bench/sweepstats.py`, tests in
 `bench/test_sweep.py`, design in [sweep.md](sweep.md). The S3 baseline
 covers every W1-W6 cell at rtt20-1g and rtt80-100m with noise estimates
 (`bench/results/sweep-baseline/`, docs/BENCHMARKS.md "Baseline sweep").
-Remaining: GCS (only a small rtt20 grid on fake-gcs-server; no 80 ms, no
-W3c-W6), Azure, SMB and SFTP baselines; `max_concurrency` and the
-intermediate ladder points; `sch_netem` validation (every run used the
-validated toxiproxy backend).
+Second pass (same day): every backend now has a baseline with A/A noise
+for W1-W6 at rtt20-1g and rtt80-100m (GCS on fake-gcs-server, Azure on
+Azurite, SMB on Samba, SFTP on OpenSSH), a pooled calibration over all
+five backends (`bench/results/sweep-baseline/calibration-all-backends.json`;
+σ 0.040 per pair, 32-pair deadband 1.2%; writes 0.056, reads and metadata
+0.033), coarse knob sweeps per backend, and the S3 W1w re-check showing
+the 16 MiB part timeout gone (F-a0-017). Docs: docs/BENCHMARKS.md "Other
+backends"; per-backend `summary.md` in the result directories. The
+verification of that pass corrected the write-ups (build provenance,
+degenerate n = 2 bound of the S3 re-check, knob verdicts with lower bounds
+above 1, capped-cell lists, the SMB network-check explanation) and found
+F-a0-018 (SMB write TTFB measured from the wait; fixed).
+
+Remaining, with reasons:
+- `sch_netem` validation: the kernel here has no `CONFIG_NET_SCH_NETEM`
+  and no module loading; needs another runner (every run used toxiproxy).
+- GCS rtt20-1g W1r/W1w/W2/W3 come from the 11:32 document built from
+  8da1285 (before the F-a0-017 fix); re-run with the current build before
+  using the GCS pool or the 32 MiB upload-chunk flag.
+- GCS 32 MiB upload chunks look better on fake-gcs (lower 1.297 / 1.056);
+  emulator-only, needs a real or second server, then a `--candidate` sweep
+  and netem run (decision 12).
+- SMB W1w network checks need re-running with the F-a0-018 fix before
+  they count as evidence; SMB metadata compounds and SFTP record no TTFB,
+  so their network check cannot pass (recording one is open).
+- Small-file `cat` at 80 ms is 115-291 files/s on GCS/Azure/SMB/SFTP; the
+  S3 comparison (579) is at another scale and build and must be re-run at
+  200 files before drawing conclusions; worth its own investigation.
+- Not swept: intermediate √2 ladder points, 2-knob grids, `max_concurrency`
+  for S3/GCS, Azure `upload_concurrency`/`request_size`, SMB
+  `max_credits`/`connections`/`enc`, `smb-inflight-rtt80` (killed by the
+  runner's time limit), SFTP knobs at rtt80-100m (link-bound).
+- Azure W5/W5d error counts are unexplained (presumably Azurite 404s on
+  directory probes; W6 errors are the expected missing-key lookups).
+- SMB recursive `rm` of a share-relative path without the leading `/`
+  fails (`STATUS_DIRECTORY_NOT_EMPTY`); the reference cannot use that path
+  form at all. Open, low (docs/BENCHMARKS.md).
 
 ## A0c (Python S3 and GCS `open()` size defaults), 2026-12-12
 

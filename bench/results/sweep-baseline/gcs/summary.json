@@ -3,6 +3,7 @@
  "docs": [
   "bench/results/sweep-baseline/gcs/sweep-20261212T143753Z-gcs-noise-rtt20.json",
   "bench/results/sweep-baseline/gcs/sweep-20261212T144058Z-gcs-noise-rtt80.json",
+  "bench/results/sweep-baseline/gcs/sweep-20261212T160535Z-gcs-knobs-rtt80.json",
   "bench/results/sweep-baseline/sweep-20261212T113210Z-gcs-rtt20.json"
  ],
  "cells": [
@@ -2401,6 +2402,254 @@
    },
    "best_static": "default",
    "wall_s": 173.1173996059988
+  },
+  {
+   "doc": "bench/results/sweep-baseline/gcs/sweep-20261212T160535Z-gcs-knobs-rtt80.json",
+   "label": "gcs-knobs-rtt80",
+   "target": "gcs",
+   "profile": "rtt80-100m",
+   "workload": "W1r",
+   "scale": {
+    "size": 67108864,
+    "chunk": 8388608,
+    "w2_ranges": 16,
+    "w2_range": 4194304,
+    "w3_reads": 50,
+    "w3_min": 16384,
+    "w3_max": 262144,
+    "w4_files": 200,
+    "w4_size": 16384,
+    "w5_entries": 1000,
+    "w6_ops": 100,
+    "w2_concurrency": 0,
+    "w3c_batch": 32,
+    "w5d_fanout": 4,
+    "w5d_depth": 2,
+    "seed": 24301
+   },
+   "knobs": [
+    "request_size=16M,32M",
+    "open.block_size=8M,32M"
+   ],
+   "rounds": 6,
+   "blocks": 3,
+   "capped": false,
+   "target_missed": false,
+   "decision": "target reached",
+   "rounds_with_errors": 0,
+   "default_throughput": 11.465364220514296,
+   "unit": "MB/s",
+   "default_median_s": 5.853182729499167,
+   "default_cv": 0.00594698736520015,
+   "default_errors": 0,
+   "default_requests": {
+    "get": 9.0,
+    "put": 0.0,
+    "list": 0.0,
+    "free": 0.0,
+    "requests": 9.0,
+    "retries": 0.0,
+    "errors": 0.0
+   },
+   "default_bytes": {
+    "useful": 67108864.0,
+    "distinct": 67108864.0,
+    "fetched": 67109642.0,
+    "written": 0.0,
+    "amplification": 1.0000115931034088,
+    "wasted": 778.0,
+    "response": null,
+    "readahead_wasted": 0.0
+   },
+   "link_default": 0.917239771173386,
+   "link_bound": true,
+   "net_check": {
+    "rtt_us": 80000.0,
+    "floor_us": 64000.0,
+    "min_ttfb_us": 82192.0,
+    "iterations_below": 0,
+    "ok": true
+   },
+   "rounds_contended": 0,
+   "loadavg_1m": {
+    "min": 0.0849609375,
+    "max": 0.42919921875
+   },
+   "noise": null,
+   "configs": {
+    "request_size=16M": {
+     "ratio": 1.0052036025391808,
+     "lower": 0.9936134198312722,
+     "lower_adjusted": 0.9873124123973691,
+     "n": 3,
+     "passes": true,
+     "same_wire": false,
+     "errors": 0,
+     "throughput_median": 11.547570856090658,
+     "requests": {
+      "get": 5.0,
+      "put": 0.0,
+      "list": 0.0,
+      "free": 0.0,
+      "requests": 5.0,
+      "retries": 0.0,
+      "errors": 0.0
+     },
+     "bytes_written": 0.0,
+     "bytes_fetched": 67109642.0,
+     "link": 0.923816378261897,
+     "cpu_ratio": 0.8806330883589237
+    },
+    "request_size=32M": {
+     "ratio": 1.0000779222607665,
+     "lower": 0.9928066477486983,
+     "lower_adjusted": 0.9888404242408879,
+     "n": 3,
+     "passes": true,
+     "same_wire": false,
+     "errors": 0,
+     "throughput_median": 11.467679270181865,
+     "requests": {
+      "get": 4.0,
+      "put": 0.0,
+      "list": 0.0,
+      "free": 0.0,
+      "requests": 4.0,
+      "retries": 0.0,
+      "errors": 0.0
+     },
+     "bytes_written": 0.0,
+     "bytes_fetched": 67109642.0,
+     "link": 0.9174249772938803,
+     "cpu_ratio": 0.8359345449738432
+    }
+   },
+   "best_static": "request_size=16M",
+   "wall_s": 168.13252667599954
+  },
+  {
+   "doc": "bench/results/sweep-baseline/gcs/sweep-20261212T160535Z-gcs-knobs-rtt80.json",
+   "label": "gcs-knobs-rtt80",
+   "target": "gcs",
+   "profile": "rtt80-100m",
+   "workload": "W1w",
+   "scale": {
+    "size": 67108864,
+    "chunk": 8388608,
+    "w2_ranges": 16,
+    "w2_range": 4194304,
+    "w3_reads": 50,
+    "w3_min": 16384,
+    "w3_max": 262144,
+    "w4_files": 200,
+    "w4_size": 16384,
+    "w5_entries": 1000,
+    "w6_ops": 100,
+    "w2_concurrency": 0,
+    "w3c_batch": 32,
+    "w5d_fanout": 4,
+    "w5d_depth": 2,
+    "seed": 24301
+   },
+   "knobs": [
+    "request_size=16M,32M",
+    "open.block_size=8M,32M"
+   ],
+   "rounds": 6,
+   "blocks": 3,
+   "capped": false,
+   "target_missed": false,
+   "decision": "target reached",
+   "rounds_with_errors": 0,
+   "default_throughput": 8.848245948209833,
+   "unit": "MB/s",
+   "default_median_s": 7.584518324501914,
+   "default_cv": 0.014424823937301132,
+   "default_errors": 0,
+   "default_requests": {
+    "get": 0.0,
+    "put": 6.0,
+    "list": 0.0,
+    "free": 0.0,
+    "requests": 6.0,
+    "retries": 0.0,
+    "errors": 0.0
+   },
+   "default_bytes": {
+    "useful": 67108864.0,
+    "distinct": 67108864.0,
+    "fetched": 5010.0,
+    "written": 67108889.0,
+    "amplification": 1.0000003725290298,
+    "wasted": null,
+    "response": null,
+    "readahead_wasted": 0.0
+   },
+   "link_default": 0.7078599395550649,
+   "link_bound": false,
+   "net_check": {
+    "rtt_us": 80000.0,
+    "floor_us": 64000.0,
+    "min_ttfb_us": 861330.0,
+    "iterations_below": 0,
+    "ok": true
+   },
+   "rounds_contended": 0,
+   "loadavg_1m": {
+    "min": 0.2587890625,
+    "max": 0.849609375
+   },
+   "noise": null,
+   "configs": {
+    "open.block_size=8M": {
+     "ratio": 0.9200991573422961,
+     "lower": 0.9130042850922209,
+     "lower_adjusted": 0.9091356125467963,
+     "n": 3,
+     "passes": false,
+     "same_wire": false,
+     "errors": 0,
+     "throughput_median": 8.116172029603247,
+     "requests": {
+      "get": 0.0,
+      "put": 10.0,
+      "list": 0.0,
+      "free": 0.0,
+      "requests": 10.0,
+      "retries": 0.0,
+      "errors": 0.0
+     },
+     "bytes_written": 67108889.0,
+     "bytes_fetched": 8330.0,
+     "link": 0.6492940042490352,
+     "cpu_ratio": 0.521529969540952
+    },
+    "open.block_size=32M": {
+     "ratio": 1.0726555314175774,
+     "lower": 1.0563376131343434,
+     "lower_adjusted": 1.0474919961528193,
+     "n": 3,
+     "passes": true,
+     "same_wire": false,
+     "errors": 0,
+     "throughput_median": 9.471237728813918,
+     "requests": {
+      "get": 0.0,
+      "put": 4.0,
+      "list": 0.0,
+      "free": 0.0,
+      "requests": 4.0,
+      "retries": 0.0,
+      "errors": 0.0
+     },
+     "bytes_written": 67108889.0,
+     "bytes_fetched": 3350.0,
+     "link": 0.7576993005699937,
+     "cpu_ratio": 1.260783240066205
+    }
+   },
+   "best_static": "open.block_size=32M",
+   "wall_s": 212.77021428399894
   }
  ],
  "calibration": {

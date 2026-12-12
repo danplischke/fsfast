@@ -325,7 +325,7 @@ impl HttpClient {
         record.in_flight_at_issue = u32::try_from(permit.in_flight_at_issue()).unwrap_or(u32::MAX);
         record.limit_at_issue = u32::try_from(permit.limit_at_issue()).unwrap_or(u32::MAX);
         record.waiter = !is_speculative();
-        let activity = Activity::new();
+        let activity = Activity::for_idle_timeout(inner.config.read_timeout);
         let follows_redirects = inner.config.max_redirects.is_some_and(|n| n > 0);
         let (body, explicit_len) =
             req.body

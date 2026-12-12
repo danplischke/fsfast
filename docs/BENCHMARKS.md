@@ -388,8 +388,9 @@ check.
 maximum 64 MiB, `default_block_size` 50 MiB (upload parts), 10 streams.
 Every S3 W1-W6 cell ran at both profiles; W6 was reduced to 500 / 250 calls
 and W5d to 16 leaf directories at 80 ms. Not swept: intermediate ladder
-points (11.25, 22.75 MiB), `max_concurrency`, W2 thread concurrency, GCS at
-80 ms and GCS W3c-W6.
+points (11.25, 22.75 MiB), `max_concurrency`, W2 thread concurrency. GCS
+at 80 ms, GCS W3c-W6, Azure, SMB and SFTP followed in a second pass
+("Other backends" below).
 
 ### Defaults: throughput and noise per cell (S3)
 
@@ -479,7 +480,14 @@ What this means for A0c (exploratory; the confirmatory run is still due):
   80 ms / 100 Mbit/s:** every part failed once and was re-sent (512 MiB
   sent per 256 MiB, 2.2× the time). The Rust/CLI default (16 MiB parts,
   16 streams) reproduces it with `fsf cp` (15 errors, 41.3 s vs 22.9 s with
-  32 MiB parts). Open; needs its own investigation.
+  32 MiB parts). **Fixed** (F-a0-017, 19900b0 plus a drain-paced
+  follow-up): re-run of the same sweep cell with the fixed build
+  (`bench/results/sweep-baseline/s3/`, default now 32 MiB parts): 16 MiB
+  1.003, 50 MiB 0.996, 0 retries, 256 MiB sent per 256 MiB in every arm.
+  Only 2 blocks (df 1), so read it as "no regression, n = 2": its printed
+  lower bound (1.003) is degenerate; with the pooled S3 write σ (0.054,
+  df 16) it would be ≈ 0.95. Residual: tracked uploads need ~1.1-1.5 MB of
+  drain per `read_timeout` (≈ 75-100 KB/s per stream at 15 s), F-a0-017.
 
 ### Deadband and sample-count calibration (§13 decision 10)
 
@@ -507,6 +515,247 @@ What this means for A0c (exploratory; the confirmatory run is still due):
   W4w 1.017, W5d 1.011; rtt80-100m W4w 1.003), roughly the chance rate of
   a 90% bound; the rtt20-1g W1w ratios above may be inflated by up to ~4%
   for that reason. None of the 20 S3 reference A/A controls fell below 0.95.
+
+### Other backends: GCS, Azure, SMB, SFTP (2026-12-12, second pass)
+
+The same method for the remaining backends, so every backend has a
+baseline with noise estimates: `default` + `default-aa` for W1-W6 at
+`rtt20-1g` and `rtt80-100m` (the deadband calibration input), then the
+knobs that matter for each backend's defaults on coarse √2-ladder points
+(≤ 3 values per knob, one knob per sweep, `--no-aa`). Python path, fresh
+instance per iteration, release `_core.abi3.so` built 14:12 (contains the
+F-a0-017 upload fix), pilot 6 rounds, at most 8 rounds per cell, toxiproxy
+delay backend for every service (SMB and SFTP are plain TCP forwards
+through the same veth/TBF path; nothing stopped a profile from carrying a
+backend). Per-backend tables (every cell, config, request count, load,
+contended rounds) are in `bench/results/sweep-baseline/<backend>/summary.md`
+(+ `summary.json`, raw sweep documents beside them); the pooled table is
+`bench/results/sweep-baseline/calibration-all-backends.json`.
+
+* **Scale** (smaller than the S3 pass, to fit the time budget): rtt20-1g
+  128 MiB object, W2 32 × 4 MiB, W3/W3c 100 reads, W4 200 files, W5 1000
+  keys, W6 250 calls; rtt80-100m 64 MiB, W2 16 × 4 MiB, W3/W3c 50 reads,
+  W4 200 files, W5 1000 keys, W5d fanout 4, W6 100 calls.
+* **Wall and load.** 2 h 48 min from the first to the last sweep (S3
+  re-check included), about 2 h 40 min of it sweeping; no cargo/rustc
+  build was running when each sweep started (the runner checked only
+  then, not during the rounds, so builds by other engineers during a sweep
+  cannot be ruled out); two `azure-bs-rtt80` launches at 16:55 exited at
+  once (0 s, exit 1, nothing measured) before the 17:01 re-run; 1-minute load
+  0.0-3.5; CPU-contended rounds (PSI ≥ 0.10, not excluded): Azure 62/204
+  (Azurite is one busy Node.js process), GCS 18/150, SMB 0/186, SFTP 0/194.
+* **Network check.** Every GCS and Azure cell passed (min TTFB ≥ 0.8 × RTT).
+  SMB W5, W5d, W6 (both profiles) and SFTP (all cells) report no per-op
+  TTFB in `stats()`, so the sweep marks them "NETWORK CHECK FAILED (0
+  iterations below the floor, min None)" and exits 1; that is missing
+  evidence, not a failed profile. **SMB W1w is different:** the SMB write
+  latency was measured wrongly in this build (F-a0-018: the timer started
+  when the handle began waiting for the oldest in-flight WRITE, not when
+  the WRITE was sent), so SMB write TTFB tracked chunk transmission time
+  (≈ 8.5 / 17.6 / 36.5 / 70 ms for 1/2/4/8 MiB at 1 Gbit/s) and contained
+  no RTT. The `smb-wchunk-rtt20` W1w failure (min 8.45 ms) is that
+  artefact, and the SMB W1w checks that passed (e.g. noise rtt20 at
+  17.07 ms against a 16 ms floor) are not evidence either; fixed after the
+  sweep (the latency now runs from sending the WRITE to the reply's
+  arrival). The serial cells show the delay was in effect: W6 takes
+  22.8 / 90 ms per call on SMB and 21.9 / 82 ms on SFTP at 20 / 80 ms.
+  Recording a TTFB for SMB metadata compounds and for SFTP would let the
+  check pass.
+* **Errors in the metadata cells are expected not-found replies.** W6
+  calls `info`/`exists`/`isdir` on a missing key 1 time in 4: 62 per
+  iteration at 250 calls, i.e. 744 per 12 iterations (GCS, Azure, SMB;
+  SFTP counts 2 per missing path, 1488). The Azure W5 (32) and W5d
+  (1216 / 384) error counts are not explained yet (presumably 404s of
+  directory probes against Azurite; not verified).
+
+* **sch_netem (re-checked 2026-12-12 14:30): still unavailable, so the
+  netem backend cannot be validated here.** The kernel (6.18.44-fc-v1607)
+  is built with `# CONFIG_NET_SCH_NETEM is not set` and `# CONFIG_MODULES
+  is not set` (`/proc/config.gz`): there is no `/proc/modules`, no
+  `/lib/modules/<release>`, no `modprobe`, and `tc qdisc add dev lo root
+  netem delay 10ms` in a scratch namespace fails with "Specified qdisc kind
+  is unknown". `bench/netem/validate.py --backend netem` stops at
+  "this kernel has no sch_netem". Only TBF, HTB and ingress qdiscs are
+  built in. A runner for the netem backend needs a kernel with
+  `CONFIG_NET_SCH_NETEM=y` (or `=m` plus module loading and the module
+  installed), root/`CAP_NET_ADMIN`, and `ip`/`tc`/`iptables`; then run
+  `bench/netem/validate.py --backend netem` and keep its JSON next to the
+  toxiproxy validation.
+
+Default throughput and noise (A/A σ per pair; ±3% = rounds for a 3% CI
+half-width; LB = link-bound):
+
+| backend | profile | W1r | W1w | W2 | W3 | W3c | W4r | W4w | W5 | W5d | W6 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| gcs | rtt20-1g | 112.5 MB/s LB, σ 0.012 | 26.8 MB/s, σ 0.118 | 108.4 LB, 0.010 | 5.8, 0.002 | 46.2, 0.025 | 787 files/s, 0.017 | 526, 0.062 | 13.3 /s, 0.061 | 16.0, 0.036 | 39.5 calls/s, 0.000 |
+| gcs | rtt80-100m | 11.6 LB, 0.006 | 8.8, 0.035 | 11.7 LB, 0.001 | 1.5, 0.003 | 5.4, 0.051 | 219, 0.004 | 211, 0.008 | 4.9, 0.004 | 6.4, 0.018 | 11.7, 0.002 |
+| azure | rtt20-1g | 111.5 LB, 0.018 | 44.6, 0.076 | 104.7, 0.070 | 5.2, 0.014 | 30.9, 0.017 | 618, 0.042 | 478, 0.037 | 7.8, 0.125 | 1.7, 0.027 | 33.9, 0.012 |
+| azure | rtt80-100m | 11.6 LB, 0.004 | 10.7 LB, 0.017 | 11.5 LB, 0.004 | 1.5, 0.003 | 5.6, 0.110 | 207, 0.011 | 194, 0.042 | 4.2, 0.075 | 1.5, 0.021 | 9.5, 0.003 |
+| smb | rtt20-1g | 110.4 LB, 0.001 | 109.9 LB, 0.063 | 106.6 LB, 0.022 | 5.8, 0.017 | 35.0, 0.007 | 1,061, 0.014 | 1,072, 0.009 | 17.0, 0.049 | 1.9, 0.007 | 43.8, 0.009 |
+| smb | rtt80-100m | 11.3 LB, 0.007 | 11.1 LB, 0.045 | 11.4 LB, 0.001 | 1.5, 0.000 | 6.4, 0.002 | 291, 0.020 | 288, 0.011 | 3.2, 0.009 | 1.2, 0.002 | 11.1, 0.005 |
+| sftp | rtt20-1g | 108.4 LB, 0.017 | 86.4, 0.047 | 107.0 LB, 0.031 | 5.8, 0.011 | 18.2, 0.001 | 426, 0.009 | 629, 0.028 | 9.6, 0.013 | 1.0, 0.004 | 45.7, 0.003 |
+| sftp | rtt80-100m | 11.0 LB, 0.003 | 11.6 LB, 0.001 | 11.4 LB, 0.000 | 1.5, 0.001 | 4.5, 0.002 | 115, 0.001 | 173, 0.005 | 2.7, 0.002 | 0.8, 0.002 | 12.2, 0.000 |
+
+(GCS rtt20-1g W1r/W1w/W2/W3 are the earlier 2026-12-12 11:32 document at
+the same scale, **measured with the build from 8da1285**, i.e. before the
+F-a0-017 upload fix (19900b0) and A0c; its uploads had 0 retries, so the
+fix should not change them, but the GCS worst cell (rtt20-1g W1w) and the
+32 MiB rtt20-1g upload flag below come from that build and have not been
+re-run with the fixed one. Every other second-pass cell ran with the
+14:12 build (b323214, F-a0-017 fixed) or, from 16:25 on, ceb22de (adds
+only the `open_part_size` report); the S3 rows of the pooled table are
+the first pass (8da1285, pre-fix) except rtt80-100m W1w.) Per backend:
+
+* **GCS (fake-gcs-server).** Pooled σ 0.045 (df 49; rtt20-1g 0.056,
+  rtt80-100m 0.024); rounds for ±3%: 4-8 for most cells, 10-16 for the
+  20 ms listing/write cells, 48 for rtt20-1g W1w (σ 0.118, the emulator's
+  serial uploads). Knobs at rtt80-100m (64 MiB): `request_size` 16 / 32 MiB
+  on W1r 1.005 (lower **0.994**) / 1.000 (**0.993**), GETs 9 → 5 → 4,
+  link-bound; upload chunk `open.block_size` 8 MiB 0.920 (**0.913**),
+  **32 MiB 1.073 (lower 1.056)**, PUTs 6 → 10 / 4 (rtt20-1g earlier: 32 MiB
+  1.352, lower 1.297). W1w is not link-bound at either profile (21% / 71%):
+  fake-gcs takes a resumable upload's chunks one after another.
+* **Azure (Azurite).** Noisiest backend: pooled σ 0.055 (df 50; rtt20-1g
+  0.060, rtt80-100m 0.050), worst cell rtt20-1g W5 σ 0.125 (upper 0.216);
+  rounds for ±3%: 4-10 for most cells, 20-54 for rtt20-1g W1w/W2/W5 and
+  rtt80-100m W3c and W5 (9 of 20 cells capped at 8 rounds). `blocksize`
+  (default: 8 MiB upload blocks) acts on uploads only: W1r is the same wire
+  (17 GETs of 8 MiB) for 4/16/32 MiB. W1w: 4 MiB 1.060 (**1.022**) /
+  1.030 (**1.017**), 16 MiB 0.992 (**0.960**) / 0.974 (**0.967**), 32 MiB
+  0.936 (**0.904**) / 0.936 (**0.923**) at 20 / 80 ms; PUTs per 128 / 64 MiB
+  17 → 33 / 9 → 17 at 4 MiB. `max_concurrency` 8 / 32 on W1r, W2, W4r
+  (same wire): within ±4%, unadjusted lower bounds 0.958-1.008; one is
+  above 1 (32 on rtt20-1g W4r: 1.039, lower 1.008, Bonferroni-adjusted
+  0.994; exploratory, capped).
+* **SMB (Samba, share `data`).** Pooled σ 0.026 (df 46; rtt20-1g 0.030,
+  rtt80-100m 0.019), worst rtt20-1g W1w σ 0.063; rounds for ±3%: 4-6 for
+  16 of 20 cells, 12-18 for W1w and rtt20-1g W5. `read_chunk_size`
+  (default 2 MiB): 1 MiB 0.817 (**0.808**) / 0.938 (**0.931**) on W1r at
+  20 / 80 ms; 4 MiB 1.001 / 1.003, 8 MiB 1.018 (**1.011**) / 1.011
+  (**0.996**) on W1r but 0.959 (**0.941**) on rtt20-1g W2.
+  1 MiB on rtt20-1g W2: 1.011 (lower 1.004, adjusted 1.000; twice the
+  GETs, link-bound). `write_chunk_size` 1/4/8 MiB and `max_inflight` 8/32
+  (rtt20-1g W1r/W1w, and `write_chunk_size` on rtt80-100m W1w): within
+  ±2%, unadjusted lower bounds 0.968-0.997 (the 0.963 quoted before was
+  the adjusted bound of `max_inflight=32`; 1.011 was a ratio). Every SMB
+  W1/W2 cell is link-bound at the default.
+* **SFTP (OpenSSH).** Quietest: pooled σ 0.018 (df 43; rtt20-1g 0.024,
+  rtt80-100m 0.002); rounds for ±3%: 4 for 13 of 20 cells, 6-12 for the
+  rest. Request size (default: the server's `limits@openssh.com` maximum,
+  255 KiB): `read_chunk_size` 64 KiB 0.699 (**0.696**), 128 KiB 0.832
+  (**0.828**) on rtt20-1g W1r; `write_chunk_size` 64/128 KiB no change
+  (W1w 0.975-0.987). `max_inflight` (default 64): 16 and 32 lose 17% on
+  W1r (lower 0.831 / 0.829), 128 gains 0.7% (**1.006**, link-bound). On
+  rtt20-1g W1w all three are slightly *faster* (16: 1.012, lower 1.004;
+  32: 1.015, 1.002; 128: 1.014, 1.007, adjusted 0.998 / 0.992 / 1.002;
+  same wire, exploratory). `connections` 1/2/8 (default 4) on W2, W4r,
+  W4w at either profile (same wire): within ±2%, unadjusted lower bounds
+  0.970-1.004, two above 1 (2 on rtt20-1g W2: 1.018, lower 1.001; on
+  W4r: 1.005, lower 1.004); the 0.952 quoted before was the adjusted bound
+  of `connections=1` on W4r.
+
+### Combined noise and deadband (all backends, reference profiles)
+
+Pooled A/A σ per pair (df-weighted over cells; S3 = the 20 reference cells
+of the first pass with rtt80-100m W1w replaced by the re-check):
+
+| pool | cells | σ pair | df | 80% upper | deadband n = 1 / 8 / 32 | n = 32 at upper | pairs to detect 5% (σ / upper) | pairs for ±3% (σ / upper) |
+|---|---|---|---|---|---|---|---|---|
+| S3 (RustFS) | 20 | 0.039 | 56 | 0.043 | 6.8 / 2.4 / 1.2% | 1.3% | 5 / 5 | 5 / 6 |
+| GCS (fake-gcs) | 20 | 0.045 | 49 | 0.049 | 7.8 / 2.7 / 1.3% | 1.5% | 6 / 7 | 7 / 8 |
+| Azure (Azurite) | 20 | 0.055 | 50 | 0.061 | 9.7 / 3.3 / 1.7% | 1.8% | 9 / 10 | 10 / 12 |
+| SMB (Samba) | 20 | 0.026 | 46 | 0.028 | 4.4 / 1.5 / 0.8% | 0.8% | 2 / 3 | 3 / 3 |
+| SFTP (OpenSSH) | 20 | 0.018 | 43 | 0.019 | 3.0 / 1.0 / 0.5% | 0.6% | 1 / 2 | 2 / 2 |
+| all backends | 100 | 0.040 | 244 | 0.041 | 6.8 / 2.3 / 1.2% | 1.2% | 5 / 5 | 5 / 6 |
+| all backends, writes (W1w, W4w) | 20 | 0.056 | 56 | 0.061 | 9.7 / 3.3 / 1.7% | 1.8% | 9 / 10 | 10 / 12 |
+| all backends, reads + metadata | 80 | 0.033 | 188 | 0.035 | 5.7 / 2.0 / 1.0% | 1.0% | 3 / 4 | 4 / 4 |
+| worst cells (one each) | | GCS rtt20 W1w 0.118 (up 0.184); Azure rtt20 W5 0.125 (0.216); SMB rtt20 W1w 0.063 (0.109); SFTP rtt20 W1w 0.047 (0.081) | | | | | | |
+
+* The S3 conclusions carry over: the 5% deadband with 32 samples holds for
+  every backend pool (32-pair deadband ≤ 1.8% at the upper σ limit). Writes
+  are 1.7× noisier than reads and metadata everywhere, and the 20 ms
+  profile is noisier than 80 ms (server CPU shows at 20 ms).
+* The emulators are the noisy servers: Azurite's worst cell (σ 0.125)
+  needs ≈ 40-75 pairs to detect a 5% gain, fake-gcs W1w ≈ 56. A tuner
+  that uses one deadband for all endpoints should take it from the
+  per-endpoint measured σ rather than a constant, or at least 40 samples
+  for writes (as for S3).
+
+### Defaults that look mis-sized (flags only; any change is a separate gated decision)
+
+* **GCS upload chunk (16 MiB class default): 32 MiB looks better** —
+  lower bounds 1.297 (rtt20-1g, 128 MiB) and 1.056 (rtt80-100m, 64 MiB),
+  PUTs −40-50%; 8 MiB is worse (0.873, lower 0.823 / 0.920, lower 0.913).
+  The rtt20-1g figures are from the pre-fix 8da1285 build (above; not
+  re-run). Emulator evidence only
+  (fake-gcs serialises resumable chunks); needs a real-endpoint or
+  second-server check, then a `--candidate open.block_size=32M` sweep and
+  its netem run before decision 12 allows a change.
+* **Azure upload blocks (8 MiB): not mis-sized.** 4 MiB is slightly faster
+  on Azurite (lower 1.022 / 1.017) at 2× the PUTs; 16 and 32 MiB are worse
+  (32 MiB lower 0.904 / 0.923), so adlfs's 50 MiB would be a regression
+  here and the 8 MiB backend default is the right side.
+* **SMB 2 MiB chunks, 16 in flight; SFTP 255 KiB requests, 64 in flight,
+  4 connections: well sized.** Smaller requests or fewer requests in
+  flight lose 6-30%; larger ones are within -4% to +2% (link-bound; SMB
+  8 MiB reads lose 4% on rtt20-1g W2, lower 0.941).
+* **Not a size knob, but worth a look:** small-file reads (`cat` of 200 ×
+  16 KiB) at 80 ms reach 219 files/s on GCS, 207 on Azure, 291 on SMB and
+  115 on SFTP, i.e. about 17, 17, 23 and ≥ 9 files in flight at one round
+  trip per file, against 579 files/s for S3 (not comparable as it stands:
+  500 files instead of 200, and the first pass's pre-fix build; with 200
+  files ramp-up and tail take a larger share, which lowers files/s; re-run
+  S3 W4r at 200 files before comparing). Neither `max_concurrency` (Azure) nor
+  `connections` (SFTP) moves it, so the limit is elsewhere (per-file
+  round trips, the Python batch size, the endpoint limiter's start value
+  with fresh instances). Worth its own investigation before W4 is used to
+  tune concurrency.
+
+### Dropped or reduced cells (second pass; no silent caps)
+
+* **Interrupted:** `smb-inflight-rtt80` (W1r/W1w, `max_inflight` 8/32) was
+  killed at 16:55 by the runner's 2 h background limit during its W1r
+  pilot; not re-run (rtt20-1g showed no effect and both cells are
+  link-bound at the default). Its scratch directory was removed (with the
+  reference client; see the SMB `rm` finding below).
+* **Aborted and re-run:** the first `azure-bs-rtt80` (W1r+W1w) stopped on
+  the disk guard (Azurite keeps deleted blob extents until its own GC;
+  free disk fell to 3.0 GB and stayed there for the 600 s wait). Re-run
+  with W1w only (`--disk-wait 1500`); W1r was dropped because `blocksize`
+  is the same wire on reads (rtt20-1g).
+* **Not run for time:** SFTP `read_chunk_size`, `write_chunk_size`,
+  `max_inflight` at rtt80-100m (W1r/W1w/W2 are link-bound at the default,
+  88-93%); SFTP `connections` on rtt80-100m W2 (link-bound, 91%).
+* **Not swept:** GCS rtt80-100m `request_size` on W2/W3 (same wire by
+  construction: W2/W3 ranges are ≤ 4 MiB; shown at rtt20-1g and on S3);
+  GCS `max_concurrency`, `upload_chunk_size`; Azure `upload_concurrency`,
+  `request_size`, `max_concurrency` on W1w/W3c/W4w/W5d; SMB
+  `max_credits`, `connections`, the encrypted share `enc`; SFTP requests
+  above 255 KiB (the server's limit); intermediate ladder points (only
+  ×2 steps were run); 2-knob grids.
+* **Capped at 8 rounds** (bounds reported as achieved): A/A cells GCS
+  rtt20-1g W4w, W5, W5d, rtt80-100m W1w, W3c (GCS rtt20-1g W1w is capped
+  at 10 rounds, in the 11:32 document); Azure rtt20-1g W1w, W2, W4r, W4w,
+  W5, W5d, rtt80-100m W3c, W4w, W5; SMB rtt20-1g W1w, W2, W5, rtt80-100m
+  W1w; SFTP rtt20-1g W1w, W2, W4w. Knob cells: `azure-bs-rtt20` W1w,
+  `azure-mc-rtt20` W2 and W4r, `smb-rchunk-rtt20` W2, `smb-wchunk-rtt20`
+  W1w, `smb-inflight-rtt20` W1w, `sftp-conn-rtt20` W2 and W4r.
+* **Reduced scale** as listed above (W4 200 files instead of 500, W6
+  250/100 calls, 128/64 MiB objects).
+* **SMB recursive `rm` bug found while cleaning up:** `fsfast.SMBFileSystem.rm(path,
+  recursive=True)` fails with `STATUS_DIRECTORY_NOT_EMPTY` on a directory
+  that contains only an empty subdirectory (`makedirs('data/x/b');
+  rm('data/x', recursive=True)`); fsfast memory, local and SFTP remove it.
+  Narrowed afterwards: it happens only for a share-relative path *without*
+  the leading `/` (`/data/x` and `smb://host/data/x` work, deep trees
+  included). `find` names the children `/data/x/b/` while the expansion
+  keeps the root as given (`data/x`), so the deepest-first order of the
+  sorted expansion puts the root first. fsspec's reference SMB filesystem
+  cannot use that path form at all (it builds the UNC path
+  `\\127.0.0.1data\...` and fails to connect), so this is fsfast
+  accepting a form the reference rejects, then mishandling it. Open:
+  normalise the root (or reject the form, as the reference does) in
+  `python/fsfast/_smb.py`, test first.
 
 ## Method
 

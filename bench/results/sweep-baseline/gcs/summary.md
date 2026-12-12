@@ -9,6 +9,7 @@ Generated from the sweep documents in this directory (and the earlier `../sweep-
 | `sweep-20261212T113210Z-gcs-rtt20` | rtt20-1g | W1r W1w W2 W3 | request_size=16M,32M, open.block_size=8M,32M | size=134217728, w2_ranges=32, w3_reads=100, w4_files=500, w5_entries=2000, w6_ops=1000, w5d_fanout=8 | 7.5 min |
 | `sweep-20261212T143753Z-gcs-noise-rtt20` | rtt20-1g | W3c W4r W4w W5 W5d W6 | - | size=134217728, w2_ranges=32, w3_reads=100, w4_files=200, w5_entries=1000, w6_ops=250, w5d_fanout=8 | 3.1 min |
 | `sweep-20261212T144058Z-gcs-noise-rtt80` | rtt80-100m | W1r W1w W2 W3 W3c W4r W4w W5 W5d W6 | - | size=67108864, w2_ranges=16, w3_reads=50, w4_files=200, w5_entries=1000, w6_ops=100, w5d_fanout=4 | 14.0 min |
+| `sweep-20261212T160535Z-gcs-knobs-rtt80` | rtt80-100m | W1r W1w | request_size=16M,32M, open.block_size=8M,32M | size=67108864, w2_ranges=16, w3_reads=50, w4_files=200, w5_entries=1000, w6_ops=100, w5d_fanout=4 | 6.4 min |
 
 ## Noise (A/A controls)
 
@@ -51,6 +52,10 @@ ratio = throughput config ÷ default (geometric mean over blocks); lower = one-s
 | rtt20-1g | W2 | `request_size=32M` | 0.998 | **0.985** | 0.979 | 4 GET → 4 GET | same wire, LB |
 | rtt20-1g | W3 | `request_size=16M` | 1.006 | **0.999** | 0.994 | 101 GET → 101 GET | same wire |
 | rtt20-1g | W3 | `request_size=32M` | 1.001 | **0.997** | 0.995 | 101 GET → 101 GET | same wire |
+| rtt80-100m | W1r | `request_size=16M` | 1.005 | **0.994** | 0.987 | 9 GET → 5 GET | LB |
+| rtt80-100m | W1r | `request_size=32M` | 1.000 | **0.993** | 0.989 | 9 GET → 4 GET | LB |
+| rtt80-100m | W1w | `open.block_size=8M` | 0.920 | **0.913** | 0.909 | 6 PUT → 10 PUT |  |
+| rtt80-100m | W1w | `open.block_size=32M` | 1.073 | **1.056** | 1.047 | 6 PUT → 4 PUT |  |
 
 ## Calibration (pooled A/A σ, df-weighted)
 

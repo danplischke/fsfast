@@ -198,6 +198,9 @@ enum Delivered {
         msg: RawMessage,
         encrypted: bool,
         dest: Option<BytesMut>,
+        /// When the reader task routed it (the reply's arrival, for latency
+        /// signals of callers that collect replies later).
+        at: Instant,
     },
     /// READ data received straight into `dest[..len]`; `head` holds the
     /// header and the fixed READ body.
@@ -863,6 +866,7 @@ impl Shared {
                 msg: m,
                 encrypted,
                 dest: p.dest,
+                at: Instant::now(),
             })) {
                 Ok(()) => None,
                 // The caller dropped its receiver in the meantime.
@@ -1243,13 +1247,22 @@ impl Response {
     ///
     /// Error statuses are returned as `Ok` (callers map them with the path
     /// they know); `Err` means the request failed at the connection level.
-    pub async fn recv(mut self) -> Result<RawMessage> {
+    pub async fn recv(self) -> Result<RawMessage> {
+        self.recv_timed().await.map(|(msg, _)| msg)
+    }
+
+    /// Like [`Response::recv`], also returning when the response arrived
+    /// (which can be well before this is called: a pipelined WRITE's reply
+    /// waits until the handle needs its window slot).
+    pub async fn recv_timed(mut self) -> Result<(RawMessage, Instant)> {
         match self.wait().await? {
-            Delivered::Msg { msg, encrypted, .. } => {
+            Delivered::Msg {
+                msg, encrypted, at, ..
+            } => {
                 if !encrypted {
                     self.verify(&msg)?;
                 }
-                Ok(msg)
+                Ok((msg, at))
             }
             // Only READs sent with a destination are delivered this way.
             Delivered::Direct { .. } | Delivered::Sealed { .. } => {
@@ -1265,6 +1278,7 @@ impl Response {
                 msg,
                 encrypted,
                 dest,
+                ..
             } => {
                 if !encrypted {
                     self.verify(&msg)?;

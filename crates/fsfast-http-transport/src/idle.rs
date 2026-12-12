@@ -25,6 +25,18 @@
 //!   clients only, see `request::REUSABLE_BYTES_MAX`) report no progress at
 //!   all; their idle clock starts after an allowance for their size
 //!   ([`Activity::defer`]).
+//! * Known limit (F-a0-017 residual): progress is seen only when hyper
+//!   takes a chunk, and hyper comes back only once the socket is writable
+//!   again, which Linux signals after about a third of the (autotuned) send
+//!   buffer has drained, whatever [`SLICE`] is. A steady upload that drains
+//!   less than ~1.1-1.5 MB per `read_timeout` therefore looks idle: measured
+//!   on loopback with a 1 s timeout, a reader at ~1.1 MB/s was cut off and
+//!   one at ~1.5 MB/s was not (256 KiB and 64 KiB slices made no
+//!   difference). At the default 15 s that is a floor of roughly
+//!   75-100 KB/s per stream (16 streams on an uplink below ~10-13 Mbit/s).
+//!   s3fs/aiohttp has no such floor (it does not time body writes). Seeing
+//!   the socket's own drain (`TCP_INFO`) would remove it; reqwest does not
+//!   expose the socket.
 //! * Response-body reads time out when no chunk arrives for `read_timeout`
 //!   ([`crate::Response`], [`crate::BodyStream`]).
 
@@ -54,6 +66,14 @@ pub(crate) const SLICE: usize = 1 << 20;
 /// the body but never answers; underestimating cuts off slow uploads.
 pub(crate) const TAIL: u64 = 6 << 20;
 
+/// How many idle periods (`read_timeout`s) of producer-paced time a
+/// [`Tracked`] body may count towards its tail allowance. Two keep every
+/// case the wall-clock rule (19900b0) passed in the F-a0-017 review (a
+/// producer up to ~1.5x faster than a slow link, 6 MiB body); it bounds how
+/// much a slow producer delays detecting a server that never answers to
+/// that many timeouts.
+const PRODUCER_CREDIT_IDLE_PERIODS: u32 = 2;
+
 /// When a request last made progress (shared with its body stream).
 #[derive(Debug, Clone)]
 pub(crate) struct Activity {
@@ -62,6 +82,9 @@ pub(crate) struct Activity {
     last: Arc<AtomicU64>,
     /// hyper is waiting for the request body's producer, not for the server.
     producer_wait: Arc<AtomicBool>,
+    /// How much producer-paced time a [`Tracked`] body may count towards
+    /// its tail allowance (see there); zero unless set.
+    producer_credit: Duration,
 }
 
 impl Activity {
@@ -71,6 +94,18 @@ impl Activity {
             base: Instant::now(),
             last: Arc::new(AtomicU64::new(0)),
             producer_wait: Arc::new(AtomicBool::new(false)),
+            producer_credit: Duration::ZERO,
+        }
+    }
+
+    /// Activity starting now, for a request with idle timeout `idle`: a
+    /// tracked body may count producer-paced time up to
+    /// [`PRODUCER_CREDIT_IDLE_PERIODS`] idle periods towards its tail
+    /// allowance.
+    pub(crate) fn for_idle_timeout(idle: Option<Duration>) -> Self {
+        Activity {
+            producer_credit: idle.map_or(Duration::ZERO, |d| d * PRODUCER_CREDIT_IDLE_PERIODS),
+            ..Activity::new()
         }
     }
 
@@ -109,14 +144,26 @@ impl Activity {
 /// next to no allowance; botocore's `read_timeout` likewise starts once the
 /// last byte is in the kernel.)
 ///
-/// Only *drain-paced* time counts: from handing a chunk to hyper until
+/// *Drain-paced* time counts in full: from handing a chunk to hyper until
 /// hyper polls for the next one. Time hyper then spends waiting for the
-/// producer (a pending poll) drains nothing that is still buffered, so it is
-/// left out; otherwise a slow `open_write` producer would stretch the
-/// allowance to however long it took to make the last [`TAIL`] bytes, and a
-/// server that never answers would go undetected that long. Each drain-paced
-/// gap is itself bounded by the idle timeout, so the allowance is at most
-/// the number of chunks in the tail times `read_timeout`.
+/// producer (a pending poll) is ambiguous. With a producer slower than the
+/// link it drains nothing (the buffers are empty), and counting it would
+/// stretch the allowance to however long the producer took to make the last
+/// [`TAIL`] bytes (hours, for a slow `open_write`), leaving a server that
+/// never answers undetected that long. With a producer a little faster than
+/// a slow link, though, the kernel's send buffer absorbs the backlog, hyper
+/// never waits on the socket, and that backlog drains exactly while hyper
+/// waits for the producer; leaving it out cuts such uploads off. The
+/// allowance is therefore the wall-clock tail time, but at most the
+/// drain-paced tail time plus the activity's producer credit (two
+/// `read_timeout`s for a client request, see
+/// [`Activity::for_idle_timeout`]).
+///
+/// Each drain-paced gap is itself bounded by the idle timeout, so the
+/// allowance is at most (chunks in the tail + 2) x `read_timeout`: about
+/// 8x for 1 MiB slices, more for a stream of small chunks (up to ~98x for
+/// 64 KiB chunks), which bounds how late a server that takes the whole body
+/// and never answers is detected.
 pub(crate) struct Tracked<S> {
     inner: S,
     activity: Activity,
@@ -127,9 +174,12 @@ pub(crate) struct Tracked<S> {
     paced: Duration,
     /// When the last chunk was handed over, until hyper polls again.
     handed_at: Option<Instant>,
-    /// `(paced time, bytes handed over by then)`, oldest first: the newest
-    /// sample at least [`TAIL`] bytes behind `sent`, and every one after it.
-    history: VecDeque<(Duration, u64)>,
+    /// `(paced time, handover time, bytes handed over by then)`, oldest
+    /// first: the newest sample at least [`TAIL`] bytes behind `sent`, and
+    /// every one after it. The first entry's time is hyper's first poll.
+    history: VecDeque<(Duration, Instant, u64)>,
+    /// The latest handover.
+    last_handover: Instant,
     done: bool,
 }
 
@@ -142,7 +192,8 @@ impl<S> Tracked<S> {
             sent: 0,
             paced: Duration::ZERO,
             handed_at: None,
-            history: VecDeque::from([(Duration::ZERO, 0)]),
+            history: VecDeque::from([(Duration::ZERO, Instant::now(), 0)]),
+            last_handover: Instant::now(),
             done: false,
         }
     }
@@ -150,6 +201,13 @@ impl<S> Tracked<S> {
     /// hyper polls for more at `now`: the time since the previous handover
     /// was spent draining it.
     fn polled(&mut self, now: Instant) {
+        if self.sent == 0 && !self.done {
+            // Nothing handed over yet: the tail's wall clock starts at the
+            // latest poll (not at connection setup).
+            if let Some(front) = self.history.front_mut() {
+                front.1 = now;
+            }
+        }
         if let Some(t) = self.handed_at.take() {
             self.paced += now.saturating_duration_since(t);
         }
@@ -158,20 +216,26 @@ impl<S> Tracked<S> {
     /// Record that `n` more bytes were handed over at `now`.
     fn handed_over(&mut self, n: u64, now: Instant) {
         self.handed_at = Some(now);
+        self.last_handover = now;
         self.sent += n;
-        self.history.push_back((self.paced, self.sent));
+        self.history.push_back((self.paced, now, self.sent));
         let behind = self.sent.saturating_sub(TAIL);
-        while self.history.len() > 1 && self.history[1].1 <= behind {
+        while self.history.len() > 1 && self.history[1].2 <= behind {
             self.history.pop_front();
         }
     }
 
-    /// How long handing over the last [`TAIL`] bytes took, in drain-paced
-    /// time (since the last moment at least that much was still to go).
+    /// How long handing over the last [`TAIL`] bytes took (since the last
+    /// moment at least that much was still to go): wall-clock time, but at
+    /// most the drain-paced time plus the producer credit (see above).
     fn tail_time(&self) -> Duration {
         self.history
             .front()
-            .map_or(Duration::ZERO, |&(t, _)| self.paced.saturating_sub(t))
+            .map_or(Duration::ZERO, |&(paced, at, _)| {
+                let wall = self.last_handover.saturating_duration_since(at);
+                let paced = self.paced.saturating_sub(paced);
+                wall.min(paced + self.activity.producer_credit)
+            })
     }
 
     fn finish(&mut self) {
@@ -371,6 +435,36 @@ mod tests {
             t.next().await.unwrap().unwrap();
         }
         assert_eq!(a.last() - Instant::now(), Duration::from_millis(600));
+    }
+
+    /// Producer-paced time counts as drain time (a backlog in the kernel's
+    /// send buffer drains meanwhile), but only up to the activity's producer
+    /// credit, and never more than the wall-clock tail time.
+    #[tokio::test(start_paused = true)]
+    async fn producer_paced_time_counts_up_to_the_credit() {
+        let credit = Activity::for_idle_timeout(Some(Duration::from_secs(1))).producer_credit;
+        assert_eq!(credit, Duration::from_secs(2));
+        for (every_ms, expected) in [(250, Duration::from_millis(1250)), (1000, credit)] {
+            let a = Activity::for_idle_timeout(Some(Duration::from_secs(1)));
+            // 6 MiB, one MiB per `every_ms` of producer time, taken at once.
+            let items = futures::stream::unfold(0u64, move |i| async move {
+                if i == 6 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(every_ms)).await;
+                Some((Ok::<_, io::Error>(Bytes::from(vec![0u8; SLICE])), i + 1))
+            });
+            let mut t = Tracked::new(Box::pin(items), a.clone(), Some(6 * SLICE as u64));
+            for _ in 0..6 {
+                t.next().await.unwrap().unwrap();
+            }
+            // Wall-clock tail: first to last handover, 5 x `every_ms`.
+            assert_eq!(a.last() - Instant::now(), expected, "{every_ms} ms");
+        }
+        assert_eq!(
+            Activity::for_idle_timeout(None).producer_credit,
+            Duration::ZERO
+        );
     }
 
     #[tokio::test(start_paused = true)]

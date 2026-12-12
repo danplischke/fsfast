@@ -599,3 +599,47 @@ async fn requests_on_a_connection_the_server_closed_are_retried() {
     assert_eq!(e.kind(), ErrorKind::ConnectionFailed, "{e:?}");
     assert_eq!(c.stats().snapshot().retries, 3);
 }
+
+/// The converse of the test above: a streamed body whose producer is a
+/// little *faster* than the link. hyper takes every chunk at once (the
+/// kernel's send buffer absorbs the backlog), so no handover is paced by
+/// the drain, yet several MiB are still buffered when the last chunk is
+/// handed over and need longer than `read_timeout` to reach the server.
+/// That backlog drains while hyper waits for the producer: such time must
+/// count towards the tail allowance (within a bound), or the upload is cut
+/// off although it never stops progressing.
+#[tokio::test]
+async fn a_producer_slightly_faster_than_the_link_is_not_cut_off() {
+    // (ms per produced MiB, reader pace per 64 KiB read): the reader takes
+    // ~3 s for the 6 MiB, the producer 1.2-2.1 s.
+    for (produce_ms, read_ms) in [(200u64, 20u64), (250, 20), (350, 30)] {
+        let addr = throttled_server(Some(Duration::from_millis(read_ms))).await;
+        let c = HttpClient::new(HttpConfig {
+            read_timeout: Some(Duration::from_secs(1)),
+            max_retries: 0,
+            max_redirects: None,
+            ..HttpConfig::default()
+        })
+        .unwrap();
+        let producer = futures::stream::unfold(0u32, move |i| async move {
+            if i == 6 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(produce_ms)).await;
+            Some((
+                Ok::<_, std::io::Error>(bytes::Bytes::from(vec![3u8; 1 << 20])),
+                i + 1,
+            ))
+        });
+        let resp = c
+            .send(Request::put(&format!("http://{addr}/up")).unwrap().body(
+                fsfast_http_transport::RequestBody::stream(producer, Some(6 << 20)),
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("producer {produce_ms} ms/MiB, reader {read_ms} ms: {e}"));
+        assert_eq!(
+            resp.bytes().await.unwrap(),
+            format!("got {}", 6 << 20).as_bytes()
+        );
+    }
+}

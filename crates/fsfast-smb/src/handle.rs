@@ -370,6 +370,10 @@ pub(crate) enum Undo {
 struct InFlight {
     resp: Response,
     len: usize,
+    /// When the WRITE was handed to the connection: its latency (the `ttfb`
+    /// signal) runs from here to the reply's arrival, not from when the
+    /// handle starts waiting for it (F-a0-018).
+    sent_at: Instant,
     _budget: BudgetGuard,
 }
 
@@ -462,9 +466,10 @@ impl SmbWriteHandle {
         let Some(w) = self.inflight.pop_front() else {
             return Ok(());
         };
-        let started = Instant::now();
+        let mut arrived = None;
         let res = async {
-            let raw = w.resp.recv().await?;
+            let (raw, at) = w.resp.recv_timed().await?;
+            arrived = Some(at);
             let wr: fsfast_smb_proto::msg::WriteResponse = ops::decode(&raw, &self.path)?;
             if wr.count as usize != w.len {
                 return Err(Error::new(
@@ -480,7 +485,10 @@ impl SmbWriteHandle {
         record_reply(
             &self.stats,
             OpKind::Write,
-            started.elapsed(),
+            arrived.map_or_else(
+                || w.sent_at.elapsed(),
+                |at| at.saturating_duration_since(w.sent_at),
+            ),
             res.is_ok(),
             0,
             sent,
@@ -518,6 +526,8 @@ impl SmbWriteHandle {
                 data: part,
                 ..Default::default()
             })?;
+            // Like reads, the latency includes waiting for credits to send.
+            let sent_at = Instant::now();
             let mut r = self
                 .ctx
                 .live
@@ -529,6 +539,7 @@ impl SmbWriteHandle {
             self.inflight.push_back(InFlight {
                 resp: r.pop().expect("one response"),
                 len,
+                sent_at,
                 _budget: guard,
             });
         }
