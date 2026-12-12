@@ -392,6 +392,81 @@ async fn read_timeout_detects_a_server_that_stops_reading_the_body() {
     assert_eq!((s.errors, s.retries), (2, 1), "{s:?}");
 }
 
+/// A server that reads request bodies forever and never answers.
+async fn black_hole_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 << 10];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// A streamed body whose producer is slow (an `open_write` fed by a slow
+/// computation), sent to a server that takes it all and never answers: the
+/// read timeout runs from the last byte. The time hyper spent waiting for
+/// the producer is not drain time of a buffered tail and must not delay it.
+#[tokio::test]
+async fn a_slow_producer_does_not_delay_detecting_a_server_that_never_answers() {
+    let addr = black_hole_server().await;
+    let c = HttpClient::new(HttpConfig {
+        read_timeout: Some(Duration::from_millis(500)),
+        max_retries: 0,
+        max_redirects: None,
+        ..HttpConfig::default()
+    })
+    .unwrap();
+    const CHUNKS: u32 = 8;
+    let produced = Arc::new(std::sync::Mutex::new(None));
+    // One MiB every 700 ms: 5.6 s to produce, then nothing.
+    let slow = || {
+        let done = produced.clone();
+        futures::stream::unfold(0u32, move |i| {
+            let done = done.clone();
+            async move {
+                if i == CHUNKS {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                if i + 1 == CHUNKS {
+                    *done.lock().unwrap() = Some(std::time::Instant::now());
+                }
+                Some((Ok(bytes::Bytes::from(vec![3u8; 1 << 20])), i + 1))
+            }
+        })
+    };
+    for len in [Some(u64::from(CHUNKS) << 20), None] {
+        let e = c
+            .send(
+                Request::put(&format!("http://{addr}/x"))
+                    .unwrap()
+                    .body(fsfast_http_transport::RequestBody::stream(slow(), len)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Timeout, "{e:?}");
+        let after_last = produced.lock().unwrap().take().unwrap().elapsed();
+        // 500 ms after the last chunk, plus scheduling slack. Counting the
+        // producer's pauses as drain time would add ~4 s (6 MiB x 700 ms).
+        assert!(
+            after_last < Duration::from_millis(2500),
+            "{len:?}: timed out {after_last:?} after the last chunk"
+        );
+    }
+}
+
 /// 12 chunks of 1000 bytes, one every 100 ms: 1.2 s in total, never idle
 /// for long.
 fn slow_upload() -> impl futures::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static {

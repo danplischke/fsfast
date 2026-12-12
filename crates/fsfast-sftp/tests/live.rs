@@ -5,7 +5,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use fsfast_core::{
@@ -667,14 +667,21 @@ async fn many_files_in_parallel_grow_the_pool() {
     for (i, sz) in sizes.into_iter().enumerate() {
         assert_eq!(sz, 1000 + i);
     }
-    // Background growth happened under concurrency.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Background growth happened under concurrency. The extra connections
+    // are opened in the background, so a handshake started near the end of
+    // the burst may still be in flight: poll (bounded) instead of sleeping
+    // a fixed time, which flaked when a handshake outlasted the sleep.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fs.connections() < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let conns = fs.connections();
     assert!(
-        fs.connections() >= 2,
-        "pool did not grow: {}",
-        fs.connections()
+        conns >= 2,
+        "pool did not grow: {conns} connection(s); last background connect error: {:?}",
+        fs.last_grow_error()
     );
-    assert!(fs.connections() <= 3);
+    assert!(conns <= 3, "pool grew past `connections`: {conns}");
     let found = fs
         .find(&s.dir, &fsfast_core::FindOptions::default())
         .await

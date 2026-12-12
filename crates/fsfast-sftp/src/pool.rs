@@ -67,7 +67,10 @@ struct PoolInner {
     sessions: Mutex<Vec<Session>>,
     connect_lock: tokio::sync::Mutex<()>,
     growing: AtomicBool,
-    last_grow_failure: Mutex<Option<Instant>>,
+    /// When the last background connection failed and why: the time drives
+    /// [`GROW_BACKOFF`], the message makes a pool that silently stopped
+    /// growing diagnosable ([`Pool::last_grow_error`]).
+    last_grow_failure: Mutex<Option<(Instant, String)>>,
     caps: AtomicU8,
     seq: AtomicU64,
     /// Incremented (under the `sessions` lock) by every `close`, so a
@@ -125,6 +128,18 @@ impl Pool {
         ))
     }
 
+    /// The error of the most recent failed background connection (pool
+    /// growth), if any. Growth failures are otherwise only logged, and they
+    /// pause growth for [`GROW_BACKOFF`]; this makes them visible to callers
+    /// and tests. It is kept after later successful growth.
+    pub fn last_grow_error(&self) -> Option<String> {
+        self.inner
+            .last_grow_failure
+            .lock()
+            .as_ref()
+            .map(|(_, e)| e.clone())
+    }
+
     /// Number of live sessions.
     pub fn size(&self) -> usize {
         let mut s = self.inner.sessions.lock();
@@ -164,7 +179,7 @@ impl Pool {
     }
 
     fn grow_in_background(&self) {
-        if let Some(t) = *self.inner.last_grow_failure.lock()
+        if let Some((t, _)) = &*self.inner.last_grow_failure.lock()
             && t.elapsed() < GROW_BACKOFF
         {
             return;
@@ -198,7 +213,7 @@ impl Pool {
                         }
                         Err(e) => {
                             tracing::warn!("sftp: opening an extra connection failed: {e}");
-                            *inner.last_grow_failure.lock() = Some(Instant::now());
+                            *inner.last_grow_failure.lock() = Some((Instant::now(), e.to_string()));
                         }
                     }
                 }

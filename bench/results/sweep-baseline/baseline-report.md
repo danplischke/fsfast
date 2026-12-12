@@ -224,15 +224,28 @@ default (16 MiB parts, 16 streams) → 15 errors, 480 MiB written, 41.3 s**;
 `part_size=32M` → no error, 22.9 s. 8, 32 and 50 MiB parts were unaffected
 in the sweep. The S3 backend's `read_timeout` default is 15 s (idle time
 while waiting for the response head, `crates/fsfast-s3/src/options.rs`).
-Likely mechanism (not verified): with 10-16 uploads sharing a 100 Mbit/s
-bottleneck with a 25 ms queue, a part whose body has been handed to the
-socket can wait more than 15 s for its last bytes to drain (or a starved
-flow backs off), and the idle clock sees no progress. It matters beyond
-this sweep: the Rust/CLI S3 upload default loses ~45% at the 80 ms reference
-point, and any part size whose per-stream transfer time approaches 15 s is
-exposed. Not fixed here (no Rust changes in this task); it needs its own
-investigation (timeout semantics for uploads, toxiproxy/TBF artefact or
-real).
+
+**Cause and fix (F-a0-017, fixed in 19900b0):** not a toxiproxy/TBF
+artefact. In-memory request bodies of up to 16 MiB went to reqwest as one
+reusable buffer (kept resendable for 307/308), whose upload progress the
+idle clock could not see, so `read_timeout` acted as a 15 s deadline for
+the whole part: 16 MiB needs more than 1.1 MB/s, and 10-16 streams sharing
+100 Mbit/s get 0.8-1.2 MB/s each. Larger parts (32, 50 MiB) were already
+sent as tracked 1 MiB slices, hence unaffected. Commit 19900b0
+(`fix(http-transport): track upload progress of in-memory bodies up to 16
+MiB`) sends every in-memory body of a client that does not follow
+redirects (S3) as tracked slices, gives untracked bodies of
+redirect-following clients a `len / 64 KiB/s` allowance, and defers the
+idle clock after the last handover by the time the last 6 MiB took to drain
+(a later review limited that to drain-paced time, so a slow body producer
+cannot stretch it). Re-run with `fsf cp` of 256 MiB under `rtt80-100m`
+(release builds): the Rust/CLI default (16 MiB, 16 streams) went from
+*failed after 76.0 s with 54 retries* (pre-fix binary, this run) to 22.8 s
+with 0 retries; `part_size=16M max_concurrency=10` from 38.3 s / 11 retries
+/ 432 MiB sent to 22.9 s / 0 retries; 8, 32 and 50 MiB parts take 22.8-23.0
+s with 0 retries (the link's line rate). The 16 MiB cells of this sweep
+should be re-measured before 16 MiB is compared against 32 MiB again. See
+`docs/autotune/findings.md` F-a0-017.
 
 ## Noise and calibration of the deadband and sample counts
 

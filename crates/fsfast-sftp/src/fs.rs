@@ -195,6 +195,13 @@ impl SftpFileSystem {
         self.inner.pool.size()
     }
 
+    /// The error of the most recent failed background connection, if any
+    /// (see [`Pool::last_grow_error`]): the pool stops growing for a few
+    /// seconds after one, which is otherwise only visible in the logs.
+    pub fn last_grow_error(&self) -> Option<String> {
+        self.inner.pool.last_grow_error()
+    }
+
     /// Connect if needed and report what the server negotiated.
     pub async fn connection_info(&self) -> Result<ConnectionInfo> {
         let s = self.inner.pool.get().await?;

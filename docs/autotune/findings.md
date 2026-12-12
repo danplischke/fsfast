@@ -19,6 +19,7 @@ these is fixed there; a later stage fixes them test-first.
 | F-a0-014 | SMB `pipe_file` through a handle counts `bytes_written` twice | low (stats) | open |
 | F-a0-015 | Guarded `cat_ranges` planner overflows on open-ended ranges (debug panic, release wrap) | low | fixed (`f_a0_015_guarded_plan_of_open_ended_ranges`, `range_planner::f_a0_015_*`) |
 | F-a0-016 | Python Azure drops an explicit `blocksize` equal to adlfs's default (50 MiB) | low (parity; pin provenance for A1a) | fixed (`test_azure_explicit_blocksize_is_user_pinned[52428800]`) |
+| F-a0-017 | S3 uploads of 16 MiB parts hit the 15 s idle `read_timeout` at 80 ms / 100 Mbit/s | high (the Rust/CLI S3 upload default failed or retried every part) | fixed in 19900b0 (`read_timeout_does_not_cut_off_16_mib_uploads_to_slow_readers`); follow-up gap fixed (`a_slow_producer_does_not_delay_detecting_a_server_that_never_answers`, `idle::tests::producer_pauses_do_not_stretch_the_tail_allowance`) |
 
 F-a0-001 through F-a0-003 were raised while writing ADR-0004 and moved here
 from its appendix A when this file was created (A0b).
@@ -457,6 +458,74 @@ default (50 MiB).**
   alone. Omitted `blocksize` is unchanged (8 MiB backend defaults, wire
   baselines of `test_wire_identical[azure]` unchanged).
 - *Severity:* low.
+
+**F-a0-017: S3 uploads of 16 MiB parts hit the 15 s idle `read_timeout`
+at 80 ms / 100 Mbit/s.**
+
+(Raised by the S3 baseline sweep,
+`bench/results/sweep-baseline/baseline-report.md`, "Finding: 16 MiB uploads
+hit the 15 s idle timeout".)
+
+- *Location:* `crates/fsfast-http-transport/src/request.rs`
+  (`RequestBody::to_reqwest`, `REUSABLE_BYTES_MAX`) and
+  `crates/fsfast-http-transport/src/idle.rs`.
+- *Cause:* in-memory request bodies of up to 16 MiB went to reqwest as one
+  reusable buffer (so its redirect logic could resend them on 307/308).
+  hyper takes such a buffer in one piece, so the idle clock saw no upload
+  progress at all and `read_timeout` (15 s for S3) became a deadline for the
+  whole body. A 16 MiB part needs more than 1.1 MB/s to leave within 15 s;
+  10-16 streams sharing 100 Mbit/s get 0.8-1.2 MB/s each. Bodies above
+  16 MiB (32 and 50 MiB parts) were already fed in tracked 1 MiB slices,
+  which is why only 16 MiB parts (and smaller ones on slower links) failed.
+  Not a toxiproxy/TBF artefact.
+- *Fix (commit 19900b0, another session):* clients that do not follow
+  redirects (S3) send every in-memory body as tracked zero-copy 1 MiB
+  slices; redirect-following clients (HTTP, Azure; GCS sends chunk lists,
+  which were always tracked) keep the reusable buffer for bodies up to
+  16 MiB but start its idle clock `len / 64 KiB/s` late; and once a tracked
+  body is fully handed over, the idle clock is deferred by the time the
+  last 6 MiB (`TAIL`, an upper estimate of hyper's queue plus the kernel
+  send buffer) took to hand over.
+- *Review follow-up (this stage):* the tail deferral measured wall time
+  between handovers, including time hyper spent waiting for a slow body
+  *producer* (an `open_write` stream fed by a slow computation, file
+  reads). Such time drains nothing, yet it stretched the deferral: a stream
+  producing 1 MiB per 700 ms to a server that takes the body and never
+  answers timed out 4.7 s after the last chunk instead of ~0.5 s (and, for
+  a producer writing the last 6 MiB over an hour, an hour later). Now only
+  drain-paced time counts (from handing a chunk to hyper until hyper polls
+  again); in-memory bodies, whose producer is never pending, are
+  unaffected. Tests: `faults.rs::a_slow_producer_does_not_delay_detecting_a_server_that_never_answers`
+  (failed with 4.71 s, passes) and
+  `idle::tests::producer_pauses_do_not_stretch_the_tail_allowance` (failed
+  with a 6 s deferral, passes).
+- *Evidence (`fsf cp` of 256 MiB to RustFS through `netem.py exec
+  rtt80-100m`, release builds; "before" is the pre-19900b0 binary):*
+
+  | parts | before | after |
+  |---|---|---|
+  | default (16 MiB, 16 streams) | failed after 76.0 s: 54 retries, 1.1 GiB sent, `no progress for 15s (read_timeout)` | 22.8 / 22.9 s, 0 retries, 256 MiB sent |
+  | 16 MiB, `max_concurrency=10` | 38.3 s, 11 retries, 432 MiB sent | 22.8 / 22.9 s, 0 retries |
+  | 32 MiB | 22.9 s, 0 retries | 22.9 / 22.9 s, 0 retries |
+  | 8 MiB | - | 22.8 s, 0 retries |
+  | 50 MiB | - | 23.0 s, 0 retries |
+
+  22.8 s is the 100 Mbit/s line rate for 256 MiB plus protocol overhead,
+  so every part size now saturates the link.
+- *Residual (not changed):* bodies of redirect-following clients up to
+  16 MiB still report no progress, so a server that stops reading one is
+  detected only after `len / 64 KiB/s + read_timeout` (271 s for 16 MiB with
+  15 s) per attempt; this affects HTTP `pipe`/PUT bodies and Azure
+  `put_blob`/blocks of 16 MiB or less (Azure's default 50 MiB blocks are
+  tracked). Removing it needs the transport to resend 307/308 itself so
+  that every body can be tracked. Tracked bodies: a server that stops
+  reading is detected `read_timeout` after the last handover; one that
+  takes the whole body and never answers, after the time the last 6 MiB
+  took to drain plus `read_timeout` (at most about 7 x `read_timeout` with
+  1 MiB slices).
+- *Severity:* high (the Rust/CLI default S3 upload failed outright at the
+  80 ms reference point; Python's 50 MiB parts and now 32 MiB were not
+  affected).
 
 ## Fix-stage triage verdicts (not bugs)
 

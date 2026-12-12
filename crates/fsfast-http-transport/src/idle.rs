@@ -108,15 +108,28 @@ impl Activity {
 /// (A body shorter than what the buffers hold is absorbed at once and gets
 /// next to no allowance; botocore's `read_timeout` likewise starts once the
 /// last byte is in the kernel.)
+///
+/// Only *drain-paced* time counts: from handing a chunk to hyper until
+/// hyper polls for the next one. Time hyper then spends waiting for the
+/// producer (a pending poll) drains nothing that is still buffered, so it is
+/// left out; otherwise a slow `open_write` producer would stretch the
+/// allowance to however long it took to make the last [`TAIL`] bytes, and a
+/// server that never answers would go undetected that long. Each drain-paced
+/// gap is itself bounded by the idle timeout, so the allowance is at most
+/// the number of chunks in the tail times `read_timeout`.
 pub(crate) struct Tracked<S> {
     inner: S,
     activity: Activity,
     /// The body's length, when known (hyper stops polling once it is sent).
     len: Option<u64>,
     sent: u64,
-    /// `(when, bytes handed over by then)`, oldest first: the newest sample
-    /// at least [`TAIL`] bytes behind `sent`, and every one after it.
-    history: VecDeque<(Instant, u64)>,
+    /// Drain-paced time so far (see above).
+    paced: Duration,
+    /// When the last chunk was handed over, until hyper polls again.
+    handed_at: Option<Instant>,
+    /// `(paced time, bytes handed over by then)`, oldest first: the newest
+    /// sample at least [`TAIL`] bytes behind `sent`, and every one after it.
+    history: VecDeque<(Duration, u64)>,
     done: bool,
 }
 
@@ -127,38 +140,44 @@ impl<S> Tracked<S> {
             activity,
             len,
             sent: 0,
-            history: VecDeque::new(),
+            paced: Duration::ZERO,
+            handed_at: None,
+            history: VecDeque::from([(Duration::ZERO, 0)]),
             done: false,
+        }
+    }
+
+    /// hyper polls for more at `now`: the time since the previous handover
+    /// was spent draining it.
+    fn polled(&mut self, now: Instant) {
+        if let Some(t) = self.handed_at.take() {
+            self.paced += now.saturating_duration_since(t);
         }
     }
 
     /// Record that `n` more bytes were handed over at `now`.
     fn handed_over(&mut self, n: u64, now: Instant) {
-        if self.history.is_empty() {
-            // The first poll: handover starts now, not when the body was
-            // built (connecting does not count).
-            self.history.push_back((now, 0));
-        }
+        self.handed_at = Some(now);
         self.sent += n;
-        self.history.push_back((now, self.sent));
+        self.history.push_back((self.paced, self.sent));
         let behind = self.sent.saturating_sub(TAIL);
         while self.history.len() > 1 && self.history[1].1 <= behind {
             self.history.pop_front();
         }
     }
 
-    /// How long handing over the last [`TAIL`] bytes took (the time since
-    /// the last moment at least that much was still to go).
-    fn tail_time(&self, now: Instant) -> Duration {
+    /// How long handing over the last [`TAIL`] bytes took, in drain-paced
+    /// time (since the last moment at least that much was still to go).
+    fn tail_time(&self) -> Duration {
         self.history
             .front()
-            .map_or(Duration::ZERO, |&(t, _)| now.saturating_duration_since(t))
+            .map_or(Duration::ZERO, |&(t, _)| self.paced.saturating_sub(t))
     }
 
-    fn finish(&mut self, now: Instant) {
+    fn finish(&mut self) {
         if !self.done {
             self.done = true;
-            self.activity.defer(self.tail_time(now));
+            self.activity.defer(self.tail_time());
         }
     }
 }
@@ -170,20 +189,20 @@ where
     type Item = S::Item;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
+        self.polled(Instant::now());
         let polled = self.inner.poll_next_unpin(cx);
         let waiting = polled.is_pending();
         if !waiting {
             self.activity.touch();
-            let now = Instant::now();
             match &polled {
                 Poll::Ready(Some(Ok(b))) => {
                     let n = b.len() as u64;
-                    self.handed_over(n, now);
+                    self.handed_over(n, Instant::now());
                     if self.len.is_some_and(|len| self.sent >= len) {
-                        self.finish(now);
+                        self.finish();
                     }
                 }
-                Poll::Ready(None) => self.finish(now),
+                Poll::Ready(None) => self.finish(),
                 _ => {}
             }
         }
@@ -302,7 +321,60 @@ mod tests {
         // handover to its last.
         let a = hand_over(3, Duration::from_millis(300), true).await;
         assert_eq!(a.last() - Instant::now(), Duration::from_millis(600));
-        // Deferral never moves the clock back.
+    }
+
+    /// Time hyper spends waiting for a slow *producer* (an `open_write`
+    /// stream fed by a slow computation) drains nothing that is still
+    /// buffered below hyper, so it must not stretch the tail allowance:
+    /// that would leave a server that never answers undetected for as long
+    /// as the producer took to make the last [`TAIL`] bytes (hours, for a
+    /// slow writer).
+    #[tokio::test(start_paused = true)]
+    async fn producer_pauses_do_not_stretch_the_tail_allowance() {
+        for known_len in [true, false] {
+            let a = Activity::new();
+            // 8 MiB, the producer making one MiB per second; hyper (this
+            // loop) takes each chunk at once, so nothing is left buffered.
+            let items = futures::stream::unfold(0u64, |i| async move {
+                if i == 8 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Some((Ok::<_, io::Error>(Bytes::from(vec![0u8; SLICE])), i + 1))
+            });
+            let len = known_len.then_some(8 * SLICE as u64);
+            let mut t = Tracked::new(Box::pin(items), a.clone(), len);
+            for _ in 0..8 {
+                t.next().await.unwrap().unwrap();
+            }
+            if !known_len {
+                assert!(t.next().await.is_none());
+            }
+            assert_eq!(a.last(), Instant::now(), "known length: {known_len}");
+        }
+        // Drain pacing (hyper slow to come back) still counts, producer
+        // pauses in between do not: 3 MiB, each taking 200 ms of producer
+        // time and then 300 ms for hyper to come back for the next.
+        let a = Activity::new();
+        let items = futures::stream::unfold(0u64, |i| async move {
+            if i == 3 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Some((Ok::<_, io::Error>(Bytes::from(vec![0u8; SLICE])), i + 1))
+        });
+        let mut t = Tracked::new(Box::pin(items), a.clone(), Some(3 * SLICE as u64));
+        for i in 0..3 {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            t.next().await.unwrap().unwrap();
+        }
+        assert_eq!(a.last() - Instant::now(), Duration::from_millis(600));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferral_never_moves_the_clock_back() {
         let a = Activity::new();
         a.defer(Duration::from_secs(5));
         a.touch();
