@@ -42,9 +42,14 @@ use futures::{Stream, StreamExt};
 use tokio::time::Instant;
 
 /// Request-body chunks larger than this are handed to hyper in slices, so
-/// upload progress is observed at least this often. hyper buffers a few
-/// hundred KiB before it polls the body again, so this tracks the socket.
-pub(crate) const SLICE: usize = 1 << 20;
+/// upload progress is observed at least this often. hyper polls the body
+/// again only once it has written out the chunk it holds, so the slice
+/// size bounds the slowest per-connection rate that still counts as
+/// progress: `SLICE / read_timeout`, ~4 KiB/s at the 15 s default (with
+/// 1 MiB it was ~70 KiB/s, which 32 concurrent uploads on a 10 Mbit/s link
+/// fall below). Slicing is zero-copy, so a smaller slice costs only a few
+/// more polls.
+pub(crate) const SLICE: usize = 64 << 10;
 
 /// An upper estimate of the body bytes that can still be buffered between
 /// hyper's body poll and the wire after the last one was handed over:
@@ -262,12 +267,42 @@ mod tests {
         assert_eq!(slices(Bytes::new()).count(), 1);
     }
 
+    const MIB: usize = 1 << 20;
+
+    /// Uploads sharing a slow link (32 x 4 MiB on 10 Mbit/s: ~39 KB/s
+    /// each, socket buffers of a few KiB) are seen progressing once per
+    /// slice: a slice must drain within `read_timeout` even at a few KiB/s.
+    /// (Loopback cannot model this: its socket buffers grow to MiBs.)
+    #[tokio::test(start_paused = true)]
+    async fn every_slice_of_a_body_marks_progress_at_slow_per_stream_rates() {
+        const { assert!(SLICE <= 64 << 10) };
+        let body = Bytes::from(vec![1u8; 4 << 20]);
+        let a = Activity::new();
+        let len = body.len() as u64;
+        let pieces = futures::stream::iter(slices(body).map(Ok::<_, io::Error>));
+        let mut t = Tracked::new(pieces, a.clone(), Some(len));
+        // 39 KB/s: each slice takes ~1.7 s to drain, well within the 15 s
+        // default (a 1 MiB slice took 27 s).
+        let per_slice = Duration::from_secs_f64(SLICE as f64 / 39_000.0);
+        assert!(per_slice < Duration::from_secs(15) / 4, "{per_slice:?}");
+        let mut n = 0;
+        while let Some(p) = t.next().await {
+            assert!(p.unwrap().len() <= SLICE);
+            n += 1;
+            if (n as u64) * (SLICE as u64) < len {
+                assert_eq!(a.last(), Instant::now(), "slice {n} marked no progress");
+            }
+            tokio::time::sleep(per_slice).await;
+        }
+        assert_eq!(n, (4 << 20) / SLICE);
+    }
+
     /// Hand over `chunks` MiB, one per `every`, through a [`Tracked`]
     /// stream of known (or unknown) length; returns the activity.
     async fn hand_over(chunks: u64, every: Duration, known_len: bool) -> Activity {
         let a = Activity::new();
-        let items = (0..chunks).map(|_| Ok::<_, io::Error>(Bytes::from(vec![0u8; SLICE])));
-        let len = known_len.then_some(chunks * SLICE as u64);
+        let items = (0..chunks).map(|_| Ok::<_, io::Error>(Bytes::from(vec![0u8; MIB])));
+        let len = known_len.then_some(chunks * MIB as u64);
         let mut t = Tracked::new(futures::stream::iter(items), a.clone(), len);
         let mut n = 0;
         while n < chunks {
@@ -283,7 +318,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_idle_clock_waits_for_the_buffered_tail_to_drain() {
-        let mib = TAIL / SLICE as u64;
+        let mib = TAIL / MIB as u64;
         for known_len in [true, false] {
             // 16 MiB, one MiB per 100 ms: the last TAIL bytes took
             // `mib` * 100 ms to hand over, so the clock starts that late.
