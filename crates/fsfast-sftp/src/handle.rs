@@ -531,23 +531,27 @@ impl ReadHandle for SftpReadHandle {
             .map_err(|_| Error::invalid_input("read on a closed SFTP handle"))?;
         let known = self.known_size.load(Ordering::Relaxed);
         let t = std::time::Instant::now();
-        let r = ReadPipeline::new(
-            &self.lease,
-            &self.handle,
-            &self.info.name,
-            offset,
-            end,
-            &self.window,
-            self.max_inflight,
+        let (r, ttfb) = crate::ttfb::scope(
+            ReadPipeline::new(
+                &self.lease,
+                &self.handle,
+                &self.info.name,
+                offset,
+                end,
+                &self.window,
+                self.max_inflight,
+            )
+            .with_budget(&self.budget)
+            .until_eof(known.min(end))
+            .collect(),
         )
-        .with_budget(&self.budget)
-        .until_eof(known.min(end))
-        .collect()
         .await;
         // F-a0-004: one record per (pipelined) read_at, with its payload.
-        // No TTFB: the latency covers the whole pipeline.
+        // The latency covers the whole pipeline; the TTFB is its first READ
+        // reply's (from that READ's send).
         self.stats.record(&RequestRecord {
             bytes_in: r.as_ref().map_or(0, |b| b.len() as u64),
+            ttfb,
             ..RequestRecord::new(OpKind::Read, t.elapsed(), r.is_ok())
         });
         if let Ok(b) = &r {
@@ -708,21 +712,26 @@ impl SftpWriteHandle {
             return Ok(());
         };
         let (len, sent) = (*len, *sent);
-        let reply = match timeout {
-            Some(d) => tokio::time::timeout(d, call).await.unwrap_or_else(|_| {
-                Err(Error::timeout(format!("SFTP WRITE timed out after {d:?}")))
-            }),
-            None => call.await,
-        };
+        let (reply, ttfb) = crate::ttfb::scope(async {
+            match timeout {
+                Some(d) => tokio::time::timeout(d, call).await.unwrap_or_else(|_| {
+                    Err(Error::timeout(format!("SFTP WRITE timed out after {d:?}")))
+                }),
+                None => call.await,
+            }
+        })
+        .await;
         // No await between the completion and the removal.
         self.inflight.pop_front();
         let r = reply.and_then(|r| status_reply(r, "write", &self.path));
         // F-a0-004: one wire request per WRITE. Statuses are reaped lazily
         // (oldest first, when the window is full or on drain), so the
-        // latency is an upper bound and no TTFB is claimed.
+        // latency is an upper bound. The TTFB is exact: from queueing the
+        // WRITE to its reply's arrival at the reader task.
         let latency = sent.elapsed();
         self.stats.record(&RequestRecord {
             bytes_out: if r.is_ok() { len } else { 0 },
+            ttfb,
             ..RequestRecord::new(OpKind::Write, latency, r.is_ok())
         });
         r.map_err(|e| self.record(e))
@@ -1582,5 +1591,226 @@ mod tests {
             quirky_reads(3_000, 0, seed, false).await;
             quirky_reads(0, 0, seed, false).await;
         }
+    }
+
+    /// A scripted server: answers the INIT, then every request in its own
+    /// task after `delay(index, request)` (index counts requests after
+    /// INIT). READs return `content`, STATs a 5-byte file, the rest OK.
+    fn delayed_server(
+        mut srx: mpsc::UnboundedReceiver<Bytes>,
+        stx: mpsc::UnboundedSender<Bytes>,
+        content: Bytes,
+        delay: impl Fn(usize, &Request) -> Duration + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut buf = BytesMut::new();
+            next_req(&mut srx, &mut buf).await.unwrap();
+            stx.send(
+                Version {
+                    version: 3,
+                    extensions: vec![],
+                }
+                .encode(),
+            )
+            .unwrap();
+            let mut n = 0;
+            while let Some(p) = next_req(&mut srx, &mut buf).await {
+                let (id, r) = Request::decode(p).unwrap();
+                let d = delay(n, &r);
+                n += 1;
+                let reply = match r {
+                    Request::Read { offset, len, .. } => {
+                        let off = offset as usize;
+                        if off >= content.len() {
+                            Reply::Status(Status::new(status::EOF))
+                        } else {
+                            let end = (off + len as usize).min(content.len());
+                            Reply::Data(crate::proto::Payload::from_bytes(content.slice(off..end)))
+                        }
+                    }
+                    Request::Stat { .. } => Reply::Attrs(crate::proto::FileAttributes {
+                        size: Some(5),
+                        ..Default::default()
+                    }),
+                    _ => Reply::Status(Status::new(status::OK)),
+                };
+                let stx = stx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(d).await;
+                    let _ = stx.send(reply.encode(id));
+                });
+            }
+        })
+    }
+
+    /// The TTFB of a request runs from sending it to its reply's arrival at
+    /// the session's reader task: neither the time before the send (here
+    /// 200 ms) nor a caller that collects the reply late (400 ms after
+    /// sending, the reply came after 100 ms) counts.
+    #[tokio::test]
+    async fn request_ttfb_runs_from_send_to_the_replys_arrival() {
+        let (tx, rx, srx, stx) = pair();
+        let server = delayed_server(srx, stx, Bytes::new(), |_, _| Duration::from_millis(100));
+        let s = Session::start(tx, rx, SessionOptions::default(), "t".into(), None)
+            .await
+            .unwrap();
+        let (r, ttfb) = crate::ttfb::scope(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let c = s
+                .start_call(&Request::Stat {
+                    path: Bytes::from_static(b"/f"),
+                })
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            s.finish(c).await
+        })
+        .await;
+        r.unwrap();
+        let t = ttfb.expect("no TTFB recorded");
+        assert!(
+            (Duration::from_millis(100)..Duration::from_millis(250)).contains(&t),
+            "TTFB {t:?}, expected the server's 100 ms"
+        );
+        server.abort();
+    }
+
+    /// A reply that spans several channel chunks keeps its first chunk's
+    /// arrival time (the reader task's `frame_start`): the server sends the
+    /// first half of a DATA reply after 100 ms and the rest 300 ms later, so
+    /// the TTFB is ~100 ms, not the ~400 ms at which the frame completes.
+    #[tokio::test]
+    async fn multi_chunk_reply_ttfb_is_its_first_chunks() {
+        let (tx, rx, mut srx, stx) = pair();
+        let server = tokio::spawn(async move {
+            let mut buf = BytesMut::new();
+            next_req(&mut srx, &mut buf).await.unwrap();
+            stx.send(
+                Version {
+                    version: 3,
+                    extensions: vec![],
+                }
+                .encode(),
+            )
+            .unwrap();
+            let p = next_req(&mut srx, &mut buf).await.unwrap();
+            let (id, _) = Request::decode(p).unwrap();
+            let reply = Reply::Data(crate::proto::Payload::from_bytes(Bytes::from(vec![
+                7u8;
+                4096
+            ])))
+            .encode(id);
+            let mid = reply.len() / 2;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stx.send(reply.slice(..mid)).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            stx.send(reply.slice(mid..)).unwrap();
+            // Keep the channel open until the test ends.
+            while next_req(&mut srx, &mut buf).await.is_some() {}
+        });
+        let s = Session::start(tx, rx, SessionOptions::default(), "t".into(), None)
+            .await
+            .unwrap();
+        let (r, ttfb) = crate::ttfb::scope(async {
+            let c = s
+                .start_call(&Request::Read {
+                    handle: Bytes::from_static(b"H"),
+                    offset: 0,
+                    len: 4096,
+                })
+                .unwrap();
+            s.finish(c).await
+        })
+        .await;
+        r.unwrap();
+        let t = ttfb.expect("no TTFB recorded");
+        assert!(
+            (Duration::from_millis(100)..Duration::from_millis(300)).contains(&t),
+            "TTFB {t:?}, expected the first chunk's 100 ms (whole frame: 400 ms)"
+        );
+        server.abort();
+    }
+
+    /// Like F-a0-018 for SMB: WRITE statuses are reaped lazily, so a WRITE's
+    /// TTFB must come from when its reply arrived, not from the reap (the
+    /// server answers after 300 ms; the handle reaps 500 ms after sending).
+    #[tokio::test]
+    async fn write_ttfb_is_measured_from_sending_the_write() {
+        let (tx, rx, srx, stx) = pair();
+        let server = delayed_server(srx, stx, Bytes::new(), |_, r| match r {
+            Request::Write { .. } => Duration::from_millis(300),
+            _ => Duration::ZERO,
+        });
+        let s = Session::start(tx, rx, SessionOptions::default(), "t".into(), None)
+            .await
+            .unwrap();
+        let stats = Arc::new(Stats::new());
+        let mut w = SftpWriteHandle::new(
+            Lease::new(s.clone()),
+            Bytes::from_static(b"H"),
+            "/f".into(),
+            0,
+            Undo::Remove,
+            4,
+            false,
+            stats.clone(),
+        );
+        w.write(Bytes::from(vec![1u8; s.write_chunk()]))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        w.close().await.unwrap();
+        let snap = stats.snapshot();
+        let t = snap.ttfb(OpKind::Write);
+        assert_eq!(t.count, 1, "{snap:?}");
+        assert!(
+            (300_000..450_000).contains(&t.min_us),
+            "WRITE TTFB {} us, expected the server's 300 ms",
+            t.min_us
+        );
+        server.abort();
+    }
+
+    /// A pipelined `read_at` records the TTFB of its first READ reply, not
+    /// the whole pipeline: the first READ is answered after 150 ms, the
+    /// others after 450 ms.
+    #[tokio::test]
+    async fn read_at_ttfb_is_its_first_replys() {
+        let content = Bytes::from((0..64u32 << 10).map(|i| i as u8).collect::<Vec<_>>());
+        let (tx, rx, srx, stx) = pair();
+        let server = delayed_server(srx, stx, content.clone(), |i, _| {
+            Duration::from_millis(if i == 0 { 150 } else { 450 })
+        });
+        let s = Session::start(
+            tx,
+            rx,
+            SessionOptions {
+                read_chunk: Some(8 << 10),
+                ..Default::default()
+            },
+            "t".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let stats = Arc::new(Stats::new());
+        let h = SftpReadHandle::new(
+            Lease::new(s),
+            Bytes::from_static(b"H"),
+            FileInfo::file("/f", content.len() as u64),
+            16,
+            stats.clone(),
+        );
+        assert_eq!(h.read_at(0, content.len()).await.unwrap(), content);
+        let snap = stats.snapshot();
+        let t = snap.ttfb(OpKind::Read);
+        let l = snap.latency(OpKind::Read);
+        assert_eq!(t.count, 1, "{snap:?}");
+        assert!(
+            (150_000..300_000).contains(&t.min_us),
+            "read_at TTFB {} us, expected the first READ's 150 ms",
+            t.min_us
+        );
+        assert!(l.min_us >= 450_000, "latency {} us", l.min_us);
+        server.abort();
     }
 }

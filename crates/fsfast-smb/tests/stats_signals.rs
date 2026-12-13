@@ -91,3 +91,42 @@ async fn f_a0_014_pipe_file_counts_bytes_written_once() {
     common::cleanup(&fs, &root).await;
     fs.close().await.unwrap();
 }
+
+/// Metadata operations (the sweep's W5/W5d/W6: `info`, `exists`, `ls`,
+/// `find`) record a per-op time to first byte, so the sweep's network
+/// check has a value for them; a missing path's reply counts too. The TTFB
+/// never exceeds the operation's latency.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metadata_ops_record_ttfb() {
+    let Some(env) = common::env() else { return };
+    let fs = env.fs(&[]);
+    let root = format!("/{}/{}", env.share, common::unique("mdttfb"));
+    fs.mkdir(&root, true).await.unwrap();
+    fs.pipe_file(
+        &format!("{root}/a"),
+        Bytes::from_static(b"x"),
+        &WriteOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    fs.stats().reset();
+    fs.info(&format!("{root}/a")).await.unwrap();
+    assert!(!fs.exists(&format!("{root}/missing")).await.unwrap());
+    assert_eq!(fs.ls(&root).await.unwrap().len(), 1);
+    let s = fs.stats().snapshot();
+    for (op, n) in [(OpKind::Info, 2), (OpKind::List, 1)] {
+        let t = s.ttfb(op);
+        let l = s.latency(op);
+        assert_eq!(t.count, n, "{op:?} ttfb: {s:?}");
+        assert_eq!(l.count, n, "{op:?} latency: {s:?}");
+        assert!(
+            t.min_us > 0 && t.max_us <= l.max_us,
+            "{op:?}: {t:?} vs {l:?}"
+        );
+    }
+    assert_eq!(s.requests, 3, "{s:?}");
+
+    common::cleanup(&fs, &root).await;
+    fs.close().await.unwrap();
+}

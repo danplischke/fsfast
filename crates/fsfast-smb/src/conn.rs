@@ -663,6 +663,9 @@ impl Shared {
             }
         };
         let mut responses = Vec::with_capacity(mids.len());
+        // The frame is complete and goes to the writer task below without
+        // any await: the start of each request's time to first byte.
+        let sent = Instant::now();
         if dest.is_some() {
             self.direct_waiters.fetch_add(1, Ordering::AcqRel);
         }
@@ -695,6 +698,7 @@ impl Shared {
                     mid,
                     session: sec.session.clone(),
                     orphan,
+                    sent,
                 });
             }
         }
@@ -1202,6 +1206,8 @@ pub(crate) struct Response {
     session: Option<Arc<SessionCrypto>>,
     /// Set for a CREATE whose handle must be CLOSEd if nobody reads it.
     orphan: Option<Orphan>,
+    /// When the request's frame was handed to the writer task.
+    sent: Instant,
 }
 
 impl std::fmt::Debug for Response {
@@ -1241,6 +1247,13 @@ impl Response {
             Ok(r) => r,
             Err(_) => Err(self.shared.dead_error()),
         }
+    }
+
+    /// When the request's frame was handed to the writer task (after any
+    /// credit wait): with the arrival time of [`Response::recv_timed`], the
+    /// request's time to first byte.
+    pub fn sent_at(&self) -> Instant {
+        self.sent
     }
 
     /// Wait for the response and verify its signature.
@@ -1467,6 +1480,25 @@ impl Drop for Response {
 pub(crate) async fn recv_all(responses: Vec<Response>) -> Result<Vec<RawMessage>> {
     let results = futures::future::join_all(responses.into_iter().map(Response::recv)).await;
     results.into_iter().collect()
+}
+
+/// [`recv_all`] that also returns the time from sending the frame to the
+/// first of its responses arriving (stamped by the reader task, so a slow
+/// caller does not inflate it). `None` only if there were no responses.
+pub(crate) async fn recv_all_timed(
+    responses: Vec<Response>,
+) -> Result<(Vec<RawMessage>, Option<Duration>)> {
+    let sent = responses.iter().map(Response::sent_at).min();
+    let results = futures::future::join_all(responses.into_iter().map(Response::recv_timed)).await;
+    let mut first: Option<Instant> = None;
+    let mut msgs = Vec::with_capacity(results.len());
+    for r in results {
+        let (m, at) = r?;
+        first = Some(first.map_or(at, |f| f.min(at)));
+        msgs.push(m);
+    }
+    let ttfb = sent.zip(first).map(|(s, a)| a.saturating_duration_since(s));
+    Ok((msgs, ttfb))
 }
 
 async fn reader_loop(shared: Arc<Shared>, mut rd: OwnedReadHalf) {

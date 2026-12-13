@@ -7,6 +7,13 @@
 //!   round trip's worth) the limit grows by one, but only while the limiter is
 //!   actually utilized (at least half the permits in use when the request
 //!   started), so an idle limiter does not drift to its maximum.
+//! * **Slow start** (optional, [`AimdConfig::slow_start_threshold`]): until
+//!   the first decrease, and while the limit is below the threshold
+//!   (TCP's ssthresh), every utilized success grows the limit by one, so it
+//!   doubles per window instead of growing by one. A fresh limiter that
+//!   starts below the threshold reaches it in a few round trips instead of
+//!   hundreds of requests. From the threshold on, or after the first
+//!   decrease, growth is additive.
 //! * **Multiplicative decrease**: a throttling signal ([`Outcome::Throttled`],
 //!   e.g. HTTP 503 SlowDown / 429) or latency inflation (short-term latency
 //!   average above `latency_tolerance` times the long-term average)
@@ -56,11 +63,22 @@ pub struct AimdConfig {
     pub latency_floor: Duration,
     /// Samples needed before latency inflation is evaluated.
     pub latency_warmup: u32,
+    /// Slow start threshold: while the limit is below it and no decrease
+    /// has happened, grow the limit by one per utilized success (doubling
+    /// per window); from it on, or after the first decrease, additively.
+    /// Slow start never steps past `min(threshold, max_limit)`. `0` (the
+    /// default) turns slow start off: the behaviour before it existed.
+    ///
+    /// Keep it at a limit the path is known to sustain: the limiter
+    /// decreases only on throttling, timeouts and (optionally) latency
+    /// inflation, so exponential growth into a saturated link is not
+    /// stopped by queueing or loss there.
+    pub slow_start_threshold: usize,
 }
 
 impl Default for AimdConfig {
     /// `1..=256`, starting at 16, backoff 0.7, latency tolerance 2x (1 ms
-    /// floor, 20 samples warm-up).
+    /// floor, 20 samples warm-up), no slow start.
     fn default() -> Self {
         AimdConfig {
             min_limit: 1,
@@ -70,6 +88,7 @@ impl Default for AimdConfig {
             latency_tolerance: Some(2.0),
             latency_floor: Duration::from_millis(1),
             latency_warmup: 20,
+            slow_start_threshold: 0,
         }
     }
 }
@@ -161,7 +180,7 @@ impl AimdLimiter {
         AimdLimiter {
             inner: Arc::new(Inner {
                 sem: ElasticSemaphore::new(initial),
-                window: Window::new(initial),
+                window: Window::with_slow_start(initial, cfg.slow_start_threshold),
                 in_flight: AtomicUsize::new(0),
                 lat_short: AtomicU64::new(0),
                 lat_long: AtomicU64::new(0),
@@ -179,6 +198,12 @@ impl AimdLimiter {
     /// Current concurrency limit.
     pub fn limit(&self) -> usize {
         self.inner.window.limit()
+    }
+
+    /// Whether the limiter is in slow start: below
+    /// [`AimdConfig::slow_start_threshold`] and not decreased yet.
+    pub fn in_slow_start(&self) -> bool {
+        self.inner.window.in_slow_start()
     }
 
     /// Requests currently holding a permit (may briefly exceed the limit
@@ -232,6 +257,8 @@ impl AimdLimiter {
             limit: self.limit(),
             decreases: self.inner.window.epoch(),
             successes: self.inner.window.successes(),
+            slow_start_over: self.inner.window.epoch() > 0
+                || self.inner.cfg.slow_start_threshold == 0,
         }
     }
 
@@ -311,6 +338,13 @@ pub struct AimdLearned {
     pub decreases: u64,
     /// Successes counted toward the next increase.
     pub successes: usize,
+    /// Slow start is over for good: this limiter decreased, or it was built
+    /// without slow start (`slow_start_threshold == 0`, which the endpoint
+    /// registry also sets for a host restored after a decrease). Unlike
+    /// `decreases` (this limiter's own epoch, 0 again after a restore) it
+    /// survives any number of evict/restore cycles, so a host that once
+    /// congested never doubles again.
+    pub slow_start_over: bool,
 }
 
 /// A slot in an [`AimdLimiter`]. Report how the request ended with one of
@@ -475,6 +509,117 @@ mod tests {
         assert_eq!(l.limit(), 6);
     }
 
+    /// Hold every permit, then complete them all as successes (a fully
+    /// utilized round trip).
+    fn full_round(l: &AimdLimiter) {
+        let permits: Vec<_> = (0..l.limit()).map(|_| l.try_acquire().unwrap()).collect();
+        permits.into_iter().for_each(AimdPermit::success);
+    }
+
+    #[test]
+    fn slow_start_is_off_by_default() {
+        assert_eq!(AimdConfig::default().slow_start_threshold, 0);
+        let l = AimdLimiter::new(cfg(1, 4, 64));
+        assert!(!l.in_slow_start());
+        full_round(&l);
+        assert_eq!(l.limit(), 4, "additive: 3 counted successes < 4");
+    }
+
+    /// Slow start until the first decrease, then additive increase; the
+    /// limit never passes `max_limit` and the permits follow it.
+    #[tokio::test]
+    async fn slow_start_until_the_first_decrease() {
+        let l = AimdLimiter::new(AimdConfig {
+            slow_start_threshold: usize::MAX,
+            ..cfg(1, 4, 64)
+        });
+        assert!(l.in_slow_start());
+        // Holding all 4: permits 2..=4 are utilized (in_flight * 2 >=
+        // limit), each adds one.
+        full_round(&l);
+        assert_eq!(l.limit(), 7);
+        let mut rounds = 1;
+        while l.limit() < 64 {
+            full_round(&l);
+            rounds += 1;
+            assert!(
+                rounds <= 8,
+                "slow start too slow: {} after {rounds}",
+                l.limit()
+            );
+        }
+        // 4 -> 7 -> 11 -> 17 -> 26 -> 40 -> 61 -> 64 (capped).
+        assert_eq!(rounds, 7);
+        full_round(&l);
+        assert_eq!((l.limit(), l.available()), (64, 64), "capped at max");
+
+        l.try_acquire().unwrap().throttled();
+        assert_eq!(l.limit(), 32);
+        assert!(!l.in_slow_start());
+        // Additive now: a round counts 17 (permits 16..=32) < 32.
+        full_round(&l);
+        assert_eq!(l.limit(), 32);
+        full_round(&l);
+        assert_eq!(l.limit(), 33);
+        assert_eq!(l.available(), 33);
+    }
+
+    /// Slow start stops at the threshold even when the maximum is higher
+    /// (the S3 case: start 64, maximum 256): from there, additive.
+    #[tokio::test]
+    async fn slow_start_hands_over_at_the_threshold() {
+        let l = AimdLimiter::new(AimdConfig {
+            slow_start_threshold: 16,
+            ..cfg(1, 4, 256)
+        });
+        // 4 -> 7 -> 11 -> 16 (17 without the threshold).
+        for _ in 0..3 {
+            full_round(&l);
+        }
+        assert_eq!(l.limit(), 16);
+        assert!(!l.in_slow_start());
+        // Additive: a full round counts 9 (permits 8..=16) < 16.
+        full_round(&l);
+        assert_eq!(l.limit(), 16);
+        full_round(&l);
+        assert_eq!(l.limit(), 17);
+        // A start at or above the threshold never slow-starts.
+        let l = AimdLimiter::new(AimdConfig {
+            slow_start_threshold: 4,
+            ..cfg(1, 4, 256)
+        });
+        assert!(!l.in_slow_start());
+        full_round(&l);
+        assert_eq!(l.limit(), 4);
+    }
+
+    /// An app that keeps few requests in flight does not slow-start the
+    /// limit far above them (the utilization gate still applies).
+    #[tokio::test]
+    async fn slow_start_needs_utilization() {
+        let l = AimdLimiter::new(AimdConfig {
+            slow_start_threshold: usize::MAX,
+            ..cfg(1, 6, 256)
+        });
+        // One round first: only slow start reaches 10 here (permits 3..=6
+        // are utilized and each adds one; additive growth would count 4 < 6
+        // and stay at 6), so the test also fails if slow start is broken,
+        // not only if the utilization gate is.
+        let held: Vec<_> = (0..6).map(|_| l.try_acquire().unwrap()).collect();
+        held.into_iter().for_each(AimdPermit::success);
+        assert_eq!(l.limit(), 10, "slow start: 6 + 4 utilized successes");
+        for _ in 0..1000 {
+            let held: Vec<_> = (0..6).map(|_| l.try_acquire().unwrap()).collect();
+            held.into_iter().for_each(AimdPermit::success);
+        }
+        // 6 -> 10 -> 12 -> 13; at 13, 6 * 2 < 13: no permit counts.
+        assert_eq!(
+            l.limit(),
+            13,
+            "6 in flight count only up to limit 2 * 6 + 1"
+        );
+    }
+
     #[tokio::test]
     async fn multiplicative_decrease_once_per_epoch() {
         let l = AimdLimiter::new(cfg(2, 16, 64));
@@ -531,6 +676,7 @@ mod tests {
             latency_tolerance: Some(2.0),
             latency_floor: Duration::from_millis(1),
             latency_warmup: 10,
+            slow_start_threshold: 0,
         });
         for _ in 0..50 {
             l.acquire()

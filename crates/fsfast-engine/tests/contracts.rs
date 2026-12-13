@@ -92,6 +92,7 @@ fn latency_cfg(floor: Duration, warmup: u32) -> AimdConfig {
         latency_tolerance: Some(2.0),
         latency_floor: floor,
         latency_warmup: warmup,
+        slow_start_threshold: 0,
     }
 }
 

@@ -1,0 +1,86 @@
+[sweep] plan: 2 cells
+[sweep] profile      workload configs rounds   s/iter  setup s    cell s  configs
+[sweep] rtt20-1g     W4r            3     16     0.19      0.7        15  default, default-aa, build=after
+[sweep] rtt20-1g     W4w            3     16     0.67      0.0        50  default, default-aa, build=after
+[sweep] estimate: 1.1 min at max rounds, 0.4 min for the pilots only; budget 15 min
+[sweep] net profile rtt20-1g: fsfast-net2, delay backend toxiproxy
+[sweep] builds: {'before': {'pythonpath': '/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/before2', 'core': '/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/before2/fsfast/_core.abi3.so', 'sha1': '295a15e915b580eef59c278d6195d4e27a1f2aa1'}, 'after': {'core': '/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/after2/fsfast/_core.abi3.so', 'sha1': '1054b6a044d9735a8343a8fed34d7f33f7b8b42e'}}
+[sweep] $ ip netns exec fsfast-net2 /home/user/fsfast/.venv/bin/python /home/user/fsfast/bench/sweep.py ...
+[sweep] $ ip netns exec fsfast-net2 /home/user/fsfast/.venv/bin/python /home/user/fsfast/bench/sweep.py ...
+[sweep] == rtt20-1g / W4r: 3 configs, cell budget 208 s
+[pyworker] setup: 200 small files
+[pyworker] setup: 200 small files
+[sweep] rtt20-1g/W4r round 0: 0.5 s, load 0.2, psi 0.21, default 0.098 s, min 0.098 s
+[sweep] rtt20-1g/W4r round 1: 0.5 s, load 0.2, psi 0.22, default 0.105 s, min 0.099 s
+[sweep] rtt20-1g/W4r round 2: 0.5 s, load 0.2, psi 0.21, default 0.099 s, min 0.099 s
+[sweep] rtt20-1g/W4r round 3: 0.5 s, load 0.2, psi 0.22, default 0.099 s, min 0.099 s
+[sweep] rtt20-1g/W4r round 4: 0.5 s, load 0.2, psi 0.20, default 0.094 s, min 0.094 s
+[sweep] rtt20-1g/W4r round 5: 0.5 s, load 0.2, psi 0.19, default 0.097 s, min 0.096 s
+[sweep] rtt20-1g/W4r: capped by max_rounds (16 < 18 rounds needed)
+[sweep] rtt20-1g/W4r round 6: 0.5 s, load 0.2, psi 0.20, default 0.102 s, min 0.099 s
+[sweep] rtt20-1g/W4r round 7: 0.5 s, load 0.2, psi 0.26, default 0.096 s, min 0.096 s
+[sweep] rtt20-1g/W4r round 8: 0.5 s, load 0.2, psi 0.22, default 0.099 s, min 0.093 s
+[sweep] rtt20-1g/W4r round 9: 0.5 s, load 0.2, psi 0.19, default 0.101 s, min 0.100 s
+[sweep] rtt20-1g/W4r round 10: 0.5 s, load 0.2, psi 0.20, default 0.100 s, min 0.097 s
+[sweep] rtt20-1g/W4r round 11: 0.5 s, load 0.1, psi 0.22, default 0.101 s, min 0.101 s
+[sweep] rtt20-1g/W4r round 12: 0.5 s, load 0.1, psi 0.19, default 0.096 s, min 0.096 s
+[sweep] rtt20-1g/W4r round 13: 0.5 s, load 0.1, psi 0.20, default 0.098 s, min 0.093 s
+[sweep] rtt20-1g/W4r round 14: 0.5 s, load 0.1, psi 0.22, default 0.101 s, min 0.100 s
+[sweep] rtt20-1g/W4r round 15: 0.5 s, load 0.1, psi 0.22, default 0.099 s, min 0.097 s
+[sweep] == rtt20-1g / W4w: 3 configs, cell budget 890 s
+[sweep] rtt20-1g/W4w round 0: 1.4 s, load 0.1, psi 0.28, default 0.126 s, min 0.114 s
+[sweep] rtt20-1g/W4w round 1: 1.3 s, load 0.1, psi 0.29, default 0.126 s, min 0.119 s
+[sweep] rtt20-1g/W4w round 2: 1.4 s, load 0.1, psi 0.27, default 0.139 s, min 0.125 s
+[sweep] rtt20-1g/W4w round 3: 1.4 s, load 0.1, psi 0.28, default 0.135 s, min 0.118 s
+[sweep] rtt20-1g/W4w round 4: 1.4 s, load 0.1, psi 0.28, default 0.128 s, min 0.120 s
+[sweep] rtt20-1g/W4w round 5: 1.4 s, load 0.2, psi 0.31, default 0.130 s, min 0.127 s
+[sweep] rtt20-1g/W4w: capped by max_rounds (16 < 32 rounds needed)
+[sweep] rtt20-1g/W4w round 6: 1.5 s, load 0.2, psi 0.30, default 0.127 s, min 0.127 s
+[sweep] rtt20-1g/W4w round 7: 1.4 s, load 0.2, psi 0.29, default 0.128 s, min 0.128 s
+[sweep] rtt20-1g/W4w round 8: 1.4 s, load 0.7, psi 0.29, default 0.130 s, min 0.130 s
+[sweep] rtt20-1g/W4w round 9: 1.5 s, load 0.7, psi 0.31, default 0.128 s, min 0.128 s
+[sweep] rtt20-1g/W4w round 10: 1.5 s, load 0.7, psi 0.31, default 0.133 s, min 0.133 s
+[sweep] rtt20-1g/W4w round 11: 1.5 s, load 1.3, psi 0.32, default 0.132 s, min 0.132 s
+[sweep] rtt20-1g/W4w round 12: 1.5 s, load 1.3, psi 0.32, default 0.125 s, min 0.125 s
+[sweep] rtt20-1g/W4w round 13: 1.5 s, load 1.3, psi 0.32, default 0.133 s, min 0.129 s
+[sweep] rtt20-1g/W4w round 14: 1.6 s, load 1.3, psi 0.33, default 0.131 s, min 0.131 s
+[sweep] rtt20-1g/W4w round 15: 1.5 s, load 2.3, psi 0.33, default 0.130 s, min 0.126 s
+# Sweep 20261213T040209Z (ab-s3-slowstart-threshold-rtt20-clean)
+
+target `s3`, scale `default`, knobs build=after; pilot 6, CI target ±3.0%, power 80% at ratio 1.00, max rounds 16, budget 15 min; wall 36 s.
+
+Ratio = throughput config / default (geometric mean over blocks of two mirrored rounds); lower = one-sided 90% lower bound (t on block log ratios); ✓ when lower ≥ 0.95 and no iteration failed, FAIL (errors) when one did. adj = the bound at 90% Bonferroni-adjusted for the cell's grid (the level for a config picked from this grid). (best) is exploratory: confirm it in a new sweep with `--candidate`. Requests per iteration (medians) by price class; ampl = bytes moved / distinct bytes asked for; wasted = fetched bytes not asked for (data reads); resp = response bytes of metadata calls; link = share of the profile's rate.
+
+## rtt20-1g / W4r (cat() of w4_files small files)
+
+rounds 16 = 8 blocks (capped by max_rounds (16 < 18 rounds needed); needed 18; expected false-fail 1%); **CAPPED: target not reached**; 16 contended round(s); load 0.1-0.2; 0.13 s wall per config-iteration
+
+| config | median s | thr | ratio | lower 90% | adj | ±CI | n | GET | PUT | LIST | free | ampl | wasted MiB | resp KiB | link | CPU s/1k ops | CPU ratio |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| default (best, exploratory) | 0.09853 | 2,030 ops/s | 1.000 |  |  |  | 8 | 200.0 | 0.0 | 0.0 | 0.0 | 1.00 |  | 3200.0 | 27% | 0.132 |  |
+| default-aa (same wire) | 0.09923 | 2,015 ops/s | 0.994 | 0.981 ✓ | 0.981 | 1.8% | 8 | 200.0 | 0.0 | 0.0 | 0.0 | 1.00 |  | 3200.0 | 26% | 0.134 | 0.99 |
+| build=after (same wire) | 0.09981 | 2,004 ops/s | 0.993 | 0.983 ✓ | 0.983 | 1.3% | 8 | 200.0 | 0.0 | 0.0 | 0.0 | 1.00 |  | 3200.0 | 26% | 0.138 | 1.03 |
+
+A/A noise: sd(log ratio) 0.0368 per pair (df 7, 80% upper limit 0.0498), A/A ratio 0.994 (lower 0.981); deadband for 5% false changes (t, df 7): 7.2% (1 pair), 2.5% (8), 1.2% (32); pairs to detect a 5% gain (80% power): 5; rounds for ±3%: 10.
+
+## rtt20-1g / W4w (pipe() of w4_files small files)
+
+rounds 16 = 8 blocks (capped by max_rounds (16 < 32 rounds needed); needed 32; expected false-fail 5%); **CAPPED: target not reached**; 16 contended round(s); load 0.1-2.3; 0.37 s wall per config-iteration
+
+| config | median s | thr | ratio | lower 90% | adj | ±CI | n | GET | PUT | LIST | free | ampl | wasted MiB | resp KiB | link | CPU s/1k ops | CPU ratio |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| default | 0.1301 | 1,537 ops/s | 1.000 |  |  |  | 8 | 0.0 | 200.0 | 0.0 | 0.0 | 1.00 |  | 0.0 | 20% | 0.199 |  |
+| default-aa (same wire) | 0.1311 | 1,526 ops/s | 0.999 | 0.978 ✓ | 0.978 | 2.9% | 8 | 0.0 | 200.0 | 0.0 | 0.0 | 1.00 |  | 0.0 | 20% | 0.2 | 1.02 |
+| build=after (best, exploratory; same wire) | 0.1299 | 1,539 ops/s | 1.000 | 0.969 ✓ | 0.969 | 4.2% | 8 | 0.0 | 200.0 | 0.0 | 0.0 | 1.00 |  | 0.0 | 20% | 0.193 | 0.97 |
+
+A/A noise: sd(log ratio) 0.0600 per pair (df 7, 80% upper limit 0.0813), A/A ratio 0.999 (lower 0.978); deadband for 5% false changes (t, df 7): 12.0% (1 pair), 4.1% (8), 2.0% (32); pairs to detect a 5% gain (80% power): 12; rounds for ±3%: 16.
+
+**Cells capped or missing their target:** rtt20-1g/W4r, rtt20-1g/W4w
+
+
+## Builds (A/B harness)
+
+* `default`, `default-aa`: before — `{'pythonpath': '/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/before2', 'core': '/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/before2/fsfast/_core.abi3.so', 'sha1': '295a15e915b580eef59c278d6195d4e27a1f2aa1'}`
+* `build=after`: after — `{'core': '/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/after2/fsfast/_core.abi3.so', 'sha1': '1054b6a044d9735a8343a8fed34d7f33f7b8b42e'}`
+
+[sweep] wrote /tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/s3rtt20/sweep-20261213T040209Z-ab-s3-slowstart-threshold-rtt20-clean.json and /tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/s3rtt20/sweep-20261213T040209Z-ab-s3-slowstart-threshold-rtt20-clean.md

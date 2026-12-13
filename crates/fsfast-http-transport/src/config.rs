@@ -48,6 +48,17 @@ pub const DEFAULT_MAX_CONNECTIONS_PER_HOST: usize = 64;
 /// Default starting point of the per-host adaptive concurrency limit.
 pub const DEFAULT_INITIAL_CONNECTIONS_PER_HOST: usize = 16;
 
+/// Default slow start threshold of the per-host adaptive limit
+/// ([`HttpConfig::aimd_slow_start_threshold`]): 64, the starting limit the
+/// S3, GCS and Azure backends were measured to sustain (small-file `cat`
+/// at 20 and 80 ms RTT, `bench/results/small-file/`). A client starting
+/// below it (HTTP: 16) doubles up to it within a few round trips; above it
+/// growth stays additive, because the limiter sees no loss or queueing
+/// signal (only throttles and timeouts; `latency_aimd` is off): slow start
+/// from S3's 64 towards its 256 overran a 100 Mbit/s link and cost 29% at
+/// 80 ms RTT (`bench/results/small-file/slow-start/`).
+pub const DEFAULT_SLOW_START_THRESHOLD: usize = 64;
+
 /// Text encoding of the `login:password` pair of HTTP Basic credentials
 /// (aiohttp `BasicAuth(encoding=...)`, default `latin1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -198,6 +209,14 @@ pub struct HttpConfig {
     /// concurrency limit. Off by default: request sizes vary too much
     /// (HEAD vs multi-MiB GET) for latency to be a reliable congestion signal.
     pub latency_aimd: bool,
+    /// Slow start threshold of each host's adaptive limit: while the
+    /// limit is below it and no throttle or timeout has been seen, the
+    /// limit grows by one per utilized success (doubling per window of
+    /// successes); from it on, additively. Never beyond
+    /// `max_connections_per_host`, so an explicit `limit_per_host` stays a
+    /// ceiling. `0` turns slow start off. Default
+    /// [`DEFAULT_SLOW_START_THRESHOLD`].
+    pub aimd_slow_start_threshold: usize,
 }
 
 impl Default for HttpConfig {
@@ -226,6 +245,7 @@ impl Default for HttpConfig {
             max_redirects: Some(DEFAULT_MAX_REDIRECTS),
             rotate_dns: false,
             latency_aimd: false,
+            aimd_slow_start_threshold: DEFAULT_SLOW_START_THRESHOLD,
         }
     }
 }

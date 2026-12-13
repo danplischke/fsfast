@@ -453,6 +453,9 @@ fn aimd_catches_lost_update() {
 /// judged. End: as above.
 macro_rules! aimd_admission {
     ($v:ident) => {
+        aimd_admission!($v, 0)
+    };
+    ($v:ident, $slow_start_until:expr) => {
         || {
             use m::$v::elastic::ElasticSemaphore;
             use m::$v::window::Window;
@@ -501,7 +504,7 @@ macro_rules! aimd_admission {
             }
             block_on(async {
                 let l = Arc::new(Lim {
-                    w: Window::new(3),
+                    w: Window::with_slow_start(3, $slow_start_until),
                     sem: ElasticSemaphore::new(3),
                     in_flight: AtomicUsize::new(0),
                     shrinking: AtomicUsize::new(0),
@@ -564,6 +567,17 @@ fn aimd_admission_base() {
 #[test]
 fn aimd_admission_catches_overtake() {
     hunt("elastic_overtake", aimd_admission!(elastic_overtake));
+}
+
+/// The same admission check with slow start (one permit per counted
+/// success until the first throttle): faster growth must not admit beyond
+/// the limit or leave permits out of step with it, and the limit stays
+/// within `1..=MAX`. (The scenario throttles every third request, so slow
+/// start ends early and rarely races at the cap: the cap itself is loom's
+/// `aimd_slow_start_capped`, which catches `aimd_slow_start_uncapped`.)
+#[test]
+fn aimd_admission_slow_start_base() {
+    check(aimd_admission!(base, usize::MAX));
 }
 
 // ---------------------------------------------------------------------------

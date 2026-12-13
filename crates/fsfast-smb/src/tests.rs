@@ -1588,3 +1588,182 @@ async fn write_latency_is_measured_from_sending_the_write() {
         ttfb.min_us
     );
 }
+
+/// Answer a CREATE + CLOSE compound (`stat`) in one frame.
+fn stat_reply(server: &Server, inc: &Incoming, status: NtStatus) {
+    let ch = *inc.msgs[0].header();
+    let xh = *inc.msgs[1].header();
+    assert_eq!(ch.command, Command::CREATE);
+    assert_eq!(xh.command, Command::CLOSE);
+    let first = if status == NtStatus::SUCCESS {
+        create_resp(&ch, FileId::new(0xF6, 0xF6))
+    } else {
+        encode_error_message(&resp(&ch, status, 1), &ErrorResponse::default()).unwrap()
+    };
+    let close = if status == NtStatus::SUCCESS {
+        encode_message(
+            &resp(&xh, NtStatus::SUCCESS, 1),
+            &fsfast_smb_proto::msg::CloseResponse::default(),
+        )
+        .unwrap()
+    } else {
+        encode_error_message(&resp(&xh, status, 1), &ErrorResponse::default()).unwrap()
+    };
+    let mut b = CompoundBuilder::new();
+    b.push_encoded(first);
+    b.push_encoded(close);
+    server.send(b.finish(), false, false);
+}
+
+/// `recv_all_timed` takes a frame's TTFB from the reader task's arrival
+/// stamp, not from when the caller polls the responses: the server answers
+/// 100 ms after the send and the caller collects the reply 300 ms later, so
+/// the TTFB is ~100 ms, not ~400 ms.
+#[tokio::test]
+async fn frame_ttfb_is_stamped_on_arrival_not_when_collected() {
+    let (conn, mut server) = pair(None, None, None).await;
+    handshake(&conn, &mut server, 10).await;
+    let r = conn
+        .shared
+        .send(vec![echo_msg(1)], &Security::none())
+        .await
+        .unwrap();
+    let inc = server.next().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    server.send(vec![echo_resp(inc.msgs[0].header(), 1)], false, false);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (msgs, ttfb) = crate::conn::recv_all_timed(r).await.unwrap();
+    assert_eq!(msgs.len(), 1);
+    let t = ttfb.expect("no TTFB");
+    assert!(
+        (Duration::from_millis(100)..Duration::from_millis(300)).contains(&t),
+        "TTFB {t:?}, expected the server's 100 ms (collected after 400 ms)"
+    );
+}
+
+/// A metadata compound's time to first byte runs from sending it to its
+/// reply, not from the start of the operation: here the operation first
+/// waits 300 ms for credits, then the server takes 250 ms to answer. The
+/// sweep's network check needs a per-op TTFB for SMB `info`/`ls` (W5, W5d,
+/// W6); a NotFound answer is still a reply and counts too.
+#[tokio::test]
+async fn metadata_compound_ttfb_is_measured_from_sending_it() {
+    let (ctx, mut server) = handle_ctx(2).await;
+    let stats = Arc::new(fsfast_engine::stats::Stats::new());
+    for status in [NtStatus::SUCCESS, NtStatus::OBJECT_NAME_NOT_FOUND] {
+        stats.reset();
+        // The window is busy: the stat compound (charge 2) waits.
+        let (echo, _r) = occupy_window(&ctx, &mut server).await;
+        let op = {
+            let (ctx, stats) = (ctx.clone(), stats.clone());
+            tokio::spawn(async move {
+                let p = crate::config::SmbPath::parse("/data/f.txt").unwrap();
+                crate::ttfb::measure(&stats, fsfast_engine::OpKind::Info, async {
+                    crate::ops::stat(&ctx, &p).await
+                })
+                .await
+            })
+        };
+        assert!(next_within(&mut server, 300).await.is_none());
+        server.send(vec![echo_resp(&echo, 1)], false, false);
+        let inc = server.next().await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        stat_reply(&server, &inc, status);
+        let r = op.await.unwrap();
+        assert_eq!(r.is_ok(), status == NtStatus::SUCCESS, "{:?}", r.err());
+        let s = stats.snapshot();
+        let ttfb = s.ttfb(fsfast_engine::OpKind::Info);
+        assert_eq!(ttfb.count, 1, "{status:?}: {s:?}");
+        assert!(
+            (250_000..450_000).contains(&ttfb.min_us),
+            "{status:?}: TTFB {} us, expected the server's 250 ms",
+            ttfb.min_us
+        );
+        let lat = s.latency(fsfast_engine::OpKind::Info);
+        assert_eq!(lat.count, 1);
+        assert!(
+            lat.min_us >= 540_000,
+            "{status:?}: op latency {} us covers the credit wait",
+            lat.min_us
+        );
+        assert_eq!(s.requests, 1);
+    }
+}
+
+/// Like F-a0-020 for SFTP: concurrent `read_at` calls on one handle
+/// (fsfast-py's direct `cat_file` fans a large read out by the filesystem's
+/// 64, not by the handle's `max_inflight`) share the handle's `max_inflight`
+/// READ budget, so the option stays a ceiling (owner decision 8) and the
+/// READs cannot take the whole credit window from other operations on the
+/// connection. The server holds every READ until none arrived for 50 ms,
+/// then answers all of them: the number held is what was outstanding.
+#[tokio::test]
+async fn concurrent_read_at_calls_share_the_max_inflight_budget() {
+    use fsfast_core::ReadHandle;
+    const CHUNK: usize = 64 << 10;
+    const INFLIGHT: usize = 4;
+    let size = 2 * 4 * CHUNK + 4 * CHUNK;
+    let content: Vec<u8> = (0..size as u32).map(|i| (i % 251) as u8).collect();
+    let (ctx, mut server) = handle_ctx(512).await;
+    let fid = FileId::new(0xF7, 0xF7);
+    let h = Arc::new(crate::handle::SmbReadHandle::new(
+        ctx.clone(),
+        fid,
+        fsfast_core::FileInfo::file("f.bin", size as u64),
+        crate::handle::IoShape {
+            chunk: CHUNK,
+            inflight: INFLIGHT,
+        },
+        Arc::new(fsfast_engine::stats::Stats::new()),
+    ));
+    // Two pipelined calls of 4 chunks and four single-READ calls: 12 READs.
+    let calls: Vec<(usize, usize)> = (0..2)
+        .map(|i| (i * 4 * CHUNK, 4 * CHUNK))
+        .chain((0..4).map(|i| (8 * CHUNK + i * CHUNK, CHUNK)))
+        .collect();
+    let tasks: Vec<_> = calls
+        .iter()
+        .map(|&(off, len)| {
+            let h = h.clone();
+            tokio::spawn(async move { h.read_at(off as u64, len).await })
+        })
+        .collect();
+    let mut answered = 0;
+    let mut peak = 0;
+    // 2 × 4 + 4 × 1 = 12 READs in all.
+    while answered < 12 {
+        let mut held = vec![server.next().await];
+        while let Some(inc) = next_within(&mut server, 50).await {
+            held.push(inc);
+        }
+        let n: usize = held.iter().map(|i| i.msgs.len()).sum();
+        peak = peak.max(n);
+        for inc in held {
+            for m in &inc.msgs {
+                let rh = *m.header();
+                assert_eq!(rh.command, Command::READ);
+                let r: ReadRequest = m.decode().unwrap();
+                let off = r.offset as usize;
+                let end = (off + r.length as usize).min(size);
+                let mut hdr = resp(&rh, NtStatus::SUCCESS, 1);
+                hdr.session_id = 0x55;
+                let body = ReadResponse {
+                    data: Bytes::copy_from_slice(&content[off..end]),
+                    ..Default::default()
+                };
+                server.send(vec![encode_message(&hdr, &body).unwrap()], false, false);
+                answered += 1;
+            }
+        }
+    }
+    for (t, &(off, len)) in tasks.into_iter().zip(&calls) {
+        let got = t.await.unwrap().unwrap();
+        assert_eq!(&got[..], &content[off..off + len], "read_at({off}, {len})");
+    }
+    assert_eq!(answered, 12);
+    assert!(
+        peak <= INFLIGHT,
+        "{peak} READs were outstanding at once, max_inflight is {INFLIGHT}"
+    );
+    assert!(peak >= 2, "the reads were not pipelined at all: {peak}");
+}

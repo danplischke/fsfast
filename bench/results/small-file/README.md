@@ -144,3 +144,13 @@ TREE_CONNECT is one round trip that overlaps it); the fix is kept for its
 correctness gaps, not for speed. The absolute level differs from the table
 above (454) because this is another run and day-time load; only the
 paired ratio counts.
+
+## AIMD slow start (2026-12-13)
+
+The shared per-host AIMD limiter now slow-starts (doubles per window of
+successes) up to a threshold of 64 before its first throttle, then grows
+additively. HTTPFileSystem (start 16, maximum 64) W4r-style `cat` of 200
+files: rtt80-100m 220 → 424 files/s (×1.93, 8 blocks, min 1.92),
+rtt20-1g 314 → 806 (×2.57). S3 unchanged (it starts at the threshold);
+slow-starting S3 to its maximum of 256 cost 29% at rtt80-100m, which is
+why the threshold exists. Details, harness and data: `slow-start/`.

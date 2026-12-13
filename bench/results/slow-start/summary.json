@@ -1,0 +1,872 @@
+{
+ "ab": [
+  {
+   "run": "ab-http",
+   "profile": "rtt20-1g",
+   "cell": "W4r",
+   "unit": "ops/s",
+   "before": 307.68475143497415,
+   "after": 780.8041109119874,
+   "ratio": 2.5308225014191192,
+   "lower": 2.4991875670264685,
+   "aa_ratio": 1.003725528759337,
+   "aa_lower": 0.9907321140632155,
+   "limit_before": 25.0,
+   "limit_after": 64.0,
+   "requests_before": 200.0,
+   "requests_after": 200.0,
+   "errors": 0,
+   "rounds": 6,
+   "contended": 0,
+   "capped": false,
+   "link_bound": false,
+   "link": 0.040328855740084935,
+   "net_ok": true,
+   "net_min_ttfb_ms": 22.73,
+   "load": {
+    "min": 1.2802734375,
+    "max": 1.4189453125
+   },
+   "builds": {
+    "before": {
+     "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c",
+     "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c/fsfast/_core.abi3.so",
+     "sha1": "be88d85db2179831d3a83b784a095d8867914e7b"
+    },
+    "after": {
+     "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+     "sha1": "ac01d05640dbd0c2c693a9532f069cd58984fd06"
+    }
+   },
+   "file": "sweep-20261213T030922Z-ab-http.json"
+  },
+  {
+   "run": "ab-http",
+   "profile": "rtt20-1g",
+   "cell": "W2",
+   "unit": "MB/s",
+   "before": 81.76670000930773,
+   "after": 81.62942367141486,
+   "ratio": 0.9960463764639421,
+   "lower": 0.9910223115604723,
+   "aa_ratio": 0.9970610436151038,
+   "aa_lower": 0.9962994305842996,
+   "limit_before": 16.0,
+   "limit_after": 19.5,
+   "requests_before": 13.0,
+   "requests_after": 13.0,
+   "errors": 0,
+   "rounds": 6,
+   "contended": 0,
+   "capped": false,
+   "link_bound": false,
+   "link": 0.8293334083420395,
+   "net_ok": true,
+   "net_min_ttfb_ms": 21.039,
+   "load": {
+    "min": 1.076171875,
+    "max": 1.177734375
+   },
+   "builds": {
+    "before": {
+     "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c",
+     "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c/fsfast/_core.abi3.so",
+     "sha1": "be88d85db2179831d3a83b784a095d8867914e7b"
+    },
+    "after": {
+     "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+     "sha1": "ac01d05640dbd0c2c693a9532f069cd58984fd06"
+    }
+   },
+   "file": "sweep-20261213T030922Z-ab-http.json"
+  },
+  {
+   "run": "ab-http",
+   "profile": "rtt20-1g",
+   "cell": "W1r",
+   "unit": "MB/s",
+   "before": 107.03692390056568,
+   "after": 107.40776405149948,
+   "ratio": 1.0069012335640406,
+   "lower": 1.0027190996642166,
+   "aa_ratio": 1.000695228648647,
+   "aa_lower": 0.9956670668887364,
+   "limit_before": 16.0,
+   "limit_after": 17.0,
+   "requests_before": 14.0,
+   "requests_after": 14.0,
+   "errors": 0,
+   "rounds": 6,
+   "contended": 0,
+   "capped": false,
+   "link_bound": true,
+   "link": 0.8562953912045255,
+   "net_ok": true,
+   "net_min_ttfb_ms": 21.119,
+   "load": {
+    "min": 0.8369140625,
+    "max": 1.076171875
+   },
+   "builds": {
+    "before": {
+     "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c",
+     "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c/fsfast/_core.abi3.so",
+     "sha1": "be88d85db2179831d3a83b784a095d8867914e7b"
+    },
+    "after": {
+     "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+     "sha1": "ac01d05640dbd0c2c693a9532f069cd58984fd06"
+    }
+   },
+   "file": "sweep-20261213T030922Z-ab-http.json"
+  },
+  {
+   "run": "ab-http",
+   "profile": "rtt80-100m",
+   "cell": "W4r",
+   "unit": "ops/s",
+   "before": 218.11734434970745,
+   "after": 422.7475509388065,
+   "ratio": 1.9386484701007711,
+   "lower": 1.9347474791879373,
+   "aa_ratio": 1.001026456555547,
+   "aa_lower": 0.9952574657057129,
+   "limit_before": 25.0,
+   "limit_after": 64.0,
+   "requests_before": 200.0,
+   "requests_after": 200.0,
+   "errors": 0,
+   "rounds": 6,
+   "contended": 0,
+   "capped": false,
+   "link_bound": false,
+   "link": 0.28589076558604853,
+   "net_ok": true,
+   "net_min_ttfb_ms": 87.308,
+   "load": {
+    "min": 0.78662109375,
+    "max": 1.3642578125
+   },
+   "builds": {
+    "before": {
+     "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c",
+     "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c/fsfast/_core.abi3.so",
+     "sha1": "be88d85db2179831d3a83b784a095d8867914e7b"
+    },
+    "after": {
+     "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+     "sha1": "ac01d05640dbd0c2c693a9532f069cd58984fd06"
+    }
+   },
+   "file": "sweep-20261213T030922Z-ab-http.json"
+  },
+  {
+   "run": "ab-http",
+   "profile": "rtt80-100m",
+   "cell": "W2",
+   "unit": "MB/s",
+   "before": 9.008802357052758,
+   "after": 9.003110859670485,
+   "ratio": 0.9995047869351611,
+   "lower": 0.9994724917927492,
+   "aa_ratio": 0.9994444923855904,
+   "aa_lower": 0.9991720551050927,
+   "limit_before": 16.0,
+   "limit_after": 19.5,
+   "requests_before": 13.0,
+   "requests_after": 13.0,
+   "errors": 0,
+   "rounds": 6,
+   "contended": 0,
+   "capped": false,
+   "link_bound": true,
+   "link": 0.9130214397964118,
+   "net_ok": true,
+   "net_min_ttfb_ms": 81.505,
+   "load": {
+    "min": 0.57763671875,
+    "max": 1.1123046875
+   },
+   "builds": {
+    "before": {
+     "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c",
+     "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c/fsfast/_core.abi3.so",
+     "sha1": "be88d85db2179831d3a83b784a095d8867914e7b"
+    },
+    "after": {
+     "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+     "sha1": "ac01d05640dbd0c2c693a9532f069cd58984fd06"
+    }
+   },
+   "file": "sweep-20261213T030922Z-ab-http.json"
+  },
+  {
+   "run": "ab-http",
+   "profile": "rtt80-100m",
+   "cell": "W1r",
+   "unit": "MB/s",
+   "before": 11.57583002864752,
+   "after": 11.546246377257344,
+   "ratio": 0.998272077253054,
+   "lower": 0.9904432751890648,
+   "aa_ratio": 0.9960518076784973,
+   "aa_lower": 0.9862834421512119,
+   "limit_before": 16.0,
+   "limit_after": 17.0,
+   "requests_before": 14.0,
+   "requests_after": 14.0,
+   "errors": 0,
+   "rounds": 6,
+   "contended": 0,
+   "capped": false,
+   "link_bound": true,
+   "link": 0.9260664022918016,
+   "net_ok": true,
+   "net_min_ttfb_ms": 81.581,
+   "load": {
+    "min": 0.064453125,
+    "max": 0.49267578125
+   },
+   "builds": {
+    "before": {
+     "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c",
+     "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c/fsfast/_core.abi3.so",
+     "sha1": "be88d85db2179831d3a83b784a095d8867914e7b"
+    },
+    "after": {
+     "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+     "sha1": "ac01d05640dbd0c2c693a9532f069cd58984fd06"
+    }
+   },
+   "file": "sweep-20261213T030922Z-ab-http.json"
+  },
+  {
+   "run": "ab-http-w2threads",
+   "profile": "rtt20-1g",
+   "cell": "W2",
+   "unit": "MB/s",
+   "before": 110.36257127528387,
+   "after": 111.65540508266922,
+   "ratio": 1.0101916201068526,
+   "lower": 1.0069728199473449,
+   "aa_ratio": 1.0053574614988616,
+   "aa_lower": 0.9972755450147462,
+   "limit_before": 17.0,
+   "limit_after": 41.0,
+   "requests_before": 32.0,
+   "requests_after": 32.0,
+   "errors": 0,
+   "rounds": 6,
+   "contended": 0,
+   "capped": false,
+   "link_bound": true,
+   "link": 0.8849504246742755,
+   "net_ok": true,
+   "net_min_ttfb_ms": 27.182,
+   "load": {
+    "min": 0.06689453125,
+    "max": 0.46240234375
+   },
+   "builds": {
+    "before": {
+     "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c",
+     "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c/fsfast/_core.abi3.so",
+     "sha1": "be88d85db2179831d3a83b784a095d8867914e7b"
+    },
+    "after": {
+     "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+     "sha1": "ac01d05640dbd0c2c693a9532f069cd58984fd06"
+    }
+   },
+   "file": "sweep-20261213T031836Z-ab-http-w2threads.json"
+  },
+  {
+   "run": "ab-http-w2threads",
+   "profile": "rtt80-100m",
+   "cell": "W2",
+   "unit": "MB/s",
+   "before": 11.624492069612563,
+   "after": 11.624027033341042,
+   "ratio": 1.000317735279306,
+   "lower": 0.9997015755803681,
+   "aa_ratio": 1.0003411169837997,
+   "aa_lower": 0.9996935401761008,
+   "limit_before": 17.0,
+   "limit_after": 41.0,
+   "requests_before": 32.0,
+   "requests_after": 32.0,
+   "errors": 0,
+   "rounds": 6,
+   "contended": 0,
+   "capped": false,
+   "link_bound": true,
+   "link": 0.9318375574441564,
+   "net_ok": true,
+   "net_min_ttfb_ms": 103.765,
+   "load": {
+    "min": 0.109375,
+    "max": 0.359375
+   },
+   "builds": {
+    "before": {
+     "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c",
+     "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c/fsfast/_core.abi3.so",
+     "sha1": "be88d85db2179831d3a83b784a095d8867914e7b"
+    },
+    "after": {
+     "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+     "sha1": "ac01d05640dbd0c2c693a9532f069cd58984fd06"
+    }
+   },
+   "file": "sweep-20261213T031836Z-ab-http-w2threads.json"
+  },
+  {
+   "run": "ab-http-lph32",
+   "profile": "rtt20-1g",
+   "cell": "W4r",
+   "unit": "ops/s",
+   "before": 310.04993677503154,
+   "after": 469.0632506275019,
+   "ratio": 1.5149296437697886,
+   "lower": 1.502041971157118,
+   "aa_ratio": 0.9991022635142698,
+   "aa_lower": 0.9937114199917226,
+   "limit_before": 25.0,
+   "limit_after": 32.0,
+   "requests_before": 200.0,
+   "requests_after": 200.0,
+   "errors": 0,
+   "rounds": 6,
+   "contended": 0,
+   "capped": false,
+   "link_bound": false,
+   "link": 0.04063886531297693,
+   "net_ok": true,
+   "net_min_ttfb_ms": 22.694,
+   "load": {
+    "min": 0.14013671875,
+    "max": 0.18115234375
+   },
+   "builds": {
+    "before": {
+     "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c",
+     "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c/fsfast/_core.abi3.so",
+     "sha1": "be88d85db2179831d3a83b784a095d8867914e7b"
+    },
+    "after": {
+     "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+     "sha1": "ac01d05640dbd0c2c693a9532f069cd58984fd06"
+    }
+   },
+   "file": "sweep-20261213T032009Z-ab-http-lph32.json"
+  },
+  {
+   "run": "ab-http-lph32",
+   "profile": "rtt80-100m",
+   "cell": "W4r",
+   "unit": "ops/s",
+   "before": 217.11089616937556,
+   "after": 325.39099648828187,
+   "ratio": 1.4989077014364798,
+   "lower": 1.4886639200154714,
+   "aa_ratio": 1.0065783584019468,
+   "aa_lower": 0.999861995839492,
+   "limit_before": 25.0,
+   "limit_after": 32.0,
+   "requests_before": 200.0,
+   "requests_after": 200.0,
+   "errors": 0,
+   "rounds": 6,
+   "contended": 0,
+   "capped": false,
+   "link_bound": false,
+   "link": 0.28457159382712394,
+   "net_ok": true,
+   "net_min_ttfb_ms": 84.65,
+   "load": {
+    "min": 0.09130859375,
+    "max": 0.12890625
+   },
+   "builds": {
+    "before": {
+     "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c",
+     "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c/fsfast/_core.abi3.so",
+     "sha1": "be88d85db2179831d3a83b784a095d8867914e7b"
+    },
+    "after": {
+     "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+     "sha1": "ac01d05640dbd0c2c693a9532f069cd58984fd06"
+    }
+   },
+   "file": "sweep-20261213T032009Z-ab-http-lph32.json"
+  },
+  {
+   "run": "ab-s3",
+   "profile": "rtt80-100m",
+   "cell": "W4r",
+   "unit": "ops/s",
+   "before": 466.77241239139187,
+   "after": 466.01587751255687,
+   "ratio": 1.0025278163239304,
+   "lower": 0.9913713700472807,
+   "aa_ratio": 1.0032945921338101,
+   "aa_lower": 0.9972772831346318,
+   "limit_before": 66.0,
+   "limit_after": 66.0,
+   "requests_before": 200.0,
+   "requests_after": 200.0,
+   "errors": 0,
+   "rounds": 16,
+   "contended": 0,
+   "capped": false,
+   "link_bound": false,
+   "link": 0.6118079363696451,
+   "net_ok": true,
+   "net_min_ttfb_ms": 93.794,
+   "load": {
+    "min": 0.16455078125,
+    "max": 0.23193359375
+   },
+   "builds": {
+    "before": {
+     "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c",
+     "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c/fsfast/_core.abi3.so",
+     "sha1": "be88d85db2179831d3a83b784a095d8867914e7b"
+    },
+    "after": {
+     "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+     "sha1": "ac01d05640dbd0c2c693a9532f069cd58984fd06"
+    }
+   },
+   "file": "sweep-20261213T032054Z-ab-s3.json"
+  },
+  {
+   "run": "ab-s3",
+   "profile": "rtt80-100m",
+   "cell": "W1w",
+   "unit": "MB/s",
+   "before": 11.216173072279407,
+   "after": 11.215011903618514,
+   "ratio": 0.999462458071413,
+   "lower": 0.9977661290634581,
+   "aa_ratio": 0.999707556854396,
+   "aa_lower": 0.9994812608657296,
+   "limit_before": 64.0,
+   "limit_after": 64.0,
+   "requests_before": 4.0,
+   "requests_after": 4.0,
+   "errors": 0,
+   "rounds": 6,
+   "contended": 0,
+   "capped": false,
+   "link_bound": true,
+   "link": 0.8972982447493096,
+   "net_ok": true,
+   "net_min_ttfb_ms": 98.304,
+   "load": {
+    "min": 0.1513671875,
+    "max": 0.3837890625
+   },
+   "builds": {
+    "before": {
+     "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c",
+     "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c/fsfast/_core.abi3.so",
+     "sha1": "be88d85db2179831d3a83b784a095d8867914e7b"
+    },
+    "after": {
+     "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+     "sha1": "ac01d05640dbd0c2c693a9532f069cd58984fd06"
+    }
+   },
+   "file": "sweep-20261213T032054Z-ab-s3.json"
+  },
+  {
+   "run": "ab-s3-lph32",
+   "profile": "rtt80-100m",
+   "cell": "W4r",
+   "unit": "ops/s",
+   "before": 342.59915393832716,
+   "after": 340.84311701629304,
+   "ratio": 0.9964419207862978,
+   "lower": 0.9958899844299349,
+   "aa_ratio": 0.9990746974391879,
+   "aa_lower": 0.996213015591868,
+   "limit_before": 32.0,
+   "limit_after": 32.0,
+   "requests_before": 200.0,
+   "requests_after": 200.0,
+   "errors": 0,
+   "rounds": 6,
+   "contended": 0,
+   "capped": false,
+   "link_bound": false,
+   "link": 0.4490515630500441,
+   "net_ok": true,
+   "net_min_ttfb_ms": 87.463,
+   "load": {
+    "min": 0.21875,
+    "max": 0.52197265625
+   },
+   "builds": {
+    "before": {
+     "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c",
+     "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c/fsfast/_core.abi3.so",
+     "sha1": "be88d85db2179831d3a83b784a095d8867914e7b"
+    },
+    "after": {
+     "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+     "sha1": "ac01d05640dbd0c2c693a9532f069cd58984fd06"
+    }
+   },
+   "file": "sweep-20261213T032420Z-ab-s3-lph32.json"
+  },
+  {
+   "run": "ab-gcs-lph32",
+   "profile": "rtt80-100m",
+   "cell": "W4r",
+   "unit": "ops/s",
+   "before": 345.4860996573913,
+   "after": 344.8569408835793,
+   "ratio": 0.9986558982454258,
+   "lower": 0.9957645988732431,
+   "aa_ratio": 1.0005232768768506,
+   "aa_lower": 1.0000154856585226,
+   "limit_before": 32.0,
+   "limit_after": 32.0,
+   "requests_before": 200.0,
+   "requests_after": 200.0,
+   "errors": 0,
+   "rounds": 6,
+   "contended": 0,
+   "capped": false,
+   "link_bound": false,
+   "link": 0.45283554054293595,
+   "net_ok": true,
+   "net_min_ttfb_ms": 81.92,
+   "load": {
+    "min": 0.1767578125,
+    "max": 0.22802734375
+   },
+   "builds": {
+    "before": {
+     "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c",
+     "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c/fsfast/_core.abi3.so",
+     "sha1": "be88d85db2179831d3a83b784a095d8867914e7b"
+    },
+    "after": {
+     "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+     "sha1": "ac01d05640dbd0c2c693a9532f069cd58984fd06"
+    }
+   },
+   "file": "sweep-20261213T034550Z-ab-gcs-lph32.json"
+  },
+  {
+   "run": "ab-azure-lph32",
+   "profile": "rtt80-100m",
+   "cell": "W4r",
+   "unit": "ops/s",
+   "before": 327.3211433746851,
+   "after": 327.0321746738854,
+   "ratio": 1.0024062381300012,
+   "lower": 0.9943180827891814,
+   "aa_ratio": 1.0021024651987687,
+   "aa_lower": 0.9891532048079725,
+   "limit_before": 32.0,
+   "limit_after": 32.0,
+   "requests_before": 200.0,
+   "requests_after": 200.0,
+   "errors": 0,
+   "rounds": 6,
+   "contended": 0,
+   "capped": false,
+   "link_bound": false,
+   "link": 0.4290263690440672,
+   "net_ok": true,
+   "net_min_ttfb_ms": 90.713,
+   "load": {
+    "min": 0.39013671875,
+    "max": 0.86572265625
+   },
+   "builds": {
+    "before": {
+     "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c",
+     "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/ceb2b8c/fsfast/_core.abi3.so",
+     "sha1": "be88d85db2179831d3a83b784a095d8867914e7b"
+    },
+    "after": {
+     "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+     "sha1": "ac01d05640dbd0c2c693a9532f069cd58984fd06"
+    }
+   },
+   "file": "sweep-20261213T034613Z-ab-azure-lph32.json"
+  }
+ ],
+ "net": [
+  {
+   "run": "netcheck-smb",
+   "target": "smb",
+   "profile": "rtt20-1g",
+   "cell": "W5",
+   "rtt_ms": 20.0,
+   "floor_ms": 16.0,
+   "min_ttfb_ms": 20.998,
+   "below": 0,
+   "ok": true,
+   "default": 13.806927862397242,
+   "unit": "ops/s",
+   "aa_ratio": 0.9987534647101486,
+   "aa_lower": 0.9946541172729155,
+   "errors": 0,
+   "rounds": 4,
+   "contended": 0,
+   "file": "sweep-20261213T032443Z-netcheck-smb.json"
+  },
+  {
+   "run": "netcheck-smb",
+   "target": "smb",
+   "profile": "rtt20-1g",
+   "cell": "W5d",
+   "rtt_ms": 20.0,
+   "floor_ms": 16.0,
+   "min_ttfb_ms": 21.356,
+   "below": 0,
+   "ok": true,
+   "default": 2.0634434046914554,
+   "unit": "ops/s",
+   "aa_ratio": 0.998380444496555,
+   "aa_lower": 0.9924041158815285,
+   "errors": 0,
+   "rounds": 4,
+   "contended": 0,
+   "file": "sweep-20261213T032443Z-netcheck-smb.json"
+  },
+  {
+   "run": "netcheck-smb",
+   "target": "smb",
+   "profile": "rtt20-1g",
+   "cell": "W6",
+   "rtt_ms": 20.0,
+   "floor_ms": 16.0,
+   "min_ttfb_ms": 22.382,
+   "below": 0,
+   "ok": true,
+   "default": 45.96198579544785,
+   "unit": "ops/s",
+   "aa_ratio": 1.000678724016459,
+   "aa_lower": 0.9974534913907023,
+   "errors": 0,
+   "rounds": 4,
+   "contended": 0,
+   "file": "sweep-20261213T032443Z-netcheck-smb.json"
+  },
+  {
+   "run": "netcheck-smb",
+   "target": "smb",
+   "profile": "rtt80-100m",
+   "cell": "W5",
+   "rtt_ms": 80.0,
+   "floor_ms": 64.0,
+   "min_ttfb_ms": 81.219,
+   "below": 0,
+   "ok": true,
+   "default": 4.352494760705378,
+   "unit": "ops/s",
+   "aa_ratio": 1.0021961766100815,
+   "aa_lower": 0.9968276212140392,
+   "errors": 0,
+   "rounds": 4,
+   "contended": 0,
+   "file": "sweep-20261213T032443Z-netcheck-smb.json"
+  },
+  {
+   "run": "netcheck-smb",
+   "target": "smb",
+   "profile": "rtt80-100m",
+   "cell": "W5d",
+   "rtt_ms": 80.0,
+   "floor_ms": 64.0,
+   "min_ttfb_ms": 81.199,
+   "below": 0,
+   "ok": true,
+   "default": 0.5550930048287727,
+   "unit": "ops/s",
+   "aa_ratio": 0.999770375699189,
+   "aa_lower": 0.9992363097487095,
+   "errors": 0,
+   "rounds": 4,
+   "contended": 0,
+   "file": "sweep-20261213T032443Z-netcheck-smb.json"
+  },
+  {
+   "run": "netcheck-smb",
+   "target": "smb",
+   "profile": "rtt80-100m",
+   "cell": "W6",
+   "rtt_ms": 80.0,
+   "floor_ms": 64.0,
+   "min_ttfb_ms": 81.103,
+   "below": 0,
+   "ok": true,
+   "default": 12.097319138747098,
+   "unit": "ops/s",
+   "aa_ratio": 1.0000441740681107,
+   "aa_lower": 0.9993003832032721,
+   "errors": 0,
+   "rounds": 4,
+   "contended": 0,
+   "file": "sweep-20261213T032443Z-netcheck-smb.json"
+  },
+  {
+   "run": "netcheck-sftp",
+   "target": "sftp",
+   "profile": "rtt20-1g",
+   "cell": "W5",
+   "rtt_ms": 20.0,
+   "floor_ms": 16.0,
+   "min_ttfb_ms": 21.095,
+   "below": 0,
+   "ok": true,
+   "default": 7.925375471931782,
+   "unit": "ops/s",
+   "aa_ratio": 1.010303281826758,
+   "aa_lower": 0.9900890143403203,
+   "errors": 0,
+   "rounds": 4,
+   "contended": 0,
+   "file": "sweep-20261213T033250Z-netcheck-sftp.json"
+  },
+  {
+   "run": "netcheck-sftp",
+   "target": "sftp",
+   "profile": "rtt20-1g",
+   "cell": "W5d",
+   "rtt_ms": 20.0,
+   "floor_ms": 16.0,
+   "min_ttfb_ms": 21.288,
+   "below": 0,
+   "ok": true,
+   "default": 1.1174165879910127,
+   "unit": "ops/s",
+   "aa_ratio": 0.9991022106690858,
+   "aa_lower": 0.9982065131586135,
+   "errors": 0,
+   "rounds": 4,
+   "contended": 0,
+   "file": "sweep-20261213T033250Z-netcheck-sftp.json"
+  },
+  {
+   "run": "netcheck-sftp",
+   "target": "sftp",
+   "profile": "rtt20-1g",
+   "cell": "W6",
+   "rtt_ms": 20.0,
+   "floor_ms": 16.0,
+   "min_ttfb_ms": 21.896,
+   "below": 0,
+   "ok": true,
+   "default": 47.32240284691053,
+   "unit": "ops/s",
+   "aa_ratio": 0.9996939878885904,
+   "aa_lower": 0.9967679387575333,
+   "errors": 0,
+   "rounds": 4,
+   "contended": 0,
+   "file": "sweep-20261213T033250Z-netcheck-sftp.json"
+  },
+  {
+   "run": "netcheck-sftp",
+   "target": "sftp",
+   "profile": "rtt20-1g",
+   "cell": "W1r",
+   "rtt_ms": 20.0,
+   "floor_ms": 16.0,
+   "min_ttfb_ms": 20.959,
+   "below": 0,
+   "ok": true,
+   "default": 101.24705522664647,
+   "unit": "MB/s",
+   "aa_ratio": 1.0077227825437467,
+   "aa_lower": 0.9888541119476383,
+   "errors": 0,
+   "rounds": 4,
+   "contended": 0,
+   "file": "sweep-20261213T033250Z-netcheck-sftp.json"
+  },
+  {
+   "run": "netcheck-sftp",
+   "target": "sftp",
+   "profile": "rtt80-100m",
+   "cell": "W5",
+   "rtt_ms": 80.0,
+   "floor_ms": 64.0,
+   "min_ttfb_ms": 81.052,
+   "below": 0,
+   "ok": true,
+   "default": 2.1910361372845797,
+   "unit": "ops/s",
+   "aa_ratio": 1.0007749514598718,
+   "aa_lower": 0.9984657873377861,
+   "errors": 0,
+   "rounds": 4,
+   "contended": 0,
+   "file": "sweep-20261213T033250Z-netcheck-sftp.json"
+  },
+  {
+   "run": "netcheck-sftp",
+   "target": "sftp",
+   "profile": "rtt80-100m",
+   "cell": "W5d",
+   "rtt_ms": 80.0,
+   "floor_ms": 64.0,
+   "min_ttfb_ms": 80.771,
+   "below": 0,
+   "ok": true,
+   "default": 0.2926939626503205,
+   "unit": "ops/s",
+   "aa_ratio": 0.9995613100134223,
+   "aa_lower": 0.9987850008733362,
+   "errors": 0,
+   "rounds": 4,
+   "contended": 0,
+   "file": "sweep-20261213T033250Z-netcheck-sftp.json"
+  },
+  {
+   "run": "netcheck-sftp",
+   "target": "sftp",
+   "profile": "rtt80-100m",
+   "cell": "W6",
+   "rtt_ms": 80.0,
+   "floor_ms": 64.0,
+   "min_ttfb_ms": 80.946,
+   "below": 0,
+   "ok": true,
+   "default": 12.273152043248391,
+   "unit": "ops/s",
+   "aa_ratio": 0.9997457528935101,
+   "aa_lower": 0.9991649589600674,
+   "errors": 0,
+   "rounds": 4,
+   "contended": 0,
+   "file": "sweep-20261213T033250Z-netcheck-sftp.json"
+  },
+  {
+   "run": "netcheck-sftp",
+   "target": "sftp",
+   "profile": "rtt80-100m",
+   "cell": "W1r",
+   "rtt_ms": 80.0,
+   "floor_ms": 64.0,
+   "min_ttfb_ms": 81.053,
+   "below": 0,
+   "ok": true,
+   "default": 11.100580998030118,
+   "unit": "MB/s",
+   "aa_ratio": 1.0030461444281018,
+   "aa_lower": 0.9938506565449581,
+   "errors": 0,
+   "rounds": 4,
+   "contended": 0,
+   "file": "sweep-20261213T033250Z-netcheck-sftp.json"
+  }
+ ]
+}

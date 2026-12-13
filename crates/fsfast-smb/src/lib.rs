@@ -73,6 +73,7 @@ mod handle;
 mod ops;
 mod peek;
 mod session;
+mod ttfb;
 
 #[cfg(test)]
 mod tests;
@@ -369,7 +370,7 @@ impl SmbFileSystem {
     }
 
     async fn measure<T>(&self, op: OpKind, fut: impl Future<Output = Result<T>>) -> Result<T> {
-        self.client.stats.measure(op, fut).await
+        ttfb::measure(&self.client.stats, op, fut).await
     }
 
     /// Create the parent directory of `p` (fsspec's `auto_mkdir`:

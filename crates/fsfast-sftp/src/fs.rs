@@ -257,13 +257,18 @@ impl SftpFileSystem {
     {
         let start = Instant::now();
         let mut retried = false;
+        // The first reply of the operation's requests (not of connecting:
+        // `pool.get` is outside the scope); see `crate::ttfb`.
+        let mut ttfb = None;
         let r = loop {
             let lease = match self.inner.pool.get().await {
                 Ok(l) => l,
                 Err(e) => break Err(e),
             };
             let session = (*lease).clone();
-            match f(lease).await {
+            let (res, t) = crate::ttfb::scope(f(lease)).await;
+            ttfb = ttfb.or(t);
+            match res {
                 Err(e)
                     if idempotent
                         && !retried
@@ -279,6 +284,7 @@ impl SftpFileSystem {
         };
         self.inner.stats.record(&RequestRecord {
             bytes_in: r.as_ref().map_or(0, &payload),
+            ttfb,
             ..RequestRecord::new(op, start.elapsed(), r.is_ok())
         });
         if r.is_err() {
@@ -1124,7 +1130,7 @@ impl FileSystem for SftpFileSystem {
         });
         let start = Instant::now();
         let mut got = 0u64;
-        let read = async {
+        let (read, ttfb) = crate::ttfb::scope(async {
             // To the server's EOF, not the STAT size (see cat_file).
             let mut p = h.pipeline_to_eof(0, None);
             while let Some(c) = p.next_chunk().await? {
@@ -1135,7 +1141,7 @@ impl FileSystem for SftpFileSystem {
                 }
             }
             Ok::<_, Error>(())
-        }
+        })
         .await;
         drop(tx);
         let written = writer
@@ -1145,9 +1151,11 @@ impl FileSystem for SftpFileSystem {
         let _ = h.close().await;
         let res = read.and(written);
         // F-a0-004: one record for the whole pipelined download, with its
-        // payload (no TTFB: the latency covers the whole transfer).
+        // payload. The latency covers the whole transfer; the TTFB is the
+        // first READ reply's.
         self.inner.stats.record(&RequestRecord {
             bytes_in: if res.is_ok() { got } else { 0 },
+            ttfb,
             ..RequestRecord::new(OpKind::Read, start.elapsed(), res.is_ok())
         });
         if res.is_err() {

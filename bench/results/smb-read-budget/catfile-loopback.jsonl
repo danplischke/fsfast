@@ -1,0 +1,12 @@
+{"build": "ceb2b8c", "mb_s": 1292.9, "maxrss_mb": 329, "peak_credits": 2048, "opts": {}}
+{"build": "ceb2b8c", "mb_s": 1546.4, "maxrss_mb": 325, "peak_credits": 2048, "opts": {"max_inflight": 2}}
+{"build": "python", "mb_s": 1623.1, "maxrss_mb": 344, "peak_credits": 512, "opts": {}}
+{"build": "python", "mb_s": 1048.6, "maxrss_mb": 317, "peak_credits": 64, "opts": {"max_inflight": 2}}
+{"build": "ceb2b8c", "mb_s": 1514.9, "maxrss_mb": 326, "peak_credits": 2048, "opts": {}}
+{"build": "ceb2b8c", "mb_s": 1437.7, "maxrss_mb": 328, "peak_credits": 2048, "opts": {"max_inflight": 2}}
+{"build": "python", "mb_s": 1667.5, "maxrss_mb": 329, "peak_credits": 512, "opts": {}}
+{"build": "python", "mb_s": 1107.4, "maxrss_mb": 323, "peak_credits": 64, "opts": {"max_inflight": 2}}
+{"build": "ceb2b8c", "mb_s": 1351.1, "maxrss_mb": 325, "peak_credits": 2048, "opts": {}}
+{"build": "ceb2b8c", "mb_s": 1318.1, "maxrss_mb": 324, "peak_credits": 2048, "opts": {"max_inflight": 2}}
+{"build": "python", "mb_s": 1523.7, "maxrss_mb": 331, "peak_credits": 512, "opts": {}}
+{"build": "python", "mb_s": 1051.6, "maxrss_mb": 315, "peak_credits": 64, "opts": {"max_inflight": 2}}

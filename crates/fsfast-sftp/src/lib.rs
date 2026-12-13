@@ -113,6 +113,7 @@ pub mod pool;
 pub mod proto;
 pub mod session;
 pub mod ssh;
+mod ttfb;
 
 pub use fs::{ConnectionInfo, SFTPFileSystem, SftpFileSystem};
 pub use handle::{SftpReadHandle, SftpWriteHandle};

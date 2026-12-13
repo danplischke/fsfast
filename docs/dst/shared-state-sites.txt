@@ -21,6 +21,7 @@ crates/fsfast-engine/src/stats.rs::Stats | arc | atomic::AtomicU64 | planned: DS
 crates/fsfast-engine/src/testing.rs::Gauge | - | atomic::AtomicUsize | waiver: test mock (feature testing)
 crates/fsfast-engine/src/testing.rs::MemPartSink | - | atomic::AtomicU32,atomic::AtomicU64,atomic::AtomicUsize,parking_lot::Mutex | waiver: test mock (feature testing)
 crates/fsfast-engine/src/testing.rs::MemReadHandle | - | atomic::AtomicU64,atomic::AtomicUsize,parking_lot::Mutex | waiver: test mock (feature testing)
+crates/fsfast-engine/src/tune/hints.rs::TunedHints | arc | atomic::AtomicU64,parking_lot::Mutex | todo
 crates/fsfast-engine/src/tune/registry.rs::DEFAULT | static | std::sync::OnceLock | planned: ADR-0004 §4 (process-default registry; unused until A2b, sim panics if a world reaches it)
 crates/fsfast-engine/src/tune/registry.rs::EndpointEntry | arc | atomic::AtomicU8 | planned: shuttle model (lookup/evict/restore)
 crates/fsfast-engine/src/tune/registry.rs::EndpointRegistry | arc | parking_lot::Mutex | planned: shuttle model (lookup/evict/restore)
@@ -54,9 +55,13 @@ crates/fsfast-py/src/gate.rs::CLOSED | static | atomic::AtomicBool | todo
 crates/fsfast-py/src/gate.rs::FORKING_PID | static | atomic::AtomicU32 | todo
 crates/fsfast-py/src/gate.rs::NEXT_SHARD | static | atomic::AtomicUsize | todo
 crates/fsfast-py/src/gate.rs::Shard | - | atomic::AtomicUsize | todo
+crates/fsfast-py/src/ops.rs::FsInner | arc | std::sync::Mutex | todo
 crates/fsfast-py/src/owned.rs::NEXT | static | atomic::AtomicU64 | todo
 crates/fsfast-py/src/owned.rs::OwnedGuard | - | atomic::AtomicU64 | todo
 crates/fsfast-py/src/owned.rs::OwnedMutex | - | atomic::AtomicU64,parking_lot::Mutex | planned: DST_PLAN 4.6 (OwnedMutex, loom)
+crates/fsfast-py/src/record.rs::ACTIVE | static | parking_lot::Mutex | todo
+crates/fsfast-py/src/record.rs::Active | - | atomic::AtomicBool | todo
+crates/fsfast-py/src/record.rs::Sink | - | atomic::AtomicBool | todo
 crates/fsfast-py/src/runtime.rs::ATFORK_INSTALLED | static | atomic::AtomicBool | todo
 crates/fsfast-py/src/runtime.rs::Completer | arc | atomic::AtomicBool,parking_lot::Mutex | todo
 crates/fsfast-py/src/runtime.rs::FORK_GENERATION | static | atomic::AtomicU64 | todo
@@ -74,8 +79,8 @@ crates/fsfast-s3/src/lib.rs::Inner | arc | tokio::sync::OnceCell | todo
 crates/fsfast-s3/src/path.rs::RE | static | std::sync::OnceLock | waiver: immutable compiled regex
 crates/fsfast-s3/src/sigv4.rs::Signer | - | parking_lot::Mutex | todo
 crates/fsfast-s3/src/write.rs::S3PartSink | arc | tokio::sync::OnceCell | todo
-crates/fsfast-sftp/src/handle.rs::ReadPipeline | - | atomic::AtomicUsize | todo
-crates/fsfast-sftp/src/handle.rs::SftpReadHandle | - | atomic::AtomicBool,atomic::AtomicU64,atomic::AtomicUsize | todo
+crates/fsfast-sftp/src/handle.rs::ReadPipeline | - | atomic::AtomicUsize,tokio::sync::Semaphore | todo
+crates/fsfast-sftp/src/handle.rs::SftpReadHandle | - | atomic::AtomicBool,atomic::AtomicU64,atomic::AtomicUsize,tokio::sync::Semaphore | todo
 crates/fsfast-sftp/src/handle.rs::WindowStats | arc | atomic::AtomicU64 | waiver: fetch_max/store of an observed window, read for reporting only
 crates/fsfast-sftp/src/pool.rs::PoolInner | arc | atomic::AtomicBool,atomic::AtomicU64,atomic::AtomicU8,parking_lot::Mutex,tokio::sync::Mutex,tokio::sync::OnceCell | todo
 crates/fsfast-sftp/src/session.rs::Inner | arc | atomic::AtomicUsize | todo
@@ -84,11 +89,12 @@ crates/fsfast-sftp/src/ssh/connect.rs::ClientHandler | - | parking_lot::Mutex | 
 crates/fsfast-sftp/src/ssh/connect.rs::SshConnection | - | parking_lot::Mutex | todo
 crates/fsfast-sftp/src/ssh/known_hosts.rs::LEARNED | static | parking_lot::Mutex,std::sync::LazyLock | planned: DST_PLAN 4.2 (learned host keys)
 crates/fsfast-smb-proto/src/crypto/transform.rs::SmbCipher | - | atomic::AtomicU64 | todo
+crates/fsfast-smb/src/client.rs::Client | arc | atomic::AtomicBool,atomic::AtomicU64,parking_lot::Mutex | todo
 crates/fsfast-smb/src/client.rs::Live | arc | parking_lot::Mutex,tokio::sync::OnceCell | todo
 crates/fsfast-smb/src/client.rs::Slot | - | parking_lot::RwLock,tokio::sync::Mutex | todo
 crates/fsfast-smb/src/conn.rs::Connection | - | std::sync::OnceLock | todo
 crates/fsfast-smb/src/conn.rs::NEXT_CONN_ID | static | atomic::AtomicU64 | planned: DST_PLAN 4.2 (static counter becomes per-instance)
 crates/fsfast-smb/src/conn.rs::Shared | arc | atomic::AtomicBool,atomic::AtomicU64,atomic::AtomicUsize,parking_lot::Mutex,parking_lot::RwLock | planned: DST_PLAN 4.6 (SMB pending map and credits)
 crates/fsfast-smb/src/credits.rs::Credits | - | atomic::AtomicI64,atomic::AtomicU64,tokio::sync::Semaphore | planned: DST_PLAN 4.6 (SMB credit arithmetic)
-crates/fsfast-smb/src/handle.rs::SmbReadHandle | arc | atomic::AtomicBool | todo
+crates/fsfast-smb/src/handle.rs::SmbReadHandle | arc | atomic::AtomicBool,tokio::sync::Semaphore | todo
 crates/fsfast-testkit/src/lib.rs::COUNTER | static | atomic::AtomicU64 | planned: DST_PLAN 8.1 (SuiteConfig.run_id replaces unique_suffix)

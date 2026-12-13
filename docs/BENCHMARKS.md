@@ -829,6 +829,60 @@ unchanged (0.997, lower 0.992).
   evidence); every other cell passed (22.5-29.9 ms at 20 ms, 88.7-94.9 ms
   at 80 ms).
 
+## Slow start and TTFB: current build vs ceb2b8c (2026-12-13)
+
+Re-measurement of the uncommitted tree over ceb2b8c (AIMD slow start up
+to a threshold of 64 in the HTTP transport; TTFB recorded for SFTP and SMB
+metadata compounds, F-a0-022; SMB READ budget, F-a0-023) against a release
+build of ceb2b8c, in the cells where the slow start can act (HTTPFileSystem
+starts at 16 with a maximum of 64) and in controls where it must not.
+Harness `bench/results/slow-start/http_ab.py`: the small-file A/B harness
+(`default`/A/A on the ceb2b8c build, `build=after` on the current build,
+mirrored blocks, one-sided 90% bounds, fresh instance per iteration) plus
+a local range-capable HTTP server behind toxiproxy (no nginx here). W1r and
+S3 W1w at 64 MiB, W2 32 × 1 MiB ranges, W4r 200 × 16 KiB. No build ran
+during any measurement, no round was CPU-contended, no iteration failed,
+and every cell passed the network check. 33 min of measurement; nothing
+dropped. Details and reproduction: `bench/results/slow-start/README.md`.
+
+| backend | profile | cell | before | after | ratio | lower 90% | A/A ratio (lower) | AIMD limit at end, before → after |
+|---|---|---|---|---|---|---|---|---|
+| http | rtt20-1g | W4r | 308 files/s | 781 files/s | 2.531 | **2.499** | 1.004 (0.991) | 25 → 64 |
+| http | rtt80-100m | W4r | 218 files/s | 423 files/s | 1.939 | **1.935** | 1.001 (0.995) | 25 → 64 |
+| http | rtt20-1g | W2 (`cat_ranges`, 13 GETs) | 81.8 MB/s | 81.6 MB/s | 0.996 | **0.991** | 0.997 (0.996) | 16 → 20 |
+| http | rtt80-100m | W2 (`cat_ranges`, 13 GETs) | 9.0 MB/s | 9.0 MB/s | 1.000 | **0.999** | 0.999 (0.999) | 16 → 20 |
+| http | rtt20-1g | W2 (32 threads) | 110.4 MB/s | 111.7 MB/s | 1.010 | **1.007** | 1.005 (0.997) | 17 → 41 |
+| http | rtt80-100m | W2 (32 threads) | 11.6 MB/s | 11.6 MB/s | 1.000 | **1.000** | 1.000 (1.000) | 17 → 41 |
+| http | rtt20-1g | W1r | 107.0 MB/s | 107.4 MB/s | 1.007 | **1.003** | 1.001 (0.996) | 16 → 17 |
+| http | rtt80-100m | W1r | 11.6 MB/s | 11.5 MB/s | 0.998 | **0.990** | 0.996 (0.986) | 16 → 17 |
+| http, `limit_per_host=32` | rtt20-1g | W4r | 310 files/s | 469 files/s | 1.515 | **1.502** | 0.999 (0.994) | 25 → 32 |
+| http, `limit_per_host=32` | rtt80-100m | W4r | 217 files/s | 325 files/s | 1.499 | **1.489** | 1.007 (1.000) | 25 → 32 |
+| s3 | rtt80-100m | W4r | 467 files/s | 466 files/s | 1.003 | **0.991** | 1.003 (0.997) | 66 → 66 |
+| s3 | rtt80-100m | W1w | 11.2 MB/s | 11.2 MB/s | 0.999 | **0.998** | 1.000 (0.999) | 64 → 64 |
+| s3, `limit_per_host=32` | rtt80-100m | W4r | 343 files/s | 341 files/s | 0.996 | **0.996** | 0.999 (0.996) | 32 → 32 |
+| gcs, `limit_per_host=32` | rtt80-100m | W4r | 345 files/s | 345 files/s | 0.999 | **0.996** | 1.001 (1.000) | 32 → 32 |
+| azure, `limit_per_host=32` | rtt80-100m | W4r | 327 files/s | 327 files/s | 1.002 | **0.994** | 1.002 (0.989) | 32 → 32 |
+
+* HTTP `cat` of small files: ×2.53 at 20 ms and ×1.94 at 80 ms (lower
+  bounds 2.50 and 1.94); the limit reaches 64 instead of 25. At 20 ms the
+  single-process Python test server probably limits the after side.
+* HTTP large reads are unchanged: `cat_ranges` (13 GETs) and W1r (14) never
+  have more than the starting 16 in flight; 32 threads of `cat_file` grow
+  the limit to 41 but are link-bound (1.010, lower 1.007; 1.000).
+* An explicit `limit_per_host` stays a ceiling (owner decision 8): HTTP with
+  32 stops at exactly 32 in every iteration and still gains ×1.50; S3, GCS
+  and Azure with 32 start at their maximum and are unchanged (lower bounds
+  0.994-0.996).
+* S3 defaults at 80 ms / 100 Mbit/s: unchanged (W4r lower 0.991, W1w
+  0.998). Requests per iteration are identical in both builds in every cell.
+
+**Network check with real TTFB** (current build, `bench/sweep.py`, default
+and A/A only, 4 rounds): every SMB W5/W5d/W6 and SFTP W5/W5d/W6/W1r cell
+passes at both profiles, 0 iterations below the floor. Min per-op median
+TTFB: SMB 21.0-22.4 ms and 81.1-81.2 ms, SFTP 21.0-21.9 ms and
+80.8-81.1 ms, against floors of 16 and 64 ms. A/A ratios 0.998-1.010
+(lower ≥ 0.989).
+
 ## Method
 
 `bench/run.py` (see [bench/README.md](../bench/README.md)) runs each

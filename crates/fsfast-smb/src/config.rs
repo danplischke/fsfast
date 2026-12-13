@@ -88,8 +88,9 @@ pub struct SmbConfig {
     /// `write_chunk_size`: bytes per WRITE request (default 2 MiB; clamped
     /// to the server's `MaxWriteSize`).
     pub write_chunk_size: usize,
-    /// `max_inflight`: READ/WRITE requests in flight per handle operation
-    /// (default 16).
+    /// `max_inflight`: requests in flight (default 16). READs: per read
+    /// handle, shared by all concurrent `read_at` calls on it (F-a0-023;
+    /// before, per `read_at` call). WRITEs: per write operation.
     pub max_inflight: usize,
     /// `connections`: TCP connections (each with its own session) the
     /// filesystem spreads operations over by path (default 4, established

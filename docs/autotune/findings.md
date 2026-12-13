@@ -24,6 +24,9 @@ these is fixed there; a later stage fixes them test-first.
 | F-a0-019 | Python SMB recursive `rm` of a share-relative path (`data/x`, no leading `/`) fails with `STATUS_DIRECTORY_NOT_EMPTY` | low (a path form the reference cannot use) | fixed (`test_recursive_rm_of_a_share_relative_path`, `test_share_relative_path_normalises_to_the_rooted_form`) |
 | F-a0-020 | SFTP large reads that fan out into concurrent `read_at` calls (fsfast-py direct `cat_file`, guarded `cat_ranges`) keep `fan-out × max_inflight` READs in flight; raising the SFTP batch concurrency 32 → 64 doubled it | medium (`max_inflight` ceiling, decision 8; untracked memory) | fixed (`handle::tests::concurrent_read_at_calls_share_the_max_inflight_budget`) |
 | F-a0-021 | SMB background warm-up: trees not pre-connected in the default Python flow; a mistyped first share latched warming; a failed background attempt added a whole attempt to a waiting operation | low (latency) | fixed (`other_slots_connect_in_the_background_after_the_first`, `failed_background_attempt_counts_as_the_waiting_operations_first`) |
+| F-a0-022 | SFTP requests and SMB metadata compounds record no TTFB, so the sweep's network check cannot pass for SFTP cells or SMB W5/W5d/W6 | medium (signals and sweep validity; no wire change) | fixed (`tests::metadata_compound_ttfb_is_measured_from_sending_it`, `handle::tests::request_ttfb_runs_from_send_to_the_replys_arrival`, `write_ttfb_is_measured_from_sending_the_write`, `read_at_ttfb_is_its_first_replys`, `multi_chunk_reply_ttfb_is_its_first_chunks`, `tests::frame_ttfb_is_stamped_on_arrival_not_when_collected`) |
+| F-a0-023 | SMB read fan-out ignores `max_inflight`: concurrent `read_at` calls (fsfast-py direct `cat_file`, 64) take the whole credit window | medium (`max_inflight` ceiling, decision 8; latency of other operations on the connection) | fixed (`tests::concurrent_read_at_calls_share_the_max_inflight_budget`) |
+| F-a0-024 | A host evicted from the endpoint registry forgets an earlier decrease: slow start comes back after a second restore (`restore_cold`) or after any eviction (default registry) | low (no ceiling broken; a host known to congest doubles again, 16 → 64 by default) | fixed (`tune::registry::tests::second_restore_remembers_the_earlier_decrease`, `legacy_registry_remembers_a_decrease_across_eviction`) |
 
 F-a0-001 through F-a0-003 were raised while writing ADR-0004 and moved here
 from its appendix A when this file was created (A0b).
@@ -697,6 +700,142 @@ docs/BENCHMARKS.md before it had an id.)
   `failed_background_attempt_counts_as_the_waiting_operations_first`
   (a TCP proxy that fails every connection after the first: 4 connection
   attempts with the fix, 5 before).
+- *Severity:* low.
+
+**F-a0-022: SFTP and SMB metadata operations record no time to first
+byte.**
+
+(Open item of the small-file wave; a0-status.md "SMB W1w network check".)
+
+- *Location:* `crates/fsfast-sftp/src/{session,handle,fs}.rs`,
+  `crates/fsfast-smb/src/{conn,client,lib}.rs`; new `ttfb.rs` in both.
+- *Cause:* SFTP recorded every request without a TTFB (pipelined reads
+  and lazily reaped WRITEs were said to have none); SMB path operations
+  (`info`, `ls`, `rm`, ...) went through `Stats::measure`, which records a
+  latency only. `bench/sweep.py`'s network check needs a per-op median TTFB
+  of at least 0.8 × RTT, so it reported "min None" for every SFTP cell and
+  for SMB W5/W5d/W6.
+- *Fix:* the SFTP reader task stamps each reply with the arrival of its
+  first bytes (a multi-chunk DATA reply keeps the time of its first chunk);
+  a `PendingCall` knows when its request was queued, and on completion
+  notes `arrival - send` into a task-local scope. `run` (path operations:
+  first reply, e.g. STAT, OPENDIR, OPEN), `read_at` and `get_file` (first
+  READ reply) and each reaped WRITE record it. SMB stamps each request when
+  its frame goes to the writer task (after the credit wait; `Response::
+  sent_at`); `Ctx::exec` notes the first reply's arrival minus that into a
+  task-local scope, which `SmbFileSystem::measure` records with the
+  operation (READ/WRITE kinds unchanged: their payload requests record
+  themselves). Error replies (NotFound) count, as HTTP 404s do. Request
+  counts, latencies and the wire are unchanged.
+- *Tests (red before, green after):* SMB mock server
+  `tests::metadata_compound_ttfb_is_measured_from_sending_it` (a stat
+  waits 300 ms for credits, the server answers after 250 ms: TTFB
+  250-450 ms, latency >= 540 ms; also for STATUS_OBJECT_NAME_NOT_FOUND);
+  SFTP scripted server `request_ttfb_runs_from_send_to_the_replys_arrival`
+  (200 ms before the send, reply after 100 ms, collected 400 ms after the
+  send: TTFB 100-250 ms; the mutant "TTFB measured when the caller polls"
+  fails it and the WRITE test), `write_ttfb_is_measured_from_sending_the_write`
+  (reply after 300 ms, reaped at 500 ms), `read_at_ttfb_is_its_first_replys`;
+  live `metadata_ops_record_ttfb` (SMB), `every_timed_op_records_ttfb`
+  (SFTP); Python `test_a0b_signals.py::test_metadata_ops_report_ttfb[smb,
+  sftp]` (red with a HEAD build, green with the fix).
+- *Review follow-up tests:* `multi_chunk_reply_ttfb_is_its_first_chunks`
+  (SFTP: one DATA reply in two channel chunks 300 ms apart, TTFB ~100 ms;
+  the mutant `arrived = Instant::now()` in `reader_task` fails it at
+  402 ms) and `frame_ttfb_is_stamped_on_arrival_not_when_collected` (SMB:
+  reply after 100 ms, collected 300 ms later, TTFB ~100 ms; the mutant
+  "arrival = `Instant::now()` after `join_all`" in `recv_all_timed` fails
+  it at 402 ms). SFTP `start_call` now takes the send stamp before
+  `submit` queues the request, so `arrived >= sent` always holds (before,
+  a preempted caller could stamp after the reader task had stamped the
+  reply: TTFB 0 or too short).
+- *Sweep check:* W5/W5d/W6 for SMB and SFTP at rtt20-1g and rtt80-100m
+  (pilot 4, `w6_ops=200`, slot 4, release build of ceb2b8c plus this
+  change): all 12 network checks pass, min per-op median TTFB 20.7-22.5 ms
+  (floor 16) and 77.1-81.3 ms (floor 64). Values a little under the RTT
+  are the histogram's quantile resolution. Raw data:
+  `bench/results/slow-start/ttfb/sweep-20261213T023925Z-ttfb-smb`,
+  `-024111Z-ttfb-sftp`, `-024348Z-ttfb80-smb`, `-025014Z-ttfb80-sftp`
+  (`.json`/`.md`; per cell SMB 21.09/21.44/22.22 and 80.51-81.25 ms,
+  SFTP 20.68/21.12/22.53 and 77.05-80.88 ms). Three rounds were
+  CPU-contended (SMB rtt80-100m W6: 1 of 4; SFTP rtt80-100m W5: 2 of 4);
+  the check is a TTFB floor, which contention can only raise, and the
+  uncontended re-run (`bench/results/slow-start/sweep-20261213T032443Z-netcheck-smb`,
+  `-033250Z-netcheck-sftp`, 0 contended rounds) passes all cells too.
+- *Severity:* medium.
+
+**F-a0-023: SMB read fan-out ignores `max_inflight`.**
+
+(Open item of the small-file wave review; same pattern as F-a0-020.)
+
+- *Location:* `crates/fsfast-smb/src/handle.rs` (`SmbReadHandle::read_at`,
+  `read_exact_or_eof`, `read_pipelined`); caller `crates/fsfast-py/src/ops.rs`
+  `DirectCat` (concurrency from the filesystem's hints, 64).
+- *Measured before the fix* (`crates/fsfast-smb/examples/read_fanout.rs`,
+  `read_parallel_into` as `DirectCat`, 2 MiB parts, 256 MiB file): fan-out
+  64 keeps the whole credit window out (2,048 credits = 128 MiB) whatever
+  `max_inflight` is, including 2; fan-out 16 keeps 512 (32 MiB).
+  Throughput is the same (loopback 1.5-2.0 GB/s either way; 11.9 MB/s for
+  every configuration at rtt80-100m, link-bound), and so is peak RSS
+  (dominated by the 256 MiB result). What changes is everything else on
+  the connection: an `info` of the same path during the read took a median
+  32-36 ms on loopback (5-7 ms at fan-out 16) and 11.2 s at rtt80-100m
+  (2.7 s at 16).
+- *Fix:* the read handle owns a READ budget of `max_inflight` permits
+  shared by all its concurrent `read_at` calls (a call with nothing in
+  flight waits for one, so each makes progress); a single call still gets
+  the whole window, so sequential reads are unchanged.
+- *Test:* `tests::concurrent_read_at_calls_share_the_max_inflight_budget`
+  (mock server holds READs until none arrive for 50 ms): 12 READs out at
+  once before the fix, at most 4 (`max_inflight`) after.
+- *After:* fan-out 64 behaves like 16 (512-514 credits; `info` median
+  2.7 s at rtt80-100m, 15-18 ms on loopback); `max_inflight=2` keeps 64-67
+  credits (`info` 0.25 s at rtt80-100m, 1 ms on loopback).
+  Python `cat_file` of 256 MiB on loopback, release builds of ceb2b8c
+  (before) and ceb2b8c plus the fixes (after), alternating, 3 runs each:
+  default options 1293-1515 vs 1524-1668 MB/s, maxrss 325-329 vs 329-344
+  MB, peak credits 2,048 vs 512; `max_inflight=2` 1318-1546 vs 1049-1107
+  MB/s (about 25-30% slower on loopback: the explicit ceiling now holds,
+  2,048 vs 64 credits; at rtt80-100m the link bounds both).
+- *Raw data:* `bench/results/smb-read-budget/` (README there: builds,
+  commands; `read_fanout-loopback.jsonl`, `read_fanout-rtt80-100m.jsonl`,
+  `catfile-loopback.jsonl`). Re-measured 2026-12-13 after the review: the
+  first write-up's figures (info 5.6 s vs 2.8 s at rtt80-100m, 49-65 vs
+  2-7 ms on loopback, cat_file 1323-1537 vs 1398-1541 MB/s and
+  `max_inflight=2` 1335-1466 vs 1038-1157 MB/s) had no saved output; the
+  table above replaces them. The rtt80-100m before figure is 11.2 s, not
+  5.6 s: 128 MiB queued ahead of the `info` at 11.9 MB/s is ~11 s.
+- *Severity:* medium.
+
+**F-a0-024: an evicted host forgets that it decreased before.**
+
+(Review of the AIMD slow-start change, 2026-12-13.)
+
+- *Location:* `crates/fsfast-engine/src/tune/registry.rs`
+  (`EndpointRegistry::host`), `crates/fsfast-engine/src/aimd.rs`
+  (`AimdLearned`, `AimdLimiter::learned`).
+- *Cause:* the registry turned slow start off for a re-created host only
+  when its cold state had `decreases > 0`, and only with `restore_cold`.
+  `decreases` is the limiter's own epoch, which is 0 again in the restored
+  limiter, so a second evict/restore without a new throttle re-enabled
+  slow start from the lowered limit (7 in the test) towards 64. With the
+  default registry (`restore_cold: false`, the HTTP default) the check was
+  skipped entirely: a host that had throttled slow-started again 16 → 64
+  after an eviction (beyond 1,024 hosts), where before slow start it grew
+  additively.
+- *Fix:* `AimdLearned::slow_start_over` (new public field): the limiter
+  decreased, or was built without slow start (threshold 0, which the
+  registry sets for such a host). The registry sets the threshold to 0 on
+  every re-creation of a host whose cold state has it, in both registry
+  modes; `initial_limit` is still restored only with `restore_cold`. A
+  never-throttled host still slow-starts after eviction, as a new host
+  does. Backwards compatibility: `decreases` keeps its meaning; adding a
+  field breaks only struct literals of `AimdLearned`, and none exist
+  outside `aimd.rs` (it is built by `AimdLimiter::learned`).
+- *Tests (red before, green after):* the two registry tests above; the
+  first is the reviewer's scenario (`max_hot_hosts` 1, two evict/restore
+  cycles), the second throttles, evicts and re-creates with the default
+  registry configuration.
 - *Severity:* low.
 
 ## Fix-stage triage verdicts (not bugs)

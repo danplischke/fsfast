@@ -28,7 +28,7 @@ Deliverable deviations:
 
 | Exit criterion (PLAN §9.1) | Status | Evidence |
 |---|---|---|
-| `stats()` shows every signal in §4.9 "Observability" | met for the A0b scope | `test_a0b_signals.py::test_stats_has_every_signal_section` and `test_default_open_reports_default_for_every_class` (local, s3, smb, sftp; service-gated). Shown:<br>- per-request bytes, TTFB and size buckets;<br>- price class (`requests_by_class`) and `app_limited`;<br>- AIMD limit and in-flight per host (`endpoints`);<br>- budget capacity, in-use, overcommit and peak;<br>- readahead window, hits, misses and `bytes_wasted`;<br>- coalescing amplification;<br>- SFTP window and SMB credits.<br>The `tuner` section has mode, objective, pins, per-knob value, default, source and bounds, and per-open sources. Estimators, decisions and probe counters stay at zero/None until A1a; that is expected. SMB/SFTP per-request bytes were missing in the build (F-a0-004) and are now fixed. SFTP has no TTFB by design (pipelined). Write-rate samples for uploads were missing (F-a0-005, fixed). |
+| `stats()` shows every signal in §4.9 "Observability" | met for the A0b scope | `test_a0b_signals.py::test_stats_has_every_signal_section` and `test_default_open_reports_default_for_every_class` (local, s3, smb, sftp; service-gated). Shown:<br>- per-request bytes, TTFB and size buckets;<br>- price class (`requests_by_class`) and `app_limited`;<br>- AIMD limit and in-flight per host (`endpoints`);<br>- budget capacity, in-use, overcommit and peak;<br>- readahead window, hits, misses and `bytes_wasted`;<br>- coalescing amplification;<br>- SFTP window and SMB credits.<br>The `tuner` section has mode, objective, pins, per-knob value, default, source and bounds, and per-open sources. Estimators, decisions and probe counters stay at zero/None until A1a; that is expected. SMB/SFTP per-request bytes were missing in the build (F-a0-004) and are now fixed. SFTP had no TTFB (pipelined); since F-a0-022 it records the first reply's, as do SMB metadata compounds. Write-rate samples for uploads were missing (F-a0-005, fixed). |
 | A default `fs.open()` reports source `default` | met | Same tests; a live MemoryFileSystem probe shows `opens: {request_size: {default: 1}, cache_strategy: {default: 1}, ...}`. |
 | Benchmarks within noise of before | met | Re-measured in the close-out against release builds of `d45cbfe` (before) and `f277ff0` (after, includes the fix-stage changes): memory, local, s3, sftp, smb; W1-W4 (256 MiB object, 1000 x 4 KiB files); fsfast and fsf; 5 interleaved rounds per side (25 iterations per cell and side), plus s3 at 20 ms RTT (toxiproxy, 3 rounds per side). All 54 cells within noise (`bench/a0b_compare.py`: median change within the larger IQR and min-max ranges overlap). The cells whose medians moved by 10% or more were re-measured (more rounds, back-to-back pairs, in-process loops) and did not reproduce, e.g. smb fsfast W4 -36% then +1.2% in 10 pairs, memory `cat`/`pipe` per-file cost within 2%, S3 `cat_file` client CPU min 195.0 vs 195.6 ms. Data and scripts in `bench/results/a0b/`; table and follow-up in docs/BENCHMARKS.md, "A0b before/after (2026-12-11)". Other tracks' DST runs loaded the machine (load 6-11 on 4 cores) during most rounds. |
 | Knob values identical to today's for every backend | met | `cargo test -p fsfast-cli --test knob_values --test knob_report`: pass. That compares against `crates/fsfast-cli/tests/data/knobs_before_a0b.json`, which the a0b review regenerated from a HEAD (d45cbfe) worktree: identical, 15 cases. Wire identity for HTTP backends: as A0a. SMB/SFTP wire traffic was not compared; their A0b changes are counters only (code review). |
@@ -167,8 +167,14 @@ Remaining, with reasons:
   at both profiles (min write TTFB 285.7 ms / 2,680 ms against 16 / 64 ms
   floors; mostly link queueing behind the WRITEs in flight, so it shows
   the profile and rate cap, not the RTT alone). SMB metadata compounds
-  and SFTP still record no TTFB, so their network check cannot pass
-  (recording one is open).
+  and SFTP now record a TTFB too (2026-12-13, F-a0-022): the network check
+  passes for SMB and SFTP W5/W5d/W6 at both profiles (min per-op median
+  TTFB 20.7-22.5 ms at 20 ms, 77.1-81.3 ms at 80 ms; raw data in
+  `bench/results/slow-start/ttfb/`, 3 of 48 rounds CPU-contended). Re-run with the
+  combined release build (slow start + TTFB, `bench/results/slow-start/`):
+  all 14 SMB W5/W5d/W6 and SFTP W5/W5d/W6/W1r cells pass at both
+  profiles, none below the floor (min 21.0-22.4 ms against 16 ms,
+  80.8-81.2 ms against 64 ms); SFTP W1r now passes too (21.0 / 81.1 ms).
 - Small-file `cat`: fixed 2026-12-13 (GCS/Azure start at 64 connections,
   SMB connects its other slots in the background, SFTP READ sizing and 64
   files in flight). Paired before/after at 200 files on all five backends
@@ -178,6 +184,72 @@ Remaining, with reasons:
   change). W4w and rtt20-1g also improve (lower bounds 1.35-2.58) except
   GCS rtt20-1g W4w (fake-gcs-bound, 0.999). Not changed in this wave: the
   shared AIMD slow-start and the `run_batch` refill.
+- AIMD slow start: done 2026-12-13. The shared limiter
+  (`sm/window.rs`) grows by one per utilized success (doubling per window)
+  while below `AimdConfig::slow_start_threshold` and before its first
+  decrease, then additively; `max_limit` (an explicit `limit_per_host`)
+  bounds it. Engine default 0 (off, unchanged); the HTTP transport sets
+  `HttpConfig::aimd_slow_start_threshold = 64`. HTTPFileSystem `cat` of 200
+  files: ×1.93 at rtt80-100m, ×2.57 at rtt20-1g (limit 25 → 64). S3 A/B
+  neutral (lower bounds 0.967-1.014; both builds run the same additive
+  path for S3, which starts at 64 = the threshold, so this is a control:
+  the two rtt20-1g bounds above 1 were CPU-contended false positives, and
+  the review's re-run with nothing else running gives 0.993 / 1.000, lower
+  0.983 / 0.969, `bench/results/small-file/slow-start/README.md`); without
+  the threshold S3 slow-started to ~233 and lost 29% at rtt80-100m (lower
+  0.683), no throttle seen.
+  GCS/Azure start at their maximum, so unaffected. Evidence:
+  `bench/results/small-file/slow-start/`. Tests: `sm::window` and `aimd`
+  unit tests, registry restore, transport `tests/client.rs`
+  (`host_limit_slow_starts_to_the_maximum`, `slow_start_stops_at_the_threshold`,
+  `slow_start_respects_limit_per_host`), loom/shuttle models with three
+  new mutants (docs/dst/concurrency.md).
+  Re-measured against a release build of ceb2b8c the same day
+  (`bench/results/slow-start/`, sweep A/B harness with a local HTTP server
+  behind toxiproxy, no build running, no contended round, no failed
+  iteration): HTTPFileSystem W4r ×2.53 at rtt20-1g and ×1.94 at
+  rtt80-100m (lower 90% bounds 2.50 / 1.94; A/A 1.004 / 1.001), W2 and
+  W1r unchanged (lower bounds 0.990-1.007; at most 13-14 GETs in flight,
+  or link-bound with 32 threads). An explicit `limit_per_host=32` stays a
+  ceiling: HTTP stops at exactly 32 (still ×1.50), and S3, GCS and Azure,
+  which start at that maximum, are unchanged (lower 0.994-0.996). S3
+  defaults at rtt80-100m: W4r 1.003 (lower 0.991), W1w 0.999 (0.998).
+  For decision 12 this is the sweep and netem evidence for the new
+  transport default (threshold 64): no cell below a lower bound of 0.990,
+  and every cell passed the network check.
+- Slow-start / TTFB / SMB read-budget review (2026-12-13): fixed
+  test-first: the endpoint registry kept "this host decreased before" only
+  for one evict/restore cycle (a second restore re-enabled slow start at
+  the lowered limit) and not at all in the default registry
+  (`restore_cold: false`: an evicted host that had throttled slow-started
+  again 16 → 64). `AimdLearned` gains `slow_start_over` (set when the
+  limiter decreased or was built without slow start); the registry turns
+  slow start off for such a host on every re-creation, in both registry
+  modes (`tune::registry` tests `second_restore_remembers_the_earlier_decrease`,
+  `legacy_registry_remembers_a_decrease_across_eviction`). New tests: a
+  503 during slow start ends it through the HTTP transport
+  (`throttle_during_slow_start_turns_growth_additive`: 1-8 further 503s
+  over 256 requests, 164-197 with the epoch check removed); SMB TTFB is
+  stamped on arrival, not collection; an SFTP reply split over two chunks
+  keeps its first chunk's TTFB; `slow_start_needs_utilization` now also
+  fails without slow start. SFTP stamps a request's send time before
+  queueing it. Evidence filed: the F-a0-022 TTFB sweeps
+  (`bench/results/slow-start/ttfb/`, 3 contended rounds noted) and new raw
+  F-a0-023 data (`bench/results/smb-read-budget/`; the rtt80-100m `info`
+  before the fix is 11.2 s, not the 5.6 s first written). README figures
+  corrected (lph32 range 0.996-1.002; S3 bottleneck 0.40 → 0.54 s medians,
+  limit 66 → 233). SMB `max_inflight` doc says READs per handle;
+  `docs/dst/shared-state-sites.txt` regenerated.
+  Open (owner decision): PLAN §4.9 safety rule 8 says the kill switch
+  keeps "the existing AIMD ... as it is today". The transport now
+  slow-starts by default (`HttpConfig::aimd_slow_start_threshold = 64`),
+  no option exposes it, and `stats()` does not report it. Either slow
+  start counts as part of the AIMD (nothing to do), or the kill switch
+  must also set the threshold to 0 when it is implemented; surfacing
+  `in_slow_start`/threshold in `stats()["tuner"]` is also open. Not done:
+  a body read-timeout variant of the transport throttle test, and a
+  fault-proxy 503-burst netem cell (the transport test above covers the
+  503 path at the limiter level).
 - Small-file wave review (2026-12-13): F-a0-020 (SFTP read fan-out
   exceeded `max_inflight`; medium) and F-a0-021 (SMB warm-up: trees not
   pre-connected after `connect()`, mistyped share latched warming, failed
@@ -188,11 +260,9 @@ Remaining, with reasons:
   an unrecorded diagnosis run; `SMBFileSystem._strip_protocol("data/x")`
   returning `/data/x` is listed as a deliberate divergence. Open: the
   SFTP batch concurrency's own share of the 115 → 302 files/s gain has no
-  recorded A/B cell (it is a fixed default, not a user option); SMB
-  handle hints still come from the negotiated shape, so fsfast-py's direct
-  `cat_file` fans SMB reads out by the filesystem's 64, not by
-  `max_inflight` (16); the credit window bounds it, unmeasured whether
-  this matters (same pattern as F-a0-020, not changed here).
+  recorded A/B cell (it is a fixed default, not a user option). The SMB
+  direct `cat_file` fan-out (64 calls, not `max_inflight`) was measured
+  and bounded in fsfast-smb on 2026-12-13 (F-a0-023).
 - Not swept: intermediate √2 ladder points, 2-knob grids, `max_concurrency`
   for S3/GCS, Azure `upload_concurrency`/`request_size`, SMB
   `max_credits`/`connections`/`enc`, `smb-inflight-rtt80` (killed by the

@@ -22,7 +22,7 @@ use tokio::net::TcpStream;
 use tokio::sync::OnceCell;
 
 use crate::config::{SmbConfig, SmbPath};
-use crate::conn::{Connection, Security, SessionCrypto, recv_all, was_not_sent};
+use crate::conn::{Connection, Security, SessionCrypto, recv_all_timed, was_not_sent};
 use crate::session::{self, Tree, header_for};
 
 /// A connected, authenticated connection.
@@ -208,7 +208,11 @@ impl Ctx {
     pub async fn exec(&self, chain: Chain) -> Result<Vec<RawMessage>> {
         let msgs = chain.into_messages();
         let r = self.live.conn.shared.send(msgs, &self.sec()).await?;
-        recv_all(r).await
+        let (msgs, ttfb) = recv_all_timed(r).await?;
+        if let Some(t) = ttfb {
+            crate::ttfb::note(t);
+        }
+        Ok(msgs)
     }
 
     /// Negotiated `MaxReadSize`.

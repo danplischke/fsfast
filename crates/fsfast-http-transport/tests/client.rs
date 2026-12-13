@@ -143,6 +143,22 @@ async fn handler(State(st): State<Arc<Shared>>, req: AxRequest) -> AxResponse {
             st.in_flight.fetch_sub(1, Ordering::SeqCst);
             "slow".into_response()
         }
+        "/congest" => {
+            // A server that congests above `query` requests in flight:
+            // those get 503 at once (no Retry-After), the rest wait 5 ms.
+            let cap: usize = query.parse().unwrap_or(24);
+            let now = st.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            st.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            let resp = if now > cap {
+                st.bump("congest-503");
+                (StatusCode::SERVICE_UNAVAILABLE, "slow down").into_response()
+            } else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                "ok".into_response()
+            };
+            st.in_flight.fetch_sub(1, Ordering::SeqCst);
+            resp
+        }
         "/echo" => {
             let te = headers
                 .get(header::TRANSFER_ENCODING)
@@ -671,6 +687,181 @@ async fn explicit_proxy_and_default_headers() {
         .unwrap();
     assert_eq!(r.url().query(), Some("a=1&k=v+w"));
     drop(st);
+}
+
+/// `waves` rounds of `n` concurrent `/slow?5` requests.
+async fn slow_waves(c: &HttpClient, addr: SocketAddr, waves: usize, n: usize) {
+    let url = format!("http://{addr}/slow?5");
+    for _ in 0..waves {
+        let futs = (0..n).map(|_| {
+            let c = c.clone();
+            let url = url.clone();
+            async move {
+                c.send(Request::get(&url).unwrap())
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap()
+            }
+        });
+        futures::future::join_all(futs).await;
+    }
+}
+
+/// AIMD slow start (on by default, threshold 64): a fresh client that
+/// starts below it (16 of 64, the HTTP defaults) reaches the maximum
+/// within a few round trips of a busy workload, instead of growing by one
+/// per window. Off, the same 256 requests leave the limit far below it.
+#[tokio::test]
+async fn host_limit_slow_starts_to_the_maximum() {
+    assert_eq!(HttpConfig::default().aimd_slow_start_threshold, 64);
+    let (addr, st) = serve().await;
+    let c = HttpClient::new(fast_retries()).unwrap();
+    let host: fsfast_http_transport::Url = format!("http://{addr}/").parse().unwrap();
+    assert_eq!(c.host_limit(&host), 16);
+    slow_waves(&c, addr, 4, 64).await;
+    assert_eq!(c.host_limit(&host), 64, "slow start reaches the maximum");
+    let seen = st.max_in_flight.load(Ordering::SeqCst);
+    assert!((33..=64).contains(&seen), "max in flight {seen}");
+
+    let (addr, st) = serve().await;
+    let c = HttpClient::new(HttpConfig {
+        aimd_slow_start_threshold: 0,
+        ..fast_retries()
+    })
+    .unwrap();
+    let host: fsfast_http_transport::Url = format!("http://{addr}/").parse().unwrap();
+    slow_waves(&c, addr, 4, 64).await;
+    let limit = c.host_limit(&host);
+    assert!((17..=32).contains(&limit), "additive growth only: {limit}");
+    assert!(st.max_in_flight.load(Ordering::SeqCst) <= 32);
+}
+
+/// Above the threshold growth is additive: a client allowed 256 (S3's
+/// maximum) slow-starts from 16 to 64 only, then adds one per window, as
+/// a client that starts at 64 (S3's start) does from the beginning.
+#[tokio::test]
+async fn slow_start_stops_at_the_threshold() {
+    let (addr, st) = serve().await;
+    let c = HttpClient::new(HttpConfig {
+        max_connections_per_host: 256,
+        ..fast_retries()
+    })
+    .unwrap();
+    let host: fsfast_http_transport::Url = format!("http://{addr}/").parse().unwrap();
+    slow_waves(&c, addr, 4, 128).await;
+    let limit = c.host_limit(&host);
+    // 64 after ~120 requests; the other ~390 add at most 6 windows.
+    assert!((64..=72).contains(&limit), "limit {limit}");
+    assert!(st.max_in_flight.load(Ordering::SeqCst) <= limit);
+
+    let (addr, _) = serve().await;
+    let c = HttpClient::new(HttpConfig {
+        max_connections_per_host: 256,
+        initial_connections_per_host: 64,
+        ..fast_retries()
+    })
+    .unwrap();
+    let host: fsfast_http_transport::Url = format!("http://{addr}/").parse().unwrap();
+    slow_waves(&c, addr, 4, 128).await;
+    let limit = c.host_limit(&host);
+    assert!(
+        (64..=72).contains(&limit),
+        "starting at the threshold: {limit}"
+    );
+}
+
+/// A 503 during slow start ends it through the transport (PLAN §4.9: no
+/// burst on congestion): a server that congests above 24 in flight is hit
+/// by waves of 64. The first 503 halves the limit and turns growth
+/// additive, so later waves do not double the limit back into the 503s;
+/// the requests in flight never exceed the maximum of 64.
+#[tokio::test]
+async fn throttle_during_slow_start_turns_growth_additive() {
+    use fsfast_engine::aimd::AimdConfig;
+    let (addr, st) = serve().await;
+    let c = HttpClient::new(HttpConfig {
+        max_retries: 20,
+        ..fast_retries()
+    })
+    .unwrap();
+    let host: fsfast_http_transport::Url = format!("http://{addr}/").parse().unwrap();
+    // Created with the client's configuration first; the registry lookup
+    // below then returns that limiter (its `cfg` argument is unused).
+    assert_eq!(c.host_limit(&host), 16);
+    let limiter = c
+        .registry()
+        .limiter(&HttpClient::host_key(&host), &AimdConfig::default());
+    assert!(limiter.in_slow_start(), "a fresh host slow-starts");
+    let wave = || {
+        let url = format!("http://{addr}/congest?24");
+        let futs = (0..64).map(|_| {
+            let c = c.clone();
+            let url = url.clone();
+            async move {
+                c.send(Request::get(&url).unwrap())
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap()
+            }
+        });
+        futures::future::join_all(futs)
+    };
+    // Slow start: 16 -> past 24 within the first wave or two.
+    let mut waves = 0;
+    while st.counters.lock().get("congest-503").copied().unwrap_or(0) == 0 {
+        wave().await;
+        waves += 1;
+        assert!(waves <= 4, "slow start never reached the congestion point");
+    }
+    assert!(!limiter.in_slow_start(), "the 503 ended slow start");
+    let after = c.host_limit(&host);
+    // Halved from at most the maximum of 64 (the 503 can come late in a
+    // wave the limit grew through).
+    assert!(after <= 32, "limit {after} after the first 503");
+    let throttles = st.counters.lock()["congest-503"];
+    // Additive now: 4 more waves (256 requests) add a few at most, and
+    // any further 503 halves again.
+    for _ in 0..4 {
+        wave().await;
+    }
+    let grown = c.host_limit(&host);
+    assert!(grown <= 32, "limit {after} -> {grown}: still doubling");
+    assert!(!limiter.in_slow_start());
+    let more = st.counters.lock()["congest-503"] - throttles;
+    // Measured 1-8 here; with slow start resuming after the decrease (the
+    // epoch check removed from `Window::count_success`) 164-197.
+    assert!(
+        more <= 32,
+        "{more} more 503s: growth went back into the congestion"
+    );
+    assert!(st.max_in_flight.load(Ordering::SeqCst) <= 64);
+}
+
+/// An explicit `limit_per_host` is a ceiling (PLAN §4.9 safety rule 1):
+/// slow start stops at it and never sends more requests at once.
+#[tokio::test]
+async fn slow_start_respects_limit_per_host() {
+    let (addr, st) = serve().await;
+    let mut cfg = fast_retries();
+    let mut r = fsfast_core::OptionReader::new(
+        "http",
+        [("limit_per_host".to_string(), fsfast_core::Value::Int(24))]
+            .into_iter()
+            .collect(),
+    );
+    cfg.apply_fsfast_options(&mut r).unwrap();
+    r.finish().unwrap();
+    assert_eq!(cfg.aimd_slow_start_threshold, 64);
+    let c = HttpClient::new(cfg).unwrap();
+    let host: fsfast_http_transport::Url = format!("http://{addr}/").parse().unwrap();
+    assert_eq!(c.host_limit(&host), 16);
+    slow_waves(&c, addr, 4, 64).await;
+    assert_eq!(c.host_limit(&host), 24, "capped at the user's ceiling");
+    assert!(st.max_in_flight.load(Ordering::SeqCst) <= 24);
 }
 
 #[tokio::test]

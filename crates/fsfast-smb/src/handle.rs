@@ -27,6 +27,7 @@ use fsfast_smb_proto::FileId;
 use fsfast_smb_proto::msg::{CloseFlags, CloseRequest, CloseResponse, ReadRequest, WriteRequest};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::client::Ctx;
 use crate::conn::{ReadReply, Response, recv_all};
@@ -68,6 +69,16 @@ pub struct SmbReadHandle {
     /// (V-TLA-001).
     server_open: AtomicBool,
     stats: Arc<Stats>,
+    /// READs in flight on this handle, shared by all concurrent `read_at`
+    /// calls: `max_inflight` (`shape.inflight`) is a ceiling for the
+    /// handle, not per call (owner decision 8). fsfast-py's direct
+    /// `cat_file` fans one large read out into up to 64 concurrent calls;
+    /// without the shared budget their READs took the whole credit window
+    /// (128 MiB by default), and every other operation on the connection
+    /// waited behind them (measured: a concurrent `info` took 11.2 s
+    /// instead of 2.7 s at 80 ms / 100 Mbit/s, for the same throughput;
+    /// `bench/results/smb-read-budget/`).
+    reads: Semaphore,
 }
 
 impl fmt::Debug for SmbReadHandle {
@@ -97,7 +108,17 @@ impl SmbReadHandle {
             closed: AtomicBool::new(false),
             server_open: AtomicBool::new(true),
             stats,
+            reads: Semaphore::new(shape.inflight.max(1)),
         }
+    }
+
+    /// Wait for one READ slot of the handle's budget.
+    async fn read_slot(&self) -> Result<SemaphorePermit<'_>> {
+        // The semaphore is never closed.
+        self.reads
+            .acquire()
+            .await
+            .map_err(|_| Error::new(ErrorKind::Other, "SMB read budget closed"))
     }
 
     /// Commit the CLOSE, then wait for its response.
@@ -136,6 +157,7 @@ impl SmbReadHandle {
     async fn read_exact_or_eof(&self, offset: u64, len: usize) -> Result<Bytes> {
         let started = Instant::now();
         let first = async {
+            let _slot = self.read_slot().await?;
             let (asked, resp) = self.send_read(offset, len).await?;
             Ok::<_, Error>((asked, read_result(resp.recv().await?, &self.info.name)?))
         }
@@ -164,6 +186,7 @@ impl SmbReadHandle {
             let off = offset + out.len() as u64;
             let started = Instant::now();
             let r = async {
+                let _slot = self.read_slot().await?;
                 let (asked, resp) = self.send_read(off, len - out.len()).await?;
                 Ok::<_, Error>((asked, read_result(resp.recv().await?, &self.info.name)?))
             }
@@ -279,6 +302,17 @@ impl SmbReadHandle {
         let mut inflight = FuturesUnordered::new();
         loop {
             while next < n && next < valid && inflight.len() < self.shape.inflight {
+                // A READ slot of the handle's shared budget: wait for one
+                // only with nothing in flight (so every call progresses),
+                // otherwise send more only while slots are free.
+                let slot = if inflight.is_empty() {
+                    self.read_slot().await?
+                } else {
+                    match self.reads.try_acquire() {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
+                };
                 let want = self.ctx.credit_limited(chunk.min(n - next));
                 let piece = rest.split_to(want);
                 let mut chain = self.ctx.chain();
@@ -303,6 +337,7 @@ impl SmbReadHandle {
                 let started = Instant::now();
                 inflight.push(async move {
                     let reply = resp.recv_read().await;
+                    drop(slot);
                     // One wire request per READ message, recorded below once
                     // its payload length is known.
                     (idx, at, want, reply, started.elapsed())

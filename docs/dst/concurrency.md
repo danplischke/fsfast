@@ -13,7 +13,7 @@ production types now delegate to them, and behaviour does not change.
 
 | Core | Production user | What it holds | Concurrent? |
 |---|---|---|---|
-| `sm/window.rs::Window` | `aimd.rs` (`AimdLimiter`) | limit, epoch and success count, with their CAS loops (`count_success`, `increase`, `decrease`), plus `ewma` | yes: shared by every request |
+| `sm/window.rs::Window` | `aimd.rs` (`AimdLimiter`) | limit, epoch and success count, with their CAS loops (`count_success`, `increase`, `decrease`), the slow-start threshold (slow start = limit below it and epoch 0; one `increase` per counted success, bounded by `min(threshold, max_limit)`), plus `ewma` | yes: shared by every request |
 | `sm/budget.rs::BudgetCore` | `budget.rs` (`MemoryBudget`) | elastic semaphore, capacity, resize lock and `Notify`; resize-aware `acquire`, `try_acquire`, `force_acquire`, `release`, `resize` | yes |
 | `elastic.rs::ElasticSemaphore` | AIMD, budget | debt accounting (`take`/`give`/`repay`/`reconcile`) | yes (already pure; left as is) |
 | `sm/upload.rs` | `upload.rs` (`PartUploader`) | `reserve_step`, `must_wait_for_slot`, `exceeds_max_parts` | the decisions run on shared budget state |
@@ -102,6 +102,9 @@ The generated module for each mutant is `under_loom::<name>` or
 | `resize_store_unlocked` | lost update | `sm/budget.rs` `resize`: the capacity is stored after the lock is released (review mutant, now stored) | `budget_resize_vs_resize` | not hunted |
 | `elastic_overtake` | admission beyond capacity | `elastic.rs` `acquire`: a grant received while debt is outstanding does not repay it (REV-GAP-2) | none | `elastic_no_overtake` (schedule 1-2), `aimd_admission` (288-2,215 over 8 runs) |
 | `upload_force_busy` | over-commit bound | `sm/upload.rs` `reserve_step`: over-commits with one own part in flight (`<= 1` instead of `== 0`) | none | `upload_scenario` (1-4) |
+| `aimd_slow_start_uncapped` | ceiling overrun (lost update) | `sm/window.rs` `count_success`: slow start grows with `fetch_add` instead of `increase`'s bounded CAS, so two successes that read a limit below the bound both grow it past the threshold or `max_limit` (the user's `limit_per_host` ceiling) | `aimd_slow_start_capped` (both bounds) | not hunted (`aimd_admission` with slow start throttles every third request, so slow start rarely races at the cap; 20,000 schedules did not catch it) |
+| `aimd_slow_start_past_threshold` | threshold overrun (stale read) | `sm/window.rs` `count_success`: slow start's CAS is bounded by `max_limit` only, so successes that all read a limit below the threshold each grow it past the threshold (sequentially the threshold check alone stops at it: the engine unit tests pass with it) | `aimd_slow_start_capped` (threshold 3, maximum 10) | not hunted |
+| `aimd_slow_start_forever` | missed phase change | `sm/window.rs` `count_success`: the epoch is ignored, so the limit keeps doubling after a throttle | `aimd_slow_start_vs_shrink` (also the engine unit tests `slow_start_stops_at_*`) | not hunted |
 
 The shuttle numbers are the schedule at which the mutant was first caught,
 over five or six runs with random seeds (random scheduler, then PCT with
@@ -219,6 +222,12 @@ Gaps that remained after the review, closed in the Phase 1 close-out
   most the capacity. Exact for the production code: `A` is admitted only
   when its repay finds no debt, and nothing shrinks after the setup.
   Catches `elastic_overtake` at schedule 1 or 2.
+- **AIMD slow start** (2026-12-13): loom `aimd_slow_start_capped` (three
+  slow-start successes at limit 2, bounded at 3 by the maximum or by the
+  threshold: the limit ends at exactly 3 and the permits match) and `aimd_slow_start_vs_shrink` (slow-start
+  successes against the first throttle: permits match the limit, slow
+  start is over); shuttle `aimd_admission_slow_start_base` runs the
+  admission oracle below with slow start on.
 - **AIMD admission within the limit at acquisition**: shuttle
   `aimd_admission` (the AIMD protocol plus cancelled waiters) checks
   `in_flight <= limit` at every admission during whose wait no decrease

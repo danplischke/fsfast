@@ -210,3 +210,28 @@ def test_default_open_reports_default_for_every_class(name):
     finally:
         if cleanup is not None:
             cleanup()
+
+
+@pytest.mark.parametrize("name", ["smb", "sftp"])
+def test_metadata_ops_report_ttfb(name):
+    """SMB metadata compounds and SFTP requests record a per-op time to first
+    byte, as the HTTP backends do: the sweep's network check needs a minimum
+    TTFB for the metadata workloads (W5, W5d, W6)."""
+    got = _service_fs(name)
+    if got is None:
+        pytest.skip(f"{name} service not configured")
+    fs, path, cleanup = got
+    try:
+        fs.pipe(path, b"x")
+        fs.rust.reset_stats()
+        fs.info(path)
+        assert not fs.exists(path + "-missing")
+        fs.ls(path.rsplit("/", 1)[0], detail=True)
+        ops = fs.rust.stats()["ops"]
+        for op in ("info", "list"):
+            assert ops[op]["ttfb_p50_us"] is not None, (op, ops[op])
+            assert ops[op]["ttfb_p50_us"] <= ops[op]["max_us"], (op, ops[op])
+        fs.rm(path)
+    finally:
+        if cleanup is not None:
+            cleanup()

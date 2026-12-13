@@ -78,3 +78,45 @@ async fn f_a0_004_sftp_reads_and_writes_record_bytes_and_size_buckets() {
 
     common::rm_tree(&fs, &dir).await;
 }
+
+/// Every SFTP operation the sweep times records a per-op time to first byte
+/// (the network check needs one): metadata (W5/W5d/W6: `info`, `exists` of
+/// a missing path, `ls`), `cat_file`, `pipe_file`'s WRITEs, a handle
+/// `read_at` and `get_file`. The TTFB never exceeds the operation's latency.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_timed_op_records_ttfb() {
+    let Some(env) = common::env() else { return };
+    let fs = env.fs(&[]);
+    let dir = env.dir("ttfb");
+    fs.mkdir(&dir, true).await.unwrap();
+    let f = format!("{dir}/a");
+    let data = Bytes::from(vec![7u8; 300_000]);
+
+    fs.stats().reset();
+    fs.pipe_file(&f, data.clone(), &WriteOptions::default())
+        .await
+        .unwrap();
+    fs.info(&f).await.unwrap();
+    assert!(!fs.exists(&format!("{dir}/missing")).await.unwrap());
+    assert_eq!(fs.ls(&dir).await.unwrap().len(), 1);
+    assert_eq!(fs.cat_file(&f, ByteRange::Full).await.unwrap(), data);
+    let h = fs.open_read(&f, &ReadOptions::default()).await.unwrap();
+    assert_eq!(h.read_at(10, 100).await.unwrap(), data.slice(10..110));
+    drop(h);
+    let local = std::env::temp_dir().join(common::unique("ttfb-get"));
+    fs.get_file(&f, &local).await.unwrap();
+    let _ = std::fs::remove_file(&local);
+    let s = fs.stats().snapshot();
+    for op in [OpKind::Info, OpKind::List, OpKind::Read, OpKind::Write] {
+        let t = s.ttfb(op);
+        let l = s.latency(op);
+        assert!(t.count > 0, "{op:?} has no TTFB: {s:?}");
+        assert!(t.max_us <= l.max_us, "{op:?}: {t:?} vs {l:?}");
+    }
+    // info + the missing path's STAT (an error status is still a reply).
+    assert!(s.ttfb(OpKind::Info).count >= 2, "{s:?}");
+    // cat_file, read_at and get_file each record one TTFB.
+    assert_eq!(s.ttfb(OpKind::Read).count, 3, "{s:?}");
+
+    common::rm_tree(&fs, &dir).await;
+}

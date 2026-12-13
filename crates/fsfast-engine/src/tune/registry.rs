@@ -376,6 +376,15 @@ impl EndpointRegistry {
             if self.cfg.restore_cold {
                 cfg.initial_limit = learned.limit;
             }
+            // A host that decreased before (in this or an earlier life) is
+            // known to congest: resume additively instead of doubling past
+            // the congestion point, whether it restarts from the learned
+            // limit or from `initial_limit` (legacy registry). Setting the
+            // threshold to 0 also makes the next eviction record
+            // `slow_start_over`, so this holds across any number of cycles.
+            if learned.slow_start_over {
+                cfg.slow_start_threshold = 0;
+            }
         }
         let hot = Hot {
             limiter: AimdLimiter::new(cfg),
@@ -659,6 +668,93 @@ mod tests {
         assert_eq!(s.owner, "shared");
         // Re-creating host 3 starts from its learned limit.
         assert_eq!(r.limiter(&key(3), &cfg(3)).limit(), 7);
+    }
+
+    /// A host restored from the cold store resumes in slow start only if
+    /// it never saw a decrease: its learned limit already reflects the
+    /// congestion it met, so doubling from there would overshoot it.
+    #[test]
+    fn restored_host_slow_starts_only_without_a_decrease() {
+        let r = EndpointRegistry::new(RegistryConfig {
+            max_hot_hosts: 2,
+            max_cold: 4,
+            restore_cold: true,
+            evict_only_unshared: true,
+        });
+        let ss = |initial| AimdConfig {
+            slow_start_threshold: usize::MAX,
+            ..cfg(initial)
+        };
+        let throttled = r.limiter(&key(1), &ss(10));
+        assert!(throttled.in_slow_start());
+        throttled.try_acquire().unwrap().throttled();
+        drop(throttled);
+        r.limiter(&key(2), &ss(10)).try_acquire().unwrap().success();
+        r.limiter(&key(3), &ss(10)); // evicts 1 and 2
+        let back1 = r.limiter(&key(1), &ss(10));
+        assert_eq!(back1.limit(), 7);
+        assert!(!back1.in_slow_start(), "decreased before: additive");
+        let back2 = r.limiter(&key(2), &ss(10));
+        assert!(back2.in_slow_start(), "never decreased: still slow start");
+    }
+
+    /// Review regression: a restored host that resumed additively must keep
+    /// doing so after a second evict/restore cycle without a new throttle.
+    /// The restored limiter's own decrease epoch is 0, so the cold state must
+    /// carry "slow start is over" rather than rely on `decreases`.
+    #[test]
+    fn second_restore_remembers_the_earlier_decrease() {
+        let r = EndpointRegistry::new(RegistryConfig {
+            max_hot_hosts: 1,
+            max_cold: 4,
+            restore_cold: true,
+            evict_only_unshared: true,
+        });
+        let ss = AimdConfig {
+            slow_start_threshold: usize::MAX,
+            ..cfg(10)
+        };
+        let l = r.limiter(&key(1), &ss);
+        l.try_acquire().unwrap().throttled();
+        drop(l);
+        drop(r.limiter(&key(2), &ss)); // evicts 1
+        let back = r.limiter(&key(1), &ss);
+        assert_eq!(back.limit(), 7);
+        assert!(!back.in_slow_start(), "decreased before: additive");
+        drop(back);
+        drop(r.limiter(&key(2), &ss)); // evicts 1 again
+        let again = r.limiter(&key(1), &ss);
+        assert!(
+            !again.in_slow_start(),
+            "second restore forgot the decrease: slow start re-enabled at limit {}",
+            again.limit()
+        );
+    }
+
+    /// Review regression: with the default registry (`restore_cold: false`)
+    /// a re-created host starts from `initial_limit`, but one that throttled
+    /// before its eviction must not slow-start again (PLAN §4.9: no burst
+    /// on a host known to congest).
+    #[test]
+    fn legacy_registry_remembers_a_decrease_across_eviction() {
+        let r = EndpointRegistry::new(RegistryConfig {
+            max_hot_hosts: 2,
+            ..RegistryConfig::default()
+        });
+        let ss = AimdConfig {
+            slow_start_threshold: 64,
+            ..cfg(16)
+        };
+        let l = r.limiter(&key(1), &ss);
+        l.try_acquire().unwrap().throttled();
+        drop(l);
+        drop(r.limiter(&key(2), &ss));
+        drop(r.limiter(&key(3), &ss)); // evicts 1 and 2
+        let back = r.limiter(&key(1), &ss);
+        assert_eq!(back.limit(), 16, "legacy: starts from initial_limit");
+        assert!(!back.in_slow_start(), "throttled before: additive");
+        let fresh = r.limiter(&key(2), &ss);
+        assert!(fresh.in_slow_start(), "never throttled: slow start");
     }
 
     /// F-a0-002 regression: with the default (legacy) registry, a limiter

@@ -25,7 +25,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -109,9 +109,17 @@ pub struct RawReply {
     ty: u8,
     body: Bytes,
     data: Option<Payload>,
+    /// When the reader task received the reply's first bytes.
+    arrived: Instant,
 }
 
 impl RawReply {
+    /// When the reader task received the reply's first bytes (the end of
+    /// the request's time to first byte).
+    pub fn arrived(&self) -> Instant {
+        self.arrived
+    }
+
     /// Decode into a [`Reply`].
     pub fn decode(self) -> Result<Reply> {
         if let Some(p) = self.data {
@@ -246,6 +254,8 @@ pub struct PendingCall {
     rx: oneshot::Receiver<Result<RawReply>>,
     done: bool,
     close_on_drop: bool,
+    /// When the request was queued to the writer task.
+    sent: Instant,
 }
 
 impl Future for PendingCall {
@@ -255,6 +265,9 @@ impl Future for PendingCall {
         match Pin::new(&mut self.rx).poll(cx) {
             Poll::Ready(r) => {
                 self.done = true;
+                if let Ok(Ok(reply)) = &r {
+                    crate::ttfb::note(reply.arrived.saturating_duration_since(self.sent));
+                }
                 Poll::Ready(match r {
                     Ok(r) => r,
                     Err(_) => Err(self.shared.closed_error()),
@@ -478,6 +491,10 @@ async fn writer_task<T: PacketTx>(
 }
 
 async fn reader_task<R: PacketRx>(mut rx: R, mut asm: FrameAssembler, shared: Arc<Shared>) {
+    // When the first byte of the next (not yet complete) frame arrived: a
+    // large DATA reply spans many channel chunks, and its TTFB ends at the
+    // first of them, not when the whole packet has been assembled.
+    let mut frame_start = Instant::now();
     let (kind, msg) = 'outer: loop {
         let Some(chunk) = rx.recv().await else {
             break (
@@ -485,11 +502,26 @@ async fn reader_task<R: PacketRx>(mut rx: R, mut asm: FrameAssembler, shared: Ar
                 "SFTP channel closed by the server".to_owned(),
             );
         };
+        let now = Instant::now();
+        if asm.buffered() == 0 {
+            frame_start = now;
+        }
         asm.push(chunk);
         loop {
             match asm.next_frame() {
                 Ok(Some(Frame::Reply { ty, id, body, data })) => {
-                    shared.dispatch(id, RawReply { ty, body, data });
+                    let arrived = frame_start;
+                    // Any later frame began in this chunk.
+                    frame_start = now;
+                    shared.dispatch(
+                        id,
+                        RawReply {
+                            ty,
+                            body,
+                            data,
+                            arrived,
+                        },
+                    );
                 }
                 Ok(Some(Frame::Version(_))) => {
                     break 'outer (
@@ -724,6 +756,10 @@ impl Session {
     pub fn start_call(&self, req: &Request) -> Result<PendingCall> {
         let close_on_drop = matches!(req, Request::Open { .. } | Request::Opendir { .. });
         let (tx, rx) = oneshot::channel();
+        // Stamp before `submit` queues the request: the reader task may stamp
+        // the reply's arrival as soon as the request is on the writer
+        // channel, so a later stamp could exceed it (TTFB 0 or too short).
+        let sent = Instant::now();
         let id = self.inner.shared.submit(req, Waiter::Active(tx))?;
         Ok(PendingCall {
             shared: self.inner.shared.clone(),
@@ -731,6 +767,7 @@ impl Session {
             rx,
             done: false,
             close_on_drop,
+            sent,
         })
     }
 

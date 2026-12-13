@@ -245,6 +245,100 @@ macro_rules! aimd_one_increase_per_window {
     };
 }
 
+/// Slow start near its bound: limit 2, three utilized successes at once,
+/// bound 3 either as the maximum (the user's ceiling; threshold unbounded)
+/// or as the slow-start threshold (maximum 10). Each slow-start success
+/// grows the limit by one, but only through `increase`'s CAS bounded by
+/// `min(threshold, max)`, so the limit ends at exactly 3 and the permits
+/// match it, whatever the interleaving (once at the threshold the other
+/// successes count additively: 2 < 3, no growth).
+macro_rules! aimd_slow_start_capped {
+    ($v:ident, $threshold:expr, $max:expr) => {
+        || {
+            use m::$v::elastic::ElasticSemaphore;
+            use m::$v::window::Window;
+            struct Lim {
+                w: Window,
+                sem: ElasticSemaphore,
+            }
+            let l = Arc::new(Lim {
+                w: Window::with_slow_start(2, $threshold),
+                sem: ElasticSemaphore::new(2),
+            });
+            let ts: Vec<_> = (0..2)
+                .map(|_| {
+                    let l = l.clone();
+                    thread::spawn(move || l.w.count_success($max, |_| l.sem.give(1)))
+                })
+                .collect();
+            l.w.count_success($max, |_| l.sem.give(1));
+            for t in ts {
+                t.join().unwrap();
+            }
+            assert_eq!(l.w.limit(), 3, "slow start must stop at its bound");
+            assert_eq!(
+                l.sem.raw_available() as isize - l.sem.debt() as isize,
+                3,
+                "permits do not match the limit"
+            );
+        }
+    };
+}
+
+/// Slow start against the first decrease: limit 4 (1..=8), one thread
+/// counts two utilized successes while another reports a throttle from
+/// epoch 0. The permits must equal the limit, and slow start is over.
+macro_rules! aimd_slow_start_vs_shrink {
+    ($v:ident) => {
+        || {
+            use m::$v::elastic::ElasticSemaphore;
+            use m::$v::window::Window;
+            struct Lim {
+                w: Window,
+                sem: ElasticSemaphore,
+            }
+            let l = Arc::new(Lim {
+                w: Window::with_slow_start(4, usize::MAX),
+                sem: ElasticSemaphore::new(4),
+            });
+            let a = {
+                let l = l.clone();
+                thread::spawn(move || {
+                    for _ in 0..2 {
+                        l.w.count_success(8, |_| l.sem.give(1));
+                    }
+                })
+            };
+            let won = l.w.decrease(0, 0.5, 1, |from, to| l.sem.take(from - to));
+            a.join().unwrap();
+            assert!(won, "the only decrease of epoch 0");
+            assert!(!l.w.in_slow_start(), "the first decrease ends slow start");
+            let limit = l.w.limit();
+            // At most 3: both slow-start steps before the decrease (6 -> 3),
+            // or the decrease first (4 -> 2) then one step (additive, or
+            // one stale slow-start step that read epoch 0 before it).
+            // Slow start after the decrease would reach 4.
+            assert!((1..=3).contains(&limit), "limit {limit}");
+            assert_eq!(
+                l.sem.raw_available() as isize - l.sem.debt() as isize,
+                limit as isize,
+                "permits do not match the limit"
+            );
+        }
+    };
+}
+
+#[test]
+fn aimd_slow_start_capped_base() {
+    model(aimd_slow_start_capped!(base, usize::MAX, 3));
+    model(aimd_slow_start_capped!(base, 3, 10));
+}
+
+#[test]
+fn aimd_slow_start_vs_shrink_base() {
+    model(aimd_slow_start_vs_shrink!(base));
+}
+
 #[test]
 fn aimd_grow_vs_shrink_base() {
     model(aimd_grow_vs_shrink!(base));
@@ -270,6 +364,26 @@ fn aimd_mutants_are_caught() {
     });
     expect_caught("aimd_epoch_ignored", || {
         model(aimd_one_decrease_per_epoch!(aimd_epoch_ignored))
+    });
+    expect_caught("aimd_slow_start_uncapped", || {
+        model(aimd_slow_start_capped!(
+            aimd_slow_start_uncapped,
+            usize::MAX,
+            3
+        ))
+    });
+    expect_caught("aimd_slow_start_uncapped", || {
+        model(aimd_slow_start_capped!(aimd_slow_start_uncapped, 3, 10))
+    });
+    expect_caught("aimd_slow_start_past_threshold", || {
+        model(aimd_slow_start_capped!(
+            aimd_slow_start_past_threshold,
+            3,
+            10
+        ))
+    });
+    expect_caught("aimd_slow_start_forever", || {
+        model(aimd_slow_start_vs_shrink!(aimd_slow_start_forever))
     });
 }
 

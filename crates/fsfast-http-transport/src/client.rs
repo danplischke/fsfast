@@ -184,6 +184,7 @@ impl HttpClientBuilder {
             } else {
                 None
             },
+            slow_start_threshold: cfg.aimd_slow_start_threshold,
             ..AimdConfig::default()
         };
         Ok(HttpClient {
