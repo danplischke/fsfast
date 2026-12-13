@@ -35,6 +35,7 @@ use std::time::Duration;
 use fsfast_core::{Error, OptionReader, OptionSources, Options, Result};
 use fsfast_engine::tune::pins::{Knob, PinRule};
 use fsfast_http_transport::HttpConfig;
+use fsfast_http_transport::config::DEFAULT_MAX_CONNECTIONS_PER_HOST;
 
 use crate::auth::TokenSpec;
 use crate::env::GcsEnv;
@@ -167,6 +168,13 @@ pub fn gcs_http_defaults() -> HttpConfig {
         max_retries: 5,
         retry_base_delay: Duration::from_secs(2),
         retry_max_delay: Duration::from_secs(32),
+        // Start the per-host AIMD limit at its ceiling, as S3 does: the
+        // default 16 grows by only +1 per window of successes, so a fresh
+        // instance reading 200 small objects needed ~11 round trips instead
+        // of ~4 (W4r at 80 ms RTT: 219 -> ~450 files/s). gcsfs uses aiohttp's
+        // connector (100 connections, no ramp). Throttling (429/503) and
+        // timeouts still shrink the limit; `limit_per_host` caps both.
+        initial_connections_per_host: DEFAULT_MAX_CONNECTIONS_PER_HOST,
         ..HttpConfig::default()
     }
 }

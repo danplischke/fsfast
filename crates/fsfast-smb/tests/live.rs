@@ -1034,6 +1034,149 @@ async fn paths_spread_over_lazily_opened_connections() {
     fs.close().await.unwrap();
 }
 
+/// The pool slot serving path `name` (the client's FNV-1a over the
+/// lowercased name).
+fn slot_of(name: &str, slots: u64) -> u64 {
+    name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3)
+    }) % slots
+}
+
+/// A background connection attempt that fails while an operation waits for
+/// that slot counts as the operation's first attempt: the operation then
+/// makes only its `register_session_retries` retries, so warming never
+/// adds a whole connection attempt to the time a failing slot takes to
+/// report its error. A TCP proxy passes the first connection to the server
+/// and holds every later one for 300 ms before closing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_background_attempt_counts_as_the_waiting_operations_first() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Some(env) = common::env() else { return };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let target = format!("{}:{}", env.host, env.port);
+    let proxy = {
+        let accepted = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = listener.accept().await else {
+                    return;
+                };
+                if accepted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let target = target.clone();
+                    tokio::spawn(async move {
+                        let mut s = tokio::net::TcpStream::connect(target).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut c, &mut s).await;
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        drop(c);
+                    });
+                }
+            }
+        })
+    };
+    let mut o = env.options(&[
+        ("connections", Value::Int(2)),
+        ("register_session_retries", Value::Int(2)),
+        ("register_session_retry_wait", Value::Float(0.05)),
+        ("register_session_retry_factor", Value::Float(1.0)),
+    ]);
+    o.insert("port".into(), Value::Int(i64::from(port)));
+    let fs = SmbFileSystem::from_options(o).unwrap();
+    fs.connect().await.unwrap();
+    // Slot 1's background attempt is now held by the proxy.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    let path = (0..)
+        .map(|i| format!("/{}/slot1-{i}", env.share))
+        .find(|p| slot_of(p, 2) == 1)
+        .unwrap();
+    assert!(fs.exists(&path).await.is_err());
+    // The first connection, the background attempt, then 2 retries.
+    assert_eq!(accepted.load(Ordering::SeqCst), 4);
+    proxy.abort();
+    fs.close().await.unwrap();
+}
+
+/// Wait (up to 10 s) until `fs` has `n` connections, each holding the tree
+/// of `share`.
+async fn wait_warm(fs: &SmbFileSystem, share: &str, n: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let info = fs.connection_info(share).await.unwrap();
+        if info.connections == n && info.connections_with_tree == n {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} of {n} connections opened, {} with the tree of {share}: {info:?}",
+            info.connections,
+            info.connections_with_tree
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// W4r: once the first connection has authenticated, the other slots
+/// connect (and connect the share's tree) in the background, so a batch
+/// that follows a first small operation does not pay ~4 round trips of
+/// connection setup inside it on 3 of 4 slots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn other_slots_connect_in_the_background_after_the_first() {
+    let Some(env) = common::env() else { return };
+    let nx = || format!("/{}/{}", env.share, common::unique("nx"));
+    // The Python constructor's flow: `connect()` (no share known yet), then
+    // a first operation; the share's tree must still reach every slot.
+    let fs = env.fs(&[("connections", Value::Int(4))]);
+    fs.connect().await.unwrap();
+    assert!(!fs.exists(&nx()).await.unwrap());
+    wait_warm(&fs, &env.share, 4).await;
+    fs.close().await.unwrap();
+    // A first operation on a share that does not exist warms the
+    // connections but no tree; the next, valid share still reaches every
+    // slot.
+    let fs = env.fs(&[("connections", Value::Int(4))]);
+    let bad = format!("/{}/x", common::unique("noshare").replace('-', ""));
+    let _ = fs.exists(&bad).await;
+    assert!(!fs.exists(&nx()).await.unwrap());
+    wait_warm(&fs, &env.share, 4).await;
+    fs.close().await.unwrap();
+    // One operation: one path, one slot.
+    let fs = env.fs(&[("connections", Value::Int(4))]);
+    assert!(!fs.exists(&nx()).await.unwrap());
+    wait_warm(&fs, &env.share, 4).await;
+    // The pool still works on every slot, and close() closes them all.
+    let root = scratch(&fs, &env.share, "warm").await;
+    let names: Vec<String> = (0..16).map(|i| format!("{root}/f{i:02}")).collect();
+    let opts = WriteOptions::default();
+    for n in &names {
+        fs.pipe_file(n, Bytes::from(n.clone()), &opts)
+            .await
+            .unwrap();
+    }
+    for n in &names {
+        assert_eq!(
+            fs.cat_file(n, ByteRange::Full).await.unwrap(),
+            Bytes::from(n.clone())
+        );
+    }
+    common::cleanup(&fs, &root).await;
+    fs.close().await.unwrap();
+    // A single connection never warms anything.
+    let fs = env.fs(&[("connections", Value::Int(1))]);
+    assert!(
+        !fs.exists(&format!("/{}/{}", env.share, common::unique("nx")))
+            .await
+            .unwrap()
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(fs.connection_info(&env.share).await.unwrap().connections, 1);
+    fs.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cat_file_counts_wire_requests_and_bytes() {
     let Some(env) = common::env() else { return };

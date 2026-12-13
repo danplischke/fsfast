@@ -59,6 +59,8 @@ pub struct Reply {
     pub body: Bytes,
     /// Lose this reply instead of sending it.
     pub lost: Option<Lost>,
+    /// Wait this long before answering.
+    pub delay: Option<std::time::Duration>,
 }
 
 impl Reply {
@@ -68,6 +70,7 @@ impl Reply {
             headers: Vec::new(),
             body: Bytes::new(),
             lost: None,
+            delay: None,
         }
     }
 
@@ -79,6 +82,12 @@ impl Reply {
 
     pub fn header(mut self, k: &str, v: &str) -> Self {
         self.headers.push((k.to_owned(), v.to_owned()));
+        self
+    }
+
+    /// Answer only after `d`.
+    pub fn delay(mut self, d: std::time::Duration) -> Self {
+        self.delay = Some(d);
         self
     }
 
@@ -142,6 +151,9 @@ impl Mock {
                 let reply = handler(&seen);
                 let is_head = seen.method == "HEAD";
                 log.lock().push(seen);
+                if let Some(d) = reply.delay {
+                    tokio::time::sleep(d).await;
+                }
                 let mut resp =
                     Response::builder().status(StatusCode::from_u16(reply.status).unwrap());
                 match reply.lost {

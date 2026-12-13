@@ -136,6 +136,8 @@ pub struct ConnectionInfo {
     pub direct_reads: u64,
     /// Connections currently established.
     pub connections: usize,
+    /// How many of those hold a connected tree for the share asked about.
+    pub connections_with_tree: usize,
 }
 
 /// Largest speculative READ of the one-round-trip `cat_file`.
@@ -183,7 +185,7 @@ impl SmbFileSystem {
             max_coalesced: (cfg.read_chunk_size * 4) as u64,
         });
         SmbFileSystem {
-            client: Arc::new(Client::new(cfg)),
+            client: Client::new(cfg),
             hints,
         }
     }
@@ -276,7 +278,8 @@ impl SmbFileSystem {
     /// needed): dialect, signing and encryption, server limits.
     pub async fn connection_info(&self, share: &str) -> Result<ConnectionInfo> {
         use std::sync::atomic::Ordering::Relaxed;
-        let ctx = self.client.ctx(&SmbPath::parse(share)?).await?;
+        let path = SmbPath::parse(share)?;
+        let ctx = self.client.ctx(&path).await?;
         let conns = self.client.live_connections();
         let n = ctx.live.conn.neg();
         let c = &ctx.live.crypto;
@@ -325,6 +328,7 @@ impl SmbFileSystem {
                 .map(|l| l.conn.shared.direct_reads.load(Relaxed))
                 .sum(),
             connections: conns.len(),
+            connections_with_tree: conns.iter().filter(|l| l.has_tree(&path.share)).count(),
         })
     }
 
@@ -838,8 +842,11 @@ impl FileSystem for SmbFileSystem {
             0,
             sent,
         );
-        res?;
-        self.client.stats.add_bytes_written(len as u64);
+        // F-a0-014: only the inline path counts the payload here; the handle
+        // path already added each WRITE's length when its reply arrived.
+        if res? {
+            self.client.stats.add_bytes_written(len as u64);
+        }
         Ok(())
     }
 

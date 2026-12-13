@@ -140,7 +140,16 @@ class SMBFileSystem(FsfastFileSystem):
 
     @classmethod
     def _strip_protocol(cls, path: Any) -> str:
-        return infer_storage_options(path)["path"]
+        path = infer_storage_options(path)["path"]
+        # A share-relative "share/dir" names the same entry as "/share/dir",
+        # which is how the backend names every listed entry. Keeping the
+        # given form made recursive rm sort the root before its children
+        # ("data/x" < "/data/x/b" is false). fsspec's smb cannot use that
+        # form at all (it builds the UNC path "\\hostshare\dir"), so the
+        # forms it supports are unchanged.
+        if path and not path.startswith("/"):
+            path = "/" + path
+        return path
 
     @staticmethod
     def _get_kwargs_from_urls(path: str) -> dict[str, Any]:

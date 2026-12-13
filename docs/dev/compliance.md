@@ -27,14 +27,18 @@ below and per-test outcomes identical to 2026-11-25, except s3fs's
 repeated for s3fs only and were unchanged. The local
 `tests/compliance/reports/summary.md` of that day combines the regenerated
 `s3fs.xml`/`s3fs-ref.xml` with the 2026-11-25 reports of the other suites
-(their re-runs were written elsewhere). The `fsspec` run prints "fsfast
-triage: 6 entries matched no collected test": the `test_sftp.py` entries
-`test_host_key_policy_by_name*`, `test_host_key_policy_default`,
-`test_host_key_policy_not_passed_to_connect`,
-`test_host_key_policy_passed_through*`, `test_makedirs_exist_ok[/a/b/c]`
-and `test_mkdir_create_parent[/a/b/c]` are stale (the upstream tests were
-renamed or are collected under other ids); they hide nothing, but should
-be pruned from `tests/compliance/upstream/triage.py`.
+(their re-runs were written elsewhere). That `fsspec` run printed "fsfast
+triage: 6 entries matched no collected test", naming the six `test_sftp.py`
+entries. They were not stale: the `fsspec` and `fsspec-net` runs share the
+`fsspec` triage table, and only `fsspec-net` collects `test_sftp.py`, where
+the six entries skip nine tests. With the skips removed all nine fail for
+the recorded reasons (`mkdir`/`makedirs` of `/a/b/c` at the server root:
+`FileNotFoundError`; the host-key tests' fake `paramiko.SSHClient` is never
+used, so fsfast tries to resolve the host `host`). The shim now reports an
+entry as unused only when the run collected the module the entry names
+(`triage.stale`, `test_runner.py::test_triage_entries_of_files_a_run_did_not_collect_are_not_stale`);
+both runs print no stale entries, with unchanged counts (fsspec 533 passed,
+41 skipped, 20 xfailed; fsspec-net 23 passed, 9 skipped; 2026-12-12).
 
 ## Reproducing
 
@@ -109,8 +113,10 @@ does not apply to fsfast has an entry with its reason. Entries are one of:
 - `skip-root`: skipped only when running as root.
 
 Every other test must pass. The shim prints entries that matched no collected
-test. The `fsspec` table serves both the `fsspec` and `fsspec-net` runs, so
-each run lists the other's entries as unmatched.
+test of a module the run collected (`triage.stale`). The `fsspec` table
+serves both the `fsspec` and `fsspec-net` runs; an entry naming a module the
+run did not collect (`test_sftp.py::...` in the `fsspec` run) is not listed,
+so a listed entry is stale (or deselected with `-k`).
 
 **Not run:**
 - adlfs `test_large_upload_overflow`: a 3 GiB blob that fills the shared disk

@@ -155,6 +155,7 @@ Each item below is either a reference bug or a limitation that fsfast does not c
 - **cp_file and copy.** fsspec smb has no `cp_file` (`NotImplementedError`), and `copy(recursive=True)` fails with `TypeError`. fsfast copies server-side with `FSCTL_SRV_COPYCHUNK`.
 - **created()** can differ by 1 µs. fsspec rounds a float timestamp; fsfast truncates the exact FILETIME.
 - **glob matches directories.** fsspec's smb `glob("dir/*")` never matches a subdirectory (its find keys directories as `"dir/sub/"`, which the pattern does not match), so `get`/`cp`/`rm` of a glob with `recursive=True` silently skip them. fsfast matches directories, named without the trailing `/`, as fsspec's glob does on every other backend and as fsspec's abstract test suite requires.
+- **Share-relative paths.** fsspec's smb cannot use `share/dir` without the leading `/` (it builds the UNC path `\\hostshare\dir`). fsfast's `_strip_protocol` adds the `/`, so `share/dir` names the same entry as `/share/dir` in every call (F-a0-019). This is a deliberate divergence of the public classmethod: `SMBFileSystem._strip_protocol("data/x")` returns `"/data/x"` where fsspec's returns `"data/x"`. The forms fsspec can use (`/share/...`, `smb://host/share/...`) strip identically.
 - **share_access** is per filesystem. Overriding it in `open()` raises `NotImplementedError`.
 - **put/copy create directories.** `put`/`put_file` create parent directories, as fsspec's generic `put_file` does, and `copy` creates the target directories.
 - **Extra:** `connection_info(share)`.

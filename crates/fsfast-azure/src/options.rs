@@ -435,6 +435,14 @@ impl AzureConfig {
             }
         };
         let mut http = HttpConfig::default();
+        // Start the per-host AIMD limit at its ceiling, as S3 does: the
+        // default 16 grows by only +1 per window of successes, so a fresh
+        // instance reading 200 small blobs needed ~12 round trips instead of
+        // ~5 (W4r at 80 ms RTT: 207 -> ~400 files/s). adlfs's aiohttp
+        // session allows 100 connections with no ramp. Throttling and
+        // timeouts still shrink the limit; `limit_per_host` (applied below)
+        // caps both.
+        http.initial_connections_per_host = http.max_connections_per_host;
         if let Some(t) = connection_timeout {
             http.connect_timeout = Some(t);
         }

@@ -7,6 +7,10 @@
 //! checkout of that commit with `FSFAST_KNOB_SNAPSHOT_WRITE=<path>`, wrote
 //! `tests/data/knobs_before_a0b.json`. `knob_report.rs` checks that the new
 //! `knobs()` reports agree with these values.
+//!
+//! Deliberate default changes made after A0b are edited into the JSON by
+//! hand, each listed here: SFTP `hints.max_concurrency` 32 -> 64 (W4r
+//! small-file throughput at rtt80-100m).
 
 use std::collections::BTreeMap;
 

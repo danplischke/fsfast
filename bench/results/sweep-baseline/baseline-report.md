@@ -44,7 +44,7 @@ per-cell figures below, extracted from the sweep documents (`analysis`,
 | `sweep-20261212T103514Z-s3-write-meta-rtt20` | s3 / rtt20-1g | W1w W4r W4w W5 W5d W6 | `w6_ops=500` | 12 | 9.5 min |
 | `sweep-20261212T104500Z-s3-write-meta-rtt80` | s3 / rtt80-100m | W1w W4r W4w W5 W5d W6 | `w6_ops=250`, `w5d_fanout=4` | 10 | 41 min |
 | `sweep-20261212T112549Z-s3-w1-uncapped` | s3 / rtt20, rtt80 | W1r W1w | `size=128 MiB` | 12 | 4 min |
-| `sweep-20261212T113210Z-gcs-rtt20` | gcs / rtt20-1g | W1r W1w W2 W3 | `size=128 MiB`, `w3_reads=100` | 10 | 7.5 min |
+| `gcs/sweep-20261213T004451Z-gcs-rtt20` (re-run 2026-12-13 with the current build; replaces `sweep-20261212T113210Z-gcs-rtt20`, built from 8da1285) | gcs / rtt20-1g | W1r W1w W2 W3 | `size=128 MiB`, `w3_reads=100` | 10 | 7.0 min |
 | `bench-20261212T114004Z-fsf-ref-rtt20-net-rtt20-1g` | s3 / rtt20-1g, `bench/run.py` | run.py W1, W2, W6 | `default` profile, `repeat=5` | - | 1.5 min |
 
 Total measured wall time 1 h 45 min (sweeps) + 1.5 min (fsf reference) +
@@ -138,14 +138,14 @@ and bytes to the default.
 | s3 | rtt80 | W1w | 160.1 MB/s (17.8%, 6.9%) | 0% | `default_block_size=8M` | 1.248 | **1.181** | 1.143 | PUT 5 → 18 | capped |
 | s3 | rtt80 | W1w | 160.1 MB/s (17.8%, 6.9%) | 0% | `default_block_size=16M` | 1.175 | **1.050** | 0.984 | PUT 5 → 10 | capped |
 | s3 | rtt80 | W1w | 160.1 MB/s (17.8%, 6.9%) | 0% | `default_block_size=32M` | 1.084 | **0.992** | 0.942 | PUT 5 → 6 | capped |
-| gcs | rtt20-1g | W1r | 112.5 MB/s (1.0%, 0.8%) | 90% | `request_size=16M` | 1.003 | **0.993** | 0.989 | GET 17 → 9 | link-bound |
-| gcs | rtt20-1g | W1r | 112.5 MB/s (1.0%, 0.8%) | 90% | `request_size=32M` | 0.995 | **0.984** | 0.979 | GET 17 → 6 | link-bound |
-| gcs | rtt20-1g | W1w | 26.8 MB/s (8.0%, 7.2%) | 21% | `open.block_size=8M` | 0.873 | **0.823** | 0.804 | PUT 10 → 18 | capped |
-| gcs | rtt20-1g | W1w | 26.8 MB/s (8.0%, 7.2%) | 21% | `open.block_size=32M` | 1.352 | **1.297** | 1.276 | PUT 10 → 6 | capped |
-| gcs | rtt20-1g | W2 | 108.4 MB/s (0.2%, 0.2%) | 87% | `request_size=16M` | 0.997 | **0.988** | 0.982 | GET 4 → 4 | same wire, link-bound |
-| gcs | rtt20-1g | W2 | 108.4 MB/s (0.2%, 0.2%) | 87% | `request_size=32M` | 0.998 | **0.985** | 0.979 | GET 4 → 4 | same wire, link-bound |
-| gcs | rtt20-1g | W3 | 5.8 MB/s (0.6%, 0.5%) | 5% | `request_size=16M` | 1.006 | **0.999** | 0.994 | GET 101 → 101 | same wire |
-| gcs | rtt20-1g | W3 | 5.8 MB/s (0.6%, 0.5%) | 5% | `request_size=32M` | 1.001 | **0.997** | 0.995 | GET 101 → 101 | same wire |
+| gcs | rtt20-1g | W1r | 113.1 MB/s (0.8%, 1.1%) | 90% | `request_size=16M` | 0.997 | **0.994** | 0.992 | GET 17 → 9 | link-bound |
+| gcs | rtt20-1g | W1r | 113.1 MB/s (0.8%, 1.1%) | 90% | `request_size=32M` | 0.997 | **0.994** | 0.992 | GET 17 → 6 | link-bound |
+| gcs | rtt20-1g | W1w | 29.1 MB/s (5.2%, 3.5%) | 23% | `open.block_size=8M` | 0.902 | **0.884** | 0.877 | PUT 10 → 18 | capped |
+| gcs | rtt20-1g | W1w | 29.1 MB/s (5.2%, 3.5%) | 23% | `open.block_size=32M` | 1.323 | **1.247** | 1.219 | PUT 10 → 6 | capped |
+| gcs | rtt20-1g | W2 | 109.0 MB/s (0.2%, 0.2%) | 87% | `request_size=16M` | 1.001 | **1.000** | 0.999 | GET 4 → 4 | same wire, link-bound |
+| gcs | rtt20-1g | W2 | 109.0 MB/s (0.2%, 0.2%) | 87% | `request_size=32M` | 1.001 | **0.995** | 0.991 | GET 4 → 4 | same wire, link-bound |
+| gcs | rtt20-1g | W3 | 5.9 MB/s (0.4%, 0.5%) | 5% | `request_size=16M` | 1.000 | **0.997** | 0.995 | GET 101 → 101 | same wire |
+| gcs | rtt20-1g | W3 | 5.9 MB/s (0.4%, 0.5%) | 5% | `request_size=32M` | 1.003 | **1.001** | 0.999 | GET 101 → 101 | same wire |
 
 ### Reading
 
@@ -197,11 +197,14 @@ and bytes to the default.
     cells); per decision 12 it must be confirmed in a fresh `--candidate
     default_block_size=32M` sweep, with its netem run, before the default
     may change.
-* **GCS** (fake-gcs-server, rtt20-1g): reads behave as S3 (link-bound W1r/W2,
-  same-wire W2/W3, fewer GETs with larger requests). Uploads are
-  server-bound at 26.8 MB/s (21% of the link; fake-gcs's resumable upload
-  takes the chunks serially): 32 MiB chunks 1.352 (lower 1.297, PUT 10 → 6),
-  8 MiB 0.873 (lower 0.823). This favours raising the 16 MiB class default
+* **GCS** (fake-gcs-server, rtt20-1g; re-run 2026-12-13 with the current
+  build, which has the F-a0-017 upload fix and A0c): reads behave as S3
+  (link-bound W1r/W2, same-wire W2/W3, fewer GETs with larger requests).
+  Uploads are server-bound at 29.1 MB/s (23% of the link; fake-gcs's
+  resumable upload takes the chunks serially): 32 MiB chunks 1.323 (lower
+  1.247, PUT 10 → 6), 8 MiB 0.902 (lower 0.884). The 8da1285 run had
+  26.8 MB/s, 1.352 (lower 1.297) and 0.873 (lower 0.823): same direction,
+  within each other's intervals. This favours raising the 16 MiB class default
   for uploads, but it is emulator behaviour; it needs a real-endpoint or at
   least a second-server check before it is used for decision 12.
 
@@ -316,10 +319,10 @@ upper confidence limit and df; rounds for a ±3% CI half-width at 90%.
 | s3 | rtt20 | W1w (cap) | 188.5 MB/s | 31.2% | 33.1% | 12 (6) | 0.454 (0.664, 5) | 0.887 (0.731) | 644 | 5 PUT | sent 128.0 / 128.0 MiB | 12/12 | 1.7-3.3 |
 | s3 | rtt80 | W1r (cap) | 260.0 MB/s | 5.6% | 5.8% | 12 (6) | 0.074 (0.108, 5) | 1.013 (0.982) | 22 | 17 GET | 128.0 / 128.0 MiB | 12/12 | 1.9-3.8 |
 | s3 | rtt80 | W1w (cap) | 160.1 MB/s | 17.8% | 6.9% | 12 (6) | 0.195 (0.285, 5) | 1.034 (0.952) | 122 | 5 PUT | sent 128.0 / 128.0 MiB | 12/12 | 2.6-3.8 |
-| gcs | rtt20-1g | W1r (LB) | 112.5 MB/s | 1.0% | 0.8% | 8 (4) | 0.012 (0.021, 3) | 1.002 (0.994) | 6 | 17 GET | 128.0 / 128.0 MiB | 0/8 | 0.5-1.9 |
-| gcs | rtt20-1g | W1w (cap) | 26.8 MB/s | 8.0% | 7.2% | 10 (5) | 0.118 (0.184, 4) | 0.982 (0.927) | 48 | 10 PUT | sent 128.0 / 128.0 MiB | 0/10 | 0.9-1.6 |
-| gcs | rtt20-1g | W2 (LB) | 108.4 MB/s | 0.2% | 0.2% | 6 (3) | 0.010 (0.020, 2) | 0.998 (0.991) | 6 | 4 GET | 128.0 / 128.0 MiB | 0/6 | 1.2-1.5 |
-| gcs | rtt20-1g | W3 | 5.8 MB/s | 0.6% | 0.5% | 6 (3) | 0.002 (0.005, 2) | 1.002 (1.000) | 4 | 101 GET | 13.5 / 12.7 MiB | 0/6 | 0.5-1.3 |
+| gcs | rtt20-1g | W1r (LB) | 113.1 MB/s | 0.8% | 1.1% | 6 (3) | 0.017 (0.037, 2) | 0.999 (0.985) | 6 | 17 GET | 128.0 / 128.0 MiB | 0/6 | 0.1-0.3 |
+| gcs | rtt20-1g | W1w (cap) | 29.1 MB/s | 5.2% | 3.5% | 10 (5) | 0.077 (0.120, 4) | 0.996 (0.959) | 24 | 10 PUT | sent 128.0 / 128.0 MiB | 0/10 | 0.5-1.6 |
+| gcs | rtt20-1g | W2 (LB) | 109.0 MB/s | 0.2% | 0.2% | 6 (3) | 0.006 (0.012, 2) | 1.000 (0.996) | 4 | 4 GET | 128.0 / 128.0 MiB | 0/6 | 1.2-1.5 |
+| gcs | rtt20-1g | W3 | 5.9 MB/s | 0.4% | 0.5% | 6 (3) | 0.004 (0.009, 2) | 1.001 (0.998) | 4 | 101 GET | 13.5 / 12.7 MiB | 0/6 | 0.4-1.2 |
 
 Calibration (pooled A/A per-pair σ, df-weighted):
 
@@ -332,7 +335,7 @@ Calibration (pooled A/A per-pair σ, df-weighted):
 | s3 rtt20-1g | 0.0469 | 34 | 0.0527 | 8.3 / 2.8 / 1.41% | 1.59% | 6 / 8 | 8 / 10 |
 | s3 rtt80-100m | 0.0220 | 25 | 0.0253 | 3.8 / 1.3 / 0.67% | 0.77% | 2 / 2 | 2 / 3 |
 | s3 uncapped W1 (server-bound, exploratory) | 0.2505 | 20 | 0.2934 | 54.0 / 16.5 / 7.94% | 9.36% | 177 / 242 | 214 / 294 |
-| gcs rtt20-1g | 0.0718 | 11 | 0.0901 | 13.8 / 4.7 / 2.31% | 2.90% | 16 / 25 | 20 / 30 |
+| gcs rtt20-1g (4 cells, 2026-12-13 re-run) | 0.0493 | 10 | 0.0628 | 9.4 / 3.2 / 1.59% | 2.03% | 8 / 12 | 10 / 15 |
 
 Derived calibration (§13 decision 10; formulas in docs/autotune/sweep.md,
 "Noise and calibration"; σ per whole iteration of 0.2-26 s):
@@ -363,7 +366,64 @@ Derived calibration (§13 decision 10; formulas in docs/autotune/sweep.md,
   them are rtt20-1g write/listing cells, which is where to look first if
   the default arm turns out to be systematically disadvantaged. No A/A
   control of the 20 S3 reference cells fell below 0.95 (lowest 0.958,
-  rtt80-100m W3c); the server-bound uncapped W1w (0.731) and gcs W1w
-  (0.927) did. The `errors` in W5d/W6 request counts are the intended
+  rtt80-100m W3c); the server-bound uncapped W1w (0.731) did (gcs W1w
+  was 0.927 in the 8da1285 run; 0.959 in the 2026-12-13 re-run). The `errors` in W5d/W6 request counts are the intended
   404s for missing keys.
+* **Azure W5/W5d `errors` (second pass, `azure/`) are benign 404 probes**
+  (explained 2026-12-12). W5 reports 2 errors per iteration and W5d 76
+  (rtt20-1g, fanout 8) / 24 (rtt80-100m, fanout 4); each equals the cell's
+  GET count. The Azure backend answers `ls` and `find` of a path below a
+  container with a LIST and, concurrently, a HEAD of the path itself, so a
+  file path costs one round trip (`crates/fsfast-azure/src/ops.rs`,
+  `ls_impl`/`find_impl`). For a directory (no blob of that name) the HEAD
+  is a 404, counted in `errors`: one per `ls`/`find` call. W5 = `ls` +
+  `find` = 2; W5d = `walk`'s `ls` of 1 + f + f² directories (73 / 21) plus
+  `find`, `glob` and `du` = 76 / 24. Live on Azurite (`stats()` deltas):
+  `ls`/`find` of a directory 2 requests, 1 error; `ls` of a file 2, 0;
+  `ls` of a container 1, 0. No retries, no iteration failed, `errors`
+  drives nothing (AIMD reacts to throttles). S3/GCS list a directory
+  without the probe, hence no errors there. Cost note, not a defect: the
+  HEAD is a billable read per listing, and Azure `walk` lists each
+  directory (152 requests per W5d iteration at fanout 8, GCS 3); see
+  docs/autotune/findings.md ("Fix-stage triage verdicts").
 
+
+## Re-runs with the current build (2026-12-13)
+
+Release `_core.abi3.so` built 2026-12-13 00:16 from the working tree on
+b80aad0 plus the W4r small-file fixes (no Rust source newer than it); no
+cargo/rustc/maturin process at the start of any run; 1-minute load at the
+starts 0.1-0.5; toxiproxy on netem slot 2.
+
+* **GCS rtt20-1g W1r/W1w/W2/W3** (`gcs/sweep-20261213T004451Z-gcs-rtt20`,
+  same arguments as the 8da1285 document it replaces, 7.0 min): the
+  rows above and `gcs/summary.md` now come from it, and
+  `baseline-summary.json` was regenerated with it (the five S3 documents
+  unchanged). Defaults: W1r 113.1 MB/s (was 112.5), W1w 29.1 (26.8), W2
+  109.0 (108.4), W3 5.9 (5.8). Upload chunk 32 MiB 1.323 (lower **1.247**),
+  8 MiB 0.902 (**0.884**); `request_size` 16/32 MiB on reads within
+  0.994-1.001. A/A σ of W1w fell from 0.118 to 0.077 (lower bound of the
+  A/A ratio 0.927 → 0.959), so the GCS pool is now σ 0.037 (df 48; was
+  0.045). Network check passed in all four cells (min TTFB 21.8-22.5 ms;
+  W1w 229 ms).
+* **SMB W1w network check with the F-a0-018 fix** (`smb/sweep-20261213T005148Z-
+  smb-w1w-recheck-rtt20`, `...005217Z-smb-w1w-recheck-rtt80`, default +
+  A/A, 6 rounds each, noise-pass scale 128 / 64 MiB): **passes in both** —
+  min per-op median write TTFB 285.7 ms against a 16 ms floor at 20 ms and
+  2,679.7 ms against 64 ms at 80 ms (before the fix: 17.1 ms and 179.7 ms,
+  i.e. about one 2 MiB chunk's transmission time). The latency is now
+  measured from the send, so it contains the RTT; at these values it is
+  dominated by the WRITE's wait behind the ~15 other 2 MiB WRITEs in flight
+  on the capped link (15 × 2 MiB at 125 MB/s ≈ 252 ms, at 12.5 MB/s ≈
+  2.5 s, plus the RTT), so the check shows that the profile and its rate
+  cap were in effect, not the RTT alone. Throughput 112.2 MB/s (90% of the
+  link) and 11.4 MB/s (91%), A/A 0.994 (lower 0.979) and 0.996 (0.984), σ
+  0.019 / 0.015. These replace the second pass's SMB W1w noise rows in
+  `smb/summary.md` (SMB pool σ 0.026 → 0.017; all-backend pool 0.040 →
+  0.037, `calibration-all-backends.json`).
+* **S3 W4r at 200 files** (comparable with the other backends): 1,915
+  files/s at rtt20-1g and 471 at rtt80-100m (W4w 1,513 / 380), from the
+  after arm of the small-file before/after run below; the 500-file
+  first-pass values above (2,312 / 579) stay as they were.
+* **Small-file before/after** for all five backends:
+  `bench/results/small-file/README.md`.

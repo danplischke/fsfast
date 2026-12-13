@@ -9,7 +9,8 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use fsfast_core::{Detail, Error, ErrorKind, Result};
 use fsfast_engine::stats::Stats;
@@ -54,6 +55,14 @@ impl Live {
         }
     }
 
+    /// Whether this connection holds a connected tree for `share`.
+    pub fn has_tree(&self, share: &str) -> bool {
+        self.trees
+            .lock()
+            .get(&share.to_ascii_lowercase())
+            .is_some_and(|c| c.initialized())
+    }
+
     /// The tree for `share`, connecting it on first use.
     ///
     /// A session expiry reported here (by TREE_CONNECT or the VNI ioctl, the
@@ -61,6 +70,12 @@ impl Live {
     /// for later requests: the slot then reconnects with a new session
     /// instead of failing every tree connect on the dead one (V-TLA-002).
     pub async fn tree(&self, cfg: &SmbConfig, share: &str) -> Result<Arc<Tree>> {
+        self.tree_fresh(cfg, share).await.map(|(t, _)| t)
+    }
+
+    /// [`Live::tree`], and whether this call found the share not connected
+    /// yet (so that it was connected now, by this call or a concurrent one).
+    pub async fn tree_fresh(&self, cfg: &SmbConfig, share: &str) -> Result<(Arc<Tree>, bool)> {
         let r = self.tree_inner(cfg, share).await;
         if let Err(e) = &r
             && session_gone(e)
@@ -71,13 +86,14 @@ impl Live {
         r
     }
 
-    async fn tree_inner(&self, cfg: &SmbConfig, share: &str) -> Result<Arc<Tree>> {
+    async fn tree_inner(&self, cfg: &SmbConfig, share: &str) -> Result<(Arc<Tree>, bool)> {
         let cell = self
             .trees
             .lock()
             .entry(share.to_ascii_lowercase())
             .or_default()
             .clone();
+        let fresh = !cell.initialized();
         let tree = cell
             .get_or_try_init(|| async {
                 session::tree_connect(&self.conn, &self.crypto, cfg, share)
@@ -93,7 +109,7 @@ impl Live {
                 .get_or_try_init(|| session::validate_negotiate(&self.conn, &self.crypto, &tree))
                 .await?;
         }
-        Ok(tree)
+        Ok((tree, fresh))
     }
 
     /// Forget `tree`, the tree of `share` the server disconnected.
@@ -119,7 +135,9 @@ impl Live {
 #[derive(Default)]
 struct Slot {
     current: RwLock<Option<Arc<Live>>>,
-    connecting: tokio::sync::Mutex<()>,
+    /// Held while connecting. The flag records that a background attempt
+    /// ([`Client::warm`]) failed and no operation has accounted for it yet.
+    connecting: tokio::sync::Mutex<bool>,
 }
 
 impl Slot {
@@ -137,6 +155,16 @@ pub(crate) struct Client {
     pub cfg: Arc<SmbConfig>,
     slots: Vec<Slot>,
     pub stats: Arc<Stats>,
+    /// This client, for the background task of [`Client::warm`].
+    me: Weak<Client>,
+    /// Whether the other slots were started since the last `close`.
+    warming: AtomicBool,
+    /// Shares a tree was connected for since the last `close` (lowercase
+    /// name to name): background connections connect them too.
+    shares: Mutex<HashMap<String, String>>,
+    /// Bumped by `close`: a background connection established across a
+    /// `close` is discarded instead of installed.
+    epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for Client {
@@ -258,13 +286,17 @@ pub(crate) fn status_of(e: &Error) -> Option<NtStatus> {
 
 impl Client {
     /// A pool for `cfg` (nothing connects until first use).
-    pub fn new(cfg: SmbConfig) -> Client {
+    pub fn new(cfg: SmbConfig) -> Arc<Client> {
         let n = cfg.connections.max(1);
-        Client {
+        Arc::new_cyclic(|me| Client {
             cfg: Arc::new(cfg),
             slots: (0..n).map(|_| Slot::default()).collect(),
             stats: Arc::new(Stats::new()),
-        }
+            me: me.clone(),
+            warming: AtomicBool::new(false),
+            shares: Mutex::new(HashMap::new()),
+            epoch: AtomicU64::new(0),
+        })
     }
 
     /// Put `live` in the first slot (unit tests against the fake server).
@@ -275,7 +307,120 @@ impl Client {
 
     /// Establish (or reuse) the connection of the first slot.
     pub async fn connect(&self) -> Result<()> {
-        self.live_in(&self.slots[0]).await.map(|_| ())
+        self.live_in(&self.slots[0]).await?;
+        self.warm();
+        Ok(())
+    }
+
+    /// Connect the slots that are not connected yet in the background (and,
+    /// on each, the trees of the shares used so far, see
+    /// [`Client::note_share`]), once per pool lifetime; called after a
+    /// connection authenticated.
+    ///
+    /// Paths are pinned to slots, so without this the first batch on a
+    /// fresh instance (after a first small operation, or the constructor's
+    /// `register_session`) paid TCP + NEGOTIATE + SESSION_SETUP +
+    /// TREE_CONNECT (~4-5 round trips) inside it on every other slot: W4r at
+    /// 80 ms RTT ran at ~290 files/s instead of ~520 with all slots open.
+    /// Starting only after a successful logon means bad credentials never
+    /// cost more than one failed logon (account lockout). Each background
+    /// attempt is single-shot and its failure is ignored: the slot stays
+    /// lazy and connects (with retries) on use; an operation that waited
+    /// for the failed attempt counts it as its own first attempt.
+    fn warm(&self) {
+        // Called on every operation: a plain load first keeps the shared
+        // cache line read-only once warming started.
+        if self.slots.len() < 2
+            || self.warming.load(Ordering::Relaxed)
+            || self.warming.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let Some(me) = self.me.upgrade() else { return };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let epoch = self.epoch.load(Ordering::Acquire);
+        rt.spawn(async move {
+            let jobs = (0..me.slots.len()).map(|i| me.warm_slot(i, epoch));
+            futures::future::join_all(jobs).await;
+        });
+    }
+
+    /// The slot's connection holds the lock while it is set up, so an
+    /// operation arriving meanwhile waits for it instead of opening a
+    /// second session.
+    async fn warm_slot(&self, i: usize, epoch: u64) {
+        let slot = &self.slots[i];
+        let live = match slot.live() {
+            Some(l) => l,
+            None => {
+                let mut failed = slot.connecting.lock().await;
+                match slot.live() {
+                    Some(l) => l,
+                    None => {
+                        let live = match self.establish().await {
+                            Ok(l) => Arc::new(l),
+                            Err(e) => {
+                                tracing::debug!(host = %self.cfg.host, slot = i, error = %e, "background SMB connection failed");
+                                *failed = true;
+                                return;
+                            }
+                        };
+                        if self.epoch.load(Ordering::Acquire) != epoch {
+                            // `close` ran meanwhile: do not resurrect the pool.
+                            session::logoff(&live.conn, &live.crypto).await;
+                            live.conn.kill("closed by the client");
+                            return;
+                        }
+                        crate::conn::tla_event!(ev = "connect", conn = live.conn.shared.id);
+                        *slot.current.write() = Some(live.clone());
+                        live
+                    }
+                }
+            }
+        };
+        // Read after the install: a share noted before this sees the
+        // connection is connected here, one noted after by `note_share`.
+        let shares: Vec<String> = self.shares.lock().values().cloned().collect();
+        for share in shares {
+            if let Err(e) = live.tree(&self.cfg, &share).await {
+                tracing::debug!(share, slot = i, error = %e, "background tree connect failed");
+            }
+        }
+    }
+
+    /// `share` was just connected (successfully) on some connection: the
+    /// first time per pool lifetime, connect its tree on every other live
+    /// connection in the background, and remember it for connections that
+    /// [`Client::warm`] is still setting up. Only shares that connected are
+    /// noted, so a mistyped share costs no round trips on the other slots.
+    fn note_share(&self, share: &str) {
+        if self.slots.len() < 2 {
+            return;
+        }
+        {
+            let mut shares = self.shares.lock();
+            let key = share.to_ascii_lowercase();
+            if shares.contains_key(&key) {
+                return;
+            }
+            shares.insert(key, share.to_owned());
+        }
+        let Some(me) = self.me.upgrade() else { return };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let share = share.to_owned();
+        rt.spawn(async move {
+            let lives = me.live_connections();
+            let jobs = lives.iter().map(|l| l.tree(&me.cfg, &share));
+            for r in futures::future::join_all(jobs).await {
+                if let Err(e) = r {
+                    tracing::debug!(share, error = %e, "background tree connect failed");
+                }
+            }
+        });
     }
 
     /// The live connection serving `key` (a path).
@@ -309,11 +454,23 @@ impl Client {
         if let Some(l) = slot.live() {
             return Ok(l);
         }
-        let _guard = slot.connecting.lock().await;
+        let (mut bg_failed, waited) = match slot.connecting.try_lock() {
+            Ok(g) => (g, false),
+            Err(_) => (slot.connecting.lock().await, true),
+        };
         if let Some(l) = slot.live() {
             return Ok(l);
         }
-        let live = Arc::new(self.establish_with_retries().await?);
+        // A background attempt that failed while this operation waited for
+        // it was this operation's first attempt: go on with the retries, so
+        // warming never adds a whole attempt to a failing slot's latency.
+        // (A failure nobody waited for is stale: start afresh.)
+        let first = if std::mem::take(&mut *bg_failed) && waited {
+            u32::from(self.cfg.register_session_retries > 0)
+        } else {
+            0
+        };
+        let live = Arc::new(self.establish_with_retries(first).await?);
         crate::conn::tla_event!(ev = "connect", conn = live.conn.shared.id);
         *slot.current.write() = Some(live.clone());
         Ok(live)
@@ -322,9 +479,15 @@ impl Client {
     /// fsspec's `_connect` loop: `register_session_retries` extra attempts
     /// with exponentially growing waits; authentication failures and invalid
     /// configurations fail at once.
-    async fn establish_with_retries(&self) -> Result<Live> {
+    /// `first` attempts already failed (a background attempt, see
+    /// `live_in`): wait as after them, then go on.
+    async fn establish_with_retries(&self, first: u32) -> Result<Live> {
         let retries = self.cfg.register_session_retries.max(0) as u32;
-        let mut attempt = 0u32;
+        let mut attempt = first.min(retries);
+        if attempt > 0 {
+            self.stats.add_retry();
+            tokio::time::sleep(self.cfg.retry_wait(attempt - 1)).await;
+        }
         loop {
             match self.establish().await {
                 Ok(l) => return Ok(l),
@@ -391,7 +554,11 @@ impl Client {
     /// An operation context for path `p`.
     pub async fn ctx(&self, p: &SmbPath) -> Result<Ctx> {
         let live = self.live_for(&p.name).await?;
-        let tree = live.tree(&self.cfg, &p.share).await?;
+        self.warm();
+        let (tree, fresh) = live.tree_fresh(&self.cfg, &p.share).await?;
+        if fresh {
+            self.note_share(&p.share);
+        }
         Ok(Ctx { live, tree })
     }
 
@@ -399,7 +566,11 @@ impl Client {
     /// shares), on the connection of `a`.
     pub async fn ctx_pair(&self, a: &SmbPath, b: &SmbPath) -> Result<(Ctx, Ctx)> {
         let live = self.live_for(&a.name).await?;
-        let ta = live.tree(&self.cfg, &a.share).await?;
+        self.warm();
+        let (ta, fresh) = live.tree_fresh(&self.cfg, &a.share).await?;
+        if fresh {
+            self.note_share(&a.share);
+        }
         let tb = live.tree(&self.cfg, &b.share).await?;
         Ok((
             Ctx {
@@ -468,8 +639,14 @@ impl Client {
     /// Disconnect everything (TREE_DISCONNECT, LOGOFF, close the sockets).
     /// The pool reconnects on next use.
     pub async fn close(&self) {
+        // Background connections still being set up are discarded, and the
+        // next use starts warming again.
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.warming.store(false, Ordering::Release);
+        self.shares.lock().clear();
         for s in &self.slots {
-            let _guard = s.connecting.lock().await;
+            let mut bg_failed = s.connecting.lock().await;
+            *bg_failed = false;
             let Some(live) = s.current.write().take() else {
                 continue;
             };

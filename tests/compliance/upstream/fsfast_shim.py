@@ -259,17 +259,19 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
                     item.add_marker(pytest.mark.xfail(reason=f"[fsfast triage] {reason}", strict=False))
                 break
     config._fsfast_triage_used = used  # type: ignore[attr-defined]
+    config._fsfast_triage_files = {str(item.path) for item in items}  # type: ignore[attr-defined]
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter, config: pytest.Config) -> None:
-    """List triage entries that matched no collected test (stale entries,
-    or tests not selected in this run)."""
+    """List triage entries that matched no collected test of a module this
+    run collected (stale entries, or tests deselected with ``-k``)."""
     used = getattr(config, "_fsfast_triage_used", None)
     if used is None:
         return
     import triage
 
-    unused = sorted(set(triage.TABLE.get(SUITE, {})) - used)
+    files = getattr(config, "_fsfast_triage_files", set())
+    unused = triage.stale(triage.TABLE.get(SUITE, {}), used, files)
     if unused:
         terminalreporter.write_sep("-", f"fsfast triage: {len(unused)} entries matched no collected test")
         for key in unused:

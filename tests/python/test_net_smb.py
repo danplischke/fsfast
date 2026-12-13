@@ -134,6 +134,58 @@ def test_paths(path):
     assert fsfast.SMBFileSystem.root_marker == RefSMB.root_marker
 
 
+def test_share_relative_path_normalises_to_the_rooted_form():
+    # fsspec's smb cannot use "share/dir" (it builds the UNC path
+    # \\hostshare\dir); fsfast accepts it and names it like "/share/dir",
+    # which is what every listing returns.
+    strip = fsfast.SMBFileSystem._strip_protocol
+    assert strip("data/x/b") == "/data/x/b" == strip("/data/x/b")
+    assert strip("data/x/") == "/data/x/"
+    assert strip("data") == "/data"
+    assert strip("smb://host/data/x") == "/data/x"
+    assert strip("") == ""
+    assert fsfast.SMBFileSystem._parent("data/x/b") == "/data/x"
+
+
+@needs_service
+@pytest.mark.parametrize("deep", [False, True])
+def test_recursive_rm_of_a_share_relative_path(env, deep):
+    # "data/x" (no leading "/") once failed with STATUS_DIRECTORY_NOT_EMPTY:
+    # find named the children "/data/x/..." but kept the root as given, so the
+    # deepest-first expansion removed the root first.
+    b, _ref, fast, roots = env
+    rooted = b.new_root(fast)
+    roots.append(rooted)
+    rel = rooted.lstrip("/")
+    leaf = f"{rel}/b/c/d" if deep else f"{rel}/b"
+    fast.makedirs(leaf)
+    if deep:
+        fast.pipe_file(f"{rel}/b/f.txt", b"x")
+    assert fast.find(rel, withdirs=True) == fast.find(rooted, withdirs=True)
+    assert fast.info(rel)["name"] == fast.info(rooted)["name"]
+    assert fast.ls(rel, detail=False) == fast.ls(rooted, detail=False)
+    fast.rm(rel, recursive=True)
+    assert not fast.exists(rooted)
+
+
+@needs_service
+def test_async_recursive_rm_of_a_share_relative_path(env):
+    import asyncio
+
+    b, _ref, fast, roots = env
+    rooted = b.new_root(fast)
+    roots.append(rooted)
+    rel = rooted.lstrip("/")
+    fast.makedirs(f"{rel}/b/c")
+
+    async def go():
+        afs = fsfast.SMBFileSystem(asynchronous=True, skip_instance_cache=True, **opts())
+        await afs._rm(rel, recursive=True)
+
+    asyncio.run(go())
+    assert not fast.exists(rooted)
+
+
 def test_constructor_validation():
     with pytest.raises(ValueError):
         fsfast.SMBFileSystem("127.0.0.1", register_session_retry_wait=-1, skip_instance_cache=True)

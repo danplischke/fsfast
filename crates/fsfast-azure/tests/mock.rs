@@ -273,3 +273,55 @@ async fn live_hints_equal_the_copied_values() {
         }
     }
 }
+
+/// Arrival times of requests at a mock whose replies all take `delay`;
+/// `reads` small blobs are fetched at once through a fresh instance.
+/// Returns how many requests reached the server before the first reply
+/// could have come back, i.e. what the client let into flight at once.
+async fn first_wave(extra: &[(&str, Value)], reads: usize) -> usize {
+    let delay = std::time::Duration::from_millis(400);
+    let arrivals: Arc<parking_lot::Mutex<Vec<std::time::Instant>>> = Arc::default();
+    let a2 = arrivals.clone();
+    let mock = Mock::start(move |_s: &Seen| {
+        a2.lock().push(std::time::Instant::now());
+        Reply::new(206)
+            .header("content-range", "bytes 0-15/16")
+            .header("etag", "\"0x1\"")
+            .header("last-modified", "Tue, 24 Nov 2026 17:27:28 GMT")
+            .header("x-ms-blob-type", "BlockBlob")
+            .body(&b"0123456789abcdef"[..])
+            .delay(delay)
+    })
+    .await;
+    let fs = fs(&mock, extra);
+    let futs: Vec<_> = (0..reads)
+        .map(|i| {
+            let fs = &fs;
+            async move {
+                fs.cat_file(&format!("c/f{i}"), fsfast_core::ByteRange::Full)
+                    .await
+            }
+        })
+        .collect();
+    for r in futures::future::join_all(futs).await {
+        assert_eq!(r.unwrap().len(), 16);
+    }
+    let a = arrivals.lock();
+    let t0 = *a.iter().min().unwrap();
+    a.iter()
+        .filter(|t| t.duration_since(t0) < delay / 2)
+        .count()
+}
+
+/// W4r (many small `cat` calls on a fresh instance): the per-host limit
+/// starts at its ceiling (64, as S3), so 64 small GETs go out in the first
+/// round trip instead of 16 followed by a slow +1-per-window ramp. An
+/// explicit `limit_per_host` stays a ceiling for the first wave too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_instance_starts_with_64_requests_per_host() {
+    assert_eq!(first_wave(&[], 64).await, 64);
+    assert_eq!(
+        first_wave(&[("limit_per_host", Value::Int(8))], 32).await,
+        8
+    );
+}

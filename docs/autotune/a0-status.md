@@ -67,7 +67,7 @@ per-client until A2b, so no registry is shared across a fork yet.
 | id | status |
 |---|---|
 | F-a0-002, 003, 004, 005, 006, 011, 012, 013 | fixed, each checked red/green by an independent verifier |
-| F-a0-014 (SMB `pipe_file` counts `bytes_written` twice) | open, low |
+| F-a0-014 (SMB `pipe_file` counts `bytes_written` twice) | fixed test-first (`f_a0_014_pipe_file_counts_bytes_written_once`, 2026-12-12) |
 | F-a0-015 (guarded range plan overflows on open-ended ranges) | fixed test-first in `a0b-adr-steps` |
 | F-a0-001; unpickled-file provenance; NOTE-a0a-1/2/3; REV-GAP-2; OBS-1/2/3 | judged not bugs; recorded in `findings.md` "Fix-stage triage verdicts" |
 
@@ -126,7 +126,7 @@ Final state of the exit criteria:
   live hints (ADR note 14); deferred to A1.
 - No Python transcript reaches the S3 per-open `block_size` override; only
   the Rust `live_hints` tests cover per-open overrides.
-- F-a0-014 (SMB `pipe_file` counts `bytes_written` twice) is open, low.
+- F-a0-014 (SMB `pipe_file` counts `bytes_written` twice): fixed 2026-12-12.
 - Owner decisions 8 (concurrency options are ceilings; `ConcurrencyPins`
   is now `ceiling`) and 12 (default sizes may change in A0c, gated on the
   sweep and netem run, with a release note) were decided on 2026-12-11.
@@ -155,27 +155,59 @@ F-a0-018 (SMB write TTFB measured from the wait; fixed).
 Remaining, with reasons:
 - `sch_netem` validation: the kernel here has no `CONFIG_NET_SCH_NETEM`
   and no module loading; needs another runner (every run used toxiproxy).
-- GCS rtt20-1g W1r/W1w/W2/W3 come from the 11:32 document built from
-  8da1285 (before the F-a0-017 fix); re-run with the current build before
-  using the GCS pool or the 32 MiB upload-chunk flag.
-- GCS 32 MiB upload chunks look better on fake-gcs (lower 1.297 / 1.056);
+- GCS rtt20-1g W1r/W1w/W2/W3: re-run 2026-12-13 with the current build
+  (`gcs/sweep-20261213T004451Z-gcs-rtt20` replaces the 8da1285 document;
+  summaries and `baseline-summary.json` regenerated). Defaults within 2% of
+  the old run except W1w (26.8 → 29.1 MB/s), GCS pooled σ 0.045 → 0.037.
+- GCS 32 MiB upload chunks look better on fake-gcs (lower 1.247 at
+  rtt20-1g in the re-run, was 1.297; 1.056 at rtt80-100m);
   emulator-only, needs a real or second server, then a `--candidate` sweep
   and netem run (decision 12).
-- SMB W1w network checks need re-running with the F-a0-018 fix before
-  they count as evidence; SMB metadata compounds and SFTP record no TTFB,
-  so their network check cannot pass (recording one is open).
-- Small-file `cat` at 80 ms is 115-291 files/s on GCS/Azure/SMB/SFTP; the
-  S3 comparison (579) is at another scale and build and must be re-run at
-  200 files before drawing conclusions; worth its own investigation.
+- SMB W1w network check re-run 2026-12-13 with the F-a0-018 fix: passes
+  at both profiles (min write TTFB 285.7 ms / 2,680 ms against 16 / 64 ms
+  floors; mostly link queueing behind the WRITEs in flight, so it shows
+  the profile and rate cap, not the RTT alone). SMB metadata compounds
+  and SFTP still record no TTFB, so their network check cannot pass
+  (recording one is open).
+- Small-file `cat`: fixed 2026-12-13 (GCS/Azure start at 64 connections,
+  SMB connects its other slots in the background, SFTP READ sizing and 64
+  files in flight). Paired before/after at 200 files on all five backends
+  (`bench/results/small-file/`): at rtt80-100m W4r GCS 219 → 488 files/s
+  (lower bound of the ratio 2.21), Azure 209 → 472 (2.24), SMB 287 → 454
+  (1.54), SFTP 115 → 302 (2.62); S3 at 200 files 471 (unchanged, no code
+  change). W4w and rtt20-1g also improve (lower bounds 1.35-2.58) except
+  GCS rtt20-1g W4w (fake-gcs-bound, 0.999). Not changed in this wave: the
+  shared AIMD slow-start and the `run_batch` refill.
+- Small-file wave review (2026-12-13): F-a0-020 (SFTP read fan-out
+  exceeded `max_inflight`; medium) and F-a0-021 (SMB warm-up: trees not
+  pre-connected after `connect()`, mistyped share latched warming, failed
+  background attempt delayed a waiting operation; low) fixed test-first.
+  SFTP W1r/W2/W3 re-measured before/after at both profiles: unchanged
+  (lower bounds 0.992-1.000). Docs corrected: S3 rtt80-100m W4w was
+  CPU-contended in all rounds; the SFTP 32-vs-64 figure (~170 files/s) is
+  an unrecorded diagnosis run; `SMBFileSystem._strip_protocol("data/x")`
+  returning `/data/x` is listed as a deliberate divergence. Open: the
+  SFTP batch concurrency's own share of the 115 → 302 files/s gain has no
+  recorded A/B cell (it is a fixed default, not a user option); SMB
+  handle hints still come from the negotiated shape, so fsfast-py's direct
+  `cat_file` fans SMB reads out by the filesystem's 64, not by
+  `max_inflight` (16); the credit window bounds it, unmeasured whether
+  this matters (same pattern as F-a0-020, not changed here).
 - Not swept: intermediate √2 ladder points, 2-knob grids, `max_concurrency`
   for S3/GCS, Azure `upload_concurrency`/`request_size`, SMB
   `max_credits`/`connections`/`enc`, `smb-inflight-rtt80` (killed by the
   runner's time limit), SFTP knobs at rtt80-100m (link-bound).
-- Azure W5/W5d error counts are unexplained (presumably Azurite 404s on
-  directory probes; W6 errors are the expected missing-key lookups).
+- Azure W5/W5d error counts: explained 2026-12-12. Each is the 404 of the
+  HEAD that Azure `ls`/`find` sends next to its LIST, one per directory
+  listing (W5 2, W5d 76 / 24); benign (baseline-report.md, findings.md
+  triage verdicts). W6 errors are the expected missing-key lookups.
 - SMB recursive `rm` of a share-relative path without the leading `/`
-  fails (`STATUS_DIRECTORY_NOT_EMPTY`); the reference cannot use that path
-  form at all. Open, low (docs/BENCHMARKS.md).
+  (F-a0-019): fixed test-first 2026-12-12; `data/x` now names the same
+  entry as `/data/x` (the reference cannot use that form at all).
+- The six "stale" `test_sftp.py` triage entries were not stale: they skip
+  nine tests in the `fsspec-net` run (all nine fail for the recorded
+  reasons without them). The shim no longer lists entries for modules a
+  run did not collect (docs/dev/compliance.md).
 
 ## A0c (Python S3 and GCS `open()` size defaults), 2026-12-12
 

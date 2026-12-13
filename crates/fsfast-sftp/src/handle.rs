@@ -30,6 +30,7 @@ use std::task::{Context, Poll};
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use fsfast_core::{
     Error, ErrorKind, FileInfo, IoHints, ReadHandle, Result, WriteHandle, async_trait,
@@ -44,15 +45,17 @@ use crate::session::{PendingCall, RawReply, ReadReply, Session, read_reply, stat
 pub const INITIAL_WINDOW: usize = 8;
 
 /// One READ in flight.
-struct ReadFut {
+struct ReadFut<'a> {
     off: u64,
     len: u32,
     /// Issued past the expected end (see [`ReadPipeline::hint`]).
     probe: bool,
     call: PendingCall,
+    /// This READ's share of the handle's budget, returned with the reply.
+    _permit: Option<SemaphorePermit<'a>>,
 }
 
-impl Future for ReadFut {
+impl Future for ReadFut<'_> {
     type Output = (u64, u32, bool, Result<RawReply>);
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -85,8 +88,11 @@ pub struct ReadPipeline<'a> {
     emit: u64,
     eof: Option<u64>,
     redo: VecDeque<(u64, u32)>,
-    inflight: FuturesUnordered<ReadFut>,
+    inflight: FuturesUnordered<ReadFut<'a>>,
     done: BTreeMap<u64, Payload>,
+    /// READs in flight over all pipelines of one handle (see
+    /// [`SftpReadHandle`]); `None`: only this pipeline's window limits.
+    budget: Option<&'a Semaphore>,
 }
 
 impl<'a> ReadPipeline<'a> {
@@ -117,7 +123,15 @@ impl<'a> ReadPipeline<'a> {
             redo: VecDeque::new(),
             inflight: FuturesUnordered::new(),
             done: BTreeMap::new(),
+            budget: None,
         }
+    }
+
+    /// Take a permit of `budget` for every READ, so that concurrent
+    /// pipelines together keep at most its size in flight.
+    pub(crate) fn with_budget(mut self, budget: &'a Semaphore) -> Self {
+        self.budget = Some(budget);
+        self
     }
 
     /// Read until the server reports EOF (up to `end`), expecting the data
@@ -131,7 +145,13 @@ impl<'a> ReadPipeline<'a> {
         self.eof.map_or(self.end, |e| e.min(self.end))
     }
 
-    fn issue(&mut self, off: u64, len: u32, probe: bool) -> Result<()> {
+    fn issue(
+        &mut self,
+        off: u64,
+        len: u32,
+        probe: bool,
+        permit: Option<SemaphorePermit<'a>>,
+    ) -> Result<()> {
         let call = self.session.start_call(&Request::Read {
             handle: self.handle.clone(),
             offset: off,
@@ -145,20 +165,46 @@ impl<'a> ReadPipeline<'a> {
             len,
             probe,
             call,
+            _permit: permit,
         });
         Ok(())
     }
 
-    fn fill(&mut self) -> Result<()> {
+    /// A permit of the shared budget for one more READ: `Ok(None)` without
+    /// a budget, `Err(())` when none is free and this pipeline already has
+    /// READs out (it will be back when one of them returns). A pipeline
+    /// with nothing in flight waits for one, so it always makes progress.
+    async fn permit(&self) -> Result<Option<SemaphorePermit<'a>>, ()> {
+        let Some(b) = self.budget else {
+            return Ok(None);
+        };
+        match b.try_acquire() {
+            Ok(p) => Ok(Some(p)),
+            Err(_) if self.inflight.is_empty() => Ok(b.acquire().await.ok()),
+            Err(_) => Err(()),
+        }
+    }
+
+    async fn fill(&mut self) -> Result<()> {
         let window = self
             .window
             .load(Ordering::Relaxed)
             .clamp(1, self.max_window);
         while self.inflight.len() < window {
-            if let Some((off, len)) = self.redo.pop_front() {
-                if off < self.limit() {
-                    self.issue(off, len, false)?;
-                }
+            // Drop queued "rest" requests that start past the end.
+            while self
+                .redo
+                .front()
+                .is_some_and(|(off, _)| *off >= self.limit())
+            {
+                self.redo.pop_front();
+            }
+            if let Some(&(off, len)) = self.redo.front() {
+                let Ok(permit) = self.permit().await else {
+                    break;
+                };
+                self.redo.pop_front();
+                self.issue(off, len, false, permit)?;
                 continue;
             }
             let limit = self.limit();
@@ -169,10 +215,23 @@ impl<'a> ReadPipeline<'a> {
             if probe && self.probes > 0 {
                 break;
             }
-            let len = (limit - self.next).min(self.chunk as u64) as u32;
+            let Ok(permit) = self.permit().await else {
+                break;
+            };
+            // A READ inside the expected size stops at `hint`, so the probe
+            // goes out at the expected end in the same round trip. Without
+            // this a whole-file read of a file smaller than a chunk asked for
+            // a full chunk, got a short reply and needed a third round trip
+            // (after STAT+OPEN and READ) for a "fetch the rest" READ that
+            // only returned EOF.
+            let mut len = (limit - self.next).min(self.chunk as u64);
+            if !probe {
+                len = len.min(self.hint - self.next);
+            }
+            let len = len as u32;
             let off = self.next;
             self.next += u64::from(len);
-            self.issue(off, len, probe)?;
+            self.issue(off, len, probe, permit)?;
         }
         Ok(())
     }
@@ -188,7 +247,7 @@ impl<'a> ReadPipeline<'a> {
                 self.emit += p.len() as u64;
                 return Ok(Some(p));
             }
-            self.fill()?;
+            self.fill().await?;
             let next = match self.session.request_timeout() {
                 Some(d) => tokio::time::timeout(d, self.inflight.next())
                     .await
@@ -312,6 +371,16 @@ pub struct SftpReadHandle {
     /// where `read_at` expects the data to end, so reads inside the file
     /// are fully pipelined and only reads past it probe for more.
     known_size: AtomicU64,
+    /// READs in flight over all of this handle's pipelines: `max_inflight`
+    /// is a per-transfer cap, and callers that split one large read into
+    /// many concurrent `read_at` calls (fsfast-py's direct `cat_file` and
+    /// guarded `cat_ranges` fan out by the filesystem's batch concurrency,
+    /// 64) would otherwise multiply it by their fan-out.
+    budget: Semaphore,
+    /// Concurrent `read_at` calls (the handle's `io_hints().max_concurrency`):
+    /// each assembles its range in one buffer, so this bounds the memory a
+    /// wide fan-out holds while it waits for its share of `budget`.
+    calls: Semaphore,
 }
 
 /// How far `current_size` reads to find the length of a file that reports
@@ -347,6 +416,8 @@ impl SftpReadHandle {
             closed: AtomicBool::new(false),
             stats,
             windows: None,
+            budget: Semaphore::new(max_inflight.max(1)),
+            calls: Semaphore::new(read_at_calls(max_inflight)),
         }
     }
 
@@ -381,6 +452,7 @@ impl SftpReadHandle {
             &self.window,
             self.max_inflight,
         )
+        .with_budget(&self.budget)
         .until_eof(self.info.size.min(end))
     }
 
@@ -405,7 +477,15 @@ impl SftpReadHandle {
             &self.window,
             self.max_inflight,
         )
+        .with_budget(&self.budget)
     }
+}
+
+/// Concurrent `read_at` calls one handle serves (and advertises as its
+/// `io_hints().max_concurrency`): a few calls of 16 chunks keep the window
+/// full.
+fn read_at_calls(max_inflight: usize) -> usize {
+    (max_inflight / 16).max(2)
 }
 
 #[async_trait]
@@ -420,7 +500,7 @@ impl ReadHandle for SftpReadHandle {
             // Each read_at pipelines internally; a few concurrent read_at
             // calls of 16 chunks keep the window full.
             request_size: chunk * 16,
-            max_concurrency: (self.max_inflight / 16).max(2),
+            max_concurrency: read_at_calls(self.max_inflight),
             coalesce_gap: chunk as u64,
             max_coalesced: (chunk * 32) as u64,
         }
@@ -443,6 +523,12 @@ impl ReadHandle for SftpReadHandle {
         if offset >= end {
             return Ok(Bytes::new());
         }
+        // Wait for a turn before anything is allocated (see `calls`).
+        let _turn = self
+            .calls
+            .acquire()
+            .await
+            .map_err(|_| Error::invalid_input("read on a closed SFTP handle"))?;
         let known = self.known_size.load(Ordering::Relaxed);
         let t = std::time::Instant::now();
         let r = ReadPipeline::new(
@@ -454,6 +540,7 @@ impl ReadHandle for SftpReadHandle {
             &self.window,
             self.max_inflight,
         )
+        .with_budget(&self.budget)
         .until_eof(known.min(end))
         .collect()
         .await;
@@ -1222,6 +1309,264 @@ mod tests {
         }
         drop(h);
         server.abort();
+    }
+
+    /// A well-behaved server holding `real` bytes that records `(offset,
+    /// len)` of each READ it saw. It holds back its first reply until
+    /// `together` READs arrived (or 2 s passed) and answers at once after
+    /// that; the flag says whether `together` READs were there before the
+    /// first reply, i.e. went out in the same round trip.
+    async fn recorded_reads_to_eof_held(
+        real: usize,
+        announced: u64,
+        chunk: usize,
+        together: usize,
+    ) -> (u32, Vec<(u64, u32)>, bool) {
+        let content: Vec<u8> = (0..real as u32).map(|i| (i % 251) as u8).collect();
+        let expect = content.clone();
+        let (tx, rx, mut srx, stx) = pair();
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<(u64, u32)>();
+        let (together_tx, together_rx) = oneshot::channel::<bool>();
+        let server = tokio::spawn(async move {
+            let mut buf = BytesMut::new();
+            next_req(&mut srx, &mut buf).await.unwrap();
+            stx.send(
+                Version {
+                    version: 3,
+                    extensions: vec![],
+                }
+                .encode(),
+            )
+            .unwrap();
+            let answer = |id: u32, r: Request| match r {
+                Request::Read { offset, len, .. } => {
+                    let off = offset as usize;
+                    if off >= content.len() {
+                        Reply::Status(Status::new(status::EOF)).encode(id)
+                    } else {
+                        let n = (len as usize).min(content.len() - off);
+                        Reply::Data(crate::proto::Payload::from_bytes(Bytes::copy_from_slice(
+                            &content[off..off + n],
+                        )))
+                        .encode(id)
+                    }
+                }
+                _ => Reply::Status(Status::new(status::OK)).encode(id),
+            };
+            let record = |r: &Request| {
+                if let Request::Read { offset, len, .. } = r {
+                    let _ = seen_tx.send((*offset, *len));
+                }
+            };
+            // Hold replies until `together` requests are in (or 2 s pass).
+            let mut held: Vec<(u32, Request)> = Vec::new();
+            while held.len() < together {
+                let p = if held.is_empty() {
+                    next_req(&mut srx, &mut buf).await
+                } else {
+                    tokio::time::timeout(Duration::from_secs(2), next_req(&mut srx, &mut buf))
+                        .await
+                        .unwrap_or(None)
+                };
+                let Some(p) = p else { break };
+                let (id, r) = Request::decode(p).unwrap();
+                record(&r);
+                held.push((id, r));
+            }
+            let _ = together_tx.send(held.len() >= together);
+            for (id, r) in held {
+                let _ = stx.send(answer(id, r));
+            }
+            while let Some(p) = next_req(&mut srx, &mut buf).await {
+                let (id, r) = Request::decode(p).unwrap();
+                record(&r);
+                let _ = stx.send(answer(id, r));
+            }
+        });
+        let s = Session::start(
+            tx,
+            rx,
+            SessionOptions {
+                read_chunk: Some(chunk),
+                ..Default::default()
+            },
+            "t".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let chunk = s.read_chunk() as u32;
+        let h = SftpReadHandle::new(
+            Lease::new(s),
+            Bytes::from_static(b"H"),
+            FileInfo::file("/f", announced),
+            16,
+            Arc::new(Stats::new()),
+        );
+        let got = h.pipeline_to_eof(0, None).collect().await.unwrap();
+        assert_eq!(&got[..], &expect[..], "real {real} announced {announced}");
+        drop(h);
+        server.abort();
+        let together_ok = together_rx.await.unwrap_or(false);
+        let mut seen = Vec::new();
+        while let Ok(r) = seen_rx.try_recv() {
+            seen.push(r);
+        }
+        (chunk, seen, together_ok)
+    }
+
+    /// [`recorded_reads_to_eof_held`] answering every READ at once.
+    async fn recorded_reads_to_eof(
+        real: usize,
+        announced: u64,
+        chunk: usize,
+    ) -> (u32, Vec<(u64, u32)>) {
+        let (c, seen, _) = recorded_reads_to_eof_held(real, announced, chunk, 1).await;
+        (c, seen)
+    }
+
+    /// Reading a small file to EOF (`cat_file`) costs one round trip of
+    /// READs: one READ of exactly the size seen at open plus the EOF probe
+    /// right behind it, both sent together. Asking for a whole chunk first
+    /// made the reply short, and the "fetch the rest" READ after it was a
+    /// second round trip that only returned EOF.
+    #[tokio::test]
+    async fn small_file_to_eof_is_one_round_trip_of_reads() {
+        // The server answers nothing before both READs are there: the probe
+        // must not wait for the first reply.
+        let (c, seen, together) = recorded_reads_to_eof_held(16 << 10, 16 << 10, 64 << 10, 2).await;
+        assert!(c > 16 << 10, "the file must be smaller than a chunk");
+        assert_eq!(seen, vec![(0, 16 << 10), (16 << 10, c)], "16 KiB file");
+        assert!(together, "the EOF probe went out only after a reply");
+        // Several chunks and a size that is not a multiple of the chunk:
+        // whole chunks, the remainder up to the size, then the probe.
+        let (c, seen) = recorded_reads_to_eof(100_000, 100_000, 8 << 10).await;
+        let mut want: Vec<(u64, u32)> = (0..100_000u64 / u64::from(c))
+            .map(|i| (i * u64::from(c), c))
+            .collect();
+        want.push((
+            want.len() as u64 * u64::from(c),
+            (100_000 % c as u64) as u32,
+        ));
+        want.push((100_000, c));
+        assert_eq!(seen, want);
+        // Size 0 at open: only the probe, which returns EOF.
+        let (c, seen) = recorded_reads_to_eof(0, 0, 64 << 10).await;
+        assert_eq!(seen, vec![(0, c)]);
+        // Reads past the size seen at open still return everything: a file
+        // that grew after open, and ones that report size 0 (/proc).
+        recorded_reads_to_eof(200_000, 16 << 10, 64 << 10).await;
+        recorded_reads_to_eof(70_000, 0, 64 << 10).await;
+        recorded_reads_to_eof(5_000, 0, 64 << 10).await;
+    }
+
+    /// Concurrent `read_at` calls on one handle share its `max_inflight`
+    /// READ budget: callers that fan a large read out into many `read_at`
+    /// calls (fsfast-py's direct `cat_file` and guarded `cat_ranges` use the
+    /// *filesystem's* batch concurrency, 64) must not multiply it. Without
+    /// the shared budget 6 calls with `max_inflight=8` had 48 READs out.
+    #[tokio::test]
+    async fn concurrent_read_at_calls_share_the_max_inflight_budget() {
+        const SIZE: usize = 1 << 20;
+        const MAX_INFLIGHT: usize = 8;
+        let content: Vec<u8> = (0..SIZE as u32).map(|i| (i % 253) as u8).collect();
+        let expect = content.clone();
+        let (tx, rx, mut srx, stx) = pair();
+        let (peak_tx, mut peak_rx) = mpsc::unbounded_channel::<usize>();
+        let server = tokio::spawn(async move {
+            let mut buf = BytesMut::new();
+            next_req(&mut srx, &mut buf).await.unwrap();
+            stx.send(
+                Version {
+                    version: 3,
+                    extensions: vec![],
+                }
+                .encode(),
+            )
+            .unwrap();
+            // Collect what arrives within 20 ms of the last request, then
+            // answer all of it: the number held is what was outstanding.
+            let mut held: Vec<(u32, Request)> = Vec::new();
+            loop {
+                let p = if held.is_empty() {
+                    next_req(&mut srx, &mut buf).await
+                } else {
+                    match tokio::time::timeout(
+                        Duration::from_millis(20),
+                        next_req(&mut srx, &mut buf),
+                    )
+                    .await
+                    {
+                        Ok(p) => p,
+                        Err(_) => {
+                            let _ = peak_tx.send(held.len());
+                            for (id, r) in held.drain(..) {
+                                let reply = match r {
+                                    Request::Read { offset, len, .. } => {
+                                        let off = offset as usize;
+                                        if off >= content.len() {
+                                            Reply::Status(Status::new(status::EOF))
+                                        } else {
+                                            let n = (len as usize).min(content.len() - off);
+                                            Reply::Data(crate::proto::Payload::from_bytes(
+                                                Bytes::copy_from_slice(&content[off..off + n]),
+                                            ))
+                                        }
+                                    }
+                                    _ => Reply::Status(Status::new(status::OK)),
+                                };
+                                let _ = stx.send(reply.encode(id));
+                            }
+                            continue;
+                        }
+                    }
+                };
+                let Some(p) = p else { return };
+                held.push(Request::decode(p).unwrap());
+            }
+        });
+        let s = Session::start(
+            tx,
+            rx,
+            SessionOptions {
+                read_chunk: Some(8 << 10),
+                ..Default::default()
+            },
+            "t".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let h = Arc::new(SftpReadHandle::new(
+            Lease::new(s),
+            Bytes::from_static(b"H"),
+            FileInfo::file("/f", SIZE as u64),
+            MAX_INFLIGHT,
+            Arc::new(Stats::new()),
+        ));
+        let part = SIZE / 6 + 1;
+        let calls: Vec<_> = (0..6)
+            .map(|i| {
+                let h = h.clone();
+                tokio::spawn(async move { (i, h.read_at((i * part) as u64, part).await) })
+            })
+            .collect();
+        for c in calls {
+            let (i, r) = c.await.unwrap();
+            let off = i * part;
+            let end = (off + part).min(SIZE);
+            assert_eq!(&r.unwrap()[..], &expect[off..end], "call {i}");
+        }
+        server.abort();
+        let mut peak = 0;
+        while let Ok(n) = peak_rx.try_recv() {
+            peak = peak.max(n);
+        }
+        assert!(
+            peak <= MAX_INFLIGHT,
+            "{peak} READs were outstanding at once, max_inflight is {MAX_INFLIGHT}"
+        );
+        assert!(peak >= 2, "the reads were not pipelined at all: {peak}");
     }
 
     #[tokio::test]

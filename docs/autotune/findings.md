@@ -16,11 +16,14 @@ these is fixed there; a later stage fixes them test-first.
 | F-a0-011 | PLAN claims Python S3 `open()` reads with 50 MiB requests | medium (planning: A0c premise, decision 12) | fixed (`test_plan_does_not_claim_python_s3_reads_use_50mib_requests`, `test_python_s3_open_ranged_get_size_comes_from_request_size_not_block_size`) |
 | F-a0-012 | Python `HTTPFileSystem.open` ignored the filesystem's `cache_type` | low (parity) | fixed (`test_f_a0_012_instance_cache_type_is_used_by_open`) |
 | F-a0-013 | Invalid filesystem-level `cache_options`/`block_size` raise `ValueError` instead of pyo3's `TypeError`/`OverflowError` | low (A0a error-path behaviour change) | fixed (`test_f_a0_013_invalid_default_cache_options_raise_as_before`, `test_f_a0_013_invalid_default_block_size_raises_as_before`) |
-| F-a0-014 | SMB `pipe_file` through a handle counts `bytes_written` twice | low (stats) | open |
+| F-a0-014 | SMB `pipe_file` through a handle counts `bytes_written` twice | low (stats) | fixed (`f_a0_014_pipe_file_counts_bytes_written_once`) |
 | F-a0-015 | Guarded `cat_ranges` planner overflows on open-ended ranges (debug panic, release wrap) | low | fixed (`f_a0_015_guarded_plan_of_open_ended_ranges`, `range_planner::f_a0_015_*`) |
 | F-a0-016 | Python Azure drops an explicit `blocksize` equal to adlfs's default (50 MiB) | low (parity; pin provenance for A1a) | fixed (`test_azure_explicit_blocksize_is_user_pinned[52428800]`) |
 | F-a0-017 | S3 uploads of 16 MiB parts hit the 15 s idle `read_timeout` at 80 ms / 100 Mbit/s | high (the Rust/CLI S3 upload default failed or retried every part) | fixed in 19900b0 (`read_timeout_does_not_cut_off_16_mib_uploads_to_slow_readers`); follow-up gap fixed (`a_slow_producer_does_not_delay_detecting_a_server_that_never_answers`, `idle::tests::producer_pauses_do_not_stretch_the_tail_allowance`), its regression fixed (`a_producer_slightly_faster_than_the_link_is_not_cut_off`, `idle::tests::producer_paced_time_counts_up_to_the_credit`); residual: ~75-100 KB/s per-stream floor for tracked uploads at 15 s |
 | F-a0-018 | SMB WRITE latency (`ttfb` signal) measured from when the handle waits for the reply, not from sending the WRITE | medium (signals: SMB write TTFB has no RTT; sweep network check of SMB W1w cells meaningless) | fixed (`tests::write_latency_is_measured_from_sending_the_write`) |
+| F-a0-019 | Python SMB recursive `rm` of a share-relative path (`data/x`, no leading `/`) fails with `STATUS_DIRECTORY_NOT_EMPTY` | low (a path form the reference cannot use) | fixed (`test_recursive_rm_of_a_share_relative_path`, `test_share_relative_path_normalises_to_the_rooted_form`) |
+| F-a0-020 | SFTP large reads that fan out into concurrent `read_at` calls (fsfast-py direct `cat_file`, guarded `cat_ranges`) keep `fan-out × max_inflight` READs in flight; raising the SFTP batch concurrency 32 → 64 doubled it | medium (`max_inflight` ceiling, decision 8; untracked memory) | fixed (`handle::tests::concurrent_read_at_calls_share_the_max_inflight_budget`) |
+| F-a0-021 | SMB background warm-up: trees not pre-connected in the default Python flow; a mistyped first share latched warming; a failed background attempt added a whole attempt to a waiting operation | low (latency) | fixed (`other_slots_connect_in_the_background_after_the_first`, `failed_background_attempt_counts_as_the_waiting_operations_first`) |
 
 F-a0-001 through F-a0-003 were raised while writing ADR-0004 and moved here
 from its appendix A when this file was created (A0b).
@@ -400,6 +403,14 @@ twice.**
   correct, because the outer `pipe_file` record carries 0 bytes on the
   handle path.
 - *Severity:* low (observation only).
+- *Fix:* `pipe_file` adds the length only when the inline compound wrote
+  the payload; the handle and append paths keep their per-WRITE counts.
+  Test (`tests/stats_signals.rs`, service-gated):
+  `f_a0_014_pipe_file_counts_bytes_written_once` asserts
+  `bytes_written == len` for an inline 1000-byte write, a 6 MiB handle
+  write and a 3 MiB append. Before the fix the handle case failed with
+  12582912 vs 6291456 (the inline and append cases already passed); after
+  it all three pass.
 
 **F-a0-015: the guarded `cat_ranges` planner overflows its requested-bytes
 sum on open-ended ranges.**
@@ -588,6 +599,105 @@ RTT.)
   chance); the A0b `ttfb` signals for SMB writes had the same bias. Reads
   were already measured from the send.
 - *Severity:* medium (signals and sweep validity; no data or wire change).
+- *Re-check (2026-12-13):* SMB W1w re-run with the fix at both profiles
+  (`bench/results/sweep-baseline/smb/sweep-20261213T005148Z-*`,
+  `...005217Z-*`): the network check passes (min write TTFB 285.7 ms at
+  20 ms, 2,680 ms at 80 ms; mostly the wait behind the other WRITEs in
+  flight on the capped link, plus the RTT).
+
+**F-a0-019: Python SMB recursive `rm` of a share-relative path fails.**
+
+(Found during the baseline sweep's SMB cleanup; recorded in
+docs/BENCHMARKS.md before it had an id.)
+
+- *Location:* `python/fsfast/_smb.py` `SMBFileSystem._strip_protocol`.
+- *Cause:* `_strip_protocol("data/x")` kept the path as given, while the
+  backend names every entry `/data/x/...`. `find` keys the root by the
+  given path and the children by their names, so fsspec's deepest-first
+  sorted expansion in `rm` (reverse order: `"data/x" > "/data/x/b/"`)
+  removed the root before its children: `STATUS_DIRECTORY_NOT_EMPTY`.
+  `find`/`ls` of `data/x` and of `/data/x` also returned different keys.
+- *Reference:* fsspec's smb cannot use the form at all
+  (`_as_unc_path` builds `\\127.0.0.1data\x` and fails to connect); its
+  `_strip_protocol` is `infer_storage_options(path)["path"]`, which for
+  every form it supports (`/share/...`, `smb://host/share/...`) already
+  starts with `/`.
+- *Fix:* `_strip_protocol` prefixes a missing leading `/`, so
+  `data/x` names the same entry as `/data/x` everywhere (`find`, `ls`,
+  `info`, `rm`, `_parent`). Supported forms are unchanged (`test_paths`
+  still compares them with the reference).
+- *Tests* (`tests/python/test_net_smb.py`; both shares):
+  `test_share_relative_path_normalises_to_the_rooted_form` (offline),
+  `test_recursive_rm_of_a_share_relative_path[deep=False/True]` (also
+  checks `find`/`info`/`ls` agree between the two forms) and
+  `test_async_recursive_rm_of_a_share_relative_path`. Before the fix all
+  failed (the rm ones with `STATUS_DIRECTORY_NOT_EMPTY`); after it the
+  module passes (27 passed).
+- *Severity:* low.
+
+**F-a0-020: SFTP read fan-out multiplies `max_inflight`.**
+
+(Found by the adversarial review of the small-file wave, 2026-12-13.)
+
+- *Location:* `crates/fsfast-sftp/src/handle.rs` (`SftpReadHandle::read_at`,
+  `ReadPipeline`); callers in `crates/fsfast-py/src/ops.rs` (`DirectCat`
+  and `read_ranges_guarded` take `max_concurrency` from the filesystem's
+  hints, not the handle's).
+- *Cause:* every `read_at` ran its own `ReadPipeline` with a window of up
+  to `max_inflight` READs. A 256 MiB `cat_file` splits into 4 MiB parts
+  read by up to `max_concurrency` concurrent `read_at` calls on one
+  handle, so `max_inflight=64` meant up to 64 × 16 READs on one session
+  (32 × 16 before the small-file wave raised the SFTP batch concurrency to
+  64), and a user's `max_inflight=8` did not bound it. Each concurrent call
+  also assembles its 4 MiB part, untracked by the memory budget.
+- *Fix:* the handle owns a READ budget of `max_inflight` permits that all
+  its pipelines share (a pipeline with nothing in flight waits for one, so
+  each makes progress), and admits `io_hints().max_concurrency` (=
+  `max_inflight/16`, at least 2) concurrent `read_at` calls, so a wide
+  fan-out waits before allocating. A single pipeline still gets the whole
+  window, so sequential reads and `get_file` are unchanged. The
+  small-file batch concurrency stays 64.
+- *Test* (scripted server that holds replies to count what is
+  outstanding): 6 concurrent `read_at` calls with `max_inflight=8` had 48
+  READs out before the fix, at most 8 after.
+- *Measured:* loopback 256 MiB SFTP `cat_file`, 3 alternating runs per
+  build: maxrss 395-398 MB at b80aad0, 462-467 MB with the wave's change,
+  344-352 MB with the fix; 721-830 MB/s for all three (noise).
+  W1r/W2/W3 before/after at both profiles: see
+  `bench/results/small-file/README.md` ("SFTP W1r/W2/W3").
+- *Severity:* medium.
+
+**F-a0-021: SMB background warm-up gaps.**
+
+(Found by the adversarial review of the small-file wave, 2026-12-13.)
+
+- *Location:* `crates/fsfast-smb/src/client.rs` (`Client::warm`,
+  `warm_slot`, `live_in`, `ctx`).
+- *Causes:* (1) warming latched on its first call; the Python constructor
+  calls `connect()` (no share known), so later operations never
+  pre-connected the share's tree on the other slots (each still paid a
+  TREE_CONNECT round trip on first use); (2) `ctx` named the share before
+  its TREE_CONNECT had succeeded, so a mistyped first share was sent to
+  every slot and a later valid share was never pre-connected; (3) an
+  operation that waited for a slot's single-shot background attempt
+  started its own attempts from scratch when that attempt failed, so a
+  failing slot took up to one whole extra attempt (bounded by `timeout`)
+  to report its error; (4) every operation did a read-modify-write on the
+  shared `warming` flag.
+- *Fix:* shares are noted once their tree has connected (on any slot) and
+  pre-connected on every live slot, and on slots that connect later;
+  `close` forgets them. A failed background attempt marks the slot, and an
+  operation that waited for it counts it as its own first attempt
+  (`register_session_retries` > 0; a failure nobody waited for is
+  ignored). The flag is read before it is swapped. `connection_info` now
+  reports `connections_with_tree`.
+- *Tests* (live Samba): `other_slots_connect_in_the_background_after_the_first`
+  (the `connect()`-then-operation flow and a mistyped first share now
+  reach 4 of 4 connections with the tree; was 1 of 4);
+  `failed_background_attempt_counts_as_the_waiting_operations_first`
+  (a TCP proxy that fails every connection after the first: 4 connection
+  attempts with the fix, 5 before).
+- *Severity:* low.
 
 ## Fix-stage triage verdicts (not bugs)
 
@@ -615,6 +725,24 @@ recorded for the owner (summary in `docs/autotune/a0-status.md`).
   no reference implementation has one) and **NOTE-a0a-3** (toxiproxy adds
   about 0.7-2.1 ms per round trip; every asserted RTT check is within ±15%):
   environment and capability notes, documented in `docs/BENCHMARKS.md`.
+- **Azure W5/W5d request errors** (baseline sweep; "unexplained" in
+  docs/BENCHMARKS.md until 2026-12-12): each is the 404 of the HEAD that
+  `ls_impl`/`find_impl` (`crates/fsfast-azure/src/ops.rs`) send for the
+  path concurrently with the LIST, so a file path is answered in one round
+  trip (adlfs returns the exact blob for a file path). A directory without
+  a marker blob has no such blob: 1 GET-class request and 1 error per `ls`
+  or `find` of a directory, no added latency (both are in flight at once).
+  Counts match exactly (W5 = `ls` + `find` = 2; W5d = `walk`'s `ls` of
+  each of 1 + f + f² directories plus `find`, `glob` and `du`: 76 at
+  fanout 8, 24 at fanout 4), and live on Azurite `ls`/`find` of a
+  directory give 2 requests with 1 error, of a file 2 with 0, of a
+  container 1 with 0. `errors` is a stats counter only (AIMD reacts to
+  throttles), and the sweep's FAIL marks failed iterations, not request
+  errors. Not a bug; documented in
+  `bench/results/sweep-baseline/baseline-report.md`. Cost note: the probe
+  is a billable read per directory listing, and Azure `walk` lists per
+  directory (152 requests for W5d at fanout 8 vs GCS's 3); an optimisation
+  candidate, not a defect.
 - **REV-GAP-2** (no loom/shuttle model asserts that an elastic grant never
   overtakes outstanding debt) and **OBS-1/2/3** (concurrency observations):
   test-coverage notes, not defects; the sequential engine tests catch the

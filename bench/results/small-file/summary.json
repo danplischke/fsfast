@@ -1,0 +1,1010 @@
+[
+ {
+  "doc": "sweep-20261213T002815Z-ab-s3",
+  "target": "s3",
+  "profile": "rtt20-1g",
+  "workload": "W4r",
+  "rtt_s": 0.02,
+  "rounds": 14,
+  "capped": false,
+  "before_files_s": 1978.5118810158876,
+  "after_files_s": 1914.5629744897024,
+  "ratio": 0.9827644533906523,
+  "lower90": 0.9736377256009409,
+  "aa_ratio": 1.0059812909275407,
+  "aa_lower90": 0.9915302514637471,
+  "requests_per_iter_before": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 23491.0,
+  "rounds_contended": 14,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T005457Z-ab-s3-rtt20-repeat",
+  "target": "s3",
+  "profile": "rtt20-1g",
+  "workload": "W4r",
+  "rtt_s": 0.02,
+  "rounds": 24,
+  "capped": true,
+  "before_files_s": 1936.1330853132863,
+  "after_files_s": 1915.4900916024426,
+  "ratio": 0.9873108182849623,
+  "lower90": 0.9742712390226501,
+  "aa_ratio": 0.9836030937639942,
+  "aa_lower90": 0.974289992021411,
+  "requests_per_iter_before": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 23559.0,
+  "rounds_contended": 24,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T002815Z-ab-s3",
+  "target": "s3",
+  "profile": "rtt20-1g",
+  "workload": "W4w",
+  "rtt_s": 0.02,
+  "rounds": 16,
+  "capped": true,
+  "before_files_s": 1484.6339598552663,
+  "after_files_s": 1513.3731407487503,
+  "ratio": 0.9993420162567416,
+  "lower90": 0.9844044730975497,
+  "aa_ratio": 1.003324383121536,
+  "aa_lower90": 0.9944519656670883,
+  "requests_per_iter_before": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 29925.0,
+  "rounds_contended": 16,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T002815Z-ab-s3",
+  "target": "s3",
+  "profile": "rtt80-100m",
+  "workload": "W4r",
+  "rtt_s": 0.08,
+  "rounds": 6,
+  "capped": false,
+  "before_files_s": 470.60452243827046,
+  "after_files_s": 470.75886949711486,
+  "ratio": 1.0018830951502722,
+  "lower90": 0.9921966212996016,
+  "aa_ratio": 0.9866546363902856,
+  "aa_lower90": 0.9824269351031077,
+  "requests_per_iter_before": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 94282.0,
+  "rounds_contended": 0,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T002815Z-ab-s3",
+  "target": "s3",
+  "profile": "rtt80-100m",
+  "workload": "W4w",
+  "rtt_s": 0.08,
+  "rounds": 16,
+  "capped": true,
+  "before_files_s": 378.98452956498676,
+  "after_files_s": 379.54024428589594,
+  "ratio": 1.0134885977140329,
+  "lower90": 0.9789246824086635,
+  "aa_ratio": 1.0156092533879413,
+  "aa_lower90": 0.9580226353404953,
+  "requests_per_iter_before": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 94923.0,
+  "rounds_contended": 16,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003013Z-ab-gcs",
+  "target": "gcs",
+  "profile": "rtt20-1g",
+  "workload": "W4r",
+  "rtt_s": 0.02,
+  "rounds": 16,
+  "capped": true,
+  "before_files_s": 793.1253743544668,
+  "after_files_s": 2035.2604377833136,
+  "ratio": 2.545123685406754,
+  "lower90": 2.516329713109279,
+  "aa_ratio": 0.9960404141710913,
+  "aa_lower90": 0.9894871107632962,
+  "requests_per_iter_before": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 22528.0,
+  "rounds_contended": 16,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003013Z-ab-gcs",
+  "target": "gcs",
+  "profile": "rtt20-1g",
+  "workload": "W4w",
+  "rtt_s": 0.02,
+  "rounds": 16,
+  "capped": true,
+  "before_files_s": 561.3283824987213,
+  "after_files_s": 571.1183001276202,
+  "ratio": 0.9986217564491668,
+  "lower90": 0.9562707857761314,
+  "aa_ratio": 1.0151051626759846,
+  "aa_lower90": 0.9892935199897114,
+  "requests_per_iter_before": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 26916.0,
+  "rounds_contended": 16,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003013Z-ab-gcs",
+  "target": "gcs",
+  "profile": "rtt80-100m",
+  "workload": "W4r",
+  "rtt_s": 0.08,
+  "rounds": 6,
+  "capped": false,
+  "before_files_s": 218.50707784607218,
+  "after_files_s": 488.4073522603263,
+  "ratio": 2.234867872357543,
+  "lower90": 2.2127221749519603,
+  "aa_ratio": 1.001091563759352,
+  "aa_lower90": 0.9997276484913891,
+  "requests_per_iter_before": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 88666.0,
+  "rounds_contended": 0,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003013Z-ab-gcs",
+  "target": "gcs",
+  "profile": "rtt80-100m",
+  "workload": "W4w",
+  "rtt_s": 0.08,
+  "rounds": 6,
+  "capped": false,
+  "before_files_s": 211.55377624497737,
+  "after_files_s": 384.8302279372291,
+  "ratio": 1.8142801824425812,
+  "lower90": 1.8009339282547137,
+  "aa_ratio": 1.005780769743545,
+  "aa_lower90": 1.0053420649300255,
+  "requests_per_iter_before": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 90279.0,
+  "rounds_contended": 0,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003224Z-ab-azure",
+  "target": "azure",
+  "profile": "rtt20-1g",
+  "workload": "W4r",
+  "rtt_s": 0.02,
+  "rounds": 16,
+  "capped": true,
+  "before_files_s": 660.1869183068734,
+  "after_files_s": 1069.106153155295,
+  "ratio": 1.6240939395982756,
+  "lower90": 1.5825483061689352,
+  "aa_ratio": 1.0067826753859206,
+  "aa_lower90": 0.9782134655386248,
+  "requests_per_iter_before": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 25161.0,
+  "rounds_contended": 4,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003224Z-ab-azure",
+  "target": "azure",
+  "profile": "rtt20-1g",
+  "workload": "W4w",
+  "rtt_s": 0.02,
+  "rounds": 16,
+  "capped": true,
+  "before_files_s": 553.614130461971,
+  "after_files_s": 787.8921616716523,
+  "ratio": 1.406879859664663,
+  "lower90": 1.3488525532313222,
+  "aa_ratio": 1.010351800560952,
+  "aa_lower90": 0.9711711815311175,
+  "requests_per_iter_before": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 29113.0,
+  "rounds_contended": 1,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003224Z-ab-azure",
+  "target": "azure",
+  "profile": "rtt80-100m",
+  "workload": "W4r",
+  "rtt_s": 0.08,
+  "rounds": 10,
+  "capped": false,
+  "before_files_s": 209.22152591424995,
+  "after_files_s": 471.6298225046312,
+  "ratio": 2.2643244549559682,
+  "lower90": 2.236725213973656,
+  "aa_ratio": 1.0063947982323613,
+  "aa_lower90": 0.9969649743929782,
+  "requests_per_iter_before": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 90070.0,
+  "rounds_contended": 0,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003224Z-ab-azure",
+  "target": "azure",
+  "profile": "rtt80-100m",
+  "workload": "W4w",
+  "rtt_s": 0.08,
+  "rounds": 16,
+  "capped": true,
+  "before_files_s": 198.85199090292718,
+  "after_files_s": 422.5619513090194,
+  "ratio": 2.076109230817023,
+  "lower90": 2.0444657279083995,
+  "aa_ratio": 0.9959337479302726,
+  "aa_lower90": 0.985289498219926,
+  "requests_per_iter_before": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 90322.0,
+  "rounds_contended": 0,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003639Z-ab-smb",
+  "target": "smb",
+  "profile": "rtt20-1g",
+  "workload": "W4r",
+  "rtt_s": 0.02,
+  "rounds": 8,
+  "capped": false,
+  "before_files_s": 1085.8881471610725,
+  "after_files_s": 1724.8135882010088,
+  "ratio": 1.5906612705044056,
+  "lower90": 1.5737881661229325,
+  "aa_ratio": 0.9974211465846636,
+  "aa_lower90": 0.994141965378995,
+  "requests_per_iter_before": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 23174.0,
+  "rounds_contended": 0,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003639Z-ab-smb",
+  "target": "smb",
+  "profile": "rtt20-1g",
+  "workload": "W4w",
+  "rtt_s": 0.02,
+  "rounds": 8,
+  "capped": false,
+  "before_files_s": 1087.8962230688726,
+  "after_files_s": 1743.5242961641484,
+  "ratio": 1.597207420988539,
+  "lower90": 1.582799678199435,
+  "aa_ratio": 1.0046969032713946,
+  "aa_lower90": 0.9936626703124476,
+  "requests_per_iter_before": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 23228.0,
+  "rounds_contended": 0,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003639Z-ab-smb",
+  "target": "smb",
+  "profile": "rtt80-100m",
+  "workload": "W4r",
+  "rtt_s": 0.08,
+  "rounds": 14,
+  "capped": false,
+  "before_files_s": 287.3860805016823,
+  "after_files_s": 453.7827393771597,
+  "ratio": 1.5621308523667474,
+  "lower90": 1.5372145216557545,
+  "aa_ratio": 1.002259233352583,
+  "aa_lower90": 0.9929376526289901,
+  "requests_per_iter_before": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 92513.0,
+  "rounds_contended": 0,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003639Z-ab-smb",
+  "target": "smb",
+  "profile": "rtt80-100m",
+  "workload": "W4w",
+  "rtt_s": 0.08,
+  "rounds": 8,
+  "capped": false,
+  "before_files_s": 289.0817723526518,
+  "after_files_s": 446.63343492738966,
+  "ratio": 1.540418996146138,
+  "lower90": 1.5200804418283906,
+  "aa_ratio": 0.998017684607467,
+  "aa_lower90": 0.9901098988228862,
+  "requests_per_iter_before": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 0.0,
+   "put": 200.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": true,
+  "net_check_min_ttfb_us": 93090.0,
+  "rounds_contended": 0,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003938Z-ab-sftp",
+  "target": "sftp",
+  "profile": "rtt20-1g",
+  "workload": "W4r",
+  "rtt_s": 0.02,
+  "rounds": 6,
+  "capped": false,
+  "before_files_s": 427.89539230437424,
+  "after_files_s": 1112.2746545283824,
+  "ratio": 2.5933688651532414,
+  "lower90": 2.577395347426968,
+  "aa_ratio": 1.0008585611591678,
+  "aa_lower90": 0.9917027606297153,
+  "requests_per_iter_before": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": false,
+  "net_check_min_ttfb_us": null,
+  "rounds_contended": 0,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003938Z-ab-sftp",
+  "target": "sftp",
+  "profile": "rtt20-1g",
+  "workload": "W4w",
+  "rtt_s": 0.02,
+  "rounds": 16,
+  "capped": true,
+  "before_files_s": 636.4473791646309,
+  "after_files_s": 1118.2783592536107,
+  "ratio": 1.6971872917280044,
+  "lower90": 1.6458663966412834,
+  "aa_ratio": 0.9983119038561995,
+  "aa_lower90": 0.993317228288821,
+  "requests_per_iter_before": {
+   "get": 0.0,
+   "put": 400.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 400.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 0.0,
+   "put": 400.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 400.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": false,
+  "net_check_min_ttfb_us": null,
+  "rounds_contended": 0,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003938Z-ab-sftp",
+  "target": "sftp",
+  "profile": "rtt80-100m",
+  "workload": "W4r",
+  "rtt_s": 0.08,
+  "rounds": 6,
+  "capped": false,
+  "before_files_s": 115.31836422848164,
+  "after_files_s": 302.20738054821743,
+  "ratio": 2.621536250537111,
+  "lower90": 2.6166261486001723,
+  "aa_ratio": 1.001287150727462,
+  "aa_lower90": 0.9995734265373858,
+  "requests_per_iter_before": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 200.0,
+   "put": 0.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 200.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": false,
+  "net_check_min_ttfb_us": null,
+  "rounds_contended": 0,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ },
+ {
+  "doc": "sweep-20261213T003938Z-ab-sftp",
+  "target": "sftp",
+  "profile": "rtt80-100m",
+  "workload": "W4w",
+  "rtt_s": 0.08,
+  "rounds": 16,
+  "capped": true,
+  "before_files_s": 172.84786968890052,
+  "after_files_s": 302.4469241074523,
+  "ratio": 1.7104834154578528,
+  "lower90": 1.6794286279883082,
+  "aa_ratio": 1.004794612606937,
+  "aa_lower90": 1.0001485380372166,
+  "requests_per_iter_before": {
+   "get": 0.0,
+   "put": 400.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 400.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "requests_per_iter_after": {
+   "get": 0.0,
+   "put": 400.0,
+   "list": 0.0,
+   "free": 0.0,
+   "requests": 400.0,
+   "retries": 0.0,
+   "errors": 0.0
+  },
+  "errors_after": 0,
+  "net_check_ok": false,
+  "net_check_min_ttfb_us": null,
+  "rounds_contended": 0,
+  "builds": {
+   "before": {
+    "pythonpath": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before",
+    "core": "/tmp/claude-0/-home-user-fsfast/8241493c-ca79-545e-9f81-305657811ae1/scratchpad/pkg-before/fsfast/_core.abi3.so",
+    "sha1": "8bec3fc4d0c4921aee711dc29d17325f7579662e"
+   },
+   "after": {
+    "core": "/home/user/fsfast/python/fsfast/_core.abi3.so",
+    "sha1": "43949912f9289d0e766a505bcc9e95806bb9e63f"
+   }
+  }
+ }
+]

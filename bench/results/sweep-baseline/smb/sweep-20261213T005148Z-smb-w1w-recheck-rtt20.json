@@ -1,0 +1,987 @@
+{
+ "meta": {
+  "kind": "sweep",
+  "version": 2,
+  "created_at": "20261213T005148Z",
+  "label": "smb-w1w-recheck-rtt20",
+  "target": "smb",
+  "scale_name": "default",
+  "scale": {
+   "size": 134217728,
+   "chunk": 8388608,
+   "w2_ranges": 32,
+   "w2_range": 4194304,
+   "w3_reads": 200,
+   "w3_min": 16384,
+   "w3_max": 262144,
+   "w4_files": 500,
+   "w4_size": 16384,
+   "w5_entries": 2000,
+   "w6_ops": 1000,
+   "w2_concurrency": 0,
+   "w3c_batch": 32,
+   "w5d_fanout": 8,
+   "w5d_depth": 2,
+   "seed": 24301
+  },
+  "knobs": [],
+  "configs": {
+   "W1w": [
+    {
+     "id": "default",
+     "knobs": {},
+     "control": false
+    },
+    {
+     "id": "default-aa",
+     "knobs": {},
+     "control": true
+    }
+   ]
+  },
+  "candidate": null,
+  "profiles": [
+   "rtt20-1g"
+  ],
+  "pilot": 6,
+  "target_pct": 3.0,
+  "conf": 0.9,
+  "margin": 0.95,
+  "plan_ratio": 1.0,
+  "power": 0.8,
+  "sd_conf": 0.8,
+  "max_rounds": 10,
+  "budget_min": 12.0,
+  "instances": "fresh",
+  "teardown": "immediate",
+  "pad": true,
+  "exclude_contended": false,
+  "estimate_s": 39.479738368,
+  "plan": [
+   {
+    "profile": "rtt20-1g",
+    "workload": "W1w",
+    "configs": 2,
+    "rounds": 10,
+    "iter_s": 1.233741824,
+    "setup_s": 0.0,
+    "knob_configs": 0,
+    "knob_factor": 1.5,
+    "pad": true,
+    "seconds": 39.479738368
+   }
+  ],
+  "stale_removed": [],
+  "git": {
+   "sha": "b80aad005bf4f29b7778cc02d28dd13ba51b4db0",
+   "dirty": true
+  },
+  "machine": {
+   "host": "vm",
+   "platform": "Linux-6.18.44-fc-v1607-x86_64-with-glibc2.39",
+   "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+   "cpus": 4,
+   "mem_gib": 15.7,
+   "python": "3.13.18",
+   "loadavg_start": [
+    0.447265625,
+    0.83056640625,
+    0.9443359375
+   ]
+  },
+  "argv": [
+   "--target",
+   "smb",
+   "--profiles",
+   "rtt20-1g",
+   "-w",
+   "W1w",
+   "--scale-set",
+   "size=134217728",
+   "--min-free-gb",
+   "3",
+   "--max-rounds",
+   "10",
+   "--budget",
+   "12",
+   "--net-slot",
+   "2",
+   "--out",
+   "bench/results/sweep-baseline/smb",
+   "--label",
+   "smb-w1w-recheck-rtt20"
+  ],
+  "net": {
+   "rtt20-1g": {
+    "slot": 2,
+    "netns": "fsfast-net2",
+    "backend": "toxiproxy",
+    "profile": {
+     "name": "rtt20-1g",
+     "rtt_ms": 20,
+     "rate_mbit": 1000,
+     "rate_up_mbit": null,
+     "jitter_ms": 0.0,
+     "queue_ms": 25.0,
+     "description": "20 ms RTT, 1 Gbit/s (fault-proxy reference point)"
+    },
+    "host_ip": "10.213.77.9",
+    "ns_ip": "10.213.77.10",
+    "services": {
+     "s3": [
+      9000,
+      39000
+     ],
+     "smb": [
+      445,
+      30445
+     ],
+     "sftp": [
+      2222,
+      32222
+     ],
+     "gcs": [
+      4443,
+      34443
+     ],
+     "azure": [
+      10000,
+      40000
+     ]
+    },
+    "applied_at": "2026-12-13T00:51:48Z"
+   }
+  },
+  "loadavg_end": [
+   0.4990234375,
+   0.81201171875,
+   0.9345703125
+  ]
+ },
+ "cells": [
+  {
+   "profile": "rtt20-1g",
+   "workload": "W1w",
+   "configs": [
+    {
+     "id": "default",
+     "knobs": {},
+     "control": false
+    },
+    {
+     "id": "default-aa",
+     "knobs": {},
+     "control": true
+    }
+   ],
+   "rtt_s": 0.02,
+   "rate_bps": 125000000.0,
+   "rate_up_bps": 125000000.0,
+   "rounds": [
+    {
+     "round": -1,
+     "warmup": true,
+     "order": [
+      "default",
+      "default-aa"
+     ],
+     "loadavg_before": [
+      0.447265625,
+      0.83056640625,
+      0.9443359375
+     ],
+     "started_at": 1797123109.1258159,
+     "results": {
+      "default": {
+       "time_s": 1.2081685530001778,
+       "wall_s": 1.40226028699999,
+       "cpu_s": 0.07316100000000003,
+       "useful_bytes": 134217728,
+       "distinct_bytes": 134217728,
+       "ops": 1,
+       "stats": {
+        "source": "wire",
+        "requests": 65,
+        "get": 0,
+        "put": 65,
+        "list": 0,
+        "free": 0,
+        "errors": 0,
+        "retries": 0,
+        "throttles": 0,
+        "bytes_fetched": 0,
+        "bytes_written": 134217728,
+        "readahead_prefetched": 0,
+        "readahead_wasted": 0,
+        "coalescing_amplification": null
+       },
+       "instance": "fresh",
+       "ttfb_min_p50_us": 285736.0,
+       "endpoint_limit_before": null,
+       "endpoint_limit_after": null
+      },
+      "default-aa": {
+       "time_s": 1.2164881919998152,
+       "wall_s": 1.3926743789998,
+       "cpu_s": 0.083175,
+       "useful_bytes": 134217728,
+       "distinct_bytes": 134217728,
+       "ops": 1,
+       "stats": {
+        "source": "wire",
+        "requests": 65,
+        "get": 0,
+        "put": 65,
+        "list": 0,
+        "free": 0,
+        "errors": 0,
+        "retries": 0,
+        "throttles": 0,
+        "bytes_fetched": 0,
+        "bytes_written": 134217728,
+        "readahead_prefetched": 0,
+        "readahead_wasted": 0,
+        "coalescing_amplification": null
+       },
+       "instance": "fresh",
+       "ttfb_min_p50_us": 285736.0,
+       "endpoint_limit_before": null,
+       "endpoint_limit_after": null
+      }
+     },
+     "flush": {
+      "flush_s": 2.028000380960293e-06,
+      "deferred": 0
+     },
+     "loadavg_after": [
+      0.447265625,
+      0.83056640625,
+      0.9443359375
+     ],
+     "contention": {
+      "wall_s": 2.799258431000453,
+      "psi_some_share": 0.027733416514978224,
+      "psi_io_some_share": 0.00014968249996491023,
+      "cores_busy": 0.6001589497400782,
+      "other_cores_busy": 0.5358562051250809
+     },
+     "wall_s": 2.799631118774414
+    },
+    {
+     "round": 0,
+     "warmup": false,
+     "order": [
+      "default",
+      "default-aa"
+     ],
+     "loadavg_before": [
+      0.447265625,
+      0.83056640625,
+      0.9443359375
+     ],
+     "started_at": 1797123111.9386718,
+     "results": {
+      "default": {
+       "time_s": 1.1869678049997674,
+       "wall_s": 1.3703251240003738,
+       "cpu_s": 0.09109099999999992,
+       "useful_bytes": 134217728,
+       "distinct_bytes": 134217728,
+       "ops": 1,
+       "stats": {
+        "source": "wire",
+        "requests": 65,
+        "get": 0,
+        "put": 65,
+        "list": 0,
+        "free": 0,
+        "errors": 0,
+        "retries": 0,
+        "throttles": 0,
+        "bytes_fetched": 0,
+        "bytes_written": 134217728,
+        "readahead_prefetched": 0,
+        "readahead_wasted": 0,
+        "coalescing_amplification": null
+       },
+       "instance": "fresh",
+       "ttfb_min_p50_us": 285736.0,
+       "endpoint_limit_before": null,
+       "endpoint_limit_after": null
+      },
+      "default-aa": {
+       "time_s": 1.2103422709997176,
+       "wall_s": 1.3871851720004997,
+       "cpu_s": 0.07431699999999997,
+       "useful_bytes": 134217728,
+       "distinct_bytes": 134217728,
+       "ops": 1,
+       "stats": {
+        "source": "wire",
+        "requests": 65,
+        "get": 0,
+        "put": 65,
+        "list": 0,
+        "free": 0,
+        "errors": 0,
+        "retries": 0,
+        "throttles": 0,
+        "bytes_fetched": 0,
+        "bytes_written": 134217728,
+        "readahead_prefetched": 0,
+        "readahead_wasted": 0,
+        "coalescing_amplification": null
+       },
+       "instance": "fresh",
+       "ttfb_min_p50_us": 285736.0,
+       "endpoint_limit_before": null,
+       "endpoint_limit_after": null
+      }
+     },
+     "pad": {
+      "config": "pad",
+      "time_s": 1.207317862000309,
+      "error": null
+     },
+     "flush": {
+      "flush_s": 1.4119996194494888e-06,
+      "deferred": 0
+     },
+     "loadavg_after": [
+      0.4111328125,
+      0.81640625,
+      0.93896484375
+     ],
+     "contention": {
+      "wall_s": 4.151273235999724,
+      "psi_some_share": 0.02905253235419843,
+      "psi_io_some_share": 0.0003302601207048302,
+      "cores_busy": 0.6407672655541942,
+      "other_cores_busy": 0.5709091802118158
+     },
+     "wall_s": 4.151576042175293
+    },
+    {
+     "round": 1,
+     "warmup": false,
+     "order": [
+      "default-aa",
+      "default"
+     ],
+     "loadavg_before": [
+      0.4111328125,
+      0.81640625,
+      0.93896484375
+     ],
+     "started_at": 1797123116.1013482,
+     "results": {
+      "default-aa": {
+       "time_s": 1.2068965389998993,
+       "wall_s": 1.388804099000481,
+       "cpu_s": 0.07378299999999993,
+       "useful_bytes": 134217728,
+       "distinct_bytes": 134217728,
+       "ops": 1,
+       "stats": {
+        "source": "wire",
+        "requests": 65,
+        "get": 0,
+        "put": 65,
+        "list": 0,
+        "free": 0,
+        "errors": 0,
+        "retries": 0,
+        "throttles": 0,
+        "bytes_fetched": 0,
+        "bytes_written": 134217728,
+        "readahead_prefetched": 0,
+        "readahead_wasted": 0,
+        "coalescing_amplification": null
+       },
+       "instance": "fresh",
+       "ttfb_min_p50_us": 285736.0,
+       "endpoint_limit_before": null,
+       "endpoint_limit_after": null
+      },
+      "default": {
+       "time_s": 1.1847834019999937,
+       "wall_s": 1.3623663179996583,
+       "cpu_s": 0.0840280000000001,
+       "useful_bytes": 134217728,
+       "distinct_bytes": 134217728,
+       "ops": 1,
+       "stats": {
+        "source": "wire",
+        "requests": 65,
+        "get": 0,
+        "put": 65,
+        "list": 0,
+        "free": 0,
+        "errors": 0,
+        "retries": 0,
+        "throttles": 0,
+        "bytes_fetched": 0,
+        "bytes_written": 134217728,
+        "readahead_prefetched": 0,
+        "readahead_wasted": 0,
+        "coalescing_amplification": null
+       },
+       "instance": "fresh",
+       "ttfb_min_p50_us": 285736.0,
+       "endpoint_limit_before": null,
+       "endpoint_limit_after": null
+      }
+     },
+     "pad": {
+      "config": "pad",
+      "time_s": 1.2071519849996548,
+      "error": null
+     },
+     "flush": {
+      "flush_s": 9.1600031737471e-07,
+      "deferred": 0
+     },
+     "loadavg_after": [
+      0.53857421875,
+      0.83642578125,
+      0.94482421875
+     ],
+     "contention": {
+      "wall_s": 4.137360982000246,
+      "psi_some_share": 0.02807683460673993,
+      "psi_io_some_share": 0.00023154856541834692,
+      "cores_busy": 0.6840108978433246,
+      "other_cores_busy": 0.6163349079506971
+     },
+     "wall_s": 4.137581825256348
+    },
+    {
+     "round": 2,
+     "warmup": false,
+     "order": [
+      "default-aa",
+      "default"
+     ],
+     "loadavg_before": [
+      0.53857421875,
+      0.83642578125,
+      0.94482421875
+     ],
+     "started_at": 1797123120.2474918,
+     "results": {
+      "default-aa": {
+       "time_s": 1.2064006949995019,
+       "wall_s": 1.3807852690006257,
+       "cpu_s": 0.07368400000000008,
+       "useful_bytes": 134217728,
+       "distinct_bytes": 134217728,
+       "ops": 1,
+       "stats": {
+        "source": "wire",
+        "requests": 65,
+        "get": 0,
+        "put": 65,
+        "list": 0,
+        "free": 0,
+        "errors": 0,
+        "retries": 0,
+        "throttles": 0,
+        "bytes_fetched": 0,
+        "bytes_written": 134217728,
+        "readahead_prefetched": 0,
+        "readahead_wasted": 0,
+        "coalescing_amplification": null
+       },
+       "instance": "fresh",
+       "ttfb_min_p50_us": 285736.0,
+       "endpoint_limit_before": null,
+       "endpoint_limit_after": null
+      },
+      "default": {
+       "time_s": 1.2079184840004018,
+       "wall_s": 1.3846692329998405,
+       "cpu_s": 0.07820800000000006,
+       "useful_bytes": 134217728,
+       "distinct_bytes": 134217728,
+       "ops": 1,
+       "stats": {
+        "source": "wire",
+        "requests": 65,
+        "get": 0,
+        "put": 65,
+        "list": 0,
+        "free": 0,
+        "errors": 0,
+        "retries": 0,
+        "throttles": 0,
+        "bytes_fetched": 0,
+        "bytes_written": 134217728,
+        "readahead_prefetched": 0,
+        "readahead_wasted": 0,
+        "coalescing_amplification": null
+       },
+       "instance": "fresh",
+       "ttfb_min_p50_us": 285736.0,
+       "endpoint_limit_before": null,
+       "endpoint_limit_after": null
+      }
+     },
+     "pad": {
+      "config": "pad",
+      "time_s": 1.2073562209998272,
+      "error": null
+     },
+     "flush": {
+      "flush_s": 6.280006346059963e-07,
+      "deferred": 0
+     },
+     "loadavg_after": [
+      0.4951171875,
+      0.822265625,
+      0.939453125
+     ],
+     "contention": {
+      "wall_s": 4.1570329079995645,
+      "psi_some_share": 0.023115525454486027,
+      "psi_io_some_share": 0.00014962595047132238,
+      "cores_busy": 0.603796038075646,
+      "other_cores_busy": 0.5388458666491877
+     },
+     "wall_s": 4.157569885253906
+    },
+    {
+     "round": 3,
+     "warmup": false,
+     "order": [
+      "default",
+      "default-aa"
+     ],
+     "loadavg_before": [
+      0.4951171875,
+      0.822265625,
+      0.939453125
+     ],
+     "started_at": 1797123124.4147568,
+     "results": {
+      "default": {
+       "time_s": 1.1866620079999848,
+       "wall_s": 1.3612377850004123,
+       "cpu_s": 0.07207600000000003,
+       "useful_bytes": 134217728,
+       "distinct_bytes": 134217728,
+       "ops": 1,
+       "stats": {
+        "source": "wire",
+        "requests": 65,
+        "get": 0,
+        "put": 65,
+        "list": 0,
+        "free": 0,
+        "errors": 0,
+        "retries": 0,
+        "throttles": 0,
+        "bytes_fetched": 0,
+        "bytes_written": 134217728,
+        "readahead_prefetched": 0,
+        "readahead_wasted": 0,
+        "coalescing_amplification": null
+       },
+       "instance": "fresh",
+       "ttfb_min_p50_us": 285736.0,
+       "endpoint_limit_before": null,
+       "endpoint_limit_after": null
+      },
+      "default-aa": {
+       "time_s": 1.2071562010005437,
+       "wall_s": 1.3796270630000436,
+       "cpu_s": 0.07489200000000018,
+       "useful_bytes": 134217728,
+       "distinct_bytes": 134217728,
+       "ops": 1,
+       "stats": {
+        "source": "wire",
+        "requests": 65,
+        "get": 0,
+        "put": 65,
+        "list": 0,
+        "free": 0,
+        "errors": 0,
+        "retries": 0,
+        "throttles": 0,
+        "bytes_fetched": 0,
+        "bytes_written": 134217728,
+        "readahead_prefetched": 0,
+        "readahead_wasted": 0,
+        "coalescing_amplification": null
+       },
+       "instance": "fresh",
+       "ttfb_min_p50_us": 285736.0,
+       "endpoint_limit_before": null,
+       "endpoint_limit_after": null
+      }
+     },
+     "pad": {
+      "config": "pad",
+      "time_s": 1.2075020080001195,
+      "error": null
+     },
+     "flush": {
+      "flush_s": 3.989998731412925e-07,
+      "deferred": 0
+     },
+     "loadavg_after": [
+      0.455078125,
+      0.80859375,
+      0.93408203125
+     ],
+     "contention": {
+      "wall_s": 4.131681785000183,
+      "psi_some_share": 0.02430850322612528,
+      "psi_io_some_share": 0.0001430410256050186,
+      "cores_busy": 0.5639350078844042,
+      "other_cores_busy": 0.5034269598281358
+     },
+     "wall_s": 4.131832122802734
+    },
+    {
+     "round": 4,
+     "warmup": false,
+     "order": [
+      "default",
+      "default-aa"
+     ],
+     "loadavg_before": [
+      0.455078125,
+      0.80859375,
+      0.93408203125
+     ],
+     "started_at": 1797123128.5549607,
+     "results": {
+      "default": {
+       "time_s": 1.206717547000153,
+       "wall_s": 1.3811422489998222,
+       "cpu_s": 0.07258699999999996,
+       "useful_bytes": 134217728,
+       "distinct_bytes": 134217728,
+       "ops": 1,
+       "stats": {
+        "source": "wire",
+        "requests": 65,
+        "get": 0,
+        "put": 65,
+        "list": 0,
+        "free": 0,
+        "errors": 0,
+        "retries": 0,
+        "throttles": 0,
+        "bytes_fetched": 0,
+        "bytes_written": 134217728,
+        "readahead_prefetched": 0,
+        "readahead_wasted": 0,
+        "coalescing_amplification": null
+       },
+       "instance": "fresh",
+       "ttfb_min_p50_us": 285736.0,
+       "endpoint_limit_before": null,
+       "endpoint_limit_after": null
+      },
+      "default-aa": {
+       "time_s": 1.1864718480001102,
+       "wall_s": 1.3628262960000939,
+       "cpu_s": 0.07728800000000002,
+       "useful_bytes": 134217728,
+       "distinct_bytes": 134217728,
+       "ops": 1,
+       "stats": {
+        "source": "wire",
+        "requests": 65,
+        "get": 0,
+        "put": 65,
+        "list": 0,
+        "free": 0,
+        "errors": 0,
+        "retries": 0,
+        "throttles": 0,
+        "bytes_fetched": 0,
+        "bytes_written": 134217728,
+        "readahead_prefetched": 0,
+        "readahead_wasted": 0,
+        "coalescing_amplification": null
+       },
+       "instance": "fresh",
+       "ttfb_min_p50_us": 285736.0,
+       "endpoint_limit_before": null,
+       "endpoint_limit_after": null
+      }
+     },
+     "pad": {
+      "config": "pad",
+      "time_s": 1.2074020039999596,
+      "error": null
+     },
+     "flush": {
+      "flush_s": 9.779996616998687e-07,
+      "deferred": 0
+     },
+     "loadavg_after": [
+      0.455078125,
+      0.80859375,
+      0.93408203125
+     ],
+     "contention": {
+      "wall_s": 4.133414122999966,
+      "psi_some_share": 0.025678288417654606,
+      "psi_io_some_share": 0.00015822271384831316,
+      "cores_busy": 0.650793731272017,
+      "other_cores_busy": 0.5854724273896859
+     },
+     "wall_s": 4.13390326499939
+    },
+    {
+     "round": 5,
+     "warmup": false,
+     "order": [
+      "default-aa",
+      "default"
+     ],
+     "loadavg_before": [
+      0.455078125,
+      0.80859375,
+      0.93408203125
+     ],
+     "started_at": 1797123132.7019713,
+     "results": {
+      "default-aa": {
+       "time_s": 1.209161451,
+       "wall_s": 1.3883155820003594,
+       "cpu_s": 0.08551700000000029,
+       "useful_bytes": 134217728,
+       "distinct_bytes": 134217728,
+       "ops": 1,
+       "stats": {
+        "source": "wire",
+        "requests": 65,
+        "get": 0,
+        "put": 65,
+        "list": 0,
+        "free": 0,
+        "errors": 0,
+        "retries": 0,
+        "throttles": 0,
+        "bytes_fetched": 0,
+        "bytes_written": 134217728,
+        "readahead_prefetched": 0,
+        "readahead_wasted": 0,
+        "coalescing_amplification": null
+       },
+       "instance": "fresh",
+       "ttfb_min_p50_us": 285736.0,
+       "endpoint_limit_before": null,
+       "endpoint_limit_after": null
+      },
+      "default": {
+       "time_s": 1.207919454000148,
+       "wall_s": 1.3833580370001073,
+       "cpu_s": 0.07592099999999968,
+       "useful_bytes": 134217728,
+       "distinct_bytes": 134217728,
+       "ops": 1,
+       "stats": {
+        "source": "wire",
+        "requests": 65,
+        "get": 0,
+        "put": 65,
+        "list": 0,
+        "free": 0,
+        "errors": 0,
+        "retries": 0,
+        "throttles": 0,
+        "bytes_fetched": 0,
+        "bytes_written": 134217728,
+        "readahead_prefetched": 0,
+        "readahead_wasted": 0,
+        "coalescing_amplification": null
+       },
+       "instance": "fresh",
+       "ttfb_min_p50_us": 285736.0,
+       "endpoint_limit_before": null,
+       "endpoint_limit_after": null
+      }
+     },
+     "pad": {
+      "config": "pad",
+      "time_s": 1.2075693420001699,
+      "error": null
+     },
+     "flush": {
+      "flush_s": 7.620001269970089e-07,
+      "deferred": 0
+     },
+     "loadavg_after": [
+      0.4990234375,
+      0.81201171875,
+      0.9345703125
+     ],
+     "contention": {
+      "wall_s": 4.162010094999459,
+      "psi_some_share": 0.029204878706575024,
+      "psi_io_some_share": 0.0003109074630921019,
+      "cores_busy": 0.6631411113866068,
+      "other_cores_busy": 0.5934632409872949
+     },
+     "wall_s": 4.162151336669922
+    }
+   ],
+   "rounds_decision": {
+    "needed": 3,
+    "planned": 3,
+    "capped": false,
+    "reason": "target reached",
+    "needed_power": 3,
+    "needed_ci": 3,
+    "sd_plan": 0.013517331314082616,
+    "expected_false_fail": 0.02131657616582361,
+    "target_missed": false,
+    "rounds": 6
+   },
+   "iter_s_median": 1.2068070430000262,
+   "iter_wall_s_median": 1.3815263112386067,
+   "round_s_median": 4.14457893371582,
+   "wall_s": 27.75912398699984,
+   "analysis": {
+    "rounds_complete": 6,
+    "rounds_with_errors": 0,
+    "blocks": 3,
+    "rounds_contended": 0,
+    "margin": 0.95,
+    "conf": 0.9,
+    "conf_adjusted": 0.9,
+    "k_grid": 0,
+    "configs": {
+     "default": {
+      "n": 3,
+      "rounds_used": 6,
+      "median_s": 1.1968426759999602,
+      "min_s": 1.1847834019999937,
+      "max_s": 1.207919454000148,
+      "cv": 0.009811592133267476,
+      "throughput_median": 112.1508016117687,
+      "unit": "MB/s",
+      "cpu_s_median": 0.07706449999999987,
+      "wall_s_median": 1.375733686500098,
+      "ttfb_min_p50_us_median": 285736.0,
+      "endpoint_limit_after_median": null,
+      "errors": 0,
+      "cpu_per_gib": 0.616515999999999,
+      "requests": {
+       "get": 0.0,
+       "put": 65.0,
+       "list": 0.0,
+       "free": 0.0,
+       "requests": 65.0,
+       "retries": 0.0,
+       "errors": 0.0
+      },
+      "bytes": {
+       "useful": 134217728.0,
+       "distinct": 134217728.0,
+       "fetched": 0.0,
+       "written": 134217728.0,
+       "amplification": 1.0,
+       "wasted": null,
+       "response": null,
+       "readahead_wasted": 0.0
+      },
+      "link_utilisation": 0.8972064128941496
+     },
+     "default-aa": {
+      "n": 3,
+      "rounds_used": 6,
+      "median_s": 1.2070263700002215,
+      "min_s": 1.1864718480001102,
+      "max_s": 1.2103422709997176,
+      "cv": 0.007400566462621448,
+      "throughput_median": 111.19701515124189,
+      "unit": "MB/s",
+      "cpu_s_median": 0.07460450000000007,
+      "wall_s_median": 1.3839852205005627,
+      "ttfb_min_p50_us_median": 285736.0,
+      "endpoint_limit_after_median": null,
+      "errors": 0,
+      "cpu_per_gib": 0.5968360000000006,
+      "requests": {
+       "get": 0.0,
+       "put": 65.0,
+       "list": 0.0,
+       "free": 0.0,
+       "requests": 65.0,
+       "retries": 0.0,
+       "errors": 0.0
+      },
+      "bytes": {
+       "useful": 134217728.0,
+       "distinct": 134217728.0,
+       "fetched": 0.0,
+       "written": 134217728.0,
+       "amplification": 1.0,
+       "wasted": null,
+       "response": null,
+       "readahead_wasted": 0.0
+      },
+      "link_utilisation": 0.8895761212099351,
+      "vs_default": {
+       "n": 3,
+       "ratio": 0.9936901701275926,
+       "lower": 0.9791742863846364,
+       "lo_ci": 0.9713017719367772,
+       "hi_ci": 1.016594618415332,
+       "half_width": 0.022788253294528573,
+       "sd_log": 0.013517331314082616,
+       "conf": 0.9,
+       "method": "t"
+      },
+      "lower_adjusted": 0.9791742863846364,
+      "passes": true,
+      "passes_adjusted": true,
+      "methods_disagree": false,
+      "half_width_ok": true,
+      "cpu_ratio": 0.9713860562823017,
+      "same_wire_as_default": true
+     }
+    },
+    "best_static": "default",
+    "best_static_exploratory": true,
+    "default_vs_best": 1.0,
+    "link_utilisation_default": 0.8972064128941496,
+    "link_bound": true,
+    "net_check": {
+     "rtt_us": 20000.0,
+     "floor_us": 16000.0,
+     "min_ttfb_us": 285736.0,
+     "iterations_below": 0,
+     "ok": true
+    },
+    "noise": {
+     "aa_sd_log": 0.019116393271466168,
+     "aa_sd_block": 0.013517331314082616,
+     "aa_df": 2,
+     "aa_sd_upper": 0.040468190541420146,
+     "aa_ratio": 0.9936901701275926,
+     "aa_lower": 0.9791742863846364,
+     "deadband_n1": 0.057406902604618025,
+     "deadband_n8": 0.01993123286225345,
+     "deadband_n32": 0.009916448456135131,
+     "pairs_to_detect_5pct": 3,
+     "rounds_for_target": 6
+    },
+    "loadavg_1m": {
+     "min": 0.4111328125,
+     "max": 0.53857421875
+    }
+   }
+  }
+ ],
+ "caps": [],
+ "skipped": [],
+ "wall_s": 28.318642684000224
+}

@@ -1385,7 +1385,7 @@ async fn session_expiry_at_tree_connect_kills_the_connection_and_retries() {
         fsfast_core::Value::Int(0),
     );
     let cfg = crate::config::SmbConfig::from_options(opts).unwrap();
-    let client = Arc::new(crate::client::Client::new(cfg));
+    let client = crate::client::Client::new(cfg);
     client.install_for_test(live.clone());
 
     let c = client.clone();
@@ -1464,7 +1464,7 @@ async fn stale_name_deleted_keeps_the_newer_tree() {
     opts.insert("host".into(), fsfast_core::Value::Str("127.0.0.1".into()));
     opts.insert("connections".into(), fsfast_core::Value::Int(1));
     let cfg = crate::config::SmbConfig::from_options(opts).unwrap();
-    let client = Arc::new(crate::client::Client::new(cfg));
+    let client = crate::client::Client::new(cfg);
     client.install_for_test(live.clone());
 
     let name_deleted = || Err::<u32, _>(NtStatus::NETWORK_NAME_DELETED.to_error(Some("/data/f")));

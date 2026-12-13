@@ -19,6 +19,7 @@ Every entry must say why. Tests not listed must pass.
 from __future__ import annotations
 
 import fnmatch
+from collections.abc import Iterable
 
 TABLE: dict[str, dict[str, tuple[str, str]]] = {
     "s3fs": {
@@ -253,3 +254,22 @@ def matches(key: str, nodeid: str) -> bool:
     (brackets are literal)."""
     pattern = "*" + key.replace("[", "[[]")
     return fnmatch.fnmatchcase(nodeid, pattern)
+
+
+def stale(keys: Iterable[str], used: set[str], collected_files: Iterable[str]) -> list[str]:
+    """Entries a run should have used but did not, sorted.
+
+    An entry ``file.py::test`` counts only when the run collected a module
+    named ``file.py``: the ``fsspec`` table serves two runs (local/memory/http
+    and the smb/sftp ``fsspec-net`` run), and neither collects the other's
+    modules. Entries without a file part (``::test``) always count.
+    """
+    names = {f.replace("\\", "/").rsplit("/", 1)[-1] for f in collected_files}
+    out = []
+    for key in keys:
+        if key in used:
+            continue
+        file = key.split("::", 1)[0]
+        if not file or file.rsplit("/", 1)[-1] in names:
+            out.append(key)
+    return sorted(out)

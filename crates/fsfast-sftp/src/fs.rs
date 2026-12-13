@@ -120,7 +120,17 @@ impl SftpFileSystem {
                 windows: Arc::default(),
                 hints: TunedHints::new(IoHints {
                     request_size: 4 << 20,
-                    max_concurrency: 32,
+                    // Batch size of `cat_many`/`rm` etc.: a small-file read
+                    // is two round trips with little data, so latency, not
+                    // the link, bounds it; 64 in flight (as SMB). W4r at 80
+                    // ms RTT went from 115 to 302 files/s with this and the
+                    // one-round-trip READ sizing together (bench/results/
+                    // small-file); an unrecorded diagnosis run put 32 in
+                    // flight with the new sizing at ~170. Each file holds a
+                    // server handle for ~1 RTT, far below OpenSSH's limit.
+                    // Large reads that fan out by this number are held to
+                    // `max_inflight` READs by the read handle's budget.
+                    max_concurrency: 64,
                     coalesce_gap: 256 << 10,
                     max_coalesced: 8 << 20,
                 }),
@@ -1193,5 +1203,21 @@ impl FileSystem for SftpFileSystem {
     async fn close(&self) -> Result<()> {
         self.inner.pool.close().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `cat_many` releases `max_concurrency` small-file reads at a time; each
+    /// costs two round trips (STAT+OPEN, then READ+probe), so the batch size
+    /// sets small-file throughput on a high-latency link (W4r at 80 ms RTT:
+    /// about 300 files/s with 64; ~170 with 32 in an unrecorded diagnosis
+    /// run).
+    #[test]
+    fn default_hints_keep_64_files_in_flight() {
+        let fs = SftpFileSystem::new(SftpConfig::new(String::from("127.0.0.1")));
+        assert_eq!(fs.io_hints().max_concurrency, 64);
     }
 }
