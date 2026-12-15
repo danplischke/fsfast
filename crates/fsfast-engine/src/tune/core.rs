@@ -827,7 +827,10 @@ impl TunerCore {
     ) {
         let bounds = self.limit_spec.bounds;
         if !self.limit_ctl.in_probe_rtt() {
-            self.tuned_limit = limit_now;
+            // A loss cut can have taken the limit below the range: the
+            // limit the tuner would restore after a control round stays
+            // inside it.
+            self.tuned_limit = clamp_u32(bounds.clamp(u64::from(limit_now)));
         }
         let delivery_rate = (s.cost.backlogged_secs > 0.0 && s.cost.useful_units > 0)
             .then(|| s.cost.useful_units as f64 / s.cost.backlogged_secs);
@@ -1956,6 +1959,44 @@ mod tests {
         for d in core.decisions().iter() {
             if d.knob == Knob::EndpointConcurrency && d.reason != Reason::Unfreeze {
                 assert!((4..=12).contains(&d.to), "{d:?}");
+            }
+        }
+    }
+
+    /// A loss cut can take the limit below the range in any mode, not only
+    /// in a freeze: the tuner then neither remembers the cut value as its own
+    /// (a control round restored it, `6 -> 1` under `[2, 6]`) nor leaves the
+    /// limit there.
+    #[test]
+    fn a_cut_below_the_range_is_never_adopted_as_the_tuned_limit() {
+        let mut c = cfg(9);
+        c.limit = spec(6, 6, 2, 6);
+        let mut core = TunerCore::new(c, Micros::ZERO);
+        let mut limit = 1u32;
+        let mut t = 100_000u64;
+        let mut lifted = false;
+        for _ in 0..3 {
+            feed_epoch(&mut core, t, limit, 9);
+            t += 100_000;
+            assert!(
+                (2..=6).contains(&core.tuned_limit),
+                "the tuned limit is {}, outside [2, 6]",
+                core.tuned_limit
+            );
+        }
+        while t < 200_000_000 {
+            let a = feed_epoch(&mut core, t, limit, 9);
+            t += 100_000;
+            if let Some(l) = a.set_limit {
+                assert!((2..=6).contains(&l), "set_limit {l} outside [2, 6]");
+                lifted |= limit < 2;
+                limit = l;
+            }
+        }
+        assert!(lifted, "the limit stayed at {limit}");
+        for d in core.decisions().iter() {
+            if d.knob == Knob::EndpointConcurrency {
+                assert!((2..=6).contains(&d.to), "{d:?}");
             }
         }
     }

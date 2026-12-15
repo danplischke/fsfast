@@ -31,6 +31,7 @@ these is fixed there; a later stage fixes them test-first.
 | F-a1a-1 | After the limiter's loss cuts the tuner (which owns growth) regrows one step per epoch where the limiter's slow start doubles; STARTUP and the epoch accumulators starved on slow requests; the governor rate-limited 1% stray timeouts | **high** (autotuner: tuned runs at 1.2x to 6x the defaults' cost on throttle-bursts and timeouts-1pct) | partly fixed (carry-over epochs, freeze hands growth back, stray timeouts, noise-level throttles); **open** for throttle-bursts and timeouts-1pct, `tune-strict` fails `[tune-regret]` there |
 | F-a1a-2 | After an RTT step the limit controller's reference TTFB is stale and the limit shrinks to 1 to 3 (any ceiling) | medium (autotuner) | open; `tune-strict` fails `[tune-convergence]` and `[tune-regret]` on RTT-step seeds |
 | F-a1a-3 | A control round at the defaults' limit has no backlogged request when the workload's concurrency is below that limit, so the round is inconclusive and the guard cannot revert | medium (autotuner: the regret guard is blind for such workloads) | open (the world plants a controller and a ceiling below the demand to reach the revert) |
+| F-a1a-4 | When completions are sparse (requests running for seconds) a limit epoch rarely holds the TTFB samples the controller needs, so STARTUP's doubling is late or never comes while a plain limiter slow-starts at once | medium (autotuner: a slow-body endpoint ramps up late) | open (counted as `tune-regret-f-a1a-4`; `tune-strict` fails it) |
 
 F-a0-001 through F-a0-003 were raised while writing ADR-0004 and moved here
 from its appendix A when this file was created (A0b).
@@ -897,7 +898,8 @@ The `tune` world fails `[tune-regret]` (steady cost within 10% of a plain
 limiter's on the same workload, or the guard reverted) and
 `[tune-convergence]` on every swarm seed except the shapes below, which carry
 a **narrow** tag (`tune-regret-f-a1a-1`, `tune-regret-f-a1a-2`,
-`tune-convergence-f-a1a-2`): they are counted as `finding:<tag>` and do not
+`tune-convergence-f-a1a-2`, `tune-rmax-f-a1a-1`/`-2` on the same scenarios, and
+`tune-regret-f-a1a-4` by state): they are counted as `finding:<tag>` and do not
 fail `tune`, and fail in `tune-strict`. Everything else fails both worlds. A
 first version demoted both oracles for every seed; a reviewer showed that a
 controller forced to a limit of 1 then passed (it failed on only 2 of 200
@@ -950,6 +952,19 @@ seeds, incidentally), so the demotion is now per finding and per scenario.
   reaches `tune:regret-revert` only by planting a stuck limit controller
   (`HostTuner::plant_limit_ctl`, feature `sim`) together with a ceiling of 8
   under 16 clients. Replay: `dst replay --world tune --seed 2 --trace`.
+- **F-a1a-4 (medium): STARTUP is late or never comes when completions are
+  sparse.** When requests run for seconds (bodies at a few kB/s under 24 to
+  28 clients) a limit controller epoch rarely holds the 8 TTFB samples it
+  needs, even carried over 16 epochs, and the tuner owns growth: the run
+  stays at its start limit (or doubles late, in the steady window) while a
+  plain limiter slow-starts at once. Counted under `tune-regret-startup` and
+  `tune-stability-startup` (state `startup` at the end, or a `Startup`
+  decision in the steady window). Replay:
+  `dst replay --world tune-strict --seed 0x78162191e9315d9 --trace` (1.25x,
+  never left startup) and `--seed 0x78162191e9316f3` (16 to 32 at 60% of a
+  stationary run). A longer carry (10 s) did not fix it by itself:
+  the controller also needs a utilised, backlogged epoch to double, so it
+  needs a design change, not a constant (owner decision; reverted).
 - Found and fixed by the world in this round: a range given by
   `autotune_bounds` that does not contain the limiter's starting limit
   applied only at the first epoch (requests were issued at limit 16 under

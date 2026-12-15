@@ -110,6 +110,17 @@ fn known_tag(sw: &Swarm, tag: &str) -> Option<&'static str> {
         ("tune-regret", Scenario::ThrottleBursts | Scenario::Timeouts1Pct) => {
             Some("tune-regret-f-a1a-1")
         }
+        // The same runs also issue more requests per useful unit than the
+        // defaults' (the collapsed limit retries refused and stalled
+        // requests at the same price while moving fewer bytes).
+        ("tune-rmax", Scenario::RttStep) => Some("tune-rmax-f-a1a-2"),
+        ("tune-rmax", Scenario::ThrottleBursts) => Some("tune-rmax-f-a1a-1"),
+        // F-a1a-4: when completions are sparse (requests that run for
+        // seconds) an epoch rarely holds the samples the limit controller
+        // needs, so STARTUP's doubling is late or never comes while a plain
+        // limiter has slow-started at once. Filed by the state the run is
+        // in, whatever the scenario.
+        ("tune-regret-startup" | "tune-stability-startup", _) => Some("tune-regret-f-a1a-4"),
         _ => None,
     }
 }
@@ -367,6 +378,7 @@ impl Swarm {
                     // the round inconclusive.
                     ceiling = Some(8);
                     pin = None;
+                    bounds = None;
                 }
                 range_bytes = 4 << 10;
                 small_frac = 0.0;
@@ -1569,7 +1581,11 @@ fn check_regret(
     }
     if let Some((t, d)) = tuned.worse_than(defaults, 0.6, 1.1) {
         w.violation(
-            "tune-regret",
+            if snap.state == "startup" {
+                "tune-regret-startup"
+            } else {
+                "tune-regret"
+            },
             format!(
                 "ended {:?}, not reverted: steady cost {t:.3e} s/unit vs the defaults' {d:.3e} ({:.2}x)",
                 snap.state,
@@ -1629,7 +1645,11 @@ fn check_stability(w: &World, out: &Out, decisions: &[Decision]) {
         }
         if d.from > 0 && d.to > 0 && ((d.to as f64) / (d.from as f64)).ln().abs() > limit {
             w.violation(
-                "tune-stability",
+                if d.reason == Reason::Startup {
+                    "tune-stability-startup"
+                } else {
+                    "tune-stability"
+                },
                 format!(
                     "decision {} moved {:?} {} -> {} ({:?}) in the steady window of a stationary endpoint",
                     d.seq, d.knob, d.from, d.to, d.reason
