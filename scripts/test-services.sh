@@ -117,6 +117,11 @@ KbdInteractiveAuthentication no
 UsePAM yes
 PidFile $STATE/sftp/sshd.pid
 Subsystem sftp internal-sftp
+# The default (10:30:100) drops unauthenticated connections at random once
+# ten handshakes are pending. The live tests run in parallel and each opens
+# several connections, so that limit made background pool growth fail now
+# and then.
+MaxStartups 200:30:400
 CONF
   # OpenSSH >= 9.8 penalises source addresses (PerSourcePenalties, on by
   # default): every connection that disconnects without authenticating

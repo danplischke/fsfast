@@ -671,8 +671,23 @@ async fn many_files_in_parallel_grow_the_pool() {
     // are opened in the background, so a handshake started near the end of
     // the burst may still be in flight: poll (bounded) instead of sleeping
     // a fixed time, which flaked when a handshake outlasted the sleep.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    //
+    // A background connect can also fail once: sshd drops unauthenticated
+    // connections at random when many handshakes are pending (MaxStartups),
+    // and the other live tests connect at the same time. The pool then
+    // backs off (5 s) and tries again only when there is demand, so an idle
+    // wait would never see it grow. Keep concurrent demand up while
+    // waiting, for long enough to cover the backoff and a slow handshake.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while fs.connections() < 2 && Instant::now() < deadline {
+        futures::stream::iter(paths.iter().take(32))
+            .map(|p| {
+                let fs = &fs;
+                async move { fs.info(p).await.unwrap().size }
+            })
+            .buffer_unordered(32)
+            .collect::<Vec<_>>()
+            .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let conns = fs.connections();
