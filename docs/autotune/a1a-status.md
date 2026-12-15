@@ -697,99 +697,152 @@ kill-switch assertions are unchanged.
 
 ## A1a-6: the DST `tune` world, `PerfModel`, oracles and mutants
 
-### What was built (all in `crates/fsfast-sim`)
+A senior review of the first version of this package found ten issues; the
+second round (below) fixed the ones that were right, test-first, and changed
+six engine files (listed). The `tune` world's convergence and regret oracles
+are now FATAL on every seed except three named, narrow findings.
 
-- `src/perf.rs`: `PerfModel` and `PerfParams` (RTT, server time, link rate,
-  per-connection cap, knee, throttle rate and probability, retry-after,
-  timeout probability, lognormal noise). TTFB is `rtt + server_time x
-  max(1, in_service / knee) x noise`; transfers share the link exactly
-  (processor sharing under a progress clock) subject to the per-connection
-  cap; the throttle is a token bucket. Seeded from the sim RNG; parameters
-  can step mid-run. 7 unit tests.
-- `src/worlds/tune.rs`: `WORLD` `tune` and `WORLD_STRICT` `tune-strict`,
-  registered in `worlds::all()` / `ALL` and in the world loop of
-  `.github/workflows/dst.yml` (six worlds; the per-world cap went from 330 to
-  280 s so the job still fits 40 minutes). The world mirrors
-  `HttpClient::attempt` (admit, acquire, issue, serve, complete with a
-  `RequestRecord`) against the real `HostTuner`, registry, `AimdLimiter`,
-  `RateGate` and `LiveKnobs`, with a `FileReader` fed by a `PerfReadHandle`.
-  Eight scenarios: stationary, RTT step (1 to 50 ms), bandwidth step down
-  (divide by 10), throttle bursts, slow consumer, 1% timeouts, bad start
-  (limit 1 on a long fat path, 1500 s), kill switch (explicit off or
-  default). The swarm draws the path parameters, payload sizes, client count,
-  think time, a `limit_per_host` ceiling (25%), a pin (10%), a sequential
-  reader (40%, with a "fat" variant that reaches loop 7), a seeded or
-  entropy-seeded tuner, and a long-haul duration for regret rounds.
-- Oracles: `[tune-bounds]`, `[tune-throttle-epoch]`, `[tune-convergence]`,
-  `[tune-stability]`, `[tune-slow-consumer]`, `[tune-rmax]`,
-  `[tune-regret]`, `[tune-off]`, `[tune-leak]`, plus the double-run
-  determinism check and a position-independence test.
-- Mutants (`crates/fsfast-sim/mutants/`, `Tier: simulator`, checked with
-  `test-sim`): `tune-governor-cuts-every-throttle` (`[tune-throttle-epoch]`),
-  `tune-app-limited-moves-limit` (`[tune-slow-consumer]`),
-  `tune-bounds-ignored` (`[tune-bounds]`; a pin is not honoured and nothing
-  clamps to the lower bound), `tune-entropy-bypass` (double run).
-- Tests: 7 `perf` unit tests; `tests/tune_world.rs` (6 tests: fixed seeds
-  per scenario, double run, position independence, kill switch, 200-seed
-  coverage run (release or `FSFAST_TUNE_COVERAGE=1`), pin bounds oracle).
+### What was built
 
-No engine file was changed by this package.
+- `crates/fsfast-sim/src/perf.rs`: `PerfModel` and `PerfParams` (RTT, server
+  time, link rate, per-connection cap, knee, throttle rate and probability,
+  retry-after, timeout probability, lognormal noise on the SERVER-TIME term
+  only). TTFB is `rtt + server_time x max(1, in_service / knee) x noise`;
+  transfers share the link exactly (processor sharing under a progress clock)
+  subject to the per-connection cap; the throttle is a token bucket. 7 unit
+  tests.
+- `crates/fsfast-sim/src/worlds/tune.rs`: worlds `tune` and `tune-strict`
+  (in `worlds::all()` and the world loop of `.github/workflows/dst.yml`, cap
+  280 s per world). `Env::attempt` mirrors `HttpClient::attempt` against the
+  real `HostTuner` (built from a `TuneContext` with its own registry and
+  `autotune_env`), `AimdLimiter`, `RateGate`, `LiveKnobs` and a `FileReader`.
+  Every request holds a `TicketGuard` (completes the ticket as a cancel on
+  drop, like the transport's `TuneGuard`).
+  Scenarios: stationary, RTT step, bandwidth step down, throttle bursts, slow
+  consumer, 1% timeouts, bad start (start limit 2, 1100 s; half of them
+  `planted`), kill switch (option, `AUTOTUNE=0` environment through
+  `apply_env`, or unset). The swarm also draws a `limit_per_host` ceiling,
+  a pin or a range (both through the real `autotune_bounds` parser), a
+  sequential reader, a seeded or entropy-seeded tuner and the duration (30
+  to 120 s).
+- Oracles: `[tune-bounds]` (also checks the knob bounds equal the option),
+  `[tune-throttle-epoch]`, `[tune-convergence]` (best static limit),
+  `[tune-regret]` (vs a DEFAULTS run of the same seed on a plain limiter),
+  `[tune-rmax]` (the counter equality and an independent per-unit request
+  bound against the defaults run), `[tune-stability]`,
+  `[tune-slow-consumer]`, `[tune-off]`, `[tune-leak]`, the double-run hash
+  check and the position-independence test. Cost oracles compare seconds per
+  useful unit over the last 40% of the run, with a granularity allowance of
+  two of the window's largest completions (a window of a few 256 KiB reader
+  requests moves by a whole request with one completion's timing: 55 against
+  63 at an identical limit read as 1.19x).
+- `known_tag`: the only demotions. `tune-convergence-f-a1a-2` and
+  `tune-regret-f-a1a-2` for the RTT-step scenario, `tune-regret-f-a1a-1` for
+  throttle-bursts and timeouts-1pct. They count as `finding:<tag>` in `tune`
+  and fail in `tune-strict`. Everywhere else both oracles fail `tune`.
+- Mutants (`crates/fsfast-sim/mutants/`): `tune-governor-cuts-every-throttle`
+  (`dst tune 150 [tune-throttle-epoch]`), `tune-app-limited-moves-limit`
+  (`dst tune 150 [tune-slow-consumer]`), `tune-bounds-ignored` (hi clamp,
+  `dst tune 150 [tune-bounds]`), `tune-pin-ignored` (`test-sim ...
+  pinned_limit_stays_on_the_pin`), `tune-entropy-bypass` (double run),
+  `tune-limit-never-grows` (`dst tune 150 [tune-regret]`). The `dst` check
+  builds a debug binary in a copy, so thousands of seeds are not feasible
+  there; the N values are the smallest that caught each mutant.
+- Tests: 7 `perf` unit tests; `tests/tune_world.rs`: fixed seeds per
+  scenario, double run, position independence, kill switch,
+  `pinned_limit_stays_on_the_pin`, `ranged_limit_stays_in_the_range`,
+  `coverage_counters_reached_on_preselected_seeds` (default run, 7 seeds,
+  EVERY counter incl. `tune:regret-revert`, no exemption) and
+  `coverage_counters_nonzero_over_200_seeds` (`#[ignore]`: `cargo test -p
+  fsfast-sim --release --test tune_world -- --ignored`).
 
-### Exit criteria (commands actually run; `cd /home/user/fsfast`, services env loaded)
+### Engine changes in this round (`crates/fsfast-engine/src/tune/`), each with a test that failed first
+
+| Change | Test |
+|---|---|
+| `host.rs`: a `autotune_bounds` range clamps the limiter's STARTING limit (requests were issued at 16 under `[1, 4]`) | `a_bounds_range_clamps_the_starting_limit` |
+| `host.rs`: a range below the limiter's maximum keeps growth with the tuner (`limit_capped`) | `a_capped_range_keeps_growth_with_the_tuner` |
+| `host.rs`: `plant_limit_ctl` (feature `sim` only), the seam for `tune:regret-revert` | used by the world's planted bad start |
+| `core.rs`: an epoch with too few TTFB samples is carried (bounded at 16 epochs) instead of dropped | `slow_requests_at_a_low_limit_grow_back_after_a_cut` |
+| `core.rs`: a freeze hands growth back to the limiter until it releases | `a_freeze_hands_growth_to_the_limiter_until_it_releases` |
+| `core.rs`: a throttle/timeout epoch needs more than 1 failure in 50 | `a_stray_timeout_does_not_stop_growth` |
+| `core.rs`: a timeout reaches the governor only as the 3rd of 50 (an explicit throttle always) | `a_lone_timeout_does_not_cut_the_rate` |
+| `core.rs`: a loss cut below the range during a freeze is lifted into it; the tuned limit is never adopted from below the range | `a_cut_below_the_range_during_a_freeze_is_lifted_into_it`, `a_cut_below_the_range_is_never_adopted_as_the_tuned_limit` (this one passed before the clamp too: the failing case needs a control round, which the world's seeds `0x78162191e931b7e` and `0x78162191e931b8d` reproduce) |
+| `estimate.rs`, `limit.rs`: read accessors (`start`, `min_ttfb_samples`) | none needed |
+
+Two attempts were reverted because they broke existing engine tests
+(`LimitCtl` regrowth by doubling after a cut; extending the regret
+sub-epoch with the epoch length). Neither test was changed.
+
+### Reviewer issues and their outcome
+
+1. Tuned vs defaults: correct; added (32 of 200 seeds failed at first), led
+   to the engine changes above; the remainder is F-a1a-1.
+2. Convergence/regret demoted wholesale: correct; per-finding narrow tags.
+3. Coverage test weakened: correct; no exemption, preselected seeds run by
+   default.
+4. Convergence cannot see an over-aggressive controller: correct, partly
+   addressed (the defaults oracle and the `tune-limit-never-grows` mutant
+   catch an under-aggressive one). NOT done: an interior optimum in
+   `PerfModel`, an "always hi" mutant, an app-limited-share counter.
+5. Mutant checks deviated: correct; restored (see above).
+6. PR budget: correct; convergence is drawn for half the eligible seeds.
+   Loop 7 (readahead) is still rare (about 4% of seeds).
+7. `[tune-rmax]` self-referential: correct; independent check added.
+8. Cancellation guard: correct; `TicketGuard`.
+9. Spec deviations: correct; bad-start limit 2, 30 to 120 s, `TuneContext`,
+   the environment kill switch and pins through the option parser.
+10. Docs overstated: correct; this section and `findings.md` rewritten, the
+    unit comment on `PerfModel` and `perf.rs` fixed.
+
+### Exit criteria (commands run; `cd /home/user/fsfast`, services env loaded)
 
 | Command | Result |
 |---|---|
 | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -j 2 -- -D warnings` | clean |
-| `cargo clippy -p fsfast-sim --all-targets -- -D warnings`; the `--cfg tokio_unstable` variant with `-p fsfast-engine --features fsfast-core/sim,fsfast-engine/sim` | clean |
-| `cargo test -p fsfast-sim -j 2` | all pass (lib 41, determinism 4, dst_binary 3, tune_world 6) |
-| `dst canaries` | 17 expectations, 0 wrong |
-| `dst selfcheck --seeds 20` | 0 divergences (tune included) |
-| `dst run --world tune --time-budget 120s --seed-base a1a-1 --jobs 2 --check-determinism` | 67 seeds, 0 failing |
-| same, `--seed-base a1a-2` | 76 seeds, 0 failing |
-| `dst run --world tune --seeds 2000 --seed-base a1a-cov --coverage` | 0 failing, 2000 seeds in 1635 s; every `tune:*` counter non-zero except `tune:regret-revert` (see below) |
-| `dst run --world tune-strict --seeds 800 --seed-base a1a-cov` | 8 failing: the two open findings, nothing else |
-| `for w in memory net core engine testkit` with `--seeds 2000 --seed-base a1a-reg --check-determinism` | 0 failing each |
-| `python3 scripts/dst/mutants.py verify` | 29 patches, 0 stale |
-| `python3 scripts/dst/mutants.py run --no-models tune-` | 4 of 4 caught, base clean |
-| `PROPTEST_CASES=2000 cargo test -p fsfast-engine --lib tune::` | 281 passed |
-| `cargo test -p fsfast-engine`, `cargo test -p fsfast-http-transport` | pass |
+| `cargo clippy -p fsfast-sim --all-targets -- -D warnings`; the `--cfg tokio_unstable` variant with `--features fsfast-core/sim,fsfast-engine/sim` | clean |
+| `cargo test -p fsfast-sim -j 2` | all pass (tune_world: 7 passed, 1 ignored; the default coverage test runs 7 preselected seeds, about 90 s) |
+| `RUSTFLAGS="--cfg tokio_unstable" CARGO_TARGET_DIR=target/sim cargo test -p fsfast-sim --release --test tune_world -- --ignored` | 1 passed (200-seed coverage, 406 s) |
+| `dst canaries`; `dst selfcheck --seeds 20` | 17 expectations, 0 wrong; 0 divergences (tune included) |
+| `dst run --world tune --time-budget 120s --seed-base a1a-1 --jobs 4 --check-determinism` | 114 seeds, 0 failing |
+| same, `--seed-base a1a-2` | 109 seeds, 0 failing |
+| `dst run --world tune --seeds 2000 --seed-base a1a-cov --coverage --jobs 2` | 0 failing in 2046 s; every `tune:*` counter non-zero, including `tune:regret-revert` (124) |
+| `dst run --world tune-strict --seeds 200 --seed-base a1a-cov` | 29 failing: 28 `tune-regret` (the findings' shapes), 1 `tune-regret-startup`; no other oracle |
+| `for w in memory net core engine testkit`, `--seeds 2000 --seed-base a1a-reg --check-determinism` | 0 failing each |
+| `python3 scripts/dst/mutants.py verify` | 31 patches, 0 stale |
+| `python3 scripts/dst/mutants.py run --no-models tune-` | 6 of 6 caught, base clean: 4 by `dst tune 150` (debug build in a copy, about 13 min per check) or `test-sim`, `tune-app-limited-moves-limit` by the engine's own tests (see below) |
+| `PROPTEST_CASES=2000 cargo test -p fsfast-engine --lib tune::` | 289 passed |
+| `cargo test -p fsfast-engine`, `cargo test -p fsfast-http-transport` | pass (the transport test `timeout_counts_as_throttle_for_the_governor` now states the new rule: one timeout is counted but does not cut, three do) |
 | `scripts/dst/lint.py --deny-all crates/fsfast-engine/src/tune`; `scripts/dst/lint.sh` | 0 findings; ok |
 
-### Open items against the package text
+The first full 2000-seed run of this round found 13 failing seeds. Fixed:
+five `tune-bounds` (a planted bad start drew a range as well; a loss cut below
+the range was adopted as the tuned limit and restored by a control round,
+`6 -> 1` under `[2, 6]`), and a stale-limit clamp in a freeze. Demoted to the
+narrow findings with replay lines: three `tune-rmax` on the F-a1a-1/-2
+scenarios (consequence of the collapsed limit), the late STARTUP of F-a1a-4.
+The first two budget runs of the round had found a `tune-regret` at 1.19x
+that was a one-request difference in a window of 55 completions: the cost
+oracles now allow the window's granularity (two of its largest completions).
+`tune-app-limited-moves-limit` is not visible to the world: the mutated
+controller does not lower the limit on a quiet or a noisy slow consumer
+(tried with TTFB noise up to sigma 0.5, 150 seeds, 0 failing), so its check
+is the engine's `app_limited` tests, which fail 4 of 10.
 
-1. **`tune:regret-revert` is not reached by the 2000-seed coverage run** (0
-   in `a1a-cov`; 1 in the `a1a-2` budget run). Three failed rounds in a row
-   need about 15 minutes of virtual time and a controller that does not
-   correct a bad start first; the real controller either climbs out or its
-   rounds are inconclusive (F-a1a-1). The engine's own test
-   (`regret_guard_reverts_a_planted_bad_start`) plants a stuck controller;
-   the world cannot. `coverage_counters_nonzero_over_200_seeds` therefore
-   exempts exactly this counter by name (`UNREACHED`), with a comment. This
-   is a deviation, not a pass; it closes when F-a1a-1 is fixed or the world
-   gets a planted-controller seam.
-2. **Findings** F-a1a-1 and F-a1a-2 (`docs/autotune/findings.md`): the world
-   counts them as `finding:*` in `tune` and fails them in `tune-strict`.
+### Open items
+
+1. **Findings F-a1a-1/-2/-3/-4** (`docs/autotune/findings.md`, with replay
+   lines). F-a1a-1 is rated high: after a loss cut the tuner regrows more
+   slowly than a plain limiter.
+2. Deferred: interior-optimum `PerfModel`, an "always hi" mutant,
+   a backlogged-fraction counter, loop 7 coverage.
 3. **Oracle deviations from the package text:** ProbeRtt, ProbeRttEnd,
-   Control and ControlFail decisions are exempt from `[tune-stability]` (the
-   floor re-measurement halves the limit by design); ProbeRtt and Control are
-   exempt from the slow-consumer lowering check; the BtlBw non-decrease check
-   applies only when at least 99% of attempts were app-limited (a windowed
-   maximum expires on its own); the throttle-epoch lower bound is
-   `max(100 ms, 2 x path RTT)` (the governor uses the lifetime minimum TTFB,
-   `est.rtprop` is a 10 s window); `tune:app-limited-epoch` is counted by the
-   world (at least half of the attempts app-limited) because a hold is not a
-   logged decision; `tune:startup-exit` is sampled from the snapshot every
-   64th attempt.
-4. **Bad-start** sets the start limit with `limiter.set_limit` before
-   `HostTuner::new` (there is no `TunerConfig` seam); the start limit is 1.
-5. **Payloads and rates are scaled down** (ranges 4 to 256 KiB, at most 250
-   requests/s and 4 MB/s of payload, 60/s for the 1500 s scenarios): byte
-   generation and checking dominated the run time at the first sizes.
-6. **Mutant `tune-bounds-ignored`** needs three hunks (the pin guard in
-   `limit.rs`, and the lower clamp in `limit.rs` and `core.rs`): every layer
-   defends the bound, so a single-layer mutant is equivalent. A first
-   version (drop the upper clamp) was missed in 400 seeds because the
-   controller never proposes a value above a ceiling; that is why the check
-   is on pins.
-7. **Owner flags unchanged** from the list above; none is closed here.
-
+   Control and ControlFail decisions are exempt from `[tune-stability]`;
+   ProbeRtt and Control are exempt from the slow-consumer lowering check; the
+   BtlBw non-decrease check applies only when at least 99% of attempts were
+   app-limited; the throttle-epoch lower bound is `max(100 ms, 2 x path RTT)`;
+   a governor cut is required only when the model throttled; the independent
+   request bound is skipped on 1%-timeout seeds (random 10 s stalls make
+   short runs noisy); judged only for runs of at least 30 s.
+4. Payloads and rates are scaled down (byte generation dominated run time).
+5. Owner flags are unchanged and none is closed here.
