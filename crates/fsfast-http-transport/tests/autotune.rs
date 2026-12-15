@@ -266,8 +266,22 @@ async fn timeout_counts_as_throttle_for_the_governor() {
     let err = c.send(get(addr, "/hang")).await.unwrap_err();
     assert_eq!(err.kind(), fsfast_core::ErrorKind::Timeout);
     let t = tuner_of(&c, addr);
+    // Every timeout is counted, but a lone one is the endpoint's noise (A1a-6
+    // review, F-a1a-1): the governor cuts the rate only when timeouts
+    // cluster, three within the last fifty requests.
     assert_eq!(t.snapshot().counters.throttles, 1);
-    assert!(t.gate().rate().is_some(), "the governor cut the rate");
+    assert!(
+        t.gate().rate().is_none(),
+        "one timeout must not cut the rate"
+    );
+    for _ in 0..2 {
+        c.send(get(addr, "/hang")).await.unwrap_err();
+    }
+    assert_eq!(t.snapshot().counters.throttles, 3);
+    assert!(
+        t.gate().rate().is_some(),
+        "three timeouts: the governor cut the rate"
+    );
 }
 
 #[tokio::test]
