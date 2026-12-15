@@ -979,6 +979,10 @@ called `profile`: s3fs already uses `profile` for the AWS profile name.
    a WARN. A stale or bad profile can therefore never be the reference.
 8. **Kill switch.** `autotune=False` or `FSFAST_AUTOTUNE=0` gives exactly
    today's knob values. The existing AIMD stays on, as it is today.
+   *Decided 2026-12-15:* the limiter's slow start (threshold 64 in the
+   HTTP transport) is a tuner behaviour: the kill switch sets its
+   threshold to 0, so growth is additive from the backend's start value.
+   There is no separate option for it.
 
 #### Observability
 
@@ -1633,7 +1637,7 @@ follows from v0.2.
 4. **The `fsf` CLI:** a product of its own (rclone/s5cmd-like), or just a
    benchmark tool? *Recommendation: a benchmark tool until 1.0.*
 5. **License:** Apache-2.0 OR MIT. *Recommended.*
-6. **Autotuner default.** Should `autotune` be on by default once phase A5's
+6. **Autotuner default.** *Decided 2026-12-15: opt-in first, then on by default after one opt-in release; `FSFAST_AUTOTUNE=0` is the kill switch.* Should `autotune` be on by default once phase A5's
    criteria hold, or stay opt-in until 1.0? *Recommendation: on by default
    after one opt-in release; `FSFAST_AUTOTUNE=0` as the kill switch.*
 7. **Profile persistence.** Should profiles be written to the user cache
@@ -1658,7 +1662,7 @@ follows from v0.2.
    make a `storage_options` dict unusable with the reference class.
    *Recommendation: accept this; `fsf tune` can emit a reference-only
    variant.*
-10. **Objective presets and the 5% guarantees.** The value of time per
+10. **Objective presets and the 5% guarantees.** *Decided 2026-12-15: the values below as proposed (value of time 10 per hour balanced, 0.5 cost, 1,000 throughput; 3% request slack; `autotune_egress_billed=False`); deadband and sample counts are calibrated from the sweep noise (pooled σ 0.040, 5 to 32 pairs for a 5% gain).* The value of time per
     preset (10 per hour balanced, 0.5 cost, 1,000 throughput), the request
     slack in R_max (3% balanced, so defaults × 1.05), `autotune_egress_billed`
     defaulting to `False`, and the deadband and sample counts. The last two

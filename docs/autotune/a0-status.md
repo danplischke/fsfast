@@ -240,7 +240,9 @@ Remaining, with reasons:
   corrected (lph32 range 0.996-1.002; S3 bottleneck 0.40 → 0.54 s medians,
   limit 66 → 233). SMB `max_inflight` doc says READs per handle;
   `docs/dst/shared-state-sites.txt` regenerated.
-  Open (owner decision): PLAN §4.9 safety rule 8 says the kill switch
+  Decided by the owner on 2026-12-15: the kill switch also turns slow
+  start off (threshold 0), with no separate option; to be implemented
+  with the `autotune` options in A1a. Original note: PLAN §4.9 safety rule 8 says the kill switch
   keeps "the existing AIMD ... as it is today". The transport now
   slow-starts by default (`HttpConfig::aimd_slow_start_threshold = 64`),
   no option exposes it, and `stats()` does not report it. Either slow
