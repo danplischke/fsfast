@@ -17,9 +17,10 @@ Status: draft v1 · 2026-11-24 · autotuner added 2026-12-09 (§4.9, §9.1)
   and `local` filesystems without code changes. The same core also builds a
   standalone `fsf` CLI, which we use for benchmarks and copying.
 - **The core idea:** speeding up the per-request calls alone gains almost
-  nothing. obstore found this when it put Rust behind fsspec's adapter. Their
-  docs call the fsspec route a "last resort" that is "unlikely to yield
-  performance improvements". fsspec's sync↔async bridge, its Python file
+  nothing. obstore puts Rust behind fsspec's adapter, and its docs describe
+  that integration as "best effort" that "may not provide the same
+  performance as the rest of obstore", to be used only where its native API
+  is not possible. fsspec's sync↔async bridge, its Python file
   objects and its Python caches use up the gains. **We therefore own the whole
   path in Rust:** the public sync methods, the async methods, the file objects,
   the caches and the I/O scheduling. Only a thin Python class stays, so that
