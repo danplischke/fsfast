@@ -40,6 +40,10 @@ pub(crate) struct RaWindow {
     window: u64,
     last_end: Option<u64>,
     consumed: u64,
+    /// The minimum asked for at construction (at least 1); `min_window` is
+    /// this clamped to the current maximum, so raising the maximum again
+    /// restores it.
+    min_wanted: u64,
     min_window: u64,
     max_window: u64,
 }
@@ -51,6 +55,7 @@ impl RaWindow {
             window: 0,
             last_end: None,
             consumed: 0,
+            min_wanted: min_window.max(1),
             min_window: min_window.clamp(1, max_window.max(1)),
             max_window: max_window.max(1),
         }
@@ -85,6 +90,19 @@ impl RaWindow {
         };
         self.window = w;
         s
+    }
+
+    /// Change the upper bound of the window (at least 1). The lower bound
+    /// stays at the minimum asked for, clamped to the new maximum; a window
+    /// larger than the new maximum shrinks to it. Setting the current
+    /// maximum again changes nothing.
+    pub(crate) fn set_max_window(&mut self, max_window: u64) {
+        let max = max_window.max(1);
+        self.max_window = max;
+        self.min_window = self.min_wanted.clamp(1, max);
+        if self.window > max {
+            self.window = max;
+        }
     }
 
     /// Linux `get_init_ra_size`: 4x small reads, 2x medium ones, else max.
@@ -234,6 +252,38 @@ mod tests {
         let s = w.on_miss(99, 10).unwrap();
         assert_eq!(s.to, 0, "random");
         assert_eq!(w.after_read(109, 10), (None, false));
+    }
+
+    #[test]
+    fn set_max_window_shrinks_current_window() {
+        let mut w = RaWindow::new(100, 1 << 20);
+        w.on_miss(0, 300_000).unwrap();
+        assert_eq!(w.window(), 1 << 20);
+        w.set_max_window(1 << 18);
+        assert_eq!((w.window(), w.max_window()), (1 << 18, 1 << 18));
+        // A smaller window is left alone; the minimum follows the maximum.
+        let mut w = RaWindow::new(1 << 16, 1 << 20);
+        w.on_miss(0, 10).unwrap();
+        assert_eq!(w.window(), 1 << 16);
+        w.set_max_window(1 << 18);
+        assert_eq!((w.window(), w.min_window()), (1 << 16, 1 << 16));
+        w.set_max_window(1 << 10);
+        assert_eq!(
+            (w.window(), w.min_window(), w.max_window()),
+            (1 << 10, 1 << 10, 1 << 10)
+        );
+        // Raising it again restores the wanted minimum; the window stays.
+        w.set_max_window(1 << 20);
+        assert_eq!(
+            (w.window(), w.min_window(), w.max_window()),
+            (1 << 10, 1 << 16, 1 << 20)
+        );
+        // Same value: nothing changes. Zero is treated as 1.
+        let before = w.clone();
+        w.set_max_window(1 << 20);
+        assert_eq!(w, before);
+        w.set_max_window(0);
+        assert_eq!((w.window(), w.min_window(), w.max_window()), (1, 1, 1));
     }
 
     #[test]

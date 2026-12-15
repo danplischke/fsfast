@@ -10,7 +10,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fsfast_core::{Error, Result};
-use fsfast_engine::tune::pins::{KnobSource, KnobState};
+use fsfast_engine::tune::bounds::KnobBounds;
+use fsfast_engine::tune::options::Mode;
+use fsfast_engine::tune::pins::{Knob, KnobSource, KnobState};
+use fsfast_engine::tune::registry::HostSnapshot;
 use fsfast_engine::tune::signals::keys;
 use fsfast_engine::{OpKind, PriceClass, SizeBucket, StatsSnapshot};
 use pyo3::prelude::*;
@@ -1079,6 +1082,22 @@ impl RustFileSystem {
         Ok(d)
     }
 
+    /// The online tuner's retained decisions (up to 256 per host, oldest
+    /// first) as a list of dicts: `host`, `seq`, `at_us` (microseconds
+    /// since the host's tuner was created), `knob`, `from`, `to`, `reason`,
+    /// `stat`, `log_ratio`, `seed` and the `estimators` at the time. Empty
+    /// without a tuner. Rate values are milli-requests per second.
+    fn tuner_decisions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty(py);
+        let snap = self.inner.tune().and_then(|t| t.endpoints());
+        for h in snap.iter().flat_map(|s| s.hosts.iter()) {
+            for d in &h.decisions {
+                out.append(decision_dict(py, &h.key, d)?)?;
+            }
+        }
+        Ok(out)
+    }
+
     /// Record the part size `open(mode="wb")` uploads in when the caller
     /// gives no `block_size`: the default the Python class forwards per open
     /// (S3's `default_block_size`). Reported as
@@ -1195,6 +1214,115 @@ fn stats_dict<'py>(py: Python<'py>, s: &StatsSnapshot) -> PyResult<Bound<'py, Py
     Ok(d)
 }
 
+/// One `stats()["tuner"]["knobs"]` entry.
+fn knob_entry<'py>(
+    py: Python<'py>,
+    value: u64,
+    default: u64,
+    source: KnobSource,
+    lo: u64,
+    hi: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let e = PyDict::new(py);
+    e.set_item("value", value)?;
+    e.set_item("default", default)?;
+    e.set_item("source", source.as_str())?;
+    e.set_item("lo", lo)?;
+    e.set_item("hi", hi)?;
+    e.set_item("last_change", py.None())?;
+    e.set_item("reason", py.None())?;
+    Ok(e)
+}
+
+/// One `stats()["tuner"]["endpoints"][host]` entry.
+fn endpoint_tuner<'py>(
+    py: Python<'py>,
+    t: &fsfast_engine::tune::core::TunerSnapshot,
+    last_changes: &std::collections::BTreeMap<Knob, fsfast_engine::tune::decision::Decision>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let e = PyDict::new(py);
+    e.set_item("state", t.state)?;
+    e.set_item("seed", t.seed)?;
+    let est = PyDict::new(py);
+    est.set_item("btlbw_bps", t.estimators.btlbw)?;
+    est.set_item("min_rtt_us", t.estimators.rtprop.map(|s| s * 1e6))?;
+    est.set_item("r1_bps", t.estimators.r1)?;
+    est.set_item("error_rate", t.estimators.error_rate)?;
+    est.set_item("app_limited_fraction", t.estimators.app_limited_fraction)?;
+    e.set_item("estimators", est)?;
+    let gov = PyDict::new(py);
+    gov.set_item("rate_rps", t.governor.rate)?;
+    gov.set_item("cuts", t.governor.cuts)?;
+    e.set_item("governor", gov)?;
+    let c = &t.counters;
+    let counters = PyDict::new(py);
+    counters.set_item("decisions", c.decisions)?;
+    counters.set_item("probes", c.probes)?;
+    counters.set_item("probe_requests", c.probe_requests)?;
+    counters.set_item("reverts", c.reverts)?;
+    counters.set_item("freezes", c.freezes)?;
+    counters.set_item("fallbacks", c.fallbacks)?;
+    counters.set_item("control_rounds", c.control_rounds)?;
+    counters.set_item("requests", c.requests)?;
+    counters.set_item("default_plan_requests", c.default_plan_requests)?;
+    counters.set_item("r_max", c.r_max)?;
+    counters.set_item("throttles", c.throttles)?;
+    e.set_item("counters", counters)?;
+    let last = |k: Knob| last_changes.get(&k);
+    let knobs = PyDict::new(py);
+    for (k, st) in &t.knobs {
+        let ent = knob_entry(py, st.value, st.default, st.source, st.lo, st.hi)?;
+        if let Some(d) = last(*k) {
+            ent.set_item("last_change", d.at.0)?;
+            ent.set_item("reason", d.reason.as_str())?;
+        }
+        knobs.set_item(k.name(), ent)?;
+    }
+    // The governor's rate: milli-requests per second, 0 = unlimited.
+    let rate = t.governor.rate.map_or(0, |r| (r * 1000.0).round() as u64);
+    let src = if t.governor.cuts > 0 {
+        KnobSource::Online
+    } else {
+        KnobSource::Default
+    };
+    let ent = knob_entry(py, rate, 0, src, 0, 0)?;
+    ent.set_item("hi", py.None())?;
+    if let Some(d) = last(Knob::RequestRate) {
+        ent.set_item("last_change", d.at.0)?;
+        ent.set_item("reason", d.reason.as_str())?;
+    }
+    knobs.set_item(Knob::RequestRate.name(), ent)?;
+    e.set_item("knobs", knobs)?;
+    Ok(e)
+}
+
+/// One decision as the dict `tuner_decisions()` returns.
+fn decision_dict<'py>(
+    py: Python<'py>,
+    host: &str,
+    d: &fsfast_engine::tune::decision::Decision,
+) -> PyResult<Bound<'py, PyDict>> {
+    let e = PyDict::new(py);
+    e.set_item("host", host)?;
+    e.set_item("seq", d.seq)?;
+    e.set_item("at_us", d.at.0)?;
+    e.set_item("knob", d.knob.name())?;
+    e.set_item("from", d.from)?;
+    e.set_item("to", d.to)?;
+    e.set_item("reason", d.reason.as_str())?;
+    e.set_item("stat", d.stat)?;
+    e.set_item("log_ratio", d.log_ratio)?;
+    e.set_item("seed", d.seed)?;
+    let est = PyDict::new(py);
+    est.set_item("btlbw_bps", d.est.btlbw)?;
+    est.set_item("min_rtt_us", d.est.rtprop.map(|s| s * 1e6))?;
+    est.set_item("r1_bps", d.est.r1)?;
+    est.set_item("error_rate", d.est.error_rate)?;
+    est.set_item("app_limited_fraction", d.est.app_limited_fraction)?;
+    e.set_item("estimators", est)?;
+    Ok(e)
+}
+
 /// The hidden signals and the tuner section of `stats()` (PLAN §4.9
 /// "Observability", ADR-0004 step 7). Read-only: nothing here changes a
 /// knob.
@@ -1203,7 +1331,8 @@ fn add_signals<'py>(py: Python<'py>, d: &Bound<'py, PyDict>, fs: &ops::FsInner) 
     // Endpoints (HTTP backends): the host limiters of the client's registry.
     let endpoints = PyList::empty(py);
     let mut registry_owner = None;
-    if let Some(snap) = tune.as_ref().and_then(|t| t.endpoints()) {
+    let reg_snap = tune.as_ref().and_then(|t| t.endpoints());
+    if let Some(snap) = &reg_snap {
         registry_owner = Some(snap.owner);
         for h in &snap.hosts {
             let e = PyDict::new(py);
@@ -1212,6 +1341,8 @@ fn add_signals<'py>(py: Python<'py>, d: &Bound<'py, PyDict>, fs: &ops::FsInner) 
             e.set_item("limit", h.limit)?;
             e.set_item("in_flight", h.in_flight)?;
             e.set_item("available", h.available)?;
+            e.set_item("in_slow_start", h.in_slow_start)?;
+            e.set_item("slow_start_threshold", h.slow_start_threshold)?;
             e.set_item("owner", snap.owner)?;
             endpoints.append(e)?;
         }
@@ -1269,11 +1400,52 @@ fn add_signals<'py>(py: Python<'py>, d: &Bound<'py, PyDict>, fs: &ops::FsInner) 
         }
         None => d.set_item(keys::SMB, py.None())?,
     }
-    // Tuner: off in A0b; knobs with their sources and bounds.
+    // Tuner: options and knobs with their sources and bounds. No tuner is
+    // attached unless the mode is online; the online tuner's endpoints follow.
     let report = tune.as_ref().map(|t| t.knobs()).unwrap_or_default();
+    let at = &fs.autotune;
     let tuner = PyDict::new(py);
-    tuner.set_item("mode", "off")?;
-    tuner.set_item("objective", py.None())?;
+    tuner.set_item("mode", at.mode_str())?;
+    tuner.set_item("kill_switch", at.kill_switch)?;
+    if at.objective_set {
+        tuner.set_item("objective", at.objective_name())?;
+    } else {
+        tuner.set_item("objective", py.None())?;
+    }
+    tuner.set_item("value_of_time", at.objective.value_of_time)?;
+    tuner.set_item("egress_billed", at.objective.egress_billed)?;
+    tuner.set_item("slack", at.objective.slack)?;
+    // The seed of the tuner (set below once a host has one).
+    tuner.set_item("seed", py.None())?;
+    let bounds = PyDict::new(py);
+    for (k, (lo, hi)) in &at.bounds {
+        bounds.set_item(k.name(), PyList::new(py, [*lo, *hi])?)?;
+    }
+    tuner.set_item("bounds", bounds)?;
+    // The online tuner's per-host state (A1a-5): empty unless the mode runs
+    // the loops and a host has been used.
+    let tuned: Vec<&HostSnapshot> = reg_snap
+        .iter()
+        .flat_map(|s| s.hosts.iter())
+        .filter(|h| h.tuner.is_some())
+        .collect();
+    let loops = PyList::empty(py);
+    if at.mode == Mode::Online && !at.kill_switch {
+        for l in ["throttle_governor", "endpoint_limiter", "readahead_max"] {
+            loops.append(l)?;
+        }
+    }
+    tuner.set_item("loops", loops)?;
+    let eps = PyDict::new(py);
+    for h in &tuned {
+        if let Some(t) = &h.tuner {
+            eps.set_item(&h.key, endpoint_tuner(py, t, &h.last_changes)?)?;
+        }
+    }
+    tuner.set_item("endpoints", eps)?;
+    if let Some(t) = tuned.first().and_then(|h| h.tuner.as_ref()) {
+        tuner.set_item("seed", t.seed)?;
+    }
     tuner.set_item(
         "concurrency_pins",
         report
@@ -1282,32 +1454,106 @@ fn add_signals<'py>(py: Python<'py>, d: &Bound<'py, PyDict>, fs: &ops::FsInner) 
             .as_str(),
     )?;
     tuner.set_item("registry", registry_owner)?;
+    // `lo`/`hi` of a knob: unchanged from the backend's report while the
+    // tuner is off; with autotune on (or the kill switch, or explicit
+    // bounds) the resolved bounds of PLAN safety rules 1 and 2.
+    // User bounds are applied for `readahead_max` only (published at
+    // construction) and only with the tuner on; every other knob ignores
+    // them until a tuner enforces them (A1a-5), so the report never shows a
+    // value outside its own range.
+    let bounds_of = |k: Knob, st: &KnobState| -> (u64, u64) {
+        let applied = at.mode != Mode::Off && !at.kill_switch && k == Knob::ReadaheadMax;
+        let explicit = if applied {
+            at.bounds.get(&k).copied()
+        } else {
+            None
+        };
+        if at.mode == Mode::Off && !at.kill_switch && explicit.is_none() {
+            return (st.lo, st.hi);
+        }
+        let b = KnobBounds::resolve(k, st.value, st.source, explicit, at.kill_switch);
+        (b.lo, b.hi)
+    };
     let knobs = PyDict::new(py);
     for (k, st) in &report.knobs {
-        let e = PyDict::new(py);
-        e.set_item("value", st.value)?;
-        e.set_item("default", st.default)?;
-        e.set_item("source", st.source.as_str())?;
-        e.set_item("lo", st.lo)?;
-        e.set_item("hi", st.hi)?;
-        e.set_item("last_change", py.None())?;
-        e.set_item("reason", py.None())?;
-        knobs.set_item(k.name(), e)?;
+        let (lo, hi) = if *k == Knob::EndpointConcurrency {
+            bounds_of(*k, st)
+        } else {
+            (st.lo, st.hi)
+        };
+        knobs.set_item(
+            k.name(),
+            knob_entry(py, st.value, st.default, st.source, lo, hi)?,
+        )?;
+    }
+    // The readahead maximum of this instance's readers: 8 x the request
+    // size within [1 MiB, 128 MiB] unless the tuner published another value
+    // (A1a-5) or a reader pins it with `max_readahead`.
+    let request_size = report
+        .knobs
+        .get(&Knob::RequestSize)
+        .map(|s| s.value)
+        .or_else(|| fs.fs().ok().map(|f| f.io_hints().request_size as u64));
+    if let Some(rs) = request_size {
+        let default = crate::ops::readahead_default(rs);
+        let value = fs.live.readahead_max().unwrap_or(default);
+        let pinned = at.mode != Mode::Off
+            && at
+                .bounds
+                .get(&Knob::ReadaheadMax)
+                .is_some_and(|(lo, hi)| lo == hi);
+        let source = if pinned && !at.kill_switch {
+            KnobSource::UserPinned
+        } else {
+            KnobSource::Default
+        };
+        let st = KnobState {
+            value,
+            default,
+            source,
+            lo: value,
+            hi: value,
+        };
+        let (lo, hi) = bounds_of(Knob::ReadaheadMax, &st);
+        knobs.set_item(
+            Knob::ReadaheadMax.name(),
+            knob_entry(py, value, default, source, lo, hi)?,
+        )?;
     }
     // The per-open write default a Python class registered (S3: the class
     // `default_block_size`, which `open('wb')` uploads in, while the
     // backend's `part_size` above sizes `put`/`pipe` parts).
     let open_part = *fs.open_part_size.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(st) = open_part {
-        let e = PyDict::new(py);
-        e.set_item("value", st.value)?;
-        e.set_item("default", st.default)?;
-        e.set_item("source", st.source.as_str())?;
-        e.set_item("lo", st.lo)?;
-        e.set_item("hi", st.hi)?;
-        e.set_item("last_change", py.None())?;
-        e.set_item("reason", py.None())?;
-        knobs.set_item(fsfast_engine::tune::pins::Knob::OpenPartSize.name(), e)?;
+        knobs.set_item(
+            Knob::OpenPartSize.name(),
+            knob_entry(py, st.value, st.default, st.source, st.lo, st.hi)?,
+        )?;
+    }
+    // Once a tuner decision changed a knob that only the default set, the
+    // top-level entry says so and shows the live value (a user pin or
+    // ceiling keeps its label: the tuner works inside it).
+    for k in [Knob::EndpointConcurrency, Knob::ReadaheadMax] {
+        let moved: Vec<u64> = tuned
+            .iter()
+            .filter(|h| h.last_changes.contains_key(&k))
+            .filter_map(|h| h.tuner.as_ref())
+            .filter_map(|t| t.knobs.get(&k))
+            .map(|s| s.value)
+            .collect();
+        let (Some(live), Some(e)) = (moved.iter().max(), knobs.get_item(k.name())?) else {
+            continue;
+        };
+        let e = e.cast_into::<PyDict>()?;
+        let src: String = e
+            .get_item("source")?
+            .map(|v| v.extract())
+            .transpose()?
+            .unwrap_or_default();
+        if src == KnobSource::Default.as_str() {
+            e.set_item("value", live)?;
+            e.set_item("source", KnobSource::Online.as_str())?;
+        }
     }
     tuner.set_item("knobs", knobs)?;
     let opens = PyDict::new(py);
@@ -1323,8 +1569,13 @@ fn add_signals<'py>(py: Python<'py>, d: &Bound<'py, PyDict>, fs: &ops::FsInner) 
         e.set_item(src.as_str(), n)?;
     }
     tuner.set_item("opens", opens)?;
-    tuner.set_item("decisions", 0)?;
-    tuner.set_item("probe_requests", 0)?;
+    let (mut decisions, mut probe_requests) = (0u64, 0u64);
+    for t in tuned.iter().filter_map(|h| h.tuner.as_ref()) {
+        decisions += t.counters.decisions;
+        probe_requests += t.counters.probe_requests;
+    }
+    tuner.set_item("decisions", decisions)?;
+    tuner.set_item("probe_requests", probe_requests)?;
     d.set_item(keys::TUNER, tuner)?;
     Ok(())
 }

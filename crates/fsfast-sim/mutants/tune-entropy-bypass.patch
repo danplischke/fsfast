@@ -1,0 +1,21 @@
+Mutant: tune-entropy-bypass
+Tier: simulator
+Source: A1a-6, DST_PLAN 4.5 (autotuner mutants)
+What: HostTuner seeds its RNG from a process-wide counter instead of the entropy seam, so two runs of one seed in one process differ
+Check: test-sim fsfast-sim --test tune_world double_run_same_hash
+
+--- a/crates/fsfast-engine/src/tune/host.rs	2026-12-15 17:19:20.658591689 +0000
++++ b/crates/fsfast-engine/src/tune/host.rs	2026-12-15 17:19:20.658637288 +0000
+@@ -158,7 +158,11 @@
+     pub fn new(init: &TunerInit, now: Instant) -> Arc<Self> {
+         let o = &init.options;
+         let lcfg = init.limiter.config();
+-        let seed = o.seed.unwrap_or_else(fsfast_core::entropy::u64);
++        let seed = o.seed.unwrap_or_else(|| {
++            // MUTANT: a counter static instead of the entropy seam
++            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        });
+ 
+         let start = init.limiter.limit() as u64;
+         let default = lcfg

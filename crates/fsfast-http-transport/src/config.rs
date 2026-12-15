@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use fsfast_core::{Error, OptionReader, Result, Value};
+use fsfast_engine::tune::options::{AutotuneEnv, AutotuneOptions};
 use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue};
 
 /// Default TCP connect timeout (aiohttp's default `sock_connect`).
@@ -217,6 +218,15 @@ pub struct HttpConfig {
     /// ceiling. `0` turns slow start off. Default
     /// [`DEFAULT_SLOW_START_THRESHOLD`].
     pub aimd_slow_start_threshold: usize,
+    /// Whether `max_connections_per_host` came from an explicit
+    /// `limit_per_host` option (the tuner then reports the endpoint limit
+    /// as a user ceiling).
+    pub limit_per_host_explicit: bool,
+    /// The `autotune*` options (default: off, not killed). In A1a no tuner
+    /// is attached: the only effect is the kill switch, which sets the
+    /// limiter's slow start threshold to 0
+    /// ([`AutotuneOptions::slow_start_threshold`]).
+    pub autotune: AutotuneOptions,
 }
 
 impl Default for HttpConfig {
@@ -246,6 +256,8 @@ impl Default for HttpConfig {
             rotate_dns: false,
             latency_aimd: false,
             aimd_slow_start_threshold: DEFAULT_SLOW_START_THRESHOLD,
+            limit_per_host_explicit: false,
+            autotune: AutotuneOptions::default(),
         }
     }
 }
@@ -394,7 +406,22 @@ impl HttpConfig {
     /// | `ca_bundle` | PEM file with extra trusted roots |
     /// | `user_agent` | `User-Agent` header |
     /// | `rotate_dns` | spread connections over all resolved IPs |
+    /// | `autotune`, `autotune_objective`, `autotune_value_of_time`, `autotune_egress_billed`, `autotune_seed`, `autotune_bounds` | the autotuner (experimental, off by default; see [`AutotuneOptions`]) |
+    ///
+    /// The autotune environment (`FSFAST_AUTOTUNE`, `FSFAST_TUNE_OBJECTIVE`)
+    /// is read from the process; [`HttpConfig::apply_fsfast_options_with_env`]
+    /// takes it as a value.
     pub fn apply_fsfast_options(&mut self, r: &mut OptionReader) -> Result<()> {
+        self.apply_fsfast_options_with_env(r, &AutotuneEnv::from_process())
+    }
+
+    /// [`HttpConfig::apply_fsfast_options`] with the autotune environment
+    /// given (tests and simulated worlds).
+    pub fn apply_fsfast_options_with_env(
+        &mut self,
+        r: &mut OptionReader,
+        env: &AutotuneEnv,
+    ) -> Result<()> {
         if let Some(d) = r.duration_secs("connect_timeout")? {
             self.connect_timeout = Some(d);
         }
@@ -410,6 +437,7 @@ impl HttpConfig {
         if let Some(n) = r.usize("limit_per_host")? {
             let n = if n == 0 { 1024 } else { n };
             self.max_connections_per_host = n;
+            self.limit_per_host_explicit = true;
             self.pool_max_idle_per_host = n;
             self.initial_connections_per_host = self.initial_connections_per_host.min(n);
         }
@@ -425,6 +453,7 @@ impl HttpConfig {
         if let Some(b) = r.bool("rotate_dns")? {
             self.rotate_dns = b;
         }
+        self.autotune = AutotuneOptions::take(r, env)?;
         Ok(())
     }
 
@@ -928,6 +957,97 @@ mod tests {
         assert!(!cfg.http2);
         assert!(cfg.rotate_dns);
         assert_eq!(cfg.total_timeout, Some(Duration::from_secs(3)));
+    }
+
+    fn autotune_cfg(pairs: &[(&str, Value)], env: &AutotuneEnv) -> HttpConfig {
+        let mut cfg = HttpConfig::default();
+        let mut r = reader(pairs);
+        cfg.apply_fsfast_options_with_env(&mut r, env).unwrap();
+        r.finish().unwrap();
+        cfg
+    }
+
+    fn threshold(cfg: &HttpConfig) -> usize {
+        cfg.autotune
+            .slow_start_threshold(cfg.aimd_slow_start_threshold)
+    }
+
+    #[test]
+    fn autotune_options_are_consumed() {
+        let cfg = autotune_cfg(
+            &[
+                ("autotune", Value::Bool(true)),
+                ("autotune_objective", "cost".into()),
+                ("autotune_value_of_time", Value::Float(2.0)),
+                ("autotune_egress_billed", Value::Bool(true)),
+                ("autotune_seed", Value::Int(7)),
+                (
+                    "autotune_bounds",
+                    Value::Map(
+                        [(
+                            "readahead_max".to_owned(),
+                            Value::List(vec![Value::Int(1 << 20), Value::Int(1 << 20)]),
+                        )]
+                        .into(),
+                    ),
+                ),
+            ],
+            &AutotuneEnv::default(),
+        );
+        assert_eq!(cfg.autotune.mode_str(), "on");
+        assert_eq!(cfg.autotune.seed, Some(7));
+        assert_eq!(cfg.autotune.objective.value_of_time, 2.0);
+        assert!(cfg.autotune.objective.egress_billed);
+        assert_eq!(cfg.autotune.bounds.len(), 1);
+        // An unknown autotune key is still an unknown option.
+        let mut cfg = HttpConfig::default();
+        let mut r = reader(&[("autotune_mode", Value::Int(1))]);
+        cfg.apply_fsfast_options_with_env(&mut r, &AutotuneEnv::default())
+            .unwrap();
+        assert!(r.finish().is_err());
+    }
+
+    #[test]
+    fn kill_switch_sets_slow_start_threshold_zero() {
+        let cfg = autotune_cfg(&[("autotune", Value::Bool(false))], &AutotuneEnv::default());
+        assert!(cfg.autotune.kill_switch);
+        assert_eq!(threshold(&cfg), 0);
+        // The configured value itself is not touched.
+        assert_eq!(cfg.aimd_slow_start_threshold, DEFAULT_SLOW_START_THRESHOLD);
+    }
+
+    #[test]
+    fn unset_keeps_slow_start_64() {
+        let cfg = autotune_cfg(&[], &AutotuneEnv::default());
+        assert!(!cfg.autotune.kill_switch);
+        assert_eq!(threshold(&cfg), 64);
+    }
+
+    #[test]
+    fn autotune_true_keeps_slow_start_until_a_tuner_exists() {
+        for v in [Value::Bool(true), "online".into(), "profile".into()] {
+            let cfg = autotune_cfg(&[("autotune", v)], &AutotuneEnv::default());
+            assert_eq!(threshold(&cfg), 64);
+        }
+    }
+
+    #[test]
+    fn env_kill_switch_through_injected_env() {
+        let env = AutotuneEnv {
+            autotune: Some("0".into()),
+            objective: None,
+        };
+        assert_eq!(threshold(&autotune_cfg(&[], &env)), 0);
+        assert_eq!(
+            threshold(&autotune_cfg(&[("autotune", Value::Bool(true))], &env)),
+            0,
+            "the environment overrides an explicit True"
+        );
+        let on = AutotuneEnv {
+            autotune: Some("1".into()),
+            objective: None,
+        };
+        assert_eq!(threshold(&autotune_cfg(&[], &on)), 64);
     }
 
     #[test]

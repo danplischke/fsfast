@@ -72,11 +72,15 @@ pub enum Knob {
     /// from the backend's own [`Knob::PartSize`] used by `put`/`pipe`.
     /// Reported by fsfast-py, not by the backends (ADR-0004 note 22).
     OpenPartSize,
+    /// The governor's request-rate limit, in milli-requests per second
+    /// (`0` = unlimited). Only the decision log reports it: it is not an
+    /// option-visible knob.
+    RequestRate,
 }
 
 impl Knob {
     /// Every knob, in declaration order.
-    pub const ALL: [Knob; 21] = [
+    pub const ALL: [Knob; 22] = [
         Knob::RequestSize,
         Knob::StreamsPerRead,
         Knob::EndpointConcurrency,
@@ -98,6 +102,7 @@ impl Knob {
         Knob::SmbWriteChunk,
         Knob::BatchFanOut,
         Knob::OpenPartSize,
+        Knob::RequestRate,
     ];
 
     /// snake_case name, the `stats()["tuner"]["knobs"]` key.
@@ -124,7 +129,14 @@ impl Knob {
             Knob::SmbWriteChunk => "smb_write_chunk",
             Knob::BatchFanOut => "batch_fan_out",
             Knob::OpenPartSize => "open_part_size",
+            Knob::RequestRate => "request_rate",
         }
+    }
+
+    /// The knob whose [`Knob::name`] is `name` (the inverse of `name`;
+    /// used to read `autotune_bounds` keys).
+    pub fn from_name(name: &str) -> Option<Knob> {
+        Knob::ALL.into_iter().find(|k| k.name() == name)
     }
 }
 
@@ -370,6 +382,23 @@ mod tests {
     use fsfast_core::{EXPLICIT_KEYS_OPTION, OptionReader, Options, Value};
 
     use super::*;
+
+    #[test]
+    fn knob_from_name_round_trips() {
+        for k in Knob::ALL {
+            assert_eq!(Knob::from_name(k.name()), Some(k), "{k:?}");
+        }
+        assert_eq!(Knob::from_name("nope"), None);
+        assert_eq!(Knob::from_name(""), None);
+    }
+
+    #[test]
+    fn request_rate_knob_named_and_listed() {
+        assert!(Knob::ALL.contains(&Knob::RequestRate));
+        assert_eq!(Knob::RequestRate.name(), "request_rate");
+        assert_eq!(Knob::from_name("request_rate"), Some(Knob::RequestRate));
+        assert_eq!(Knob::ALL.len(), 22);
+    }
 
     const TABLE: &[PinRule] = &[
         PinRule::wire("request_size", Knob::RequestSize),

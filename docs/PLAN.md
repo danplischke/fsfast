@@ -1534,6 +1534,19 @@ about 15–20 ed. The total is about 130–160 ed.
 | **A4: `fsf tune`** | Trace replay (synthetic scratch objects under per-run sub-prefixes, and in-place), storage-class and requester-pays checks, stale-upload cleanup at start, successive halving with seeded sampling, optional BO refinement, held-out validation with the paired test, budgets and `--plan` (including synthetic object creation), burst-credit detection, pinned `storage_options` and profile output, `--explain`; the `fsfast-sim` workload driver for recorded traces | On netem benchmarks the emitted configuration is ≥ the online tuner's steady state and ≥ the defaults (one-sided test); it never exceeds its request, byte, time or cost budget; it leaves no objects or open multipart uploads behind after being killed mid-run by the fault proxy and restarted | 18–20 ed | A1b, A3; a small real-cloud budget to validate on real endpoints (owner decision, §13) |
 | **A5: default on** | Flip the default to `autotune=True` after the A2 and A3 acceptance, with release notes and the kill switch documented | The acceptance criteria of §4.9 hold for every backend; one release cycle with it opt-in and no regressions reported | 2–3 ed | A2a, A2b, A3; owner decision |
 
+**A1a status (2026-12-15): the tuner framework and the first three loops
+are implemented and exercised by DST.** `fsfast-engine::tune` has the pure
+controllers, scheduler, stability and regret guard, and the HTTP transport
+runs the throttle governor, the per-host limiter loop and the readahead
+maximum behind `autotune`; the `tune` DST world (with `PerfModel` in
+`fsfast-sim`) checks bounds, throttle epochs, convergence, stability,
+slow consumers, R_max, regret (against a plain limiter on the same seed),
+the kill switch and leaks, and six mutants cover it. Convergence and regret
+are fatal except on three narrowly tagged findings. Three controller
+findings are open (F-a1a-1, F-a1a-2, F-a1a-3,
+[autotune/findings.md](autotune/findings.md)); details and deviations are in
+[autotune/a1a-status.md](autotune/a1a-status.md).
+
 **Benchmark sweep infrastructure status (2026-12-12): baselines done for
 every backend.** `bench/sweep.py` + `bench/sweepstats.py`
 ([autotune/sweep.md](autotune/sweep.md)); S3, GCS, Azure, SMB and SFTP

@@ -49,6 +49,7 @@ use futures::future::{BoxFuture, Shared};
 use crate::budget::{BudgetGuard, MemoryBudget};
 use crate::concurrency::{AbortOnDrop, join_error};
 use crate::parallel::{check_len, is_short_read, read_parallel_into_within, read_parallel_within};
+use crate::tune::hints::LiveKnobs;
 
 use blocks::Blocks;
 use readahead::Readahead;
@@ -144,6 +145,11 @@ pub struct ReaderConfig {
     /// Largest readahead window; default `8 x request_size` within
     /// `[1 MiB, 128 MiB]`.
     pub max_readahead: Option<usize>,
+    /// Live engine knobs of the filesystem instance (the tuner's readahead
+    /// maximum). Used only while `max_readahead` is `None` (an explicit
+    /// maximum is a pin); read once at the start of each read. `None`, or
+    /// an unset value, leaves behaviour exactly as without it.
+    pub live: Option<Arc<LiveKnobs>>,
     /// Budget for prefetched and cached data; `None` uses
     /// [`MemoryBudget::global`].
     pub budget: Option<MemoryBudget>,
@@ -157,6 +163,7 @@ impl Default for ReaderConfig {
             concurrency: None,
             min_readahead: 256 << 10,
             max_readahead: None,
+            live: None,
             budget: None,
         }
     }
@@ -472,6 +479,10 @@ enum State {
 /// position only advances when a read completes.
 pub struct FileReader {
     ctx: Ctx,
+    /// The live knobs the readahead maximum follows, and the maximum used
+    /// while they are unset. `None` when the maximum is pinned or the
+    /// reader is not in readahead mode.
+    live: Option<(Arc<LiveKnobs>, u64)>,
     mode: CacheMode,
     pos: u64,
     state: State,
@@ -527,8 +538,13 @@ impl FileReader {
             )),
             CacheMode::Whole => State::Whole(Whole { data: None }),
         };
+        let live = match (&cfg.live, cfg.max_readahead, cfg.cache) {
+            (Some(l), None, CacheMode::Readahead) => Some((l.clone(), max_ra as u64)),
+            _ => None,
+        };
         FileReader {
             ctx,
+            live,
             mode: cfg.cache,
             pos: 0,
             state,
@@ -716,8 +732,16 @@ impl FileReader {
         Ok(false)
     }
 
+    /// Snapshot the live readahead maximum for one operation.
+    fn apply_live(&mut self) {
+        if let (Some((live, default)), State::Readahead(ra)) = (&self.live, &mut self.state) {
+            ra.set_max_window(live.readahead_max().unwrap_or(*default));
+        }
+    }
+
     async fn read_once(&mut self, n: Option<usize>) -> Result<Bytes> {
         self.check_open()?;
+        self.apply_live();
         self.refresh_at_eof(n).await?;
         let avail = self.ctx.size.saturating_sub(self.pos);
         let n = n.map_or(avail, |n| (n as u64).min(avail));
@@ -757,6 +781,7 @@ impl FileReader {
 
     async fn read_into_once(&mut self, buf: &mut [u8]) -> Result<usize> {
         self.check_open()?;
+        self.apply_live();
         self.refresh_at_eof(Some(buf.len())).await?;
         let avail = self.ctx.size.saturating_sub(self.pos);
         let n = (buf.len() as u64).min(avail) as usize;

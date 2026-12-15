@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Added
+
+- **Experimental autotune options (opt-in, default off).** Autotuner phase
+  A1a-4: every `fsfast` filesystem class accepts `autotune`,
+  `autotune_objective`, `autotune_value_of_time`, `autotune_egress_billed`,
+  `autotune_seed` and `autotune_bounds`, and `stats()["tuner"]` reports
+  them (`mode`, `kill_switch`, `objective`, `value_of_time`, `egress_billed`,
+  `slack`, `bounds`, the new `readahead_max` knob, and `in_slow_start` /
+  `slow_start_threshold` per endpoint). `autotune=True` or `"online"` **moves
+  no knob yet**: the tuner loops arrive in a later A1a step.
+  `autotune_profile` and `autotune_equal_parts` raise `NotImplementedError`.
+  `autotune_bounds` keys are knob names as in `stats()["tuner"]["knobs"]`
+  (see the `_core.pyi` docstring); with autotune on, a `readahead_max` bound
+  is applied now, other bounds only once the loops exist.
+  - **Kill switch.** `autotune=False` or `FSFAST_AUTOTUNE=0` (the
+    environment wins over an explicit `True`) keeps every knob at today's
+    value **and turns the per-host limiter's slow start off** (threshold 0:
+    the limit grows by one per window of successes from its start instead of
+    doubling up to 64). An instance that sets nothing is unchanged,
+    **including slow start at 64**: the kill switch is not the default.
+  - Other environment: `FSFAST_AUTOTUNE=1|online|profile` applies only when
+    the option is absent; `FSFAST_TUNE_OBJECTIVE` names the default preset.
+    A bad value is a `ValueError` naming the variable.
+  - Backends without a tuner loop (`file`, `memory`, `smb`, `sftp`) validate
+    and drop the keys.
+
 ### Changed
 
 - **Python `fsfast.S3FileSystem.default_block_size` is now 32 MiB.** It was

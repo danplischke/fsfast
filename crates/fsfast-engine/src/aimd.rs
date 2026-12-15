@@ -28,7 +28,7 @@
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fsfast_core::{ErrorKind, Result};
@@ -149,6 +149,10 @@ struct Inner {
     lat_short: AtomicU64,
     lat_long: AtomicU64,
     samples: AtomicU32,
+    /// While set, an outside controller (the autotuner) owns growth:
+    /// successes neither add to the limit nor run slow start. Decreases
+    /// on throttle or timeout are unaffected.
+    external_growth: AtomicBool,
 }
 
 /// Adaptive concurrency limiter. Cheap to clone; clones share state.
@@ -185,6 +189,7 @@ impl AimdLimiter {
                 lat_short: AtomicU64::new(0),
                 lat_long: AtomicU64::new(0),
                 samples: AtomicU32::new(0),
+                external_growth: AtomicBool::new(false),
                 cfg,
             }),
         }
@@ -242,6 +247,42 @@ impl AimdLimiter {
         }
     }
 
+    /// Move the limit to `target` (clamped to the configured
+    /// `[min_limit, max_limit]`), adding or removing permits to match: an
+    /// outside controller's decision, not a congestion signal, so the
+    /// decrease epoch is untouched. Shrinking below the permits in flight
+    /// never over-admits (the removal becomes debt, see [`ElasticSemaphore`]).
+    /// Returns the limit now in force.
+    pub fn set_limit(&self, target: usize) -> usize {
+        let inner = &self.inner;
+        inner.window.set_limit(
+            target,
+            inner.cfg.min_limit,
+            inner.cfg.max_limit,
+            |delta| inner.sem.give(delta),
+            |delta| inner.sem.take(delta),
+        )
+    }
+
+    /// Hand growth to an outside controller (`true`): successes then neither
+    /// raise the limit additively nor run slow start. Multiplicative
+    /// decrease on throttle, timeout or latency inflation is unchanged.
+    pub fn set_external_growth(&self, on: bool) {
+        self.inner.external_growth.store(on, Ordering::Release);
+    }
+
+    /// Whether an outside controller owns growth.
+    pub fn external_growth(&self) -> bool {
+        self.inner.external_growth.load(Ordering::Acquire)
+    }
+
+    /// Handles currently referring to the limiter's state (clones and
+    /// permits). The endpoint registry compares it with the references it
+    /// holds itself (its own, and the tuner's).
+    pub fn handles(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
+
     /// Whether this handle is the only one referring to the limiter's state
     /// (no clone and no permit outstanding). The endpoint registry evicts a
     /// limiter only then, so a task waiting in [`AimdLimiter::acquire`] keeps
@@ -281,7 +322,7 @@ impl Inner {
             self.decrease(epoch, "latency inflation");
             return;
         }
-        if !utilized {
+        if !utilized || self.external_growth.load(Ordering::Acquire) {
             return;
         }
         self.window.count_success(self.cfg.max_limit, |limit| {
@@ -823,6 +864,153 @@ mod tests {
                 if l.try_acquire().is_some() {
                     proptest::prop_assert!(held.len() < limit, "{} held, limit {}", held.len(), limit);
                 }
+            }
+            drop(held);
+            proptest::prop_assert_eq!(l.in_flight(), 0);
+            proptest::prop_assert_eq!(l.available(), l.limit());
+        }
+    }
+
+    /// Shrinking below the permits in flight never over-admits: the removal
+    /// is debt, repaid as permits return, and `available()` recovers to the
+    /// new limit afterwards.
+    #[test]
+    fn set_limit_while_permits_held_uses_debt() {
+        let l = AimdLimiter::new(cfg(1, 8, 16));
+        let mut held: Vec<_> = (0..8).map(|_| l.try_acquire().unwrap()).collect();
+        assert_eq!(l.set_limit(3), 3);
+        assert_eq!(l.limit(), 3);
+        assert!(l.try_acquire().is_none());
+        // 8 in flight against 3: nothing new until in_flight drops below 3.
+        while held.len() > 3 {
+            held.pop().unwrap().dropped();
+            assert!(l.try_acquire().is_none(), "in flight {}", l.in_flight());
+        }
+        held.pop().unwrap().dropped();
+        let p = l.try_acquire().expect("below the limit again");
+        assert_eq!(l.in_flight(), 3);
+        assert!(l.try_acquire().is_none(), "never above the new limit");
+        drop(p);
+        drop(held);
+        assert_eq!((l.in_flight(), l.available()), (0, 3));
+        // And growing again hands the permits back.
+        assert_eq!(l.set_limit(10), 10);
+        assert_eq!(l.available(), 10);
+    }
+
+    /// While an outside controller owns growth, utilized successes leave the
+    /// limit alone: no additive increase and no slow start, whether the
+    /// limit is below or above the slow-start threshold.
+    #[test]
+    fn external_growth_stops_additive_increase_and_slow_start() {
+        for threshold in [0usize, 16, usize::MAX] {
+            for start in [4usize, 20] {
+                let l = AimdLimiter::new(AimdConfig {
+                    slow_start_threshold: threshold,
+                    ..cfg(1, start, 256)
+                });
+                l.set_external_growth(true);
+                assert!(l.external_growth());
+                for _ in 0..10 {
+                    full_round(&l);
+                }
+                assert_eq!(
+                    l.limit(),
+                    start,
+                    "threshold {threshold}, start {start}: limit moved on success"
+                );
+                assert_eq!(l.available(), start);
+            }
+        }
+        // Control: native growth does move it (so the loop above could fail).
+        let l = AimdLimiter::new(AimdConfig {
+            slow_start_threshold: usize::MAX,
+            ..cfg(1, 4, 256)
+        });
+        full_round(&l);
+        assert!(l.limit() > 4);
+        // Giving growth back resumes it.
+        let l = AimdLimiter::new(cfg(1, 4, 256));
+        l.set_external_growth(true);
+        full_round(&l);
+        l.set_external_growth(false);
+        for _ in 0..3 {
+            full_round(&l);
+        }
+        assert!(l.limit() > 4);
+    }
+
+    /// Throttle decreases are untouched by external growth.
+    #[test]
+    fn external_growth_keeps_throttle_decrease() {
+        let l = AimdLimiter::new(cfg(1, 8, 64));
+        l.set_external_growth(true);
+        l.try_acquire().unwrap().throttled();
+        assert_eq!(l.limit(), 4);
+        assert_eq!(l.available(), 4);
+        // Still no growth afterwards.
+        for _ in 0..5 {
+            full_round(&l);
+        }
+        assert_eq!(l.limit(), 4);
+    }
+
+    /// `set_limit` is a deliberate move, not a congestion signal: a permit
+    /// issued before it can still decrease the limit once.
+    #[test]
+    fn set_limit_does_not_bump_the_epoch() {
+        let l = AimdLimiter::new(cfg(1, 8, 64));
+        let before = l.try_acquire().unwrap();
+        assert_eq!(l.set_limit(16), 16);
+        before.throttled();
+        assert_eq!(l.limit(), 8, "the pre-move permit still decreases once");
+        // A second throttle from the same (now older) epoch does not.
+        let again = l.try_acquire().unwrap();
+        again.throttled();
+        assert_eq!(l.limit(), 4, "new epoch after the first decrease");
+        // Control: epoch moves only on decrease, so permits acquired after a
+        // pure set_limit share the epoch of those acquired before it.
+        let l = AimdLimiter::new(cfg(1, 8, 64));
+        let a = l.try_acquire().unwrap();
+        l.set_limit(12);
+        let b = l.try_acquire().unwrap();
+        a.throttled();
+        assert_eq!(l.limit(), 6);
+        b.throttled();
+        assert_eq!(l.limit(), 6, "same epoch: one decrease only");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(crate::proptest_cases(256)))]
+
+        /// After any mix of `set_limit`, increases (successes) and
+        /// decreases (throttles), once everything is released exactly
+        /// `limit` permits are free and the limit is inside the bounds.
+        #[test]
+        fn permits_equal_limit_after_any_sequence_of_set_increase_decrease(
+            initial in 1usize..16,
+            steps in proptest::collection::vec((0u8..5, 0usize..40), 1..150),
+        ) {
+            let l = AimdLimiter::new(cfg(2, initial.max(2), 24));
+            let c = l.config().clone();
+            let mut held: Vec<AimdPermit> = Vec::new();
+            for (action, n) in steps {
+                match action {
+                    0 => { l.set_limit(n); }
+                    1 => { if let Some(p) = l.try_acquire() { held.push(p); } }
+                    2 if !held.is_empty() => {
+                        let before = l.limit();
+                        held.remove(n % held.len()).success();
+                        if l.external_growth() {
+                            proptest::prop_assert!(l.limit() <= before, "grew on success under external growth");
+                        }
+                    }
+                    3 if !held.is_empty() => held.remove(n % held.len()).throttled(),
+                    _ => l.set_external_growth(n % 2 == 0),
+                }
+                let limit = l.limit();
+                proptest::prop_assert!((c.min_limit..=c.max_limit).contains(&limit));
+                proptest::prop_assert_eq!(l.in_flight(), held.len());
             }
             drop(held);
             proptest::prop_assert_eq!(l.in_flight(), 0);

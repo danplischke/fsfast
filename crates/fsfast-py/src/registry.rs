@@ -15,8 +15,9 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyString;
 
+use fsfast_engine::tune::options::AutotuneOptions;
 use fsfast_engine::tune::pins::KnobReport;
-use fsfast_engine::tune::registry::RegistrySnapshot;
+use fsfast_engine::tune::registry::{RegistrySnapshot, TuneContext};
 use fsfast_engine::tune::signals::{SftpSignals, SmbSignals};
 
 use crate::out::PyOut;
@@ -161,7 +162,7 @@ pub(crate) struct Backend {
     pub protocols: &'static [&'static str],
     /// Build an instance from `storage_options` (the backend's strict
     /// `from_options`).
-    pub build: fn(Options) -> Result<Built>,
+    pub build: fn(Options, &TuneContext) -> Result<Built>,
     /// Whether a forked child must build a fresh instance instead of reusing
     /// the parent's (backends holding sockets or connection pools bound to
     /// the parent's runtime). Backends without such state keep theirs, which
@@ -191,7 +192,7 @@ impl Backend {
     #[allow(dead_code)]
     const fn new(
         protocols: &'static [&'static str],
-        build: fn(Options) -> Result<Built>,
+        build: fn(Options, &TuneContext) -> Result<Built>,
         rebuild_after_fork: bool,
         layouts: &'static [&'static [&'static str]],
     ) -> Self {
@@ -246,65 +247,79 @@ impl Backend {
 // ---------------------------------------------------------------------------
 // builders
 
+/// `opts` without the `autotune*` keys. Backends that run no tuner loop
+/// (local, memory, smb, sftp; D-12) do not parse them: `make_filesystem`
+/// has already validated them with the engine's parser, so they only need
+/// to be removed. Other keys, including a mistyped `autotune_*`, stay and
+/// are rejected by the backend as unknown.
+fn strip_autotune(mut opts: Options) -> Options {
+    for k in AutotuneOptions::KEYS {
+        opts.remove(k);
+    }
+    opts
+}
+
 #[cfg(feature = "local")]
-fn build_local(opts: Options) -> Result<Built> {
+fn build_local(opts: Options, _: &TuneContext) -> Result<Built> {
     Ok(Built::new(fsfast_local::LocalFileSystem::from_options(
-        opts,
+        strip_autotune(opts),
     )?))
 }
 
 #[cfg(feature = "memory")]
-fn build_memory(opts: Options) -> Result<Built> {
+fn build_memory(opts: Options, _: &TuneContext) -> Result<Built> {
     Ok(Built::new(fsfast_memory::MemoryFileSystem::from_options(
-        opts,
+        strip_autotune(opts),
     )?))
 }
 
 #[cfg(feature = "http")]
-fn build_http(opts: Options) -> Result<Built> {
-    let fs = fsfast_http::HttpFileSystem::from_options(opts)?;
+fn build_http(opts: Options, ctx: &TuneContext) -> Result<Built> {
+    let fs = fsfast_http::HttpFileSystem::from_options_in(opts, ctx)?;
     let wire = fs.client().stats().clone();
     Ok(Built::tuned(fs).with_wire(wire))
 }
 
 #[cfg(feature = "s3")]
-fn build_s3(opts: Options) -> Result<Built> {
-    let fs = fsfast_s3::S3FileSystem::from_options(opts)?;
+fn build_s3(opts: Options, ctx: &TuneContext) -> Result<Built> {
+    let fs = fsfast_s3::S3FileSystem::from_options_in(opts, ctx)?;
     let wire = fs.stats().clone();
     Ok(Built::tuned(fs).with_wire(wire))
 }
 
 #[cfg(feature = "smb")]
-fn build_smb(opts: Options) -> Result<Built> {
-    let fs = fsfast_smb::SmbFileSystem::from_options(opts)?;
+fn build_smb(opts: Options, _: &TuneContext) -> Result<Built> {
+    let fs = fsfast_smb::SmbFileSystem::from_options(strip_autotune(opts))?;
     let wire = fs.stats().clone();
     Ok(Built::tuned(fs).with_wire(wire))
 }
 
 #[cfg(feature = "sftp")]
-fn build_sftp(opts: Options) -> Result<Built> {
-    let fs = fsfast_sftp::SftpFileSystem::from_options(opts)?;
+fn build_sftp(opts: Options, _: &TuneContext) -> Result<Built> {
+    let fs = fsfast_sftp::SftpFileSystem::from_options(strip_autotune(opts))?;
     let wire = fs.stats().clone();
     Ok(Built::tuned(fs).with_wire(wire))
 }
 
 #[cfg(feature = "gcs")]
-fn build_gcs(opts: Options) -> Result<Built> {
-    let fs = fsfast_gcs::GCSFileSystem::from_options(opts)?;
+fn build_gcs(opts: Options, ctx: &TuneContext) -> Result<Built> {
+    let fs = fsfast_gcs::GCSFileSystem::from_options_in(opts, ctx)?;
     let wire = fs.stats().clone();
     Ok(Built::tuned(fs).with_wire(wire))
 }
 
 #[cfg(feature = "azure")]
-fn build_azure(opts: Options) -> Result<Built> {
-    let fs = fsfast_azure::AzureBlobFileSystem::from_options(opts)?;
+fn build_azure(opts: Options, ctx: &TuneContext) -> Result<Built> {
+    let fs = fsfast_azure::AzureBlobFileSystem::from_options_in(opts, ctx)?;
     let wire = fs.stats().clone();
     Ok(Built::tuned(fs).with_wire(wire))
 }
 
 #[cfg(feature = "sim")]
-fn build_sim(opts: Options) -> Result<Built> {
-    Ok(Built::new(fsfast_sim::hostfs::HostFs::from_options(opts)?))
+fn build_sim(opts: Options, _: &TuneContext) -> Result<Built> {
+    Ok(Built::new(fsfast_sim::hostfs::HostFs::from_options(
+        strip_autotune(opts),
+    )?))
 }
 
 // ---------------------------------------------------------------------------
@@ -669,7 +684,8 @@ mod tests {
             if b.name() == "s3" {
                 o.insert("anon".into(), fsfast_core::Value::Bool(true));
             }
-            let built = (b.build)(o).unwrap_or_else(|e| panic!("{}: {e}", b.name()));
+            let built = (b.build)(o, &TuneContext::for_new_client())
+                .unwrap_or_else(|e| panic!("{}: {e}", b.name()));
             assert_eq!(built.fs.protocols(), b.protocols, "{}", b.name());
         }
     }
@@ -680,7 +696,7 @@ mod tests {
             let mut o = Options::new();
             o.insert("bogus_option_name".into(), fsfast_core::Value::Int(1));
             assert!(
-                (b.build)(o).is_err(),
+                (b.build)(o, &TuneContext::for_new_client()).is_err(),
                 "{} accepted an unknown option",
                 b.name()
             );

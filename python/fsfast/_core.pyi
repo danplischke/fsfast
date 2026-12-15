@@ -19,7 +19,37 @@ class PreconditionFailed(OSError):
     """A conditional request failed (the object changed under a pinned read,
     or an If-Match / generation precondition was not met)."""
 
-def make_filesystem(protocol: str, options: dict[str, Any] | None = None) -> RustFileSystem: ...
+def make_filesystem(protocol: str, options: dict[str, Any] | None = None) -> RustFileSystem:
+    """Build the Rust filesystem for ``protocol`` from ``options``.
+
+    Every backend also accepts the experimental autotune options (A1a; off
+    by default, no tuner loop is attached yet, so none moves a knob):
+
+    * ``autotune``: ``True`` / ``"online"`` / ``"profile"`` / ``False``.
+      ``False`` (or ``FSFAST_AUTOTUNE=0``, which overrides the option) is the
+      kill switch: today's knob values and the limiter's slow start off.
+    * ``autotune_objective``: ``"balanced"`` (default), ``"throughput"``,
+      ``"cost"``, ``"latency"`` or a dict with ``value_of_time``, ``slack``,
+      ``latency_weight`` and ``prices`` (``get``, ``put``, ``egress_per_gb``).
+    * ``autotune_value_of_time`` (currency per hour), ``autotune_egress_billed``
+      (default ``False``), ``autotune_seed`` (int),
+      ``autotune_bounds`` (``{knob: [lo, hi]}``, ``lo >= 1``; ``lo == hi`` pins
+      the knob). Knob names are the ``stats()["tuner"]["knobs"]`` keys:
+      ``request_size``, ``streams_per_read``, ``endpoint_concurrency``,
+      ``part_size``, ``upload_concurrency``, ``upload_chunk_size``,
+      ``copy_part_size``, ``coalesce_gap``, ``max_coalesced``,
+      ``readahead_max``, ``block_cache_blocks``, ``connections``,
+      ``sftp_max_inflight``, ``sftp_chunk``, ``smb_max_inflight``,
+      ``smb_max_credits``, ``smb_read_chunk``, ``smb_write_chunk``,
+      ``batch_fan_out``. Until the loops arrive only ``readahead_max`` is
+      applied (with autotune on).
+    * ``autotune`` also takes ``"true"``/``"on"``/``"1"`` and
+      ``"false"``/``"off"``/``"0"`` (and the ints 0 and 1).
+    * ``autotune_profile``, ``autotune_equal_parts``: ``NotImplementedError``
+      (A3, A1b).
+
+    ``RustFileSystem.stats()["tuner"]`` reports the parsed options.
+    """
 def available_protocols() -> list[str]: ...
 def runtime_info() -> dict[str, int]: ...
 def record_start(path: str, keep_paths: bool = False) -> None: ...
@@ -290,6 +320,7 @@ class RustFileSystem:
     def close(self) -> None: ...
     def close_async(self) -> Awaitable[None]: ...
     def stats(self) -> dict[str, Any]: ...
+    def tuner_decisions(self) -> list[dict[str, Any]]: ...
     def reset_stats(self) -> None: ...
     def set_open_part_size(
         self, value: int | None, default: int | None = None, user_pinned: bool = False

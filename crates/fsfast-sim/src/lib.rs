@@ -24,6 +24,7 @@ pub mod lockcheck;
 pub mod model;
 pub mod names;
 pub mod net;
+pub mod perf;
 pub mod rng;
 pub mod sched;
 pub mod simfs;

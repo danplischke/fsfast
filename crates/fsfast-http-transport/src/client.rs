@@ -5,10 +5,14 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fsfast_core::{Error, ErrorKind, Result};
+use fsfast_core::{Error, ErrorKind, OptionSource, Result};
 use fsfast_engine::aimd::{AimdConfig, AimdLimiter};
-use fsfast_engine::retry::{RetryPolicy, retry_with_stats};
+use fsfast_engine::retry::{RetryPolicy, retry_after_hint, retry_with_stats};
 use fsfast_engine::stats::{HttpVersion, OpKind, RequestRecord, Stats};
+use fsfast_engine::tune::host::{HostTuner, TunerInit};
+use fsfast_engine::tune::observe::Signal;
+use fsfast_engine::tune::options::Mode;
+use fsfast_engine::tune::pins::{KnobSource, PinClass, source_for};
 use fsfast_engine::tune::registry::{EndpointRegistry, HostHandle, HostKey, TuneContext};
 use fsfast_engine::tune::signals::is_speculative;
 use reqwest::header::{CONTENT_LENGTH, HeaderValue};
@@ -22,7 +26,7 @@ use crate::error::{
 use crate::idle::{self, Activity};
 use crate::request::{Request, redact_url};
 use crate::resolver::RotatingResolver;
-use crate::response::Response;
+use crate::response::{Response, TuneGuard};
 
 /// A shared HTTP client: connection pool (HTTP/1.1 and HTTP/2), proxy and
 /// TLS configuration, retries with backoff for retry-safe requests, an
@@ -46,6 +50,10 @@ struct Inner {
     parser: Option<Arc<dyn ErrorParser>>,
     query: Vec<(String, String)>,
     config: HttpConfig,
+    /// Whether the online tuner runs (`autotune=True` or `"online"`): a
+    /// tuner is attached to every host. `false` leaves the request path as
+    /// it was before the tuner existed.
+    online: bool,
 }
 
 impl fmt::Debug for HttpClient {
@@ -90,7 +98,13 @@ impl HttpClientBuilder {
 
     /// Build the client. Reads the `ca_bundle` file, if configured.
     pub fn build(self) -> Result<HttpClient> {
-        let cfg = self.config;
+        let mut cfg = self.config;
+        // A tuner context that carries its own autotune environment (a
+        // simulated world) replaces the process environment the options were
+        // parsed with.
+        if let Some(env) = self.tune.as_ref().and_then(|t| t.autotune_env.as_ref()) {
+            cfg.autotune.apply_env(env)?;
+        }
         cfg.validate()?;
         let mut b = reqwest::Client::builder()
             .default_headers(cfg.effective_headers()?)
@@ -175,6 +189,7 @@ impl HttpClientBuilder {
             max_delay: cfg.retry_max_delay,
             total_timeout: None,
         };
+        let online = cfg.autotune.mode == Mode::Online;
         let aimd = AimdConfig {
             min_limit: 1,
             initial_limit: cfg.initial_connections_per_host,
@@ -184,7 +199,16 @@ impl HttpClientBuilder {
             } else {
                 None
             },
-            slow_start_threshold: cfg.aimd_slow_start_threshold,
+            // The kill switch (`autotune=False`, `FSFAST_AUTOTUNE=0`) turns
+            // slow start off; otherwise today's threshold applies. With the
+            // tuner attached STARTUP owns early growth (D-7), so the
+            // limiter's fixed slow start is off as well.
+            slow_start_threshold: if online {
+                0
+            } else {
+                cfg.autotune
+                    .slow_start_threshold(cfg.aimd_slow_start_threshold)
+            },
             ..AimdConfig::default()
         };
         Ok(HttpClient {
@@ -197,6 +221,7 @@ impl HttpClientBuilder {
                 parser: self.parser,
                 query: cfg.query.clone(),
                 config: cfg,
+                online,
             }),
         })
     }
@@ -237,6 +262,13 @@ impl HttpClient {
     /// The current concurrency limit for `url`'s host (for diagnostics).
     pub fn host_limit(&self, url: &Url) -> usize {
         self.limiter(url).limit()
+    }
+
+    /// The online tuner of `url`'s host, if the client runs one (for
+    /// diagnostics: decisions, trace hash). Creates the host entry when the
+    /// host has not been used yet.
+    pub fn host_tuner(&self, url: &Url) -> Option<Arc<HostTuner>> {
+        self.host(url).tuner
     }
 
     /// The registry holding this client's host limiters.
@@ -302,10 +334,47 @@ impl HttpClient {
     }
 
     fn host(&self, url: &Url) -> HostHandle {
-        self.inner
+        let inner = &*self.inner;
+        let key = Self::host_key(url);
+        if !inner.online {
+            // A registry shared with an online client may hold a tuner for
+            // this host: this client has none (kill switch / mode off).
+            let mut h = inner.tune.registry.host(&key, &inner.aimd);
+            h.tuner = None;
+            return h;
+        }
+        let init = |limiter: AimdLimiter| {
+            HostTuner::new(
+                &TunerInit {
+                    options: inner.config.autotune.clone(),
+                    live: inner.tune.live.clone(),
+                    limiter,
+                    // An explicit `limit_per_host` is the limiter's maximum,
+                    // which the tuner never exceeds (decision 8: ceiling).
+                    limit_source: if inner.config.limit_per_host_explicit {
+                        source_for(
+                            PinClass::Concurrency,
+                            OptionSource::Explicit,
+                            inner.tune.concurrency_pins,
+                        )
+                    } else {
+                        KnobSource::Default
+                    },
+                    request_size: inner
+                        .tune
+                        .live
+                        .request_size()
+                        .unwrap_or(fsfast_core::IoHints::default().request_size as u64),
+                    native_slow_start: inner.config.aimd_slow_start_threshold,
+                    host: key.to_string(),
+                },
+                fsfast_core::clock::monotonic_now(),
+            )
+        };
+        inner
             .tune
             .registry
-            .host(&Self::host_key(url), &self.inner.aimd)
+            .host_with(&key, &inner.aimd, Some(&init))
     }
 
     async fn attempt(&self, req: &Request) -> Result<Response> {
@@ -318,7 +387,13 @@ impl HttpClient {
         // Wait for the host's permit before taking a one-shot body out of
         // its slot: a cancelled wait must not lose the stream.
         let host = self.host(&req.url);
+        // The governor's slot (a rate cut, a `Retry-After`) comes before the
+        // permit, so a waiting request does not hold a permit while paced.
+        if let Some(t) = &host.tuner {
+            t.admit().await;
+        }
         let permit = host.limiter.acquire().await;
+        let ticket = host.tuner.as_ref().map(|t| t.issue());
         // Signals for `stats()` (observation only, ADR-0004 §7).
         let mut record = RequestRecord::new(req.op, Duration::ZERO, false);
         record.class = req.price();
@@ -326,6 +401,13 @@ impl HttpClient {
         record.in_flight_at_issue = u32::try_from(permit.in_flight_at_issue()).unwrap_or(u32::MAX);
         record.limit_at_issue = u32::try_from(permit.limit_at_issue()).unwrap_or(u32::MAX);
         record.waiter = !is_speculative();
+        // From here every exit completes the ticket: explicitly below, or by
+        // the guard's drop (an early return, a cancelled request).
+        let mut tuning = host
+            .tuner
+            .clone()
+            .zip(ticket)
+            .map(|(t, tk)| TuneGuard::new(t, tk, record.clone()));
         let activity = Activity::for_idle_timeout(inner.config.read_timeout);
         let follows_redirects = inner.config.max_redirects.is_some_and(|n| n > 0);
         let (body, explicit_len) =
@@ -367,6 +449,10 @@ impl HttpClient {
             Ok(r) => r,
             Err(err) => {
                 inner.stats.record(&record);
+                if let Some(g) = tuning.take() {
+                    let hint = retry_after_hint(&err);
+                    g.finish(&record, TuneGuard::signal_of(&err), hint);
+                }
                 // Timeouts are a congestion signal; refused or reset
                 // connections say nothing about load.
                 if matches!(err.kind(), ErrorKind::Timeout | ErrorKind::Throttled) {
@@ -399,9 +485,25 @@ impl HttpClient {
                 path,
                 req.method.clone(),
                 read_timeout,
+                None,
             );
             record.bytes_in = resp.expected_body_len().unwrap_or(0);
             inner.stats.record(&record);
+            // A read with a body completes for the tuner when the body ends
+            // (its bytes and time are the rate sample); every other request
+            // is done once the head is in.
+            let has_body = req.method != Method::HEAD && !matches!(status.as_u16(), 204 | 304);
+            let resp = if req.op == OpKind::Read && has_body {
+                resp.with_tuning(tuning.take().map(|mut g| {
+                    g.record = record.clone();
+                    g
+                }))
+            } else {
+                if let Some(g) = tuning.take() {
+                    g.finish(&record, Signal::None, None);
+                }
+                resp
+            };
             // Rate samples (time from issue to the last payload byte). A
             // write's payload is the request body, which the server has
             // received in full once it answers: sample it now, since many
@@ -432,6 +534,18 @@ impl HttpClient {
                 parser,
             },
         );
+        if let Some(g) = tuning.take() {
+            // A refusal the server chose to give (404, 412, ...) is the
+            // endpoint working: not a failure for the tuner.
+            let mut seen = record.clone();
+            seen.ok = TuneGuard::is_answered(&err);
+            let signal = if seen.ok {
+                Signal::None
+            } else {
+                TuneGuard::signal_of(&err)
+            };
+            g.finish(&seen, signal, retry_after_hint(&err));
+        }
         if err.kind() == ErrorKind::Throttled {
             permit.throttled();
         } else {

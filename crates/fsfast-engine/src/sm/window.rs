@@ -133,6 +133,47 @@ impl Window {
         }
     }
 
+    /// Move the limit to `target`, clamped to `[min, max]`, for an outside
+    /// controller (the autotuner). One CAS loop, like [`Window::increase`]
+    /// and [`Window::decrease`]; returns the limit now in force.
+    /// `on_grow(delta)` / `on_shrink(delta)` run once, right after the CAS
+    /// that added / removed `delta` permits' worth of limit, so the permits
+    /// follow the limit exactly as on the AIMD paths. The success counter
+    /// restarts (a window is defined by the limit it counts toward). The
+    /// decrease epoch is **not** bumped: this is a deliberate move, not a
+    /// congestion signal, so requests in flight may still report one.
+    pub(crate) fn set_limit(
+        &self,
+        target: usize,
+        min: usize,
+        max: usize,
+        on_grow: impl FnOnce(usize),
+        on_shrink: impl FnOnce(usize),
+    ) -> usize {
+        let target = target.clamp(min, max.max(min));
+        let mut cur = self.limit.load(Ordering::Acquire);
+        loop {
+            if cur == target {
+                return cur;
+            }
+            match self
+                .limit
+                .compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    if target > cur {
+                        on_grow(target - cur);
+                    } else {
+                        on_shrink(cur - target);
+                    }
+                    self.successes.store(0, Ordering::Release);
+                    return target;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     /// Multiplicative decrease for a request acquired in `epoch`. Only the
     /// first decrease of an epoch has an effect: requests issued before the
     /// last decrease reflect the old limit and must not shrink it again.
@@ -359,6 +400,47 @@ mod tests {
             }
             assert_eq!(w.limit(), 5);
         }
+    }
+
+    #[test]
+    fn set_limit_moves_permits_with_the_limit() {
+        let w = Window::new(4);
+        let (mut grown, mut shrunk) = (Vec::new(), Vec::new());
+        assert_eq!(
+            w.set_limit(10, 1, 100, |d| grown.push(d), |d| shrunk.push(d)),
+            10
+        );
+        assert_eq!(
+            w.set_limit(3, 1, 100, |d| grown.push(d), |d| shrunk.push(d)),
+            3
+        );
+        assert_eq!(
+            w.set_limit(3, 1, 100, |d| grown.push(d), |d| shrunk.push(d)),
+            3
+        );
+        assert_eq!(
+            (grown, shrunk),
+            (vec![6], vec![7]),
+            "no callback when unchanged"
+        );
+        assert_eq!(w.limit(), 3);
+    }
+
+    #[test]
+    fn set_limit_clamps_to_min_and_max() {
+        let w = Window::new(8);
+        assert_eq!(w.set_limit(1000, 2, 16, |_| {}, |_| {}), 16);
+        assert_eq!(w.set_limit(0, 2, 16, |_| {}, |_| {}), 2);
+        assert_eq!(w.limit(), 2);
+    }
+
+    #[test]
+    fn set_limit_resets_successes_but_not_the_epoch() {
+        let w = Window::new(8);
+        w.count_success(100, |_| {});
+        assert_eq!(w.successes(), 1);
+        w.set_limit(4, 1, 100, |_| {}, |_| {});
+        assert_eq!((w.successes(), w.epoch()), (0, 0));
     }
 
     #[test]

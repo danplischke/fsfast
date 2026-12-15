@@ -2,7 +2,8 @@
 
 Production bugs and doc defects found during the autotuner work
 (docs/PLAN.md §4.9, docs/adr/0004-autotuner-foundations.md). Ids are
-`F-a0-NNN` for phase A0. Phases A0a and A0b change no behaviour, so none of
+`F-a0-NNN` for phase A0 and `F-a1a-NNN` for phase A1a (found by the DST
+`tune` world; each has a `tune-strict` replay line). Phases A0a and A0b change no behaviour, so none of
 these is fixed there; a later stage fixes them test-first.
 
 | id | title | severity | status |
@@ -27,6 +28,9 @@ these is fixed there; a later stage fixes them test-first.
 | F-a0-022 | SFTP requests and SMB metadata compounds record no TTFB, so the sweep's network check cannot pass for SFTP cells or SMB W5/W5d/W6 | medium (signals and sweep validity; no wire change) | fixed (`tests::metadata_compound_ttfb_is_measured_from_sending_it`, `handle::tests::request_ttfb_runs_from_send_to_the_replys_arrival`, `write_ttfb_is_measured_from_sending_the_write`, `read_at_ttfb_is_its_first_replys`, `multi_chunk_reply_ttfb_is_its_first_chunks`, `tests::frame_ttfb_is_stamped_on_arrival_not_when_collected`) |
 | F-a0-023 | SMB read fan-out ignores `max_inflight`: concurrent `read_at` calls (fsfast-py direct `cat_file`, 64) take the whole credit window | medium (`max_inflight` ceiling, decision 8; latency of other operations on the connection) | fixed (`tests::concurrent_read_at_calls_share_the_max_inflight_budget`) |
 | F-a0-024 | A host evicted from the endpoint registry forgets an earlier decrease: slow start comes back after a second restore (`restore_cold`) or after any eviction (default registry) | low (no ceiling broken; a host known to congest doubles again, 16 → 64 by default) | fixed (`tune::registry::tests::second_restore_remembers_the_earlier_decrease`, `legacy_registry_remembers_a_decrease_across_eviction`) |
+| F-a1a-1 | After the limiter's loss cuts the tuner (which owns growth) regrows one step per epoch where the limiter's slow start doubles; STARTUP and the epoch accumulators starved on slow requests; the governor rate-limited 1% stray timeouts | **high** (autotuner: tuned runs at 1.2x to 6x the defaults' cost on throttle-bursts and timeouts-1pct) | partly fixed (carry-over epochs, freeze hands growth back, stray timeouts, noise-level throttles); **open** for throttle-bursts and timeouts-1pct, `tune-strict` fails `[tune-regret]` there |
+| F-a1a-2 | After an RTT step the limit controller's reference TTFB is stale and the limit shrinks to 1 to 3 (any ceiling) | medium (autotuner) | open; `tune-strict` fails `[tune-convergence]` and `[tune-regret]` on RTT-step seeds |
+| F-a1a-3 | A control round at the defaults' limit has no backlogged request when the workload's concurrency is below that limit, so the round is inconclusive and the guard cannot revert | medium (autotuner: the regret guard is blind for such workloads) | open (the world plants a controller and a ceiling below the demand to reach the revert) |
 
 F-a0-001 through F-a0-003 were raised while writing ADR-0004 and moved here
 from its appendix A when this file was created (A0b).
@@ -887,3 +891,68 @@ recorded for the owner (summary in `docs/autotune/a0-status.md`).
   test-coverage notes, not defects; the sequential engine tests catch the
   REV-GAP-2 mutant, and `docs/dst/concurrency.md` lists the gap.
 
+## A1a findings (DST `tune` world, package A1a-6)
+
+The `tune` world fails `[tune-regret]` (steady cost within 10% of a plain
+limiter's on the same workload, or the guard reverted) and
+`[tune-convergence]` on every swarm seed except the shapes below, which carry
+a **narrow** tag (`tune-regret-f-a1a-1`, `tune-regret-f-a1a-2`,
+`tune-convergence-f-a1a-2`): they are counted as `finding:<tag>` and do not
+fail `tune`, and fail in `tune-strict`. Everything else fails both worlds. A
+first version demoted both oracles for every seed; a reviewer showed that a
+controller forced to a limit of 1 then passed (it failed on only 2 of 200
+seeds, incidentally), so the demotion is now per finding and per scenario.
+
+- **F-a1a-1 (high): the tuned run ends well behind a plain limiter after
+  the limiter's loss cuts.** Seen on throttle-bursts and timeouts-1pct
+  seeds (about 20% of those seeds: 11 and 6 of 200 at base `rev3` after the
+  fixes below, against 33 of 300 before): the limiter halves the limit at
+  each refusal or timeout and, with a tuner attached, only the tuner grows
+  it back, one gradient step per epoch (about 0.5 s), where a plain
+  limiter's slow start doubles. Replay (base unmodified binary, before the
+  fixes): `dst replay --world tune --seed 0x4cc09b1fbfbd819c --trace` (final
+  limit 1, 6.85x the defaults' cost); after the fixes the worst seeds are
+  `0x4cc09c1fbfbd830e` (timeouts-1pct, 5.99x), `0x4cc09c1fbfbd8394`
+  (timeouts-1pct) and the throttle-bursts seeds listed by
+  `dst run --world tune-strict --seeds 200 --seed-base rev3`. Root causes
+  fixed test-first in this round:
+  1. `close_epoch` dropped an epoch that held fewer TTFB samples than the
+     limit controller needs (8): on slow requests at a low limit no epoch
+     ever did, so growth held on `NoSamples` for ever. Now the accumulators
+     carry over (at most 16 epochs): `core::tests::slow_requests_at_a_low_limit_grow_back_after_a_cut`.
+  2. A freeze held the value with the tuner owning growth, so every cut
+     during the minute stood: freeze now hands growth back to the limiter
+     (it regrows to the frozen value) and takes it again at the unfreeze:
+     `core::tests::a_freeze_hands_growth_to_the_limiter_until_it_releases`.
+  3. One stray timeout in an epoch stopped all growth and ended STARTUP, and
+     every timeout cut the request rate (39 cuts on a 1% endpoint, rate
+     limited to a third of the demand): a throttle or timeout epoch now needs
+     more than one failure in fifty requests, and a timeout reaches the
+     governor only as the third within fifty requests (an explicit 503 or
+     429 always does): `core::tests::a_stray_timeout_does_not_stop_growth`,
+     `a_lone_timeout_does_not_cut_the_rate`.
+  Still open: the doubling regrowth after a cut. A first version (the limit
+  controller regrows by doubling to the pre-cut limit) broke four oscillation
+  and freeze tests whose shell flips the limit on purpose, so it was reverted;
+  it needs the shell to tell a limiter cut from a flip. Owner decision.
+- **F-a1a-2 (medium): after an RTT step the limit shrinks to 1 to 3.** The
+  limit controller's reference is the lowest epoch median seen, so after a
+  1 ms to 50 ms step every epoch reads as queueing and the gradient halves
+  the limit until the floor re-measurement, whose halved limit gives too few
+  samples to refresh the reference. Replay:
+  `dst replay --world tune-strict --seed 0x4cc09c1fbfbd8355 --trace` (2.77x
+  the defaults' cost; the old, low-ceiling form `0x78162191e9316b6`).
+- **F-a1a-3 (medium): the regret guard is blind when the defaults' limit is
+  above the workload's concurrency.** A control sub-epoch at the defaults'
+  limit has no backlogged request (the limit is never full), so its cost is
+  unusable and every round is inconclusive, however far behind the tuned
+  configuration is (3.5x in the world's planted case). The `tune` world
+  reaches `tune:regret-revert` only by planting a stuck limit controller
+  (`HostTuner::plant_limit_ctl`, feature `sim`) together with a ceiling of 8
+  under 16 clients. Replay: `dst replay --world tune --seed 2 --trace`.
+- Found and fixed by the world in this round: a range given by
+  `autotune_bounds` that does not contain the limiter's starting limit
+  applied only at the first epoch (requests were issued at limit 16 under
+  `[1, 4]`): `host::tests::a_bounds_range_clamps_the_starting_limit`; and the
+  freeze hand-back above let the limiter's native growth pass a range below
+  its maximum: `host::tests::a_capped_range_keeps_growth_with_the_tuner`.

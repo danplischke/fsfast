@@ -61,6 +61,125 @@ impl TunedHints {
     }
 }
 
+/// The largest readahead maximum any writer can publish (128 MiB, PLAN
+/// safety rule 2).
+pub const READAHEAD_HARD_MAX: u64 = 128 << 20;
+
+/// Engine-level knobs that are not part of [`IoHints`]: values the tuner
+/// publishes for the readers of one filesystem instance.
+///
+/// Readers only load atomics, each on its own (a reader never needs two of
+/// them to agree). Writers (the instance, one tuner per host) go through a
+/// small mutex that derives the effective value.
+#[derive(Debug, Default)]
+pub struct LiveKnobs {
+    /// Effective largest readahead window in bytes; 0 = unset (the
+    /// reader's default). Derived from `base` and `tuned` on every write.
+    readahead_max: AtomicU64,
+    generation: AtomicU64,
+    /// The wire request size of the instance's backend in bytes (0 =
+    /// unknown): what a tuner sizes the readahead default from.
+    request_size: AtomicU64,
+    writers: Mutex<Writers>,
+}
+
+/// The inputs of the effective readahead maximum.
+#[derive(Debug, Default)]
+struct Writers {
+    /// The instance's own value (a user bound), or 0.
+    base: u64,
+    /// Next tuner writer id.
+    next: u64,
+    /// One value per host tuner that moved off its default. One instance
+    /// talks to many hosts and all publish here, so the largest wins: no
+    /// host's reader window is cut by another's smaller choice.
+    tuned: std::collections::BTreeMap<u64, u64>,
+}
+
+impl Writers {
+    fn effective(&self) -> u64 {
+        self.tuned.values().copied().max().unwrap_or(self.base)
+    }
+}
+
+impl LiveKnobs {
+    /// Fresh knobs, everything unset, generation 0.
+    pub fn new() -> Arc<Self> {
+        Arc::new(LiveKnobs::default())
+    }
+
+    /// The tuned readahead maximum, `None` while unset.
+    pub fn readahead_max(&self) -> Option<u64> {
+        match self.readahead_max.load(Ordering::Acquire) {
+            0 => None,
+            v => Some(v),
+        }
+    }
+
+    /// Bumped on every write that reaches [`LiveKnobs::readahead_max`]
+    /// (stats, tests).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// The backend's wire request size, if it told ([`Self::set_request_size`]).
+    pub fn request_size(&self) -> Option<u64> {
+        match self.request_size.load(Ordering::Acquire) {
+            0 => None,
+            v => Some(v),
+        }
+    }
+
+    /// Tell the tuners the backend's effective request size in bytes (their
+    /// readahead default is 8 requests). Call before the first request.
+    pub fn set_request_size(&self, bytes: u64) {
+        self.request_size.store(bytes, Ordering::Release);
+    }
+
+    /// Publish the instance's own readahead maximum (`None` or 0 clears
+    /// it), e.g. from a user `autotune_bounds` entry. Values above
+    /// [`READAHEAD_HARD_MAX`] are clamped to it, so no writer can exceed
+    /// PLAN safety rule 2. A tuner's value, while it has one, wins.
+    pub fn set_readahead_max(&self, v: Option<u64>) {
+        let v = v.map_or(0, |v| v.min(READAHEAD_HARD_MAX));
+        let mut w = self.writers.lock();
+        w.base = v;
+        self.publish(&w);
+    }
+
+    /// A fresh id for a host tuner, for [`Self::set_tuned_readahead_max`].
+    pub fn new_writer(&self) -> u64 {
+        let mut w = self.writers.lock();
+        w.next += 1;
+        w.next
+    }
+
+    /// Publish (`Some`) or withdraw (`None`) the readahead maximum of host
+    /// tuner `writer`. A tuner withdraws when it is back at the default, so
+    /// the readers' own default applies instead of a value the tuner
+    /// computed for a different request size. The effective value is the
+    /// largest of the tuners' values, else the instance's own.
+    pub fn set_tuned_readahead_max(&self, writer: u64, v: Option<u64>) {
+        let mut w = self.writers.lock();
+        match v.map(|v| v.clamp(1, READAHEAD_HARD_MAX)) {
+            Some(v) => {
+                w.tuned.insert(writer, v);
+            }
+            None => {
+                w.tuned.remove(&writer);
+            }
+        }
+        self.publish(&w);
+    }
+
+    fn publish(&self, w: &Writers) {
+        let new = w.effective();
+        if self.readahead_max.swap(new, Ordering::AcqRel) != new {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Per-handle values fixed at open, applied over the live hints (a
 /// per-open `block_size` is an exact pin).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -148,6 +267,27 @@ mod tests {
         t.set(|x| x.request_size = 20);
         assert_eq!(t.generation(), 1);
         assert_eq!(v.snapshot(), h(20));
+    }
+
+    #[test]
+    fn live_knobs_unset_then_set_bumps_generation() {
+        let l = LiveKnobs::new();
+        assert_eq!(l.readahead_max(), None);
+        assert_eq!(l.generation(), 0);
+        l.set_readahead_max(Some(8 << 20));
+        assert_eq!(l.readahead_max(), Some(8 << 20));
+        assert_eq!(l.generation(), 1);
+        l.set_readahead_max(None);
+        assert_eq!(l.readahead_max(), None);
+        assert_eq!(l.generation(), 2);
+        // Zero is "unset" too.
+        l.set_readahead_max(Some(0));
+        assert_eq!(l.readahead_max(), None);
+        // PLAN safety rule 2: never above the 128 MiB hard cap, whatever
+        // the caller computed.
+        l.set_readahead_max(Some(u64::MAX));
+        assert_eq!(l.readahead_max(), Some(READAHEAD_HARD_MAX));
+        assert_eq!(READAHEAD_HARD_MAX, 128 << 20);
     }
 
     #[test]

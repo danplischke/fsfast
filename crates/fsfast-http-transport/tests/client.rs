@@ -738,6 +738,56 @@ async fn host_limit_slow_starts_to_the_maximum() {
     assert!(st.max_in_flight.load(Ordering::SeqCst) <= 32);
 }
 
+/// The autotune kill switch (`autotune=False`, `FSFAST_AUTOTUNE=0`) turns
+/// slow start off in the real client, like `aimd_slow_start_threshold: 0`
+/// above: the same 256 requests leave the limit at the additive expectation,
+/// and the registry reports threshold 0. With `autotune=True` a tuner is
+/// attached instead (A1a-5) and the limiter's slow start is off too.
+#[tokio::test]
+async fn kill_switch_grows_additively_from_start() {
+    use fsfast_engine::tune::options::{AutotuneOptions, Mode};
+    let (addr, st) = serve().await;
+    let c = HttpClient::new(HttpConfig {
+        autotune: AutotuneOptions {
+            mode: Mode::Off,
+            kill_switch: true,
+            ..AutotuneOptions::default()
+        },
+        ..fast_retries()
+    })
+    .unwrap();
+    let host: fsfast_http_transport::Url = format!("http://{addr}/").parse().unwrap();
+    slow_waves(&c, addr, 4, 64).await;
+    let limit = c.host_limit(&host);
+    assert!((17..=32).contains(&limit), "additive growth only: {limit}");
+    assert!(st.max_in_flight.load(Ordering::SeqCst) <= 32);
+    let snap = c.registry().snapshot();
+    assert_eq!(snap.hosts.len(), 1);
+    assert_eq!(snap.hosts[0].slow_start_threshold, 0);
+    assert!(!snap.hosts[0].in_slow_start);
+    assert!(snap.hosts[0].tuner.is_none());
+
+    // autotune=True attaches the tuner (A1a-5): STARTUP owns growth, so the
+    // limiter's own slow start is off and the limit is the tuner's to set
+    // (its trajectory is tested in tests/autotune.rs).
+    let (addr, _) = serve().await;
+    let c = HttpClient::new(HttpConfig {
+        autotune: AutotuneOptions {
+            mode: Mode::Online,
+            on_all_levels: true,
+            ..AutotuneOptions::default()
+        },
+        ..fast_retries()
+    })
+    .unwrap();
+    let host: fsfast_http_transport::Url = format!("http://{addr}/").parse().unwrap();
+    slow_waves(&c, addr, 4, 64).await;
+    let snap = c.registry().snapshot();
+    assert_eq!(snap.hosts[0].slow_start_threshold, 0);
+    assert!(snap.hosts[0].tuner.is_some());
+    assert!(c.host_limit(&host) >= 16);
+}
+
 /// Above the threshold growth is additive: a client allowed 256 (S3's
 /// maximum) slow-starts from 16 to 64 only, then adds one per window, as
 /// a client that starts at 64 (S3's start) does from the beginning.
@@ -1183,4 +1233,35 @@ async fn write_rate_sampled_when_response_body_is_not_read() {
     );
     let w = s.size_bucket(OpKind::Write, SizeBucket::of(100)).unwrap();
     assert_eq!((w.count, w.rate.count), (1, 1), "100 B upload, body unread");
+}
+
+/// A tuner context that carries its own autotune environment wins over the
+/// process environment (a simulated world must not read the host's), and an
+/// `autotune=True` option is not undone by it unless it says `0`.
+#[tokio::test]
+async fn context_environment_decides_the_kill_switch() {
+    use fsfast_engine::tune::options::AutotuneEnv;
+    use fsfast_engine::tune::registry::TuneContext;
+    let threshold = |env: Option<AutotuneEnv>| {
+        let mut ctx = TuneContext::for_new_client();
+        ctx.autotune_env = env;
+        let c = HttpClient::builder(fast_retries())
+            .tune(ctx)
+            .build()
+            .unwrap();
+        // The limiter appears with the first request to a host.
+        let url: fsfast_http_transport::Url = "http://127.0.0.1:1/".parse().unwrap();
+        let _ = c.host_limit(&url);
+        c.registry().snapshot().hosts[0].slow_start_threshold
+    };
+    let env = |v: &str| AutotuneEnv {
+        autotune: Some(v.to_owned()),
+        objective: None,
+    };
+    assert_eq!(threshold(Some(env("0"))), 0);
+    assert_eq!(threshold(Some(env("off"))), 0);
+    // From A1a-5 an environment that turns the tuner on attaches one, and
+    // STARTUP then owns early growth: the limiter's slow start is off.
+    assert_eq!(threshold(Some(env("on"))), 0);
+    assert_eq!(threshold(Some(AutotuneEnv::default())), 64);
 }

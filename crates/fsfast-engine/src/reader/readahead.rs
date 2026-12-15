@@ -33,6 +33,12 @@ impl Readahead {
         }
     }
 
+    /// Change the window maximum (a live tuned value, snapshotted once per
+    /// operation by the reader).
+    pub(super) fn set_max_window(&mut self, max_window: u64) {
+        self.win.set_max_window(max_window);
+    }
+
     pub(super) fn set_stats(&mut self, stats: Arc<ReadaheadStats>) {
         self.stats = Some(stats);
     }
@@ -265,6 +271,11 @@ impl Readahead {
         let mut buf = vec![0u8; n];
         self.fill(ctx, pos, &mut buf).await?;
         Ok(Bytes::from(buf))
+    }
+
+    #[cfg(test)]
+    pub(super) fn max_window(&self) -> u64 {
+        self.win.max_window()
     }
 
     #[cfg(test)]

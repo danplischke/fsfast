@@ -405,6 +405,7 @@ async fn reader_main(w: &World, idx: usize, r: SimRng) -> Reader {
         concurrency: r.chance(0.5).then(|| *r.pick(&[1usize, 2, 4])),
         min_readahead: *r.pick(&[1usize, 16, 256]),
         max_readahead: Some(*r.pick(&[16usize, 64, 1024])),
+        live: None,
         budget: Some(w.budget.clone()),
     };
     w.sim.trace().record_fmt(

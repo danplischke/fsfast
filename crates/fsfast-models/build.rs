@@ -144,6 +144,14 @@ const MUTANTS: &[Mutant] = &[
         to: "            // MUTANT: store instead of CAS\n            match {\n                self.limit.store(new, Ordering::Release);\n                Ok::<usize, usize>(cur)\n            } {",
     },
     Mutant {
+        id: "aimd_set_limit_lost_update",
+        module: "window",
+        class: "permit leak (lost update)",
+        what: "set_limit writes the target with a plain store instead of a CAS: a concurrent increase or decrease between its load and its store is lost, while the permit change that went with it stays applied, and the callback reports a stale delta",
+        from: "            match self\n                .limit\n                .compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Acquire)\n            {",
+        to: "            // MUTANT: store instead of CAS\n            match {\n                self.limit.store(target, Ordering::Release);\n                Ok::<usize, usize>(cur)\n            } {",
+    },
+    Mutant {
         id: "aimd_double_grow",
         module: "window",
         class: "lost update (double increase)",

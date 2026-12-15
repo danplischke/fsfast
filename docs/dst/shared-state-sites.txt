@@ -8,7 +8,7 @@ crates/fsfast-cli/src/target.rs::Session | - | parking_lot::Mutex | todo
 crates/fsfast-core/src/clock.rs::VirtualWallClock | - | atomic::AtomicI64 | waiver: simulation-only (feature sim), a relaxed atomic read by one world
 crates/fsfast-core/src/entropy.rs::SeededEntropy | - | atomic::AtomicU64 | waiver: simulation-only (feature sim); draws are per world thread
 crates/fsfast-core/src/localio/mem.rs::Shared | arc | atomic::AtomicBool,atomic::AtomicU64,atomic::AtomicUsize,std::sync::Mutex | waiver: simulation-only (feature sim) in-memory disk
-crates/fsfast-engine/src/aimd.rs::Inner | arc | atomic::AtomicU32,atomic::AtomicU64,atomic::AtomicUsize | model: crates/fsfast-models/tests/loom_models.rs (aimd_*), crates/fsfast-models/tests/shuttle_models.rs (aimd_*); window state in sm/window.rs::Window
+crates/fsfast-engine/src/aimd.rs::Inner | arc | atomic::AtomicBool,atomic::AtomicU32,atomic::AtomicU64,atomic::AtomicUsize | model: crates/fsfast-models/tests/loom_models.rs (aimd_*), crates/fsfast-models/tests/shuttle_models.rs (aimd_*); window state in sm/window.rs::Window
 crates/fsfast-engine/src/budget.rs::GLOBAL | static | std::sync::OnceLock | planned: DST_PLAN 4.2 (MemoryBudget::global becomes per-instance, Phase 1)
 crates/fsfast-engine/src/budget.rs::Inner | arc | atomic::AtomicUsize | model: crates/fsfast-models/tests/loom_models.rs (budget_*), crates/fsfast-models/tests/shuttle_models.rs (budget_*, upload_*); state in sm/budget.rs::BudgetCore, `peak` is a reporting gauge
 crates/fsfast-engine/src/elastic.rs::ElasticSemaphore | - | atomic::AtomicUsize,tokio::sync::Semaphore | model: crates/fsfast-models/tests/loom_models.rs (elastic_*), crates/fsfast-models/tests/shuttle_models.rs (elastic_*)
@@ -21,7 +21,10 @@ crates/fsfast-engine/src/stats.rs::Stats | arc | atomic::AtomicU64 | planned: DS
 crates/fsfast-engine/src/testing.rs::Gauge | - | atomic::AtomicUsize | waiver: test mock (feature testing)
 crates/fsfast-engine/src/testing.rs::MemPartSink | - | atomic::AtomicU32,atomic::AtomicU64,atomic::AtomicUsize,parking_lot::Mutex | waiver: test mock (feature testing)
 crates/fsfast-engine/src/testing.rs::MemReadHandle | - | atomic::AtomicU64,atomic::AtomicUsize,parking_lot::Mutex | waiver: test mock (feature testing)
+crates/fsfast-engine/src/tune/gate.rs::RateGate | - | atomic::AtomicBool,parking_lot::Mutex,tokio::sync::Notify | model: dst world tune
+crates/fsfast-engine/src/tune/hints.rs::LiveKnobs | arc | atomic::AtomicU64,parking_lot::Mutex | model: dst world tune; host tuners and the instance write under the mutex, readers load the derived atomics
 crates/fsfast-engine/src/tune/hints.rs::TunedHints | arc | atomic::AtomicU64,parking_lot::Mutex | todo
+crates/fsfast-engine/src/tune/host.rs::HostTuner | arc | parking_lot::Mutex | model: dst world tune
 crates/fsfast-engine/src/tune/registry.rs::DEFAULT | static | std::sync::OnceLock | planned: ADR-0004 §4 (process-default registry; unused until A2b, sim panics if a world reaches it)
 crates/fsfast-engine/src/tune/registry.rs::EndpointEntry | arc | atomic::AtomicU8 | planned: shuttle model (lookup/evict/restore)
 crates/fsfast-engine/src/tune/registry.rs::EndpointRegistry | arc | parking_lot::Mutex | planned: shuttle model (lookup/evict/restore)

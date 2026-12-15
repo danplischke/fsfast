@@ -25,7 +25,10 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use fsfast_core::{ByteRange, Error, ErrorKind, Result};
 use fsfast_engine::aimd::AimdPermit;
-use fsfast_engine::stats::{OpKind, Stats};
+use fsfast_engine::retry::retry_after_hint;
+use fsfast_engine::stats::{OpKind, RequestRecord, Stats};
+use fsfast_engine::tune::host::{HostTuner, Ticket};
+use fsfast_engine::tune::observe::Signal;
 use futures::stream::BoxStream;
 use futures::{Future, Stream, StreamExt};
 use reqwest::header::{AsHeaderName, ETAG, HeaderMap};
@@ -35,6 +38,129 @@ use tokio::time::{Instant, Sleep};
 use crate::error::from_reqwest;
 use crate::idle::Elapsed;
 use crate::range::{self, ContentRange, RangeReply};
+
+/// A request the host tuner has been told about and not yet heard the end
+/// of. Completing it consumes the guard; dropping it unfinished completes
+/// it too, so the tuner never waits for a request that is gone:
+///
+/// * before the response head arrived (a cancelled request): a failure
+///   without bytes;
+/// * after it (a body abandoned half-way, e.g. readahead discarded on a
+///   seek): the client gave up, the endpoint did not fail, so it completes
+///   as a success with the bytes actually read.
+pub(crate) struct TuneGuard {
+    tuner: Arc<HostTuner>,
+    ticket: Ticket,
+    /// The request as known so far (the final one is passed to
+    /// [`TuneGuard::finish`]).
+    pub(crate) record: RequestRecord,
+    /// Body bytes handed to the caller so far.
+    read: u64,
+    /// The head is in and the body is being read.
+    in_body: bool,
+    done: bool,
+}
+
+impl TuneGuard {
+    pub(crate) fn new(tuner: Arc<HostTuner>, ticket: Ticket, record: RequestRecord) -> Self {
+        TuneGuard {
+            tuner,
+            ticket,
+            record,
+            read: 0,
+            in_body: false,
+            done: false,
+        }
+    }
+
+    /// The head is in; what follows is the body.
+    fn into_body(mut self) -> Self {
+        self.in_body = true;
+        self
+    }
+
+    /// Count body bytes handed out.
+    pub(crate) fn add_read(&mut self, n: u64) {
+        self.read += n;
+    }
+
+    /// Report the end of the request.
+    pub(crate) fn finish(
+        mut self,
+        record: &RequestRecord,
+        signal: Signal,
+        retry_after: Option<Duration>,
+    ) {
+        self.done = true;
+        self.tuner
+            .complete(self.ticket, record, signal, retry_after);
+    }
+
+    /// Report the end of the body: `None` when it was read to the end, else
+    /// the error that ended it. The sample is the bytes actually read over
+    /// the time since issue.
+    pub(crate) fn finish_body(mut self, err: Option<&Error>) {
+        let (ok, signal, retry_after) = match err {
+            None => (true, Signal::None, None),
+            Some(e) => (
+                false,
+                match e.kind() {
+                    ErrorKind::Throttled => Signal::Throttle,
+                    ErrorKind::Timeout => Signal::Timeout,
+                    _ => Signal::MidBody,
+                },
+                retry_after_hint(e),
+            ),
+        };
+        self.record.bytes_in = self.read;
+        self.record.ok = ok;
+        let rec = self.record.clone();
+        self.finish(&rec, signal, retry_after);
+    }
+
+    /// The signal an error reports to the tuner.
+    pub(crate) fn signal_of(err: &Error) -> Signal {
+        match err.kind() {
+            ErrorKind::Throttled => Signal::Throttle,
+            ErrorKind::Timeout => Signal::Timeout,
+            _ => Signal::Error,
+        }
+    }
+
+    /// Whether an error status means the server answered and refused the
+    /// request (a 404 probe, a failed precondition): the endpoint worked,
+    /// so the tuner counts it as a successful request, not a failure.
+    pub(crate) fn is_answered(err: &Error) -> bool {
+        matches!(
+            err.kind(),
+            ErrorKind::NotFound
+                | ErrorKind::PermissionDenied
+                | ErrorKind::AlreadyExists
+                | ErrorKind::IsADirectory
+                | ErrorKind::NotADirectory
+                | ErrorKind::DirectoryNotEmpty
+                | ErrorKind::InvalidInput
+                | ErrorKind::Unsupported
+                | ErrorKind::PreconditionFailed
+        )
+    }
+}
+
+impl Drop for TuneGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            let mut r = self.record.clone();
+            if self.in_body {
+                r.ok = true;
+                r.bytes_in = self.read;
+            } else {
+                r.ok = false;
+                r.bytes_in = 0;
+            }
+            self.tuner.complete(self.ticket, &r, Signal::None, None);
+        }
+    }
+}
 
 /// A response whose status was accepted (below 400, or explicitly allowed).
 pub struct Response {
@@ -49,6 +175,9 @@ pub struct Response {
     /// issued and the body bytes received so far. (Writes are sampled in
     /// `HttpClient::attempt` when the response head arrives.)
     timing: Option<(Instant, u64)>,
+    /// The host tuner's view of this request while its body is unread
+    /// (reads only; everything else completes when the head arrives).
+    tuning: Option<TuneGuard>,
 }
 
 impl fmt::Debug for Response {
@@ -84,6 +213,7 @@ impl Response {
         path: Arc<str>,
         method: Method,
         read_timeout: Option<Duration>,
+        tuning: Option<TuneGuard>,
     ) -> Self {
         Response {
             inner,
@@ -93,6 +223,7 @@ impl Response {
             method,
             read_timeout,
             timing: None,
+            tuning,
         }
     }
 
@@ -100,6 +231,12 @@ impl Response {
     /// `started`) when the body has been read to its end.
     pub(crate) fn with_transfer_timing(mut self, started: Instant) -> Self {
         self.timing = Some((started, 0));
+        self
+    }
+
+    /// Attach the host tuner's ticket: it completes when the body ends.
+    pub(crate) fn with_tuning(mut self, tuning: Option<TuneGuard>) -> Self {
+        self.tuning = tuning.map(TuneGuard::into_body);
         self
     }
 
@@ -165,6 +302,9 @@ impl Response {
 
     /// Report the outcome to the concurrency limiter and release the permit.
     fn finish(&mut self, err: Option<&Error>) {
+        if let Some(g) = self.tuning.take() {
+            g.finish_body(err);
+        }
         if err.is_none()
             && let Some((started, bytes)) = self.timing.take()
         {
@@ -199,6 +339,9 @@ impl Response {
         match next {
             Ok(Some(c)) => {
                 self.stats.add_bytes_read(c.len() as u64);
+                if let Some(g) = &mut self.tuning {
+                    g.add_read(c.len() as u64);
+                }
                 if let Some((_, n)) = &mut self.timing {
                     *n += c.len() as u64;
                 }
@@ -399,6 +542,9 @@ impl Response {
     /// The stream fails with `Timeout` when no data arrives within the
     /// client's `read_timeout`.
     pub fn into_stream(mut self) -> BodyStream {
+        // The tuner hears the end of the stream (its bytes and time), not
+        // the head: the permit goes back now, the ticket at the end.
+        let tuning = self.tuning.take();
         self.finish(None);
         let path = self.path.clone();
         let stats = self.stats.clone();
@@ -411,6 +557,7 @@ impl Response {
             path,
             idle,
             done: false,
+            tuning,
         }
     }
 }
@@ -455,6 +602,9 @@ pub struct BodyStream {
     idle: Option<(Duration, Pin<Box<Sleep>>)>,
     /// Ended (by a timeout): yields nothing more.
     done: bool,
+    /// The host tuner's view of the request until the stream ends or is
+    /// dropped.
+    tuning: Option<TuneGuard>,
 }
 
 impl fmt::Debug for BodyStream {
@@ -482,21 +632,37 @@ impl Stream for BodyStream {
                 {
                     let t = *t;
                     this.done = true;
-                    return Poll::Ready(Some(Err(
-                        Elapsed(t).into_error("reading the response body", &this.path)
-                    )));
+                    let err = Elapsed(t).into_error("reading the response body", &this.path);
+                    if let Some(g) = this.tuning.take() {
+                        g.finish_body(Some(&err));
+                    }
+                    return Poll::Ready(Some(Err(err)));
                 }
                 Poll::Pending
             }
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(None) => {
+                if let Some(g) = this.tuning.take() {
+                    g.finish_body(None);
+                }
+                Poll::Ready(None)
+            }
             Poll::Ready(Some(Ok(c))) => {
+                if let Some(g) = &mut this.tuning {
+                    g.add_read(c.len() as u64);
+                }
                 if let Some((t, timer)) = this.idle.as_mut() {
                     timer.as_mut().reset(Instant::now() + *t);
                 }
                 this.stats.add_bytes_read(c.len() as u64);
                 Poll::Ready(Some(Ok(c)))
             }
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(from_reqwest(e, &this.path)))),
+            Poll::Ready(Some(Err(e))) => {
+                let err = from_reqwest(e, &this.path);
+                if let Some(g) = this.tuning.take() {
+                    g.finish_body(Some(&err));
+                }
+                Poll::Ready(Some(Err(err)))
+            }
         }
     }
 }

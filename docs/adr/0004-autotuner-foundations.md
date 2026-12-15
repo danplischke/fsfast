@@ -1310,6 +1310,55 @@ implementation differs from the text above:
     No effective value or request changes
     (`tests/python/test_a0c_s3_block_size.py`).
 
+## A1a implementation notes (deviations from this ADR, with reasons)
+
+A1a (packages 1 to 6, `docs/autotune/a1a-status.md`) built the tuner
+framework and the first three loops. Where it differs from the text above:
+
+1. **Controller state is per host, not per endpoint entry.** The transport
+   only knows the URL host, and limiter sharing is A2b, so the `HostTuner`
+   lives next to the host limiter (`EndpointRegistry::host_with`) instead of
+   on the `EndpointEntry` (§4 puts the governor there).
+2. **`LiveKnobs`** carries the readahead maximum from the tuners to the
+   readers: one value per host tuner plus the instance's own, the effective
+   value is the largest tuner value, else the instance's. A tuner publishes
+   nothing while its value equals the default and withdraws it on drop.
+3. **Loop 7 is formula-driven** (2 x r1 x min TTFB), bounded below by the
+   readahead default and above by 128 MiB. It is not probed: readahead
+   fetches are speculative, so the paired test cannot judge them.
+4. **`Knob::RequestRate`** is the throttle governor's knob (a request rate
+   in requests per second, `Reason::Throttle`); the bounds oracle of the DST
+   world checks the limit and readahead knobs against their bounds and the
+   rate only for being logged.
+5. **Option semantics:** `autotune=True` and `"online"` both run the online
+   loops; `"profile"` is accepted and moves nothing; `autotune_profile` and
+   `autotune_equal_parts` return `Unsupported`. `FSFAST_AUTOTUNE=0`
+   overrides an explicit option. Unset keeps today's behaviour; an explicit
+   `False` sets the slow start threshold to 0 (the kill switch).
+6. **With a tuner attached the limiter's own growth and slow start are off**
+   (`set_external_growth`); its multiplicative decrease on throttle or
+   timeout stays.
+7. **DST:** the `tune` world (`crates/fsfast-sim/src/worlds/tune.rs`,
+   `PerfModel` in `src/perf.rs`) exercises all of the above end to end under
+   virtual time; its oracles and the open findings (F-a1a-1, -2, -3)
+   are in the status doc and `docs/autotune/findings.md`.
+8. **An epoch with too few TTFB samples is carried, not dropped**
+   (bounded at 16 epochs): on slow requests at a low limit no single epoch
+   held enough samples, so the tuner (which owns growth) held on
+   `NoSamples` for ever and the limiter's cuts ratcheted the limit down.
+9. **A freeze hands growth back to the limiter** until it releases (and
+   lifts a loss cut that took the limit below an `autotune_bounds` range);
+   an `autotune_bounds` range clamps the limiter's starting limit and a
+   range below the limiter's maximum keeps growth with the tuner.
+10. **Timeouts are quieter than throttles:** a timeout reaches the governor
+    only as the third of the last 50 requests (an explicit 429/503 always
+    does) and an epoch counts as throttled only above 1 failure in 50, so
+    the noise of a 1% timeout endpoint neither cuts the rate nor stops
+    growth.
+11. **Planted-controller seam:** `HostTuner::plant_limit_ctl` (feature
+    `sim`) lets the `tune` world reach the regret guard's revert, which the
+    real controller never needs (F-a1a-3).
+
 ## Appendix A: findings raised while writing this ADR
 
 Moved to [`docs/autotune/findings.md`](../autotune/findings.md) (F-a0-001,

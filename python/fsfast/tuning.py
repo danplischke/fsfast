@@ -1,5 +1,33 @@
 """Autotuner tooling: workload trace recording (ADR-0004 §8).
 
+The experimental autotune *options* are ordinary filesystem keyword
+arguments, not functions of this module (A1a; experimental, off by
+default). With ``autotune=True`` or ``"online"`` three loops run per HTTP
+host: the throttle governor (a request-rate limit and ``Retry-After``
+holds), the per-endpoint concurrency limit and the readahead maximum. The
+other backends (smb, sftp, local, memory) validate the options and run no
+loop yet::
+
+    fs = fsfast.S3FileSystem(
+        autotune=True,                       # True | "online" | "profile" | False
+        autotune_objective="balanced",       # or "throughput", "cost", "latency",
+                                             # or {"value_of_time": 10, "slack": 0.03,
+                                             #     "prices": {"get": ..., "put": ...}}
+        autotune_value_of_time=10.0,         # currency per hour
+        autotune_egress_billed=False,
+        autotune_seed=0,
+        autotune_bounds={"readahead_max": [2**20, 2**26]},  # lo == hi pins
+    )
+    fs.rust.stats()["tuner"]                 # mode, kill_switch, objective, bounds, ...
+    fs.rust.stats()["tuner"]["endpoints"]    # per host: state, estimators, governor, knobs
+    fsfast.tuning.decisions(fs)              # the tuner's decision log
+
+``autotune=False`` or ``FSFAST_AUTOTUNE=0`` is the kill switch: every knob
+keeps today's value and the per-host limiter's slow start is off. An
+instance that sets nothing keeps today's behaviour, slow start included.
+``autotune_profile`` and ``autotune_equal_parts`` raise
+``NotImplementedError`` until A3 and A1b.
+
 ``record(path)`` is the Python counterpart of ``fsf --record PATH``: while it
 is active, every fsfast filesystem *built* in this process records each call
 and each file-handle operation into a JSON-lines workload trace (schema
@@ -41,6 +69,7 @@ from . import _core
 __all__ = [
     "TRACE_SCHEMA",
     "Recording",
+    "decisions",
     "read_trace",
     "record",
     "recording",
@@ -50,6 +79,20 @@ __all__ = [
 
 #: Trace schema version written in each trace's header line.
 TRACE_SCHEMA = 1
+
+
+def decisions(fs: Any) -> list[dict[str, Any]]:
+    """The online tuner's recent decisions for ``fs``, oldest first.
+
+    ``fs`` is an fsfast filesystem (or its ``.rust`` object). One dict per
+    decision: ``host``, ``seq``, ``at_us`` (microseconds since the host's
+    tuner started), ``knob``, ``from``, ``to``, ``reason``, ``stat``,
+    ``log_ratio``, ``seed`` and the ``estimators`` at the time. The request
+    rate is in milli-requests per second (0 means unlimited). The list is
+    empty without a tuner (the default).
+    """
+    rust = getattr(fs, "rust", fs)
+    return list(rust.tuner_decisions())
 
 
 class Recording:

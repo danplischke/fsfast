@@ -430,6 +430,90 @@ fn aimd_catches_lost_update() {
     hunt("aimd_lost_update", aimd_scenario!(aimd_lost_update));
 }
 
+/// `set_limit` (the autotuner's way to move the limit) against concurrent
+/// growth and decreases: three tasks, one of which moves the limit up and
+/// down, the others run requests that succeed or throttle. `set_limit`'s
+/// permit callbacks run exactly where its CAS succeeded, so at the end
+/// granted plus available permits equal the limit, and the limit never
+/// passes the maximum.
+macro_rules! aimd_set_limit {
+    ($v:ident) => {
+        || {
+            use m::$v::elastic::ElasticSemaphore;
+            use m::$v::window::Window;
+            struct Lim {
+                w: Window,
+                sem: ElasticSemaphore,
+                in_flight: AtomicUsize,
+            }
+            const MAX: usize = 6;
+            block_on(async {
+                let l = Arc::new(Lim {
+                    w: Window::new(3),
+                    sem: ElasticSemaphore::new(3),
+                    in_flight: AtomicUsize::new(0),
+                });
+                let tuner = {
+                    let l = l.clone();
+                    spawn(async move {
+                        for target in [6usize, 2, 5] {
+                            let got =
+                                l.w.set_limit(target, 1, MAX, |d| l.sem.give(d), |d| l.sem.take(d));
+                            assert!((1..=MAX).contains(&got), "set_limit returned {got}");
+                            yield_now().await;
+                        }
+                    })
+                };
+                let mut tasks = vec![tuner];
+                for t in 0..2usize {
+                    let l = l.clone();
+                    tasks.push(spawn(async move {
+                        for i in 0..2usize {
+                            l.sem.acquire(1).await;
+                            let in_flight = l.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            assert!(in_flight <= MAX, "{in_flight} in flight");
+                            let epoch = l.w.epoch();
+                            yield_now().await;
+                            if (t + i) % 2 == 0 {
+                                l.w.count_success(MAX, |_| l.sem.give(1));
+                            } else {
+                                l.w.decrease(epoch, 0.5, 1, |from, to| l.sem.take(from - to));
+                            }
+                            l.in_flight.fetch_sub(1, Ordering::SeqCst);
+                            l.sem.give(1);
+                        }
+                    }));
+                }
+                for t in tasks {
+                    t.await.expect("task");
+                }
+                let limit = l.w.limit();
+                assert!((1..=MAX).contains(&limit), "limit {limit}");
+                assert_eq!(l.in_flight.load(Ordering::SeqCst), 0);
+                assert_eq!(
+                    l.sem.raw_available() as isize - l.sem.debt() as isize,
+                    limit as isize,
+                    "permits do not match the limit"
+                );
+                assert_eq!(l.sem.available(), limit);
+            })
+        }
+    };
+}
+
+#[test]
+fn aimd_set_limit_keeps_permits_in_step() {
+    check(aimd_set_limit!(base));
+}
+
+#[test]
+fn aimd_set_limit_catches_lost_update() {
+    hunt(
+        "aimd_set_limit_lost_update",
+        aimd_set_limit!(aimd_set_limit_lost_update),
+    );
+}
+
 /// Admission within the limit at acquisition (the review's gap: the
 /// scenario above only checks `in_flight <= MAX`). The same permit
 /// protocol, plus requests cancelled while they wait for a permit (a

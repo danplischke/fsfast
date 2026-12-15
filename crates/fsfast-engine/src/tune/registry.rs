@@ -33,6 +33,12 @@ use parking_lot::Mutex;
 use crate::aimd::{AimdConfig, AimdLearned, AimdLimiter};
 use crate::budget::MemoryBudget;
 use crate::stats::{HttpVersion, Stats};
+use crate::tune::core::TunerSnapshot;
+use crate::tune::decision::Decision;
+use crate::tune::hints::LiveKnobs;
+use crate::tune::host::HostTuner;
+use crate::tune::options::AutotuneEnv;
+use crate::tune::pins::Knob;
 use crate::tune::pins::{ConcurrencyPins, DEFAULT_CONCURRENCY_PINS};
 
 /// What owns the connection pool and the in-flight requests to one server.
@@ -162,6 +168,9 @@ fn version_from_u8(v: u8) -> HttpVersion {
 pub struct HostHandle {
     /// The host's concurrency limiter.
     pub limiter: AimdLimiter,
+    /// The host's tuner, when the client runs the online loops (`None`:
+    /// no tuner object exists and the request path is unchanged).
+    pub tuner: Option<Arc<HostTuner>>,
     version: Arc<AtomicU8>,
 }
 
@@ -183,7 +192,26 @@ impl HostHandle {
 
 struct Hot {
     limiter: AimdLimiter,
+    /// Lives and dies with the limiter (D-4): eviction drops it, the cold
+    /// store keeps only [`AimdLearned`].
+    tuner: Option<Arc<HostTuner>>,
     version: Arc<AtomicU8>,
+}
+
+impl Hot {
+    fn handle(&self) -> HostHandle {
+        HostHandle {
+            limiter: self.limiter.clone(),
+            tuner: self.tuner.clone(),
+            version: self.version.clone(),
+        }
+    }
+
+    /// Whether nothing but the registry (and this host's tuner) refers to
+    /// the limiter.
+    fn unshared(&self) -> bool {
+        self.limiter.handles() <= 1 + usize::from(self.tuner.is_some())
+    }
 }
 
 #[derive(Default)]
@@ -217,7 +245,7 @@ impl State {
 }
 
 /// One host limiter as reported by [`EndpointRegistry::snapshot`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HostSnapshot {
     /// `scheme://host:port`.
     pub key: String,
@@ -229,10 +257,25 @@ pub struct HostSnapshot {
     pub in_flight: usize,
     /// Permits available right now.
     pub available: usize,
+    /// Whether the limiter is in slow start (below its threshold, not
+    /// decreased yet).
+    pub in_slow_start: bool,
+    /// The limiter's slow start threshold (`0`: slow start off, as under
+    /// the autotune kill switch).
+    pub slow_start_threshold: usize,
+    /// The tuner attached to this host (`None` unless the client runs the
+    /// online loops).
+    pub tuner: Option<TunerSnapshot>,
+    /// The tuner's retained decisions (up to 256), oldest first; empty
+    /// without a tuner.
+    pub decisions: Vec<Decision>,
+    /// The latest decision that moved each knob, kept for the tuner's life
+    /// (the ring above rotates); empty without a tuner.
+    pub last_changes: BTreeMap<Knob, Decision>,
 }
 
 /// A consistent copy of the registry's state, sorted by key.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RegistrySnapshot {
     /// Hot host limiters.
     pub hosts: Vec<HostSnapshot>,
@@ -345,21 +388,42 @@ impl EndpointRegistry {
     /// are evicted first (all of them at once, as before A0b) and their
     /// learned state moves to the cold store.
     pub fn host(&self, key: &HostKey, cfg: &AimdConfig) -> HostHandle {
+        self.host_with(key, cfg, None)
+    }
+
+    /// [`EndpointRegistry::host`] that also attaches a tuner: `init` builds
+    /// the host's [`HostTuner`] from its limiter the first time the host is
+    /// seen with an `init` (once per host; `None` creates no tuner, so a
+    /// client with autotuning off pays nothing). It runs under the
+    /// registry's lock and must not call back into the registry.
+    ///
+    /// A tuner attached to a limiter that already exists (created by a
+    /// client without one) takes its growth over like any other: the
+    /// limiter's slow start threshold is moot while the tuner owns growth.
+    /// Callers without an `init` get the host's tuner in the handle; a
+    /// client that must not run it (autotuning off) drops it from the
+    /// handle (`HttpClient` does).
+    pub fn host_with(
+        &self,
+        key: &HostKey,
+        cfg: &AimdConfig,
+        init: Option<&dyn Fn(AimdLimiter) -> Arc<HostTuner>>,
+    ) -> HostHandle {
         let mut st = self.state.lock();
-        if let Some(h) = st.hosts.get(key) {
-            return HostHandle {
-                limiter: h.limiter.clone(),
-                version: h.version.clone(),
-            };
+        if let Some(h) = st.hosts.get_mut(key) {
+            if h.tuner.is_none()
+                && let Some(init) = init
+            {
+                h.tuner = Some(init(h.limiter.clone()));
+            }
+            return h.handle();
         }
         if st.hosts.len() >= self.cfg.max_hot_hosts {
             let only_unshared = self.cfg.evict_only_unshared;
             let evict: Vec<HostKey> = st
                 .hosts
                 .iter()
-                .filter(|(_, h)| {
-                    h.limiter.in_flight() == 0 && (!only_unshared || h.limiter.is_unshared())
-                })
+                .filter(|(_, h)| h.limiter.in_flight() == 0 && (!only_unshared || h.unshared()))
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in evict {
@@ -386,14 +450,13 @@ impl EndpointRegistry {
                 cfg.slow_start_threshold = 0;
             }
         }
+        let limiter = AimdLimiter::new(cfg);
         let hot = Hot {
-            limiter: AimdLimiter::new(cfg),
+            tuner: init.map(|init| init(limiter.clone())),
+            limiter,
             version: Arc::new(AtomicU8::new(0)),
         };
-        let handle = HostHandle {
-            limiter: hot.limiter.clone(),
-            version: hot.version.clone(),
-        };
+        let handle = hot.handle();
         st.hosts.insert(key.clone(), hot);
         handle
     }
@@ -427,22 +490,61 @@ impl EndpointRegistry {
     /// A consistent copy of the state, sorted by key (used by `stats()` and
     /// by DST end-of-world checks).
     pub fn snapshot(&self) -> RegistrySnapshot {
-        let st = self.state.lock();
-        RegistrySnapshot {
-            hosts: st
+        // Collect under the lock; the tuners' own snapshots (which clone up
+        // to 256 decisions each) are taken after it is released, so a slow
+        // `stats()` never delays the request path that takes this lock.
+        let (rows, entries, cold, evictions) = {
+            let st = self.state.lock();
+            let rows: Vec<_> = st
                 .hosts
                 .iter()
-                .map(|(k, h)| HostSnapshot {
-                    key: k.to_string(),
-                    http_version: version_from_u8(h.version.load(Ordering::Relaxed)),
-                    limit: h.limiter.limit(),
-                    in_flight: h.limiter.in_flight(),
-                    available: h.limiter.available(),
+                .map(|(k, h)| {
+                    (
+                        k.to_string(),
+                        version_from_u8(h.version.load(Ordering::Relaxed)),
+                        h.limiter.limit(),
+                        h.limiter.in_flight(),
+                        h.limiter.available(),
+                        h.limiter.in_slow_start(),
+                        h.limiter.config().slow_start_threshold,
+                        h.tuner.clone(),
+                    )
                 })
+                .collect();
+            (rows, st.entries.len(), st.cold.len(), st.evictions)
+        };
+        RegistrySnapshot {
+            hosts: rows
+                .into_iter()
+                .map(
+                    |(
+                        key,
+                        http_version,
+                        limit,
+                        in_flight,
+                        available,
+                        in_slow_start,
+                        slow_start_threshold,
+                        t,
+                    )| {
+                        HostSnapshot {
+                            key,
+                            http_version,
+                            limit,
+                            in_flight,
+                            available,
+                            in_slow_start,
+                            slow_start_threshold,
+                            tuner: t.as_ref().map(|t| t.snapshot()),
+                            decisions: t.as_ref().map(|t| t.decisions()).unwrap_or_default(),
+                            last_changes: t.as_ref().map(|t| t.last_changes()).unwrap_or_default(),
+                        }
+                    },
+                )
                 .collect(),
-            entries: st.entries.len(),
-            cold: st.cold.len(),
-            evictions: st.evictions,
+            entries,
+            cold,
+            evictions,
             owner: self.owner,
         }
     }
@@ -500,6 +602,12 @@ pub struct TuneContext {
     /// Exact pins or ceilings for user-set concurrency limits (PLAN
     /// decision 8, open; see [`crate::tune::pins`]).
     pub concurrency_pins: ConcurrencyPins,
+    /// Engine knobs the tuner publishes for this instance's readers
+    /// (readahead maximum). Fresh per context.
+    pub live: Arc<LiveKnobs>,
+    /// The environment the autotune options read; `None` means the process
+    /// environment ([`AutotuneEnv::from_process`]). Simulated worlds set it.
+    pub autotune_env: Option<AutotuneEnv>,
 }
 
 impl TuneContext {
@@ -511,6 +619,8 @@ impl TuneContext {
             registry: EndpointRegistry::legacy(),
             budget: None,
             concurrency_pins: DEFAULT_CONCURRENCY_PINS,
+            live: LiveKnobs::new(),
+            autotune_env: None,
         }
     }
 
@@ -520,6 +630,8 @@ impl TuneContext {
             registry,
             budget: None,
             concurrency_pins: DEFAULT_CONCURRENCY_PINS,
+            live: LiveKnobs::new(),
+            autotune_env: None,
         }
     }
 }
@@ -565,6 +677,7 @@ mod ambient_slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tune::pins::{Knob, KnobSource};
 
     fn key(i: usize) -> HostKey {
         HostKey::new("https", format!("h{i}.example"), 443)
@@ -640,6 +753,105 @@ mod tests {
         // The busy limiter is the same object.
         assert_eq!(r.limiter(&key(0), &cfg(4)).in_flight(), 1);
         drop(permit);
+    }
+
+    fn tuner_init(host: &str, l: AimdLimiter) -> Arc<HostTuner> {
+        use crate::tune::host::TunerInit;
+        use crate::tune::options::{AutotuneOptions, Mode};
+        HostTuner::new(
+            &TunerInit {
+                options: AutotuneOptions {
+                    mode: Mode::Online,
+                    seed: Some(1),
+                    ..AutotuneOptions::default()
+                },
+                live: crate::tune::hints::LiveKnobs::new(),
+                limiter: l,
+                limit_source: KnobSource::Default,
+                request_size: 8 << 20,
+                native_slow_start: 0,
+                host: host.into(),
+            },
+            tokio::time::Instant::now(),
+        )
+    }
+
+    #[test]
+    fn host_with_none_creates_no_tuner() {
+        let r = EndpointRegistry::legacy();
+        assert!(r.host_with(&key(1), &cfg(4), None).tuner.is_none());
+        assert!(r.host(&key(1), &cfg(4)).tuner.is_none());
+        assert!(!r.limiter(&key(1), &cfg(4)).external_growth());
+    }
+
+    #[test]
+    fn host_with_creates_one_tuner_per_host() {
+        let r = EndpointRegistry::legacy();
+        let init = |l: AimdLimiter| tuner_init("h", l);
+        let a = r.host_with(&key(1), &cfg(4), Some(&init));
+        let b = r.host_with(&key(1), &cfg(4), Some(&init));
+        let c = r.host_with(&key(2), &cfg(4), Some(&init));
+        let (ta, tb, tc) = (a.tuner.unwrap(), b.tuner.unwrap(), c.tuner.unwrap());
+        assert!(Arc::ptr_eq(&ta, &tb));
+        assert!(!Arc::ptr_eq(&ta, &tc));
+        // A plain lookup of the same host sees the same tuner.
+        assert!(Arc::ptr_eq(&r.host(&key(1), &cfg(4)).tuner.unwrap(), &ta));
+    }
+
+    #[test]
+    fn eviction_drops_the_tuner_and_keeps_learned_limit() {
+        let r = EndpointRegistry::new(RegistryConfig {
+            max_hot_hosts: 2,
+            max_cold: 8,
+            restore_cold: true,
+            evict_only_unshared: true,
+        });
+        let init = |l: AimdLimiter| tuner_init("h", l);
+        let weak = {
+            let h = r.host_with(&key(1), &cfg(10), Some(&init));
+            h.limiter.try_acquire().unwrap().throttled();
+            Arc::downgrade(&h.tuner.unwrap())
+        };
+        r.host_with(&key(2), &cfg(10), Some(&init));
+        r.host_with(&key(3), &cfg(10), Some(&init)); // evicts 1 and 2
+        assert!(weak.upgrade().is_none(), "the tuner went with the limiter");
+        let cold = r.cold_state(&key(1)).expect("learned state kept");
+        assert_eq!((cold.limit, cold.decreases), (7, 1));
+        assert_eq!(r.snapshot().evictions, 2);
+    }
+
+    #[test]
+    fn snapshot_reports_tuner() {
+        let r = EndpointRegistry::legacy();
+        let init = |l: AimdLimiter| tuner_init("h", l);
+        r.host_with(&key(1), &cfg(4), Some(&init));
+        r.host(&key(2), &cfg(4));
+        let s = r.snapshot();
+        let t = s.hosts[0].tuner.as_ref().expect("tuner reported");
+        assert_eq!(t.seed, 1);
+        assert!(t.knobs.contains_key(&Knob::EndpointConcurrency));
+        assert!(s.hosts[1].tuner.is_none());
+    }
+
+    #[test]
+    fn snapshot_reports_slow_start_and_no_tuner() {
+        let k = HostKey::new("https", "a", 443);
+        for threshold in [0usize, 64] {
+            let r2 = EndpointRegistry::legacy();
+            let cfg = AimdConfig {
+                initial_limit: 4,
+                max_limit: 128,
+                slow_start_threshold: threshold,
+                ..AimdConfig::default()
+            };
+            r2.limiter(&k, &cfg);
+            let s = r2.snapshot();
+            assert_eq!(s.hosts.len(), 1);
+            let h = &s.hosts[0];
+            assert_eq!(h.slow_start_threshold, threshold);
+            assert_eq!(h.in_slow_start, threshold != 0);
+            assert_eq!(h.tuner, None);
+        }
     }
 
     #[test]

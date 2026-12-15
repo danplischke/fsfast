@@ -7,6 +7,7 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::testing::{MemReadHandle, pattern};
+use crate::tune::hints::LiveKnobs;
 
 fn mem(size: usize, latency_ms: u64, jitter_ms: u64) -> Arc<MemReadHandle> {
     Arc::new(
@@ -33,6 +34,7 @@ fn reader(m: &Arc<MemReadHandle>, cache: CacheMode, budget: &MemoryBudget) -> Fi
             concurrency: Some(4),
             min_readahead: 100,
             max_readahead: Some(8000),
+            live: None,
             budget: Some(budget.clone()),
         },
     )
@@ -521,6 +523,7 @@ async fn readahead_small_window_does_not_fragment_requested_bytes() {
             concurrency: Some(4),
             min_readahead: 1,
             max_readahead: Some(16),
+            live: None,
             budget: Some(budget.clone()),
         },
     );
@@ -560,6 +563,7 @@ async fn blocks_missing_runs_are_fetched_in_request_sized_groups() {
             concurrency: Some(2),
             min_readahead: 1,
             max_readahead: None,
+            live: None,
             budget: Some(budget.clone()),
         },
     );
@@ -995,6 +999,7 @@ fn run_ops(
                 concurrency: Some(conc),
                 min_readahead: 1,
                 max_readahead: Some(max_ra),
+                live: None,
                 budget: Some(budget.clone()),
             },
         );
@@ -1218,6 +1223,7 @@ async fn unpinned_handle_reads_data_appended_after_open() {
                 concurrency: Some(4),
                 min_readahead: 100,
                 max_readahead: Some(8000),
+                live: None,
                 budget: Some(budget.clone()),
             },
         );
@@ -1301,6 +1307,7 @@ async fn short_read_on_a_shrunk_unpinned_file_returns_what_is_left() {
                 concurrency: Some(4),
                 min_readahead: 100,
                 max_readahead: Some(8000),
+                live: None,
                 budget: Some(MemoryBudget::new(1 << 20)),
             },
         );
@@ -1409,4 +1416,137 @@ async fn short_read_probe_is_bounded() {
     let mut buf = vec![0u8; 32 << 20];
     assert_eq!(r.read_into(&mut buf).await.unwrap(), 9 << 20);
     assert!(h.max_len.load(std::sync::atomic::Ordering::Relaxed) <= 4 << 20);
+}
+
+// ---------------------------------------------------------------------------
+// Live readahead maximum (A1a-4)
+
+fn live_reader(
+    m: &Arc<MemReadHandle>,
+    max_readahead: Option<usize>,
+    live: Option<Arc<LiveKnobs>>,
+) -> FileReader {
+    let h: Arc<dyn ReadHandle> = m.clone();
+    FileReader::new(
+        h,
+        ReaderConfig {
+            cache: CacheMode::Readahead,
+            request_size: Some(1000),
+            concurrency: Some(4),
+            min_readahead: 100,
+            max_readahead,
+            live,
+            budget: Some(MemoryBudget::new(1 << 30)),
+        },
+    )
+}
+
+fn ra_max(r: &FileReader) -> u64 {
+    match &r.state {
+        State::Readahead(ra) => ra.max_window(),
+        _ => panic!("not in readahead mode"),
+    }
+}
+
+fn ra_window(r: &FileReader) -> u64 {
+    match &r.state {
+        State::Readahead(ra) => ra.window(),
+        _ => panic!("not in readahead mode"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_readahead_max_is_read_per_operation() {
+    let m = mem(200_000, 1, 0);
+    let live = LiveKnobs::new();
+    let mut r = live_reader(&m, None, Some(live.clone()));
+    // Default: 8 x request size within [1 MiB, 128 MiB].
+    assert_eq!(ra_max(&r), 1 << 20);
+    for _ in 0..30 {
+        r.read(Some(1000)).await.unwrap();
+    }
+    assert!(ra_window(&r) > 4000, "window grew: {}", ra_window(&r));
+    // A value set between two reads applies to the next one, and shrinks
+    // the current window to it.
+    live.set_readahead_max(Some(4000));
+    assert_eq!(ra_max(&r), 1 << 20, "not applied until the next operation");
+    r.read(Some(1000)).await.unwrap();
+    assert_eq!(ra_max(&r), 4000);
+    assert!(ra_window(&r) <= 4000, "window {}", ra_window(&r));
+    for _ in 0..20 {
+        r.read(Some(1000)).await.unwrap();
+        assert!(ra_window(&r) <= 4000);
+    }
+    // read_into snapshots too; a larger value is honoured again.
+    live.set_readahead_max(Some(64_000));
+    let mut buf = [0u8; 10];
+    r.read_into(&mut buf).await.unwrap();
+    assert_eq!(ra_max(&r), 64_000);
+    // Clearing it returns to the default maximum.
+    live.set_readahead_max(None);
+    r.read(Some(10)).await.unwrap();
+    assert_eq!(ra_max(&r), 1 << 20);
+    let data = m.data().clone();
+    r.seek(SeekFrom::Start(0)).unwrap();
+    assert_eq!(r.read(Some(500)).await.unwrap(), data.slice(0..500));
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_max_readahead_pins_against_live() {
+    let m = mem(50_000, 1, 0);
+    let live = LiveKnobs::new();
+    live.set_readahead_max(Some(3000));
+    let mut r = live_reader(&m, Some(8000), Some(live.clone()));
+    for _ in 0..10 {
+        r.read(Some(500)).await.unwrap();
+    }
+    assert_eq!(ra_max(&r), 8000);
+    live.set_readahead_max(Some(5000));
+    r.read(Some(500)).await.unwrap();
+    assert_eq!(ra_max(&r), 8000);
+}
+
+fn run_logged(
+    size: usize,
+    reads: &[usize],
+    seeks: &[u64],
+    live: Option<Arc<LiveKnobs>>,
+) -> (Vec<std::ops::Range<u64>>, Vec<Bytes>) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let m = mem(size, 1, 0);
+        let mut r = live_reader(&m, None, live);
+        let mut out = Vec::new();
+        for (i, n) in reads.iter().enumerate() {
+            if let Some(&p) = seeks.get(i).filter(|p| **p % 3 == 0) {
+                r.seek(SeekFrom::Start(p % (size as u64 + 10))).unwrap();
+            }
+            out.push(r.read(Some(*n)).await.unwrap());
+        }
+        drop(r);
+        settle().await;
+        (m.requested(), out)
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(crate::proptest_cases(64)))]
+
+    /// A reader with live knobs that never set a value sends exactly the
+    /// requests of one without, and returns the same bytes.
+    #[test]
+    fn no_live_knobs_is_byte_identical(
+        size in 0usize..30_000,
+        reads in proptest::collection::vec(0usize..2_500, 1..40),
+        seeks in proptest::collection::vec(0u64..40_000, 0..40),
+    ) {
+        let without = run_logged(size, &reads, &seeks, None);
+        let unset = run_logged(size, &reads, &seeks, Some(LiveKnobs::new()));
+        prop_assert_eq!(&without.0, &unset.0);
+        prop_assert_eq!(&without.1, &unset.1);
+    }
 }

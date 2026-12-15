@@ -33,6 +33,10 @@ use crate::file::{RustReader, RustWriter};
 use crate::knobs::{ReadKnobs, WriteKnobs};
 use crate::out::{Item, PyOut};
 use crate::registry::{AnyFs, Backend, BackendTune};
+use fsfast_core::OptionReader;
+use fsfast_engine::tune::hints::LiveKnobs;
+use fsfast_engine::tune::options::{AutotuneEnv, AutotuneOptions};
+use fsfast_engine::tune::registry::TuneContext;
 
 /// The backend instance together with the fork generation it was built in
 /// (see [`crate::runtime::fork_generation`]).
@@ -62,6 +66,18 @@ pub(crate) struct FsInner {
     /// ["open_part_size"]`; `None`: the class forwards none, the backend's
     /// own upload knob applies). Set by `set_open_part_size`; report only.
     pub open_part_size: std::sync::Mutex<Option<KnobState>>,
+    /// The parsed `autotune*` options of this instance (A1a-4: reported by
+    /// `stats()["tuner"]`; no tuner is attached yet).
+    pub autotune: AutotuneOptions,
+    /// Engine knobs shared with this instance's readers (`ReaderConfig::live`)
+    /// and its backend's tuner context.
+    pub live: Arc<LiveKnobs>,
+}
+
+/// Today's readahead maximum of a reader: 8 x the request size within
+/// [1 MiB, 128 MiB].
+pub(crate) fn readahead_default(request_size: u64) -> u64 {
+    request_size.saturating_mul(8).clamp(1 << 20, 128 << 20)
 }
 
 impl FsInner {
@@ -69,7 +85,33 @@ impl FsInner {
     pub(crate) fn new(protocol: &str, options: Options) -> Result<Self> {
         crate::runtime::watch_forks();
         let backend = crate::registry::lookup(protocol)?;
-        let built = (backend.build)(options.clone())?;
+        // Every backend validates the `autotune*` keys with the engine's
+        // parser (D-12); the ones that run no loop then drop them.
+        let ctx = TuneContext::for_new_client();
+        let env = ctx
+            .autotune_env
+            .clone()
+            .unwrap_or_else(AutotuneEnv::from_process);
+        let autotune = {
+            let mut r = OptionReader::new(backend.protocols[0], options.clone());
+            AutotuneOptions::take(&mut r, &env)?
+        };
+        let live = ctx.live.clone();
+        let built = (backend.build)(options.clone(), &ctx)?;
+        // A user bound on `readahead_max` is applied now (a user choice, not
+        // a tuner move): the readers' maximum is today's default clamped
+        // into it. Mode off and the kill switch leave the default alone.
+        if autotune.mode != fsfast_engine::tune::options::Mode::Off
+            && !autotune.kill_switch
+            && let Some((lo, hi)) = autotune.bounds.get(&TKnob::ReadaheadMax)
+        {
+            let rs = built
+                .tune
+                .as_ref()
+                .and_then(|t| t.knobs().knobs.get(&TKnob::RequestSize).map(|s| s.value))
+                .unwrap_or(built.fs.io_hints().request_size as u64);
+            live.set_readahead_max(Some(readahead_default(rs).clamp(*lo, *hi)));
+        }
         // `fsfast.tuning.record`: a transparent decorator when recording.
         // `any` stays the bare backend (backend-specific methods).
         let fs = crate::record::wrap(backend.protocols[0], built.fs)?;
@@ -89,6 +131,8 @@ impl FsInner {
             coalescing: Arc::default(),
             opens: Arc::default(),
             open_part_size: std::sync::Mutex::new(None),
+            autotune,
+            live,
         })
     }
 
@@ -122,7 +166,11 @@ impl FsInner {
         if slot.generation == generation || !self.backend.rebuild_after_fork {
             return Ok(slot);
         }
-        let built = (self.backend.build)(self.options.clone())?;
+        // A fresh registry (the parent's limiters hold permits of threads
+        // that do not exist here), the same live knobs.
+        let mut ctx = TuneContext::for_new_client();
+        ctx.live = self.live.clone();
+        let built = (self.backend.build)(self.options.clone(), &ctx)?;
         let fresh = Arc::new(FsSlot {
             generation,
             fs: built.fs,
@@ -1308,6 +1356,7 @@ pub(crate) async fn open_read(fs: Arc<FsInner>, path: String, o: OpenReadOptions
         cache,
         request_size: k.request_size.get(),
         concurrency: k.concurrency.get(),
+        live: Some(fs.live.clone()),
         ..ReaderConfig::default()
     };
     let info = handle.info().clone();

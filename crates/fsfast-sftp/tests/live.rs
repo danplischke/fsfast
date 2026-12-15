@@ -860,6 +860,7 @@ async fn open_files_follow_size_changes() {
         concurrency: Some(4),
         min_readahead: 1024,
         max_readahead: Some(64 << 10),
+        live: None,
         budget: Some(MemoryBudget::new(64 << 20)),
     };
     let s = Scratch::new(&env, &fs, "resize").await;
