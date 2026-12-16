@@ -101,16 +101,21 @@ impl FsInner {
         // A user bound on `readahead_max` is applied now (a user choice, not
         // a tuner move): the readers' maximum is today's default clamped
         // into it. Mode off and the kill switch leave the default alone.
-        if autotune.mode != fsfast_engine::tune::options::Mode::Off
-            && !autotune.kill_switch
-            && let Some((lo, hi)) = autotune.bounds.get(&TKnob::ReadaheadMax)
-        {
+        // Only the online mode runs loops: `profile` accepts the option and
+        // moves nothing, so its bounds do not touch the readers either.
+        if autotune.mode == fsfast_engine::tune::options::Mode::Online && !autotune.kill_switch {
             let rs = built
                 .tune
                 .as_ref()
                 .and_then(|t| t.knobs().knobs.get(&TKnob::RequestSize).map(|s| s.value))
                 .unwrap_or(built.fs.io_hints().request_size as u64);
-            live.set_readahead_max(Some(readahead_default(rs).clamp(*lo, *hi)));
+            // The tuners size their readahead default from the backend's
+            // request size: tell them (before the first request), else
+            // they assume 8 MiB for every backend.
+            live.set_request_size(rs);
+            if let Some((lo, hi)) = autotune.bounds.get(&TKnob::ReadaheadMax) {
+                live.set_readahead_max(Some(readahead_default(rs).clamp(*lo, *hi)));
+            }
         }
         // `fsfast.tuning.record`: a transparent decorator when recording.
         // `any` stays the bare backend (backend-specific methods).

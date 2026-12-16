@@ -21,9 +21,17 @@ pub struct GovernorCfg {
     pub jitter: f64,
     /// The rate (requests per second) never goes below this.
     pub min_rate: f64,
-    /// A `Retry-After` never holds the endpoint longer than this (the
-    /// engine's retry path caps the same hint at its maximum delay).
+    /// A `Retry-After` never holds the endpoint longer than this. The
+    /// engine's retry path already delays the failed request itself by the
+    /// whole hint; the host-wide hold is only for an endpoint that keeps
+    /// asking for silence, so it is short (review: one response with a
+    /// 20 s hint used to stop every request to the host).
     pub max_hold: Micros,
+    /// Distinct `Retry-After` reports within [`GovernorCfg::hold_window`]
+    /// before the host is held at all.
+    pub hold_reports: usize,
+    /// The window in which [`GovernorCfg::hold_reports`] must arrive.
+    pub hold_window: Micros,
 }
 
 impl Default for GovernorCfg {
@@ -33,7 +41,9 @@ impl Default for GovernorCfg {
             cubic_c: 0.4,
             jitter: 0.10,
             min_rate: 0.5,
-            max_hold: Micros(20_000_000),
+            max_hold: Micros(2_000_000),
+            hold_reports: 3,
+            hold_window: Micros(2_000_000),
         }
     }
 }
@@ -82,6 +92,8 @@ pub struct Governor {
     cuts: u32,
     last_cut: Option<Micros>,
     hold_until: Option<Micros>,
+    /// Times of the recent `Retry-After` reports.
+    ra_reports: std::collections::VecDeque<Micros>,
 }
 
 impl Governor {
@@ -97,6 +109,7 @@ impl Governor {
             cuts: 0,
             last_cut: None,
             hold_until: None,
+            ra_reports: std::collections::VecDeque::new(),
         }
     }
 
@@ -113,8 +126,20 @@ impl Governor {
         rng: &mut TuneRng,
     ) -> GovDecision {
         if let Some(ra) = retry_after {
-            let until = now.saturating_add(ra.min(self.cfg.max_hold));
-            self.hold_until = Some(self.hold_until.map_or(until, |h| h.max(until)));
+            self.ra_reports.push_back(now);
+            while self
+                .ra_reports
+                .front()
+                .is_some_and(|t| now.saturating_sub(*t) > self.cfg.hold_window)
+            {
+                self.ra_reports.pop_front();
+            }
+            // One response is the retry layer's business (it waits for the
+            // hint itself); only a cluster stops the host.
+            if self.ra_reports.len() >= self.cfg.hold_reports {
+                let until = now.saturating_add(ra.min(self.cfg.max_hold));
+                self.hold_until = Some(self.hold_until.map_or(until, |h| h.max(until)));
+            }
         }
         if let Some(last) = self.last_cut
             && now.saturating_sub(last) < epoch_len
@@ -308,13 +333,41 @@ mod tests {
         let mut g = gov();
         let mut rng = TuneRng::new(10);
         let hour = Micros(3_600_000_000);
-        g.on_throttle(Micros(1_000), EPOCH, 100.0, Some(hour), &mut rng);
         let cap = GovernorCfg::default().max_hold;
-        assert_eq!(cap, Micros(20_000_000));
-        assert_eq!(g.hold_until(), Some(Micros(1_000 + cap.0)));
-        // Also when deduped.
+        assert_eq!(cap, Micros(2_000_000));
+        g.on_throttle(Micros(1_000), EPOCH, 100.0, Some(hour), &mut rng);
+        g.on_throttle(Micros(1_500), EPOCH, 100.0, Some(hour), &mut rng);
+        assert_eq!(g.hold_until(), None, "two reports are not a cluster");
         g.on_throttle(Micros(2_000), EPOCH, 100.0, Some(hour), &mut rng);
         assert_eq!(g.hold_until(), Some(Micros(2_000 + cap.0)));
+        // Also when deduped.
+        g.on_throttle(Micros(2_500), EPOCH, 100.0, Some(hour), &mut rng);
+        assert_eq!(g.hold_until(), Some(Micros(2_500 + cap.0)));
+    }
+
+    #[test]
+    fn one_retry_after_does_not_hold_the_host() {
+        let mut g = gov();
+        let mut rng = TuneRng::new(10);
+        g.on_throttle(
+            Micros(1_000),
+            EPOCH,
+            100.0,
+            Some(Micros(15_000_000)),
+            &mut rng,
+        );
+        assert_eq!(g.hold_until(), None);
+        // Reports further apart than the window never add up.
+        for i in 1..10u64 {
+            g.on_throttle(
+                Micros(i * 3_000_000),
+                EPOCH,
+                100.0,
+                Some(Micros(15_000_000)),
+                &mut rng,
+            );
+        }
+        assert_eq!(g.hold_until(), None);
     }
 
     #[test]
@@ -376,20 +429,22 @@ mod tests {
     fn retry_after_extends_hold_even_when_deduped() {
         let mut g = gov();
         let mut rng = TuneRng::new(5);
-        g.on_throttle(Micros(0), EPOCH, 100.0, Some(Micros(1_000_000)), &mut rng);
-        assert_eq!(g.hold_until(), Some(Micros(1_000_000)));
+        g.on_throttle(Micros(0), EPOCH, 100.0, Some(Micros(500_000)), &mut rng);
+        g.on_throttle(Micros(5_000), EPOCH, 100.0, Some(Micros(500_000)), &mut rng);
+        g.on_throttle(Micros(8_000), EPOCH, 100.0, Some(Micros(500_000)), &mut rng);
+        assert_eq!(g.hold_until(), Some(Micros(508_000)));
         let d = g.on_throttle(
             Micros(10_000),
             EPOCH,
             100.0,
-            Some(Micros(5_000_000)),
+            Some(Micros(1_500_000)),
             &mut rng,
         );
         assert_eq!(d, GovDecision::Deduped);
-        assert_eq!(g.hold_until(), Some(Micros(5_010_000)));
+        assert_eq!(g.hold_until(), Some(Micros(1_510_000)));
         // A shorter Retry-After never shortens the hold.
         g.on_throttle(Micros(20_000), EPOCH, 100.0, Some(Micros(10)), &mut rng);
-        assert_eq!(g.hold_until(), Some(Micros(5_010_000)));
+        assert_eq!(g.hold_until(), Some(Micros(1_510_000)));
     }
 
     #[test]

@@ -183,6 +183,18 @@ pub struct LimitCtl {
     /// EWMA of the epoch medians (the reference is the minimum of this, so
     /// that noise in one epoch does not set a record low).
     smooth: Option<f64>,
+    /// EWMA of `|ln(median / smoothed median)|`: how much the epoch
+    /// medians scatter without any change of the limit. The queueing
+    /// slacks are widened by it, so that noise (or a stationary mix of fast
+    /// and slow requests) is not read as a queue.
+    disp: f64,
+    /// The scatter including the latest epoch (used from the next one).
+    disp_next: f64,
+    /// The previous epoch's TTFB shift is explained (STARTUP, a floor
+    /// re-measurement or a large limit move): it is no scatter.
+    skip_dev: bool,
+    /// The previous epoch's raw median.
+    prev_raw: Option<f64>,
     /// When the last floor re-measurement ended: the next one waits for
     /// `rtprop_max_age` after it, as BBR refreshes its stamp on exit.
     last_probe_end: Option<Micros>,
@@ -215,6 +227,10 @@ impl LimitCtl {
             ref_ttfb: None,
             probe_ref: None,
             smooth: None,
+            disp: 0.0,
+            disp_next: 0.0,
+            skip_dev: false,
+            prev_raw: None,
             last_probe_end: None,
         }
     }
@@ -235,6 +251,17 @@ impl LimitCtl {
 
     /// One epoch.
     pub fn on_epoch(&mut self, e: &LimitEpoch, now: Micros) -> LimitDecision {
+        let d = self.on_epoch_inner(e, now);
+        self.skip_dev = !matches!(self.mode, Mode::Steady)
+            || matches!(d, LimitDecision::Set { limit, .. }
+            if {
+                let r = f64::from(limit) / f64::from(e.limit_now.max(1));
+                !(0.9..=1.1).contains(&r)
+            });
+        d
+    }
+
+    fn on_epoch_inner(&mut self, e: &LimitEpoch, now: Micros) -> LimitDecision {
         // 1. Pinned.
         if self.bounds.is_pinned() {
             return LimitDecision::Hold(Reason::Pinned);
@@ -243,6 +270,17 @@ impl LimitCtl {
             .ttfb_short
             .filter(|s| e.ttfb_samples >= self.cfg.min_ttfb_samples && s.is_finite() && *s > 0.0)
             .map(|s| {
+                // The scatter used for this epoch's decision excludes this
+                // epoch: a step to a queued level must not widen its own
+                // slack.
+                self.disp = self.disp_next;
+                // Epoch to epoch change of the raw median (not its distance
+                // to the smoothed value, which lags a real shift for many
+                // epochs and would read it as scatter).
+                if let Some(m) = self.prev_raw.filter(|_| !self.skip_dev) {
+                    self.disp_next = 0.8 * self.disp_next + 0.2 * 0.7 * (s / m).ln().abs();
+                }
+                self.prev_raw = Some(s);
                 let v = self.smooth.map_or(s, |m| 0.7 * m + 0.3 * s);
                 self.smooth = Some(v);
                 (s, v)
@@ -304,7 +342,11 @@ impl LimitCtl {
             return LimitDecision::Hold(Reason::AppLimited);
         }
         if let Some((_, sv)) = short_valid {
-            self.ref_ttfb = Some(self.ref_ttfb.map_or(sv, |r| r.min(sv)));
+            // The reference is a low quantile of the smoothed medians, not
+            // their all-time minimum: it creeps up (0.1% per epoch) so that
+            // a lucky run of epochs does not set a record that every later
+            // epoch then reads as queueing.
+            self.ref_ttfb = Some(self.ref_ttfb.map_or(sv, |r| (r * 1.001).min(sv)));
         }
         // 4. Stale floor: halve for max(1 RTT, 200 ms). Needs a floor, and
         // not again within `rtprop_max_age` of the last re-measurement even
@@ -356,7 +398,7 @@ impl LimitCtl {
             return self.startup(e, flat, last_rate, grown_at);
         }
         // 6. Steady state.
-        self.steady(e)
+        self.steady(e, short_valid.map(|(_, v)| v))
     }
 
     fn startup(
@@ -430,11 +472,16 @@ impl LimitCtl {
         self.limit_f = f64::from(e.limit_now);
     }
 
-    fn steady(&mut self, e: &LimitEpoch) -> LimitDecision {
-        let short = match e.ttfb_short {
+    fn steady(&mut self, e: &LimitEpoch, smoothed: Option<f64>) -> LimitDecision {
+        let raw = match e.ttfb_short {
             Some(s) if e.ttfb_samples >= self.cfg.min_ttfb_samples && s.is_finite() && s > 0.0 => s,
             _ => return LimitDecision::Hold(Reason::NoSamples),
         };
+        // Smoothed against smoothed: a raw median compared with a (smoothed)
+        // reference reads noise as queueing.
+        let short = smoothed.unwrap_or(raw);
+        // Slack widened by the measured scatter of the epoch medians.
+        let scatter = self.disp.exp();
         // The real limiter may have moved (AIMD cut): start from it, but
         // keep the fraction while nobody else has touched the limit.
         if self.limit_f.round() as u64 != u64::from(e.limit_now) {
@@ -452,12 +499,12 @@ impl LimitCtl {
         // The long-term value drifts up with a standing queue, so on its own
         // the gradient never sees one: anchor to the unqueued reference too.
         let gradient = (self.cfg.tolerance * long / short)
-            .min(self.cfg.shrink_slack * reference / short)
+            .min(self.cfg.shrink_slack * scatter * reference / short)
             .clamp(0.5, 1.0);
         let limit = self.limit_f;
         // No growth in an epoch that saw a throttle: it would work against
         // the AIMD cut and the governor.
-        let queueing = short > self.cfg.growth_slack * reference;
+        let queueing = short > self.cfg.growth_slack * scatter * reference;
         let growth = if e.utilized && !e.throttled && !queueing {
             limit.sqrt()
         } else {

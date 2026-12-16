@@ -4,29 +4,51 @@
 
 ### Added
 
-- **Experimental autotune options (opt-in, default off).** Autotuner phase
-  A1a-4: every `fsfast` filesystem class accepts `autotune`,
-  `autotune_objective`, `autotune_value_of_time`, `autotune_egress_billed`,
-  `autotune_seed` and `autotune_bounds`, and `stats()["tuner"]` reports
-  them (`mode`, `kill_switch`, `objective`, `value_of_time`, `egress_billed`,
-  `slack`, `bounds`, the new `readahead_max` knob, and `in_slow_start` /
-  `slow_start_threshold` per endpoint). `autotune=True` or `"online"` **moves
-  no knob yet**: the tuner loops arrive in a later A1a step.
-  `autotune_profile` and `autotune_equal_parts` raise `NotImplementedError`.
-  `autotune_bounds` keys are knob names as in `stats()["tuner"]["knobs"]`
-  (see the `_core.pyi` docstring); with autotune on, a `readahead_max` bound
-  is applied now, other bounds only once the loops exist.
+- **Experimental autotuner, phase A1a (opt-in, default off).** Every
+  `fsfast` filesystem class accepts `autotune`, `autotune_objective`,
+  `autotune_value_of_time`, `autotune_egress_billed`, `autotune_seed` and
+  `autotune_bounds`. Nothing changes unless `autotune` is set.
+  - **What `autotune=True` (or `"online"`) does.** On the HTTP-based backends
+    (`http`, `s3`, `gcs`, `abfs`) three loops run per host: a throttle
+    governor (a request-rate limit after throttling responses, with a short
+    host-wide hold only when several `Retry-After` responses arrive
+    together), the per-host concurrency limiter (the tuner owns its growth;
+    the limiter's own slow start is off and its cut on a throttle or timeout
+    stays), and the readahead maximum (raised on long fat links, never below
+    a reader's own default). A regret guard compares against the defaults
+    and switches the tuner off for the host when it is worse; an oscillating
+    knob is frozen and then falls back to the default.
+    `limit_per_host` and the other explicit concurrency options are
+    ceilings; `autotune_bounds` with `lo == hi` pins a knob.
+    `file`, `memory`, `smb` and `sftp` validate and drop the keys (no loop).
+    `"profile"` is accepted and moves nothing.
+  - **Status: experimental.** The simulator still shows cases where the
+    tuned run is slower than the defaults (after throttling bursts, after a
+    step of the round-trip time, with requests that run for seconds); see
+    `docs/autotune/a1a-status.md` and `docs/autotune/findings.md` before
+    turning it on.
+  - **Reporting.** `stats()["tuner"]` has `mode`, `kill_switch`,
+    `objective`, `value_of_time`, `egress_billed`, `slack`, `seed`,
+    `bounds`, `loops`, the `readahead_max` knob, and per endpoint the state,
+    estimators, governor, counters and knobs (`in_slow_start`,
+    `slow_start_threshold`, `request_rate`).
+    `RustFileSystem.tuner_decisions()` and `fsfast.tuning.decisions(fs)`
+    return the decision log.
   - **Kill switch.** `autotune=False` or `FSFAST_AUTOTUNE=0` (the
     environment wins over an explicit `True`) keeps every knob at today's
     value **and turns the per-host limiter's slow start off** (threshold 0:
     the limit grows by one per window of successes from its start instead of
     doubling up to 64). An instance that sets nothing is unchanged,
     **including slow start at 64**: the kill switch is not the default.
+  - **Bounds.** `autotune_bounds` keys are knob names as in
+    `stats()["tuner"]["knobs"]` (see the `_core.pyi` docstring). In A1a only
+    `endpoint_concurrency` and `readahead_max` have an effect; bounds for
+    other knobs are accepted and ignored until their loops exist.
+  - **Not yet.** `autotune_profile` and `autotune_equal_parts` raise
+    `NotImplementedError` (phases A3 and A1b).
   - Other environment: `FSFAST_AUTOTUNE=1|online|profile` applies only when
     the option is absent; `FSFAST_TUNE_OBJECTIVE` names the default preset.
-    A bad value is a `ValueError` naming the variable.
-  - Backends without a tuner loop (`file`, `memory`, `smb`, `sftp`) validate
-    and drop the keys.
+    A bad value is a `ValueError` naming the variable, for every backend.
 
 ### Changed
 

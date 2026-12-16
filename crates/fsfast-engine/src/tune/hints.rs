@@ -76,6 +76,9 @@ pub struct LiveKnobs {
     /// Effective largest readahead window in bytes; 0 = unset (the
     /// reader's default). Derived from `base` and `tuned` on every write.
     readahead_max: AtomicU64,
+    /// The largest value of the host tuners alone (0 = none): readers raise
+    /// their own default to it but never go below it.
+    tuned_max: AtomicU64,
     generation: AtomicU64,
     /// The wire request size of the instance's backend in bytes (0 =
     /// unknown): what a tuner sizes the readahead default from.
@@ -111,6 +114,15 @@ impl LiveKnobs {
     /// The tuned readahead maximum, `None` while unset.
     pub fn readahead_max(&self) -> Option<u64> {
         match self.readahead_max.load(Ordering::Acquire) {
+            0 => None,
+            v => Some(v),
+        }
+    }
+
+    /// The largest readahead maximum a host tuner published, `None` while
+    /// none has (an instance's own bound alone does not count).
+    pub fn tuned_readahead_max(&self) -> Option<u64> {
+        match self.tuned_max.load(Ordering::Acquire) {
             0 => None,
             v => Some(v),
         }
@@ -173,6 +185,10 @@ impl LiveKnobs {
     }
 
     fn publish(&self, w: &Writers) {
+        self.tuned_max.store(
+            w.tuned.values().copied().max().unwrap_or(0),
+            Ordering::Release,
+        );
         let new = w.effective();
         if self.readahead_max.swap(new, Ordering::AcqRel) != new {
             self.generation.fetch_add(1, Ordering::AcqRel);

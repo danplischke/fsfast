@@ -96,12 +96,15 @@ impl Sprt {
 
     /// The sigma in use: the floor, or the sample sd when larger.
     pub fn sigma(&self) -> f64 {
-        let sd = if self.n >= 2 {
+        self.cal.sigma.max(self.sample_sd())
+    }
+
+    fn sample_sd(&self) -> f64 {
+        if self.n >= 2 {
             (self.m2 / f64::from(self.n - 1)).sqrt()
         } else {
             0.0
-        };
-        self.cal.sigma.max(sd)
+        }
     }
 
     /// The current log likelihood ratio of H1 against H0.
@@ -499,6 +502,26 @@ mod tests {
             prop_assert!((ab.u + ba.u - (a.len() * b.len()) as f64).abs() < 1e-9);
             prop_assert!((ab.z + ba.z).abs() < 1e-9);
             prop_assert!((ab.p_less + ba.p_less - 1.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    #[ignore = "open finding (review S7, low): the plug-in sigma gives 3x-12x alpha false accepts at pair sigma 0.08-0.30; every sd upper bound tried costs the 5%-gain power tests (owner decision on the test design); not live until A1b probes a size knob"]
+    fn false_accepts_at_zero_gain_stay_near_alpha_when_the_noise_is_above_the_floor() {
+        // Review S7: with a plug-in sd from as few as 5 pairs the false
+        // `Better` rate was 3x to 12x alpha (0.001) at pair sigmas of 0.08
+        // to 0.30. Bound: 3 x alpha over 40,000 runs each.
+        let cal = Calibration::DEFAULT;
+        for sigma in [0.04, 0.08, 0.15, 0.30] {
+            let runs = 40_000u64;
+            let better = (0..runs)
+                .filter(|&seed| run(seed, 0.0, sigma, &cal).0 == Verdict::Better)
+                .count();
+            let rate = better as f64 / runs as f64;
+            assert!(
+                rate <= 3.0 * cal.alpha,
+                "sigma {sigma}: false-accept rate {rate}"
+            );
         }
     }
 }

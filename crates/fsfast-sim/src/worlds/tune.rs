@@ -1293,6 +1293,16 @@ async fn tuned(w: &World, sw: &Arc<Swarm>) {
     };
     let decisions = tuner.decisions();
     let snap = tuner.snapshot();
+    // The decision log is a ring (256): the oracles below read it once at
+    // the end, so an evicted decision would silently go unchecked.
+    if snap.counters.decisions > decisions.len() as u64 {
+        sim.fail(format!(
+            "[tune-log] {} decisions made, {} retained: the oracles did not see the first {}",
+            snap.counters.decisions,
+            decisions.len(),
+            snap.counters.decisions - decisions.len() as u64
+        ));
+    }
     count_coverage(sim, &out, &decisions, &snap);
     check_bounds(w, sw, &decisions, &snap);
     check_throttle(w, &out, &decisions, &snap);

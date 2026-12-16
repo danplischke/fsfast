@@ -742,7 +742,7 @@ are now FATAL on every seed except three named, narrow findings.
   and fail in `tune-strict`. Everywhere else both oracles fail `tune`.
 - Mutants (`crates/fsfast-sim/mutants/`): `tune-governor-cuts-every-throttle`
   (`dst tune 150 [tune-throttle-epoch]`), `tune-app-limited-moves-limit`
-  (`dst tune 150 [tune-slow-consumer]`), `tune-bounds-ignored` (hi clamp,
+  (`test fsfast-engine --lib app_limited`; the world does not see it: see the patch header), `tune-bounds-ignored` (hi clamp,
   `dst tune 150 [tune-bounds]`), `tune-pin-ignored` (`test-sim ...
   pinned_limit_stays_on_the_pin`), `tune-entropy-bypass` (double run),
   `tune-limit-never-grows` (`dst tune 150 [tune-regret]`). The `dst` check

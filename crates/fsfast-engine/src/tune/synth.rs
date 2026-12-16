@@ -111,6 +111,8 @@ pub(super) struct SynthEndpoint {
     pub body: u64,
     /// Relative uniform latency jitter.
     pub jitter: f64,
+    /// Log-normal per-request latency noise (sigma of the log).
+    pub sigma: f64,
 }
 
 impl SynthEndpoint {
@@ -125,6 +127,7 @@ impl SynthEndpoint {
             clients: 256,
             body: 1 << 20,
             jitter: 0.02,
+            sigma: 0.0,
         }
     }
 }
@@ -289,7 +292,10 @@ impl Driver {
         let in_flight = u32::try_from(self.pending.len()).unwrap_or(u32::MAX) + 1;
         let limit_at_issue = self.limit;
         let throttled = self.server_throttles(in_flight);
-        let base = self.ep.rtt.0 as f64 * (1.0 + self.rng.jitter(self.ep.jitter));
+        let mut base = self.ep.rtt.0 as f64 * (1.0 + self.rng.jitter(self.ep.jitter));
+        if self.ep.sigma > 0.0 {
+            base *= (self.ep.sigma * gauss(&mut self.rng)).exp();
+        }
         let load = (f64::from(in_flight) / f64::from(self.ep.capacity.max(1))).max(1.0);
         let lat = if throttled { base } else { base * load };
         let lat = Micros(lat.max(1.0) as u64);

@@ -21,10 +21,10 @@ crates/fsfast-engine/src/stats.rs::Stats | arc | atomic::AtomicU64 | planned: DS
 crates/fsfast-engine/src/testing.rs::Gauge | - | atomic::AtomicUsize | waiver: test mock (feature testing)
 crates/fsfast-engine/src/testing.rs::MemPartSink | - | atomic::AtomicU32,atomic::AtomicU64,atomic::AtomicUsize,parking_lot::Mutex | waiver: test mock (feature testing)
 crates/fsfast-engine/src/testing.rs::MemReadHandle | - | atomic::AtomicU64,atomic::AtomicUsize,parking_lot::Mutex | waiver: test mock (feature testing)
-crates/fsfast-engine/src/tune/gate.rs::RateGate | - | atomic::AtomicBool,parking_lot::Mutex,tokio::sync::Notify | model: dst world tune
-crates/fsfast-engine/src/tune/hints.rs::LiveKnobs | arc | atomic::AtomicU64,parking_lot::Mutex | model: dst world tune; host tuners and the instance write under the mutex, readers load the derived atomics
+crates/fsfast-engine/src/tune/gate.rs::RateGate | - | atomic::AtomicBool,parking_lot::Mutex,tokio::sync::Notify | planned: shuttle model (the single-threaded tune world cannot race it)
+crates/fsfast-engine/src/tune/hints.rs::LiveKnobs | arc | atomic::AtomicU64,parking_lot::Mutex | planned: shuttle model (writers under the mutex, readers load the derived atomics; the single-threaded tune world cannot race them)
 crates/fsfast-engine/src/tune/hints.rs::TunedHints | arc | atomic::AtomicU64,parking_lot::Mutex | todo
-crates/fsfast-engine/src/tune/host.rs::HostTuner | arc | parking_lot::Mutex | model: dst world tune
+crates/fsfast-engine/src/tune/host.rs::HostTuner | arc | parking_lot::Mutex | planned: shuttle model (limit read, compute, set_limit racing a loss cut; external_growth flag racing a success; the single-threaded tune world cannot race them)
 crates/fsfast-engine/src/tune/registry.rs::DEFAULT | static | std::sync::OnceLock | planned: ADR-0004 §4 (process-default registry; unused until A2b, sim panics if a world reaches it)
 crates/fsfast-engine/src/tune/registry.rs::EndpointEntry | arc | atomic::AtomicU8 | planned: shuttle model (lookup/evict/restore)
 crates/fsfast-engine/src/tune/registry.rs::EndpointRegistry | arc | parking_lot::Mutex | planned: shuttle model (lookup/evict/restore)

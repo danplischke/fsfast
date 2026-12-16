@@ -20,6 +20,21 @@ pub const SUB_EPOCH_EPOCHS: u64 = 4;
 pub const SUB_EPOCH_SAMPLES: u32 = 8;
 /// ... but never longer than this.
 pub const SUB_EPOCH_MAX: Micros = Micros(2_000_000);
+/// The longest a sub-epoch may be stretched for slow requests.
+pub const SUB_EPOCH_STRETCH_MAX: Micros = Micros(60_000_000);
+
+/// The cap of a sub-epoch for requests of `request_dur` at `limit` in
+/// flight: the time to complete [`SUB_EPOCH_SAMPLES`] requests issued inside
+/// it (1.5 x the expected, plus a ramp-up), within [`SUB_EPOCH_MAX`] and
+/// [`SUB_EPOCH_STRETCH_MAX`].
+pub fn sub_epoch_cap(request_dur: Micros, limit: u32) -> Micros {
+    let l = f64::from(limit.max(1));
+    // One extra duration: the requests issued while a switch to a larger
+    // limit ramps up are tagged app-limited and do not count.
+    let want = request_dur.0 as f64 * (2.0 + f64::from(SUB_EPOCH_SAMPLES) / l) * 1.5;
+    Micros((want as u64).clamp(SUB_EPOCH_MAX.0, SUB_EPOCH_STRETCH_MAX.0))
+}
+
 /// Failed rounds in a row that revert.
 pub const FAILS_TO_REVERT: u8 = 3;
 
@@ -152,7 +167,21 @@ impl RegretGuard {
     /// max(4 time epochs, the time to see 8 backlogged samples), but no
     /// later than 2 s.
     pub fn sub_epoch_done(&self, elapsed: Micros, epoch_len: Micros, backlogged: u32) -> bool {
-        if elapsed >= SUB_EPOCH_MAX {
+        self.sub_epoch_done_within(elapsed, epoch_len, backlogged, SUB_EPOCH_MAX)
+    }
+
+    /// [`Self::sub_epoch_done`] with a cap of `max` instead of 2 s: a limit
+    /// of L with requests of D seconds completes only about L x (T - D) / D
+    /// samples in T seconds, so a fixed 2 s cap never judges a low limit
+    /// with requests of a second or more (review S10).
+    pub fn sub_epoch_done_within(
+        &self,
+        elapsed: Micros,
+        epoch_len: Micros,
+        backlogged: u32,
+        max: Micros,
+    ) -> bool {
+        if elapsed >= max.max(SUB_EPOCH_MAX) {
             return true;
         }
         elapsed.0 >= epoch_len.0.saturating_mul(SUB_EPOCH_EPOCHS) && backlogged >= SUB_EPOCH_SAMPLES
@@ -184,7 +213,14 @@ impl RegretGuard {
             _ => {
                 let tuned = (r.tuned1 + c) / 2.0;
                 let lr = (tuned / r.control).ln();
-                if lr > self.deadband {
+                // The two tuned sub-epochs ran the same configuration: their
+                // difference is a free measure of this round's noise. A fail
+                // needs the excess over the deadband plus that noise, so a
+                // noisy endpoint (an 8-sample sub-epoch is far noisier than
+                // the sweep's whole-run sigma) does not read three noisy
+                // rounds in a row as a regression (review S6).
+                let noise = (c / r.tuned1).ln().abs();
+                if lr > self.deadband + 3.0 * noise {
                     self.fails += 1;
                     if self.fails >= FAILS_TO_REVERT {
                         self.reverted = true;
@@ -325,13 +361,20 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // The mean of the two tuned sub-epochs counts.
+        // The mean of the two tuned sub-epochs counts (here 20% worse,
+        // and the two agree).
         let mut g = guard();
-        let s = run_round(&mut g, 0, [Some(1.0), Some(1.0), Some(1.2)]);
+        let s = run_round(&mut g, 0, [Some(1.18), Some(1.0), Some(1.22)]);
         assert!(matches!(
             s[2],
             RegretStep::Verdict(RoundVerdict::Fail { .. })
         ));
+        // Two tuned sub-epochs that disagree by 20% say the round is noise:
+        // the excess of their mean over the control must clear the
+        // deadband plus three times that disagreement.
+        let mut g = guard();
+        let s = run_round(&mut g, 0, [Some(1.0), Some(1.0), Some(1.2)]);
+        assert_eq!(s[2], RegretStep::Verdict(RoundVerdict::Pass));
     }
 
     #[test]
@@ -459,5 +502,48 @@ mod tests {
             // 50 round lengths between rounds: at most 1/51 of the time.
             prop_assert!(frac <= 0.0205, "round time fraction {frac}");
         }
+    }
+
+    /// Rounds of lognormal sub-epoch costs: `tuned_ln` is the true log cost
+    /// of the tuned configuration relative to the defaults.
+    fn reverts_within(rounds: usize, sigma: f64, tuned_ln: f64, seed: u64) -> bool {
+        use crate::tune::synth::gauss;
+        let mut rng = TuneRng::new(seed);
+        let mut g = RegretGuard::new(DB, &mut TuneRng::new(seed ^ 0x55));
+        for i in 0..rounds {
+            let t = (i as u64) * 300_000_000;
+            g.start(Micros(t));
+            let mut n = |ln: f64| Some((ln + sigma * gauss(&mut rng)).exp());
+            let costs = [n(tuned_ln), n(0.0), n(tuned_ln)];
+            for c in costs {
+                match g.on_sub_epoch(c) {
+                    RegretStep::Revert => return true,
+                    RegretStep::Apply(_) => {}
+                    RegretStep::Verdict(_) => break,
+                }
+            }
+            g.round_finished(Micros(t + 3_000_000));
+        }
+        false
+    }
+
+    #[test]
+    fn noisy_rounds_of_an_equal_configuration_do_not_revert_in_a_day() {
+        // 288 rounds is 24 h at one round per 5 minutes.
+        for sigma in [0.05, 0.10] {
+            let reverts = (0..200u64)
+                .filter(|s| reverts_within(288, sigma, 0.0, *s))
+                .count();
+            assert!(reverts <= 20, "sigma {sigma}: {reverts} of 200 reverted");
+        }
+    }
+
+    #[test]
+    fn a_truly_worse_configuration_still_reverts_under_noise() {
+        // 25% worse at a sub-epoch sigma of 0.1.
+        let reverts = (0..200u64)
+            .filter(|s| reverts_within(288, 0.10, 0.25f64.ln_1p(), *s))
+            .count();
+        assert!(reverts >= 190, "{reverts} of 200 reverted");
     }
 }

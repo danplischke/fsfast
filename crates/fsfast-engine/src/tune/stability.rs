@@ -11,9 +11,18 @@ use super::observe::Micros;
 pub const WINDOW: usize = 8;
 /// Direction reversals within the window that count as oscillation.
 pub const REVERSALS: u32 = 4;
+/// Turning points of the value series (peak-to-trough swings of more than
+/// twice the deadband) that count as oscillation when they fall within
+/// this many epochs: the controller's own sawtooth takes tens of epochs
+/// per swing and never reverses twice within [`WINDOW`].
+pub const TURN_WINDOW: u64 = 200;
 /// Coefficient of variation of the epoch means above which the knob is
 /// unstable.
 pub const COV_LIMIT: f64 = 0.30;
+/// The most the log cost may move per unit of log value change for the
+/// move to be put down to the knob (a cost that scales with 1/value has
+/// elasticity 1; throttling cliffs a few times that).
+const ELASTICITY: f64 = 4.0;
 /// How long a freeze lasts.
 pub const FREEZE_FOR: Micros = Micros(60_000_000);
 /// The window in which freezes are counted.
@@ -46,6 +55,15 @@ pub struct Oscillation {
     deadband: f64,
     window: VecDeque<(u64, f64)>,
     constant: bool,
+    /// Epochs pushed so far (the clock of the turning points).
+    epoch: u64,
+    /// The zigzag of the value series: the running extreme and the
+    /// direction of the swing (`0`: unknown).
+    ext: Option<u64>,
+    dir: i8,
+    /// Epochs at which the swing direction turned.
+    turns: VecDeque<u64>,
+    turn_window: u64,
 }
 
 impl Oscillation {
@@ -55,12 +73,57 @@ impl Oscillation {
             deadband,
             window: VecDeque::with_capacity(WINDOW),
             constant: false,
+            epoch: 0,
+            ext: None,
+            dir: 0,
+            turns: VecDeque::new(),
+            turn_window: TURN_WINDOW,
         }
     }
 
     /// Forget the history (after a freeze ends, so it does not re-fire).
     pub fn clear(&mut self) {
         self.window.clear();
+        self.ext = None;
+        self.dir = 0;
+        self.turns.clear();
+    }
+
+    /// Track the zigzag of the value series; whether it has turned
+    /// [`REVERSALS`] times within [`TURN_WINDOW`] epochs.
+    fn turning_points(&mut self, value: u64) -> bool {
+        self.epoch += 1;
+        if value == 0 {
+            return false;
+        }
+        let thr = 2.0 * self.deadband;
+        let Some(ext) = self.ext else {
+            self.ext = Some(value);
+            return false;
+        };
+        let up = (value as f64 / ext as f64).ln();
+        if self.dir >= 0 && up > 0.0 {
+            self.ext = Some(value);
+            self.dir = 1;
+        } else if self.dir <= 0 && up < 0.0 {
+            self.ext = Some(value);
+            self.dir = -1;
+        } else if up.abs() > thr {
+            // A swing against the current direction beyond the threshold.
+            if self.dir != 0 {
+                self.turns.push_back(self.epoch);
+            }
+            self.dir = if up > 0.0 { 1 } else { -1 };
+            self.ext = Some(value);
+        }
+        while self
+            .turns
+            .front()
+            .is_some_and(|&t| self.epoch - t > self.turn_window)
+        {
+            self.turns.pop_front();
+        }
+        self.turn_window > 0 && self.turns.len() as u32 >= REVERSALS
     }
 
     /// Epochs remembered.
@@ -82,7 +145,8 @@ impl Oscillation {
             self.window.pop_front();
         }
         self.window.push_back((value, cost));
-        if self.reversals() >= REVERSALS || self.cov_exceeded() {
+        let turned = self.turning_points(value);
+        if turned || self.reversals() >= REVERSALS || self.cov_exceeded() {
             let f = Freeze {
                 value: self.best_value(),
             };
@@ -144,7 +208,49 @@ impl Oscillation {
             .filter(|&(i, _)| i != far)
             .map(|(_, &c)| c)
             .collect();
-        cov_above(&rest)
+        if !cov_above(&rest) {
+            return false;
+        }
+        // Costs that swing while the value stands still are the workload's
+        // (alternating fast and slow operations), not the knob's: when the
+        // cost of one value alone already varies beyond the limit, the
+        // swing between values proves nothing. A window of one value is
+        // left to fire (the caller does not count it: freezing a constant
+        // changes nothing).
+        let distinct: std::collections::BTreeSet<u64> =
+            self.window.iter().map(|&(v, _)| v).collect();
+        if distinct.len() > 1 {
+            let mut by_value: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
+            for &(v, c) in &self.window {
+                by_value.entry(v).or_default().push(c);
+            }
+            if by_value.values().any(|cs| cs.len() >= 2 && cov_above(cs)) {
+                return false;
+            }
+            // A cost shift far larger than the value change can explain (a
+            // 3x swing across a 6% change of the limit) is the workload's.
+            let med: Vec<(u64, f64)> = by_value
+                .iter()
+                .map(|(&v, cs)| {
+                    let mut c = cs.clone();
+                    c.sort_by(f64::total_cmp);
+                    (v, c[c.len() / 2])
+                })
+                .collect();
+            for (i, &(va, ca)) in med.iter().enumerate() {
+                for &(vb, cb) in &med[i + 1..] {
+                    if va == 0 || vb == 0 || !(ca > 0.0 && cb > 0.0) {
+                        continue;
+                    }
+                    let dv = (vb as f64 / va as f64).ln().abs();
+                    let dc = (cb / ca).ln().abs();
+                    if dc > ELASTICITY * dv + 0.26 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// The value with the lowest median cost among those seen in the
@@ -286,7 +392,10 @@ mod tests {
 
     #[test]
     fn reversals_older_than_eight_epochs_do_not_count() {
+        // The consecutive-epoch rule alone: the turning-point rule has a
+        // longer horizon (see `the_controllers_sawtooth_is_oscillation`).
         let mut o = Oscillation::new(DB);
+        o.turn_window = 0;
         let mut seq = vec![(10, 1.0), (20, 1.0), (10, 1.0), (20, 1.0)]; // 3 reversals
         seq.extend(std::iter::repeat_n((20, 1.0), 8));
         seq.extend([(10, 1.0), (20, 1.0)]);
@@ -454,5 +563,53 @@ mod tests {
         ));
         assert_eq!(l.recent(), 2);
         assert!(!l.fell_back());
+    }
+
+    #[test]
+    fn the_controllers_sawtooth_is_oscillation() {
+        // Review S9: shrink 10% per epoch from 64 to 8, then grow by
+        // 0.2 x sqrt(limit) per epoch back to 64, cost proportional to
+        // 1/limit. Reversals are 8 or more epochs apart and growth steps
+        // are below the deadband, so the consecutive-epoch rule never saw
+        // it; the turning points do.
+        let mut o = Oscillation::new(DB);
+        let mut limit = 64.0f64;
+        let mut down = true;
+        let mut fired = None;
+        for i in 0..600 {
+            if let Some(f) = o.push(limit.round() as u64, 100.0 / limit) {
+                fired = Some((i, f));
+                break;
+            }
+            if down {
+                limit *= 0.9;
+                if limit <= 8.0 {
+                    down = false;
+                }
+            } else {
+                limit += 0.2 * limit.sqrt();
+                if limit >= 64.0 {
+                    down = true;
+                }
+            }
+        }
+        let (at, _) = fired.expect("the sawtooth must freeze");
+        assert!(at < 400, "fired only after {at} epochs");
+    }
+
+    #[test]
+    fn workload_variance_alone_is_not_instability() {
+        // Review S2: the limit wiggles by one while the epoch costs swing
+        // with the workload (alternating fast and slow operations).
+        let mut o = Oscillation::new(DB);
+        for i in 0..5000u64 {
+            let slow = (i / 6) % 2 == 0;
+            let value = if (i / 17) % 2 == 0 { 15 } else { 16 };
+            let cost = if slow { 3.0 } else { 1.0 } * (1.0 + 0.01 * (i % 3) as f64);
+            // A window of one value may fire; the caller does not count it.
+            if o.push(value, cost).is_some() {
+                assert!(o.last_fire_was_constant(), "fired at epoch {i}");
+            }
+        }
     }
 }

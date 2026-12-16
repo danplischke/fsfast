@@ -1430,7 +1430,9 @@ fn add_signals<'py>(py: Python<'py>, d: &Bound<'py, PyDict>, fs: &ops::FsInner) 
         .filter(|h| h.tuner.is_some())
         .collect();
     let loops = PyList::empty(py);
-    if at.mode == Mode::Online && !at.kill_switch {
+    // Only a backend that attached tuners runs loops (memory, local, smb
+    // and sftp accept the options and drop them).
+    if at.mode == Mode::Online && !at.kill_switch && tune.is_some() {
         for l in ["throttle_governor", "endpoint_limiter", "readahead_max"] {
             loops.append(l)?;
         }
@@ -1462,7 +1464,9 @@ fn add_signals<'py>(py: Python<'py>, d: &Bound<'py, PyDict>, fs: &ops::FsInner) 
     // them until a tuner enforces them (A1a-5), so the report never shows a
     // value outside its own range.
     let bounds_of = |k: Knob, st: &KnobState| -> (u64, u64) {
-        let applied = at.mode != Mode::Off && !at.kill_switch && k == Knob::ReadaheadMax;
+        let applied = at.mode == Mode::Online
+            && !at.kill_switch
+            && matches!(k, Knob::ReadaheadMax | Knob::EndpointConcurrency);
         let explicit = if applied {
             at.bounds.get(&k).copied()
         } else {
@@ -1481,9 +1485,19 @@ fn add_signals<'py>(py: Python<'py>, d: &Bound<'py, PyDict>, fs: &ops::FsInner) 
         } else {
             (st.lo, st.hi)
         };
+        // A user bound on the concurrency applies to every endpoint, so the
+        // reported ceiling follows it.
+        let value = if *k == Knob::EndpointConcurrency && at.mode == Mode::Online && !at.kill_switch
+        {
+            at.bounds
+                .get(k)
+                .map_or(st.value, |(l, h)| st.value.clamp(*l, *h))
+        } else {
+            st.value
+        };
         knobs.set_item(
             k.name(),
-            knob_entry(py, st.value, st.default, st.source, lo, hi)?,
+            knob_entry(py, value, st.default, st.source, lo, hi)?,
         )?;
     }
     // The readahead maximum of this instance's readers: 8 x the request
@@ -1497,7 +1511,7 @@ fn add_signals<'py>(py: Python<'py>, d: &Bound<'py, PyDict>, fs: &ops::FsInner) 
     if let Some(rs) = request_size {
         let default = crate::ops::readahead_default(rs);
         let value = fs.live.readahead_max().unwrap_or(default);
-        let pinned = at.mode != Mode::Off
+        let pinned = at.mode == Mode::Online
             && at
                 .bounds
                 .get(&Knob::ReadaheadMax)

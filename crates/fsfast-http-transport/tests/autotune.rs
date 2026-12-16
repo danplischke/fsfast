@@ -242,15 +242,34 @@ async fn burst_of_503s_cuts_the_rate_once() {
 }
 
 #[tokio::test]
-async fn retry_after_header_delays_the_next_request() {
+async fn a_cluster_of_retry_after_headers_delays_the_next_request() {
+    let (addr, _) = serve().await;
+    let c = HttpClient::new(cfg(online(3))).unwrap();
+    for _ in 0..3 {
+        assert!(c.send(get(addr, "/ra")).await.is_err());
+    }
+    let t0 = Instant::now();
+    fetch_all(&c, addr, "/ok").await;
+    assert!(
+        t0.elapsed() >= Duration::from_millis(900),
+        "held for Retry-After: {:?}",
+        t0.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn one_retry_after_header_does_not_stop_the_host() {
+    // Review: one response used to hold every request to the host for the
+    // whole hint (up to 20 s); the retry layer already delays the failed
+    // request itself.
     let (addr, _) = serve().await;
     let c = HttpClient::new(cfg(online(3))).unwrap();
     assert!(c.send(get(addr, "/ra")).await.is_err());
     let t0 = Instant::now();
     fetch_all(&c, addr, "/ok").await;
     assert!(
-        t0.elapsed() >= Duration::from_millis(900),
-        "held for Retry-After: {:?}",
+        t0.elapsed() < Duration::from_millis(600),
+        "not held for a single Retry-After: {:?}",
         t0.elapsed()
     );
 }

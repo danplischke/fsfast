@@ -30,6 +30,10 @@ use super::stability::{Freeze, FreezeLedger, FreezeOutcome, Oscillation};
 
 /// Issue times kept for the measured request rate.
 const ISSUE_RING: usize = 512;
+/// Issues behind the measured request rate ...
+const RATE_ISSUES: usize = 16;
+/// ... looked up no further back than this.
+const RATE_LOOKBACK: Micros = Micros(2_000_000);
 /// Fork labels of the sub-streams of the seed.
 const FORK_GOVERNOR: u64 = 1;
 const FORK_TOKENS: u64 = 2;
@@ -274,6 +278,8 @@ pub struct TunerCore {
     epoch_start: Micros,
     acc: EpochAcc,
     ttfb_n: u32,
+    /// EWMA of the duration of successful requests (microseconds).
+    req_dur: f64,
     size: SizeEpoch,
     size_acc: EpochAcc,
     size_index: u64,
@@ -345,6 +351,7 @@ impl TunerCore {
             epoch_start: now,
             acc: EpochAcc::new(now),
             ttfb_n: 0,
+            req_dur: 0.0,
             size: SizeEpoch::new(now),
             size_acc: EpochAcc::new(now),
             size_index: 0,
@@ -489,11 +496,14 @@ impl TunerCore {
     /// fixed window would dilute the rate and the first cut would land far
     /// below 0.7 x the rate the throttle happened at.
     fn measured_rate(&self, now: Micros) -> f64 {
-        let window = self.epoch_len().max(Micros(100_000));
+        // The last RATE_ISSUES issues within RATE_LOOKBACK: at a low rate a
+        // window of one time epoch holds one issue or none and the "rate"
+        // is quantised to 10 to 40 per second (review S5), far above the
+        // real traffic, so the cut would do nothing.
         let mut n = 0u32;
         let mut oldest = now;
         for &t in self.issue_ring.iter().rev() {
-            if now.saturating_sub(t) > window {
+            if now.saturating_sub(t) > RATE_LOOKBACK || n as usize >= RATE_ISSUES {
                 break;
             }
             n += 1;
@@ -502,12 +512,9 @@ impl TunerCore {
         if n == 0 {
             return 0.0;
         }
-        // At least a quarter of the window: a handful of issues in the same
-        // millisecond is not a rate.
-        let span = now
-            .saturating_sub(oldest)
-            .min(window)
-            .max(Micros(window.0 / 4));
+        // At least 10 ms: a handful of issues in the same millisecond is
+        // not a rate.
+        let span = now.saturating_sub(oldest).max(Micros(10_000));
         f64::from(n) / span.as_secs_f64().max(1e-6)
     }
 
@@ -602,6 +609,14 @@ impl TunerCore {
                 }
             }
         }
+        if obs.ok {
+            let d = obs.at.saturating_sub(obs.issued_at).0 as f64;
+            self.req_dur = if self.req_dur == 0.0 {
+                d
+            } else {
+                0.95 * self.req_dur + 0.05 * d
+            };
+        }
         self.acc.observe(obs);
         let backlogged = !obs.app_limited();
         if backlogged {
@@ -676,20 +691,28 @@ impl TunerCore {
         if now < end {
             return;
         }
-        self.close_epoch(end, limit_now, a);
-        // A long gap without traffic is one empty epoch, not thousands.
+        let carried = self.close_epoch(end, limit_now, a);
+        // A long gap without traffic is one empty epoch, not thousands. A
+        // carried epoch keeps its samples (review S11): when completions
+        // are sparser than one per epoch the carry would otherwise be wiped
+        // before it ever reaches the sample count, and no epoch would ever
+        // decide.
         let len = self.epoch_len();
         if now >= self.epoch_start.saturating_add(len) {
             self.epoch_start = now;
-            self.acc = EpochAcc::new(now);
-            self.ttfb_n = 0;
+            if !carried {
+                self.acc = EpochAcc::new(now);
+                self.ttfb_n = 0;
+            }
         }
         if self.size.ready(now) {
             self.close_size_epoch(now, a);
         }
     }
 
-    fn close_epoch(&mut self, end: Micros, limit_now: u32, a: &mut Actions) {
+    /// Returns whether the epoch was carried into the next one (its samples
+    /// are kept in the accumulator).
+    fn close_epoch(&mut self, end: Micros, limit_now: u32, a: &mut Actions) -> bool {
         // An epoch the limit controller cannot read (fewer TTFB samples than
         // it needs) is carried into the next one instead of being dropped:
         // when requests take much longer than an epoch, no epoch alone ever
@@ -706,7 +729,7 @@ impl TunerCore {
         {
             self.epoch_start = end;
             self.governor_epoch(end, a);
-            return;
+            return true;
         }
         let acc = std::mem::replace(&mut self.acc, EpochAcc::new(end));
         let ttfb_n = std::mem::take(&mut self.ttfb_n);
@@ -774,6 +797,7 @@ impl TunerCore {
                 }
             }
         }
+        false
     }
 
     /// Governor housekeeping each epoch: follow the recovery curve and lift
@@ -1086,7 +1110,11 @@ impl TunerCore {
             Some(s) => (end.saturating_sub(s.start), s.backlogged),
             None => return,
         };
-        if !self.regret.sub_epoch_done(elapsed, len, backlogged) {
+        let cap = super::regret::sub_epoch_cap(Micros(self.req_dur as u64), limit_now);
+        if !self
+            .regret
+            .sub_epoch_done_within(elapsed, len, backlogged, cap)
+        {
             return;
         }
         let Some(sub) = self.sub.take() else {
@@ -1574,7 +1602,7 @@ mod tests {
         let a = core.observe(&o, 8);
         let rate = a.set_rate.expect("cut at once").expect("a finite rate");
         assert!(rate > 0.0);
-        assert_eq!(a.hold_until, Some(Micros(2_010_000)));
+        assert_eq!(a.hold_until, None, "one Retry-After does not hold the host");
         assert_eq!(a.logged, 1);
         let d = core.decisions().iter().next().unwrap();
         assert_eq!((d.knob, d.reason), (Knob::RequestRate, Reason::Throttle));
@@ -1748,11 +1776,21 @@ mod tests {
     /// Feed one backlogged epoch of `n` requests ending at `end`, with the
     /// caller's claimed limit.
     fn feed_epoch(core: &mut TunerCore, end: u64, limit_now: u32, n: u64) -> Actions {
+        feed_epoch_ttfb(core, end, limit_now, n, 50_000)
+    }
+
+    fn feed_epoch_ttfb(
+        core: &mut TunerCore,
+        end: u64,
+        limit_now: u32,
+        n: u64,
+        ttfb: u64,
+    ) -> Actions {
         let mut last = Actions::default();
         for i in 0..n {
             let at = end - (n - i) * 1_000;
-            let o = mk_obs(at - 50_000, at, true, Signal::None, limit_now);
-            let a = core.on_issue(Micros(at - 50_000), limit_now);
+            let o = mk_obs(at - ttfb, at, true, Signal::None, limit_now);
+            let a = core.on_issue(Micros(at - ttfb), limit_now);
             merge(&mut last, a);
             let a = core.observe(&o, limit_now);
             merge(&mut last, a);
@@ -1781,10 +1819,12 @@ mod tests {
         c.limit = spec(16, 16, 1, 64);
         let mut core = TunerCore::new(c, Micros::ZERO);
         let mut limit = 16u32;
-        // Steady state at limit 16: 120 ms requests, many per epoch.
+        // Steady state at limit 16: 120 ms requests, many per epoch (the
+        // same latency as after the cut: a rise of the TTFB would be a
+        // queue, which the controller rightly answers with a shrink).
         let mut t = 240_000u64;
         while t < 20_000_000 {
-            let a = feed_epoch(&mut core, t, limit, 16);
+            let a = feed_epoch_ttfb(&mut core, t, limit, 16, 120_000);
             if let Some(l) = a.set_limit {
                 limit = l;
             }
@@ -2666,5 +2706,130 @@ mod tests {
         );
         assert_eq!(stopped.set_limit, None);
         assert_eq!(stopped.set_readahead_max, None);
+    }
+
+    /// Useful units per second of a fixed-limit run (what a plain limiter
+    /// without a loss reaches).
+    fn fixed_rate(ep: SynthEndpoint, limit: u32, seed: u64, from: Micros, to: Micros) -> f64 {
+        let mut d = Driver::new(ep, limit, seed);
+        d.run(None, to);
+        d.units_between(from, to) as f64 / ((to.0 - from.0) as f64 / 1e6)
+    }
+
+    #[test]
+    fn a_loss_cut_regrows_when_requests_are_longer_than_an_epoch() {
+        // F-a1a-1/4 (review S11): the limiter cut the limit to 2 and the
+        // tuner owns growth, but with requests of 0.3 to 2 s fewer than 8
+        // TTFB samples land in one time epoch; the carry was wiped by the
+        // gap branch of `advance`, no epoch ever decided and the limit
+        // stayed cut for ever.
+        for (rtt_ms, cut) in [(300u64, 2u32), (1000, 2), (1000, 4), (2000, 8), (4000, 16)] {
+            let mut c = cfg(5);
+            c.limit = spec(16, 64, 1, 64);
+            let mut core = TunerCore::new(c, Micros::ZERO);
+            let mut d = Driver::new(SynthEndpoint::new(64, Micros(rtt_ms * 1000)), 16, 5);
+            d.run(Some(&mut core), secs(60));
+            d.limit = cut;
+            d.run(Some(&mut core), secs(1800));
+            assert!(
+                d.limit >= 32,
+                "rtt {rtt_ms} ms cut to {cut}: limit still {} ({:?})",
+                d.limit,
+                core.snapshot().counters
+            );
+        }
+    }
+
+    #[test]
+    fn ttfb_dispersion_alone_does_not_collapse_the_limit() {
+        // Review S1/S2c: TTFB independent of concurrency (capacity 64), so
+        // 64 is optimal; per-request noise must not read as queueing.
+        for jitter in [0.5f64, 0.8, 1.0] {
+            for seed in [1u64, 2, 3, 4] {
+                let mut ep = SynthEndpoint::new(64, Micros(50_000));
+                ep.sigma = jitter;
+                let mut c = cfg(seed);
+                c.limit = spec(16, 64, 1, 64);
+                let mut core = TunerCore::new(c, Micros::ZERO);
+                let mut d = Driver::new(ep.clone(), 16, seed);
+                d.run(Some(&mut core), secs(600));
+                let tuned = d.units_between(secs(60), secs(600)) as f64 / 540.0;
+                let base = fixed_rate(ep, 64, seed, secs(60), secs(600));
+                let snap = core.snapshot();
+                assert!(
+                    tuned >= 0.9 * base,
+                    "jitter {jitter} seed {seed}: {tuned:.0}/s vs {base:.0}/s, limit {} {:?}",
+                    d.limit,
+                    snap.counters
+                );
+                assert_ne!(snap.state, "fallback", "jitter {jitter} seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_completions_accumulate_across_time_epochs() {
+        // A fast request set the floor (a 5 ms RTT, so epochs are 100 ms),
+        // then 300 ms requests at a limit of 2 complete every ~150 ms: no
+        // single epoch holds 8 TTFB samples. The carry must accumulate
+        // across epochs even though every next event is more than one
+        // epoch away; the old gap branch wiped it, no epoch ever decided
+        // and the limit stayed at 2.
+        let mut c = cfg(9);
+        c.limit = spec(2, 64, 1, 64);
+        let mut core = TunerCore::new(c, Micros::ZERO);
+        core.observe(&mk_obs(1_000, 6_000, true, Signal::None, 2), 2);
+        let mut d = Driver::new(SynthEndpoint::new(64, Micros(300_000)), 2, 9);
+        d.run(Some(&mut core), secs(8));
+        assert!(
+            d.limit > 2,
+            "limit still {} ({:?})",
+            d.limit,
+            core.snapshot().counters
+        );
+    }
+
+    #[test]
+    fn a_collapsed_limit_with_long_requests_is_judged_and_reverted() {
+        // Review S10: a controller stuck below the default with requests of
+        // seconds never delivered 8 samples in a fixed 2 s sub-epoch, so
+        // every round was inconclusive and the guard never fired.
+        for (stuck, rtt_ms) in [(8u32, 3000u64), (2, 1000), (4, 600)] {
+            let mut core = core_stuck_at(3, stuck, 64, 64);
+            let mut d = Driver::new(SynthEndpoint::new(64, Micros(rtt_ms * 1000)), stuck, 3);
+            d.run(Some(&mut core), secs(3 * 3600));
+            let snap = core.snapshot();
+            assert_eq!(
+                snap.state, "reverted",
+                "stuck {stuck} rtt {rtt_ms} ms: {:?}",
+                snap.counters
+            );
+        }
+    }
+
+    #[test]
+    fn a_throttle_at_a_low_request_rate_cuts_to_about_07_of_it() {
+        // Review S5: at 8 requests/s the 100 ms window held one issue, the
+        // "measured rate" read 10 to 40/s and the cut landed above the real
+        // traffic, i.e. did nothing.
+        for per_sec in [2u64, 8, 30] {
+            let mut core = TunerCore::new(cfg(1), Micros::ZERO);
+            // A known floor, so the time epoch is 100 ms.
+            core.observe(&mk_obs(1_000, 6_000, true, Signal::None, 16), 16);
+            let step = 1_000_000 / per_sec;
+            let mut t = 10_000_000u64;
+            for _ in 0..40 {
+                core.on_issue(Micros(t), 16);
+                t += step;
+            }
+            let o = mk_obs(t - 500, t, false, Signal::Throttle, 16);
+            let a = core.observe(&o, 16);
+            let rate = a.set_rate.expect("a cut").expect("finite");
+            let want = 0.7 * per_sec as f64;
+            assert!(
+                (rate - want).abs() <= 0.2 * want,
+                "{per_sec}/s: cut to {rate}, want about {want}"
+            );
+        }
     }
 }

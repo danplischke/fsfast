@@ -1492,6 +1492,27 @@ async fn live_readahead_max_is_read_per_operation() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_tuned_readahead_max_never_lowers_a_readers_own_default() {
+    // Review: the tuner sizes its default from the instance's request size,
+    // a reader opened with a larger block size has a larger own default.
+    // A tuned value (raise only in A1a) must not cut that reader's window.
+    let m = mem(200_000, 1, 0);
+    let live = LiveKnobs::new();
+    let mut r = live_reader(&m, None, Some(live.clone()));
+    assert_eq!(ra_max(&r), 1 << 20);
+    let w = live.new_writer();
+    live.set_tuned_readahead_max(w, Some(500_000));
+    r.read(Some(10)).await.unwrap();
+    assert_eq!(ra_max(&r), 1 << 20, "a tuned value below the default");
+    live.set_tuned_readahead_max(w, Some(4 << 20));
+    r.read(Some(10)).await.unwrap();
+    assert_eq!(ra_max(&r), 4 << 20, "a tuned raise applies");
+    live.set_tuned_readahead_max(w, None);
+    r.read(Some(10)).await.unwrap();
+    assert_eq!(ra_max(&r), 1 << 20);
+}
+
+#[tokio::test(start_paused = true)]
 async fn explicit_max_readahead_pins_against_live() {
     let m = mem(50_000, 1, 0);
     let live = LiveKnobs::new();

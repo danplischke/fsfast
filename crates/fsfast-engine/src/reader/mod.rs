@@ -735,7 +735,14 @@ impl FileReader {
     /// Snapshot the live readahead maximum for one operation.
     fn apply_live(&mut self) {
         if let (Some((live, default)), State::Readahead(ra)) = (&self.live, &mut self.state) {
-            ra.set_max_window(live.readahead_max().unwrap_or(*default));
+            // A tuner's value only raises: it was sized from the instance's
+            // request size, a reader with a larger own default (a per-open
+            // block size) keeps it. An instance bound applies exactly.
+            let v = match live.tuned_readahead_max() {
+                Some(t) => t.max(*default),
+                None => live.readahead_max().unwrap_or(*default),
+            };
+            ra.set_max_window(v);
         }
     }
 

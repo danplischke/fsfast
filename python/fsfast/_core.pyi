@@ -23,7 +23,9 @@ def make_filesystem(protocol: str, options: dict[str, Any] | None = None) -> Rus
     """Build the Rust filesystem for ``protocol`` from ``options``.
 
     Every backend also accepts the experimental autotune options (A1a; off
-    by default, no tuner loop is attached yet, so none moves a knob):
+    by default). With ``autotune=True`` the HTTP-based backends run the
+    throttle governor, the per-host limiter loop and the readahead maximum;
+    ``file``, ``memory``, ``smb`` and ``sftp`` validate and drop the keys:
 
     * ``autotune``: ``True`` / ``"online"`` / ``"profile"`` / ``False``.
       ``False`` (or ``FSFAST_AUTOTUNE=0``, which overrides the option) is the
@@ -41,8 +43,9 @@ def make_filesystem(protocol: str, options: dict[str, Any] | None = None) -> Rus
       ``readahead_max``, ``block_cache_blocks``, ``connections``,
       ``sftp_max_inflight``, ``sftp_chunk``, ``smb_max_inflight``,
       ``smb_max_credits``, ``smb_read_chunk``, ``smb_write_chunk``,
-      ``batch_fan_out``. Until the loops arrive only ``readahead_max`` is
-      applied (with autotune on).
+      ``batch_fan_out``. In A1a only ``endpoint_concurrency`` and
+      ``readahead_max`` have an effect (with autotune on); bounds for the
+      other knobs are accepted and ignored.
     * ``autotune`` also takes ``"true"``/``"on"``/``"1"`` and
       ``"false"``/``"off"``/``"0"`` (and the ints 0 and 1).
     * ``autotune_profile``, ``autotune_equal_parts``: ``NotImplementedError``

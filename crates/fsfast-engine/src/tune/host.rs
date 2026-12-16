@@ -582,16 +582,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn retry_after_is_honoured_by_admit() {
+    async fn a_cluster_of_retry_after_responses_holds_admit() {
+        let r = rig();
+        let tickets: Vec<_> = (0..3).map(|_| r.t.issue()).collect();
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let t0 = Instant::now();
+        for tk in tickets {
+            let mut rc = rec(&r.l, 0, 10);
+            rc.ok = false;
+            r.t.complete(tk, &rc, Signal::Throttle, Some(Duration::from_secs(3)));
+        }
+        r.t.admit().await;
+        // Capped at the governor's 2 s: the retry layer already waits for
+        // the whole hint on the failed requests themselves.
+        assert!(Instant::now() - t0 >= Duration::from_secs(2));
+        assert!(Instant::now() - t0 < Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_retry_after_response_does_not_stop_the_host() {
         let r = rig();
         let tk = r.t.issue();
         tokio::time::advance(Duration::from_millis(10)).await;
         let mut rc = rec(&r.l, 0, 10);
         rc.ok = false;
         let t0 = Instant::now();
-        r.t.complete(tk, &rc, Signal::Throttle, Some(Duration::from_secs(3)));
+        r.t.complete(tk, &rc, Signal::Throttle, Some(Duration::from_secs(15)));
+        // The rate gate may pace, but nobody waits for the hint.
         r.t.admit().await;
-        assert!(Instant::now() - t0 >= Duration::from_secs(3));
+        assert!(Instant::now() - t0 < Duration::from_secs(1));
     }
 
     /// Backlogged traffic whose TTFB grows with the limit past a knee:
