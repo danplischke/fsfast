@@ -330,7 +330,16 @@ impl LimitCtl {
         // cannot be judged (and its limit would then stay out unobserved):
         // back to the limit that was in place.
         if e.backlogged_fraction.is_nan() || e.backlogged_fraction < 0.5 {
-            if let Phase::Settle { from, .. } | Phase::Measure { from, .. } = self.phase {
+            if let Phase::Settle { from, dir, .. } | Phase::Measure { from, dir, .. } =
+                self.phase
+            {
+                // An interrupted probe taught nothing, but trying the same
+                // direction again would only be interrupted again on a
+                // bursty load: the next probe goes the other way.
+                self.dir = match dir {
+                    Dir::Up => Dir::Down,
+                    Dir::Down => Dir::Up,
+                };
                 self.phase = Phase::Hold { left: self.hold };
                 if from != e.limit_now {
                     return LimitDecision::Set {
