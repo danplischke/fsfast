@@ -30,7 +30,17 @@ Measured after the change: engine, http-transport and sim tests pass; the
 `tune` world over 400 seeds (`--seed-base a1a-newctl`) has 2 failing seeds
 (both `[tune-regret]`, a `BadStart` run that stays 18% to 20% above the
 defaults' cost, the F-a1a-1 shape) against 9 with the first version of the
-new controller; 46 further seeds carry the known F-a1a-1 demotion. Not
+new controller; 46 further seeds carry the known F-a1a-1 demotion. One more fix after the sweep: an interrupted probe (an app-limited epoch
+ends it) now flips the probe direction; without it a bursty load kept
+repeating the same upward probe and never tried a downward one
+(`a_saturated_server_walks_the_limit_below_the_startup_peak`). The sweep
+above was re-run with that fix: 2 failing of 400, the same two seeds. The
+coverage seed `0x7e0000` (a `BadStart` run with a 100 ms RTT and knee 128:
+STARTUP stops at 4 to 6, 1.20x the defaults' cost) fails `tune-regret` with
+the final thresholds, so the three probe counters moved to seed `0x7e0035`;
+that seed is the same F-a1a-1 class and stays an open weakness.
+
+Not
 re-run after the change: the 2000-seed sweep, `tune-strict`, the Python
 suite, and real networks. Known weaknesses of the new controller: a plateau
 is probed (the waits double up to 600 epochs) and noise can move the limit

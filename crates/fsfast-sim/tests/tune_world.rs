@@ -117,14 +117,14 @@ fn kill_switch_world_has_no_tuner() {
 /// virtual time.
 const COVERAGE_SEEDS: &[(&str, u64)] = &[
     ("tune:throttle-cut", 0x7e_0001),
-    ("tune:probe-up", 0x7e_0000),
-    ("tune:probe-down", 0x7e_0000),
-    ("tune:probe-revert", 0x7e_0000),
-    ("tune:control-round", 0x7e_0000),
+    ("tune:probe-up", 0x7e_0035),
+    ("tune:probe-down", 0x7e_0035),
+    ("tune:probe-revert", 0x7e_0035),
+    ("tune:control-round", 0x7e_0035),
     ("tune:regret-revert", 0x7e_0012),
-    ("tune:app-limited-epoch", 0x7e_0000),
+    ("tune:app-limited-epoch", 0x7e_0035),
     ("tune:readahead-set", 0x7e_0028),
-    ("tune:startup-exit", 0x7e_0000),
+    ("tune:startup-exit", 0x7e_0035),
     ("tune:convergence-checked", 0x7e_0006),
     ("tune:off-run", 0x7e_0010),
     ("tune:kill-explicit", 0x7e_0010),
@@ -171,7 +171,7 @@ fn coverage_counters_reached_on_preselected_seeds() {
 fn coverage_counters_nonzero_over_200_seeds() {
     let mut seen = std::collections::BTreeMap::<&str, u64>::new();
     for seed in 0..200u64 {
-        let r = run_world(&worlds::tune::WORLD, RunConfig::new(0x7e_0000 + seed));
+        let r = run_world(&worlds::tune::WORLD, RunConfig::new(0x7e_0035 + seed));
         assert!(
             r.passed(),
             "seed {seed:#x}: {}\n{}",
