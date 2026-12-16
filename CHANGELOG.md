@@ -27,6 +27,16 @@
     step of the round-trip time, with requests that run for seconds); see
     `docs/autotune/a1a-status.md` and `docs/autotune/findings.md` before
     turning it on.
+  - **Known issues (final gate, 2026-12-16).** A workload that mixes fast
+    and slow operations on one host (for example small bodyless requests
+    among larger GETs) can take the per-host limit down to 1 within seconds;
+    the regret guard reverts to the defaults after about two minutes and the
+    tuner then stays off for that host (F-a1a-5). An
+    `autotune_bounds["readahead_max"]` **range** whose upper bound is below
+    the readers' default is not applied by the readers once the tuner has
+    run, although `stats()` reports it; a pin (`lo == hi`) works (F-a1a-6).
+    An unparseable `FSFAST_AUTOTUNE` or `FSFAST_TUNE_OBJECTIVE` makes every
+    filesystem constructor raise, including `file` and `memory`.
   - **Reporting.** `stats()["tuner"]` has `mode`, `kill_switch`,
     `objective`, `value_of_time`, `egress_billed`, `slack`, `seed`,
     `bounds`, `loops`, the `readahead_max` knob, and per endpoint the state,

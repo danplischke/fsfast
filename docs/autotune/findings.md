@@ -32,6 +32,9 @@ these is fixed there; a later stage fixes them test-first.
 | F-a1a-2 | After an RTT step the limit controller's reference TTFB is stale and the limit shrinks to 1 to 3 (any ceiling) | medium (autotuner) | open; `tune-strict` fails `[tune-convergence]` and `[tune-regret]` on RTT-step seeds |
 | F-a1a-3 | A control round at the defaults' limit has no backlogged request when the workload's concurrency is below that limit, so the round is inconclusive and the guard cannot revert | medium (autotuner: the regret guard is blind for such workloads) | open (the world plants a controller and a ceiling below the demand to reach the revert) |
 | F-a1a-4 | When completions are sparse (requests running for seconds) a limit epoch rarely holds the TTFB samples the controller needs, so STARTUP's doubling is late or never comes while a plain limiter slow-starts at once | medium (autotuner: a slow-body endpoint ramps up late) | open (counted as `tune-regret-f-a1a-4`; `tune-strict` fails it) |
+| F-a1a-5 | A stationary mix of fast and slow operations (30% to 50% 5 ms bodyless requests among 60 ms GETs, no queue anywhere) reads as queueing: the gradient takes the limit from 64 to 1 in 6 s, the freeze holds it at 2 to 5, and the run sits at 6% to 10% of the fixed-limit throughput until the regret guard reverts at about 135 s; the tuner is then off for the session | **high** (autotuner; the same shape as the review's "mix of fast and slow operations") | **open** (final gate; per-operation-kind TTFB is not implemented). Not in the `tune` world (it has one operation shape per run) |
+| F-a1a-6 | A user `autotune_bounds["readahead_max"]` range whose upper bound is below a reader's own default is not enforced once the host tuner has published its value (at the first request): `FileReader::apply_live` takes `max(tuned value, reader default)` | medium (a documented user bound is exceeded; found by the final gate in the fix for the "tuner lowers a large-block reader" review issue) | **open** |
+| F-a1a-7 | After a loss cut to 1 or 2 with a fast first byte and bodies of 0.3 to 3 s, the carried epoch still ends before 8 TTFB samples arrive (16 epochs of 100 ms), the steady controller holds on `NoSamples`, and only the regret guard ends it: 10 to 12 minutes at a limit of 1 or 2, then the tuner is off for the session | medium (autotuner; the remainder of the review's "sparse completions" issue and of F-a1a-1/-4) | **open** (the proposed backstop, handing growth back to the limiter after N seconds without a decision, is not built) |
 
 F-a0-001 through F-a0-003 were raised while writing ADR-0004 and moved here
 from its appendix A when this file was created (A0b).
@@ -971,3 +974,63 @@ seeds, incidentally), so the demotion is now per finding and per scenario.
   `[1, 4]`): `host::tests::a_bounds_range_clamps_the_starting_limit`; and the
   freeze hand-back above let the limiter's native growth pass a range below
   its maximum: `host::tests::a_capped_range_keeps_growth_with_the_tuner`.
+
+## A1a findings of the final gate (2026-12-16)
+
+Found with a closed-loop driver against `TunerCore` in virtual time (a
+scratch copy of the engine tests; the probes are not in the tree). Each is a
+defect of the code as it stands; none was fixed by the gate.
+
+- **F-a1a-5 (high): a stationary mix of fast and slow operations collapses
+  the limit.** Workload: each request is, with probability p, a 5 ms bodyless
+  request, else a 60 ms request of 1 MiB; the latency does not depend on the
+  concurrency (no queue); start 16, default and ceiling 64, three seeds.
+  With p = 0.3 and p = 0.5, on every seed: `Startup` to 64 in 0.3 s, then
+  `Gradient` steps 64 -> 1 by 6 to 7 s, `Freeze` at 7 s (1 -> 3), a second
+  `Freeze` at about 72 s, `RegretRevert` at 130 to 147 s. Completed requests
+  per second in the 10 s windows between 20 s and 130 s are 6% to 12% of a
+  fixed limit of 64. After the revert the limiter is back at 64 and the tuner
+  stays off. With p = 0.7 the limit stays at 64 (one seed still ended
+  `reverted` at 856 s). Cause: the limit controller compares one median TTFB
+  per epoch with a reference; with two operation kinds the epoch median
+  jumps between the two modes as the mix of an epoch varies, more so as the
+  limit (and the samples per epoch) falls. The dispersion term added for the
+  review's noise issue widens the slack by `exp(EWMA of |ln ratio|)`, which
+  is far below a 12x jump. Log-normal noise on one operation kind is handled
+  (sigma 0.15 to 1.0: 0.99 of the fixed-64 rate, 8 seeds each at 0.15, 0.3,
+  0.5). Needs TTFB per operation kind (or per price class) in loop 2.
+- **F-a1a-6 (medium): a `readahead_max` range is bypassed by the readers.**
+  `fsfast-py` publishes the default clamped into the user range as the
+  instance value (`LiveKnobs::set_readahead_max`). The host tuner starts at
+  that clamped value, which differs from its default, so its first request
+  publishes it as a *tuned* value (`set_tuned_readahead_max`). From then on
+  `FileReader::apply_live` (`reader/mod.rs`) uses
+  `tuned.max(reader default)`. Measured: range [1 MiB, 2 MiB], request size
+  8 MiB: before the first request the effective value is 2 MiB; after it
+  `tuned_readahead_max()` is `Some(2 MiB)` and a reader with the 64 MiB
+  default uses 64 MiB. At reader level: instance value 500,000, tuned value
+  300,000, reader default 1 MiB gives a window maximum of 1,048,576. End to
+  end (Python, `HTTPFileSystem(autotune=True,
+  autotune_bounds={"readahead_max": [MiB, 2 * MiB]})`, a sequential read of
+  40 MiB): `stats()["readahead"]["window_bytes_max"]` is 41,943,040 and the
+  GETs are 5 MiB, exactly as without autotune, while
+  `stats()["tuner"]["knobs"]["readahead_max"]["value"]` reports 2 MiB; with
+  the pin `[2 MiB, 2 MiB]` the window maximum is 2,097,152. A pin
+  (`lo == hi`) is not affected (a pinned knob publishes nothing). The
+  `max(tuned, default)` rule should apply only to values the tuner chose by
+  its formula, not to a user range, or the reader should clamp into the
+  user range last.
+- **F-a1a-7 (medium): sparse completions with a fast first byte.** Requests
+  with a 5 to 100 ms TTFB and a body of 0.3 to 3 s, constant latency, limit
+  cut from 64 to 1 or 2 at 60 s (what a burst of refusals does). The epoch is
+  100 ms (2 x floor), the carry is 16 epochs, so at a limit L and a duration
+  D an epoch closes with about 1.6 L / D samples. Cut to 1 with 300 ms
+  bodies: the limit is back above 32 only 625 s later, through
+  `RegretRevert` at 681 s (rounds at 74 s, 374 s, 681 s); 1 s bodies, cut
+  to 1: 675 s, revert at 732 s; 50 ms / 1 s cut to 2, 100 ms / 3 s cut to 2
+  and 20 ms / 2 s cut to 4 also end `reverted` (0.89 to 0.98 of the fixed-64
+  rate over minutes 11 to 31). Cut to 2 or 8 with 300 to 640 ms bodies
+  regrows by itself (state `steady`, 1.00). The engine tests of the review
+  fix (`sparse_completions_accumulate_across_time_epochs`,
+  `a_loss_cut_regrows_when_requests_are_longer_than_an_epoch`) cover a limit
+  of 2 at 300 ms and endpoints whose floor equals the request time.

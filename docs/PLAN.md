@@ -1535,18 +1535,29 @@ about 15–20 ed. The total is about 130–160 ed.
 | **A4: `fsf tune`** | Trace replay (synthetic scratch objects under per-run sub-prefixes, and in-place), storage-class and requester-pays checks, stale-upload cleanup at start, successive halving with seeded sampling, optional BO refinement, held-out validation with the paired test, budgets and `--plan` (including synthetic object creation), burst-credit detection, pinned `storage_options` and profile output, `--explain`; the `fsfast-sim` workload driver for recorded traces | On netem benchmarks the emitted configuration is ≥ the online tuner's steady state and ≥ the defaults (one-sided test); it never exceeds its request, byte, time or cost budget; it leaves no objects or open multipart uploads behind after being killed mid-run by the fault proxy and restarted | 18–20 ed | A1b, A3; a small real-cloud budget to validate on real endpoints (owner decision, §13) |
 | **A5: default on** | Flip the default to `autotune=True` after the A2 and A3 acceptance, with release notes and the kill switch documented | The acceptance criteria of §4.9 hold for every backend; one release cycle with it opt-in and no regressions reported | 2–3 ed | A2a, A2b, A3; owner decision |
 
-**A1a status (2026-12-15): the tuner framework and the first three loops
-are implemented and exercised by DST.** `fsfast-engine::tune` has the pure
-controllers, scheduler, stability and regret guard, and the HTTP transport
-runs the throttle governor, the per-host limiter loop and the readahead
-maximum behind `autotune`; the `tune` DST world (with `PerfModel` in
-`fsfast-sim`) checks bounds, throttle epochs, convergence, stability,
-slow consumers, R_max, regret (against a plain limiter on the same seed),
-the kill switch and leaks, and six mutants cover it. Convergence and regret
-are fatal except on three narrowly tagged findings. Three controller
-findings are open (F-a1a-1, F-a1a-2, F-a1a-3,
-[autotune/findings.md](autotune/findings.md)); details and deviations are in
-[autotune/a1a-status.md](autotune/a1a-status.md).
+**A1a status (2026-12-16, final gate): implemented as an experimental
+opt-in (default off); the exit criterion is not met as written.**
+`fsfast-engine::tune` has the pure controllers, scheduler, stability and
+regret guard, and the HTTP transport runs the throttle governor, the
+per-host limiter loop and the readahead maximum behind `autotune`. With
+`autotune` unset, `False` or `FSFAST_AUTOTUNE=0` no knob value changes
+(verified; the explicit kill switch also sets the limiter's slow start to
+0). The `tune` DST world (with a request-level `PerfModel` in `fsfast-sim`,
+not validated against netem) checks bounds, throttle epochs, convergence,
+stability, slow consumers, R_max, regret (against a plain limiter on the
+same seed), the kill switch and leaks: 0 failing in 2000 seeds and in the
+120 s budget, determinism clean. What keeps the criterion open: convergence
+and regret pass only because 10.6% to 13% of the seeds are demoted to known
+findings (`tune-strict` fails 27 of 200), the convergence and stability
+oracles have no mutant proving their power, three of the six tune mutants
+are stale after the review fixes, and seven controller findings are open:
+F-a1a-1 (high, slow regrowth after loss cuts), F-a1a-5 (high, a mix of fast
+and slow operations collapses the limit until the regret guard reverts),
+F-a1a-2, -3, -4, -6 (a `readahead_max` range is not honoured by readers)
+and -7 ([autotune/findings.md](autotune/findings.md)). The exit table, the
+verdict on each review issue, the deviations that need the owner's sign-off
+and the deferred items are in
+[autotune/a1a-status.md](autotune/a1a-status.md) ("Final gate").
 
 **Benchmark sweep infrastructure status (2026-12-12): baselines done for
 every backend.** `bench/sweep.py` + `bench/sweepstats.py`

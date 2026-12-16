@@ -195,6 +195,14 @@ budgets.
   The models check the engine against their documented semantics.
 - The SMB, SFTP, bridge and credential-cache sites in DST_PLAN
   section 4.6 belong to later phases.
+- The autotuner's shared state (A1a): only `Window::set_limit` has a model
+  (`aimd_set_limit_keeps_permits_in_step` and its mutant
+  `aimd_set_limit_lost_update`). `tune::host::HostTuner` (limit read,
+  compute, `set_limit` racing a loss cut; the `external_growth` flag racing a
+  success), `tune::gate::RateGate` (FIFO slots, `Notify` wake-ups, a
+  cancelled waiter) and `tune::hints::LiveKnobs` are not modelled; the `tune`
+  DST world is single-threaded and cannot race them.
+  `shared-state-sites.txt` lists them as `planned: shuttle model`.
 
 ## Independent review (p1-concurrency)
 

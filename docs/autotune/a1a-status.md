@@ -7,6 +7,173 @@ attached; 5 attaches the three loops (throttle governor, per-endpoint
 limiter, readahead maximum) to live traffic; 6 is the DST world, oracles and
 mutants.
 
+## Final gate (2026-12-16)
+
+Independent re-run of every check on the tree at `ec5b502` (the fix round
+for the adversarial review), plus closed-loop probes of the review's
+issues. The gate changed documentation only. **Verdict: A1a is implemented
+and safe to keep as an experimental opt-in (default off, kill switch
+verified), but the exit criterion is not met as written.** Reasons, in order
+of weight:
+
+1. `scripts/dst/mutants.py verify` fails: **3 of the 6 tune mutants are
+   stale** after the review fixes (`tune-governor-cuts-every-throttle`,
+   `tune-limit-never-grows`, `tune-pin-ignored` no longer apply to
+   `governor.rs`, `limit.rs`, `core.rs`). The "6 of 6 caught" line of the
+   A1a-6 table below is from before those fixes.
+2. Convergence and regret pass only through demotions (10.6% to 13% of
+   2000 seeds carry a known finding; `tune-strict` fails 27 of 200), and
+   the convergence and stability oracles have no proven power (review
+   issues 22 and 23, not fixed).
+3. Three defects found by the gate are open: F-a1a-5 (high), F-a1a-6
+   (medium), F-a1a-7 (medium), next to the open F-a1a-1 (high), -2, -3, -4
+   (`findings.md`).
+
+### Exit criteria (PLAN §9.1, row A1a)
+
+| Criterion | Verdict | Evidence (this gate) |
+|---|---|---|
+| Convergence oracle passes on the simulated worlds for the swarm seed budget | **passes as built, not met in substance** | `dst run --world tune --time-budget 120s --seed-base gate-a1a-final --jobs 2 --check-determinism`: 66 world-seeds, 0 failing. `dst run --world tune --seeds 2000 --seed-base gate-a1a-cov --coverage --jobs 3`: 0 failing in 1764 s; `tune:convergence-checked` on 313 seeds; `finding:tune-convergence-f-a1a-2` on 13. The oracle is one-sided (a controller that always publishes the top of its range passes; no mutant) |
+| Stability oracle passes | **passes as built, power unproven** | Same runs, 0 `[tune-stability]`. A planted oscillation in the steady controller was not caught (review); `tune:startup-exit` on 253 of 2000 seeds only, so most seeds never reach the steady controller |
+| Slow-consumer oracle passes | **passes; the stored mutant is not caught by the world** | Same runs, 0 `[tune-slow-consumer]`; `tune:app-limited-epoch` on 1228 seeds. `tune-app-limited-moves-limit` is caught by the engine tests only |
+| Determinism oracles pass | **met** | `dst selfcheck --seeds 20`: 0 divergences (memory, net, core, engine, testkit, tune); the 120 s tune run double-runs every seed; `dst canaries`: 17 expectations, 0 wrong; `scripts/dst/lint.sh` rc 0 (100 sites, 0 new, 0 vanished); `lint.py --deny-all crates/fsfast-engine/src/tune`: 0 findings in 25 files |
+| Property tests green | **met for `tune`, with two open items** | `cargo test -p fsfast-engine`: 490 passed, 0 failed, 1 ignored (twice); `--features sim`: 494 passed, 1 ignored; `PROPTEST_CASES=2000 cargo test -p fsfast-engine --lib tune::`: 300 passed, 1 ignored. The ignored test is a failing property kept as an open finding (SPRT false accepts, review issue 8). `budget::tests::concurrent_ops_never_deadlock_or_leak` has a known failing input (below; not A1a code) |
+| With `autotune=False`, behaviour identical | **met** (with owner flag 1) | `[tune-off]`: 239 off runs in 2000 seeds (80 by environment, 74 explicit), 0 failing; `cargo test -p fsfast-cli` 73 passed (knob snapshot tests); Python: knob values of an unset and an `autotune=False` instance are equal; `tests/python` 945 passed. Explicit `False` and `FSFAST_AUTOTUNE=0` set the slow-start threshold to 0 by decision; an unset instance keeps 64 |
+
+### Commands run by the gate
+
+One build at a time on the shared machine; services up (s3, smb, sftp, gcs,
+azure); environment as in CLAUDE.md plus `FSFAST_TEST_FSSPEC_PYTHON` and
+`FSFAST_TEST_MOTO=1`.
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all --check` | clean |
+| `cargo clippy -p fsfast-<c> --all-targets -- -D warnings` for engine, http-transport, models, sim, py, sftp, http, s3, gcs, azure, smb, cli; engine also with `--features sim,trace`; sim also under `--cfg tokio_unstable` | clean (14 runs) |
+| `cargo test -p fsfast-engine` | 490 passed, 1 ignored (run twice) |
+| `cargo test -p fsfast-engine --features sim` | 494 passed, 1 ignored |
+| `cargo test -p fsfast-http-transport` | 96 passed |
+| `cargo test -p fsfast-models` | 34 passed; with the `dst.yml` settings (loom exhaustive, 1,000 shuttle schedules, 20,000 per mutant, 4,096 proptest cases): 34 passed, every generated mutant caught |
+| `cargo test -p fsfast-sim` | 70 passed, 5 ignored |
+| `cargo test -p fsfast-sim --release --test tune_world -- --ignored` (tokio_unstable) | 1 passed (200-seed coverage, 507 s) |
+| `cargo test -p fsfast-py` / `-sftp` / `-http` / `-s3` / `-gcs` / `-azure` / `-smb` / `-cli` | 59 (1 ignored) / 94 / 50 / 125 (1 ignored) / 97 / 99 / 90 / 73 passed, 0 failed |
+| `cargo test -p fsfast-engine --locked --lib "sm::"` | 30 passed |
+| `dst run --world W --time-budget 120s --seed-base gate-a1a-final --jobs 2 --check-determinism` | 0 failing in every world: tune 66 world-seeds, memory 69,060, net 190,399, core 126,923, engine 133,961, testkit 20,635 |
+| `dst run --world tune --seeds 2000 --seed-base gate-a1a-cov --coverage --jobs 3` | 0 failing. Findings counted: `tune-regret-f-a1a-1` 212 seeds, `tune-regret-f-a1a-2` 22, `tune-convergence-f-a1a-2` 13, `tune-regret-f-a1a-4` 12, `tune-rmax-f-a1a-1` 1, `tune-rmax-f-a1a-2` 1. Counters (seeds): `throttle-cut` 334, `probe-rtt` 765, `control-round` 1021, `regret-revert` 118, `startup-exit` 253, `readahead-set` 45, `app-limited-epoch` 1228, `convergence-checked` 313, `off-run` 239 |
+| `dst run --world tune-strict --seeds 200 --seed-base gate-a1a-cov --jobs 3` | 27 failing: 24 `[tune-regret]`, 3 `[tune-regret-startup]`, 2 `[tune-convergence]` |
+| `scripts/dst/lint.sh` | rc 0 |
+| `python3 scripts/dst/mutants.py verify` | **rc 1: 31 patches, 3 stale** (see above) |
+| `maturin develop --release`, then `pytest tests/python` | 945 passed, 51 skipped (the `sim`-feature tier and one non-root test) |
+| `pytest bench` | 74 passed |
+
+Not run: `scripts/dst/mutants.py run` (about 13 minutes per tune mutant;
+three cannot be applied until they are refreshed).
+
+One environment failure on the way: the disk ran out during
+`cargo test -p fsfast-azure` (`No space left on device` with 6 GB shown
+free). The gate deleted `target/debug` (20 GB, a build cache) and re-ran the
+four affected runs (azure, smb, cli, engine with `sim`), all green.
+
+### Review issues: verdicts
+
+"Verified" means the gate ran it; "by reading" means code only.
+
+| # | Issue (severity) | Verdict |
+|---|---|---|
+| 1 | Sparse completions stop the tuner (high) | **partly resolved.** The carry is kept across the gap branch; the two new tests pass; probe: a cut to 2 or 8 with 300 to 640 ms bodies regrows by itself (1.00 of fixed 64). Remainder: F-a1a-7 (cut to 1 or 2 with longer bodies ends only through the regret guard after 10 to 12 minutes, tuner then off). The backstop is not built |
+| 2 | TTFB dispersion collapses loop 2 (high) | **noise: resolved** (probe: log-normal sigma 0.15, 0.3, 0.5, 8 seeds each: 0.994 to 0.996 of fixed 64, no freeze; the test covers 0.5 to 1.0). **Mix of fast and slow operations: not resolved**, F-a1a-5: 6% to 12% of the throughput for two minutes, then a permanent revert |
+| 3 | Regret guard cannot judge a collapsed limit (high) | **partly resolved.** `sub_epoch_cap` works (verified: reverts at 681 s and 732 s for a limit of 1 with 0.3 s and 1 s bodies; before, never). Three rounds five minutes apart is the floor of the reaction time. The governor is still outside the guard; F-a1a-3 is open |
+| 4 | One `Retry-After` stops the host (medium) | **resolved** (3 reports within 2 s, hold capped at 2 s; engine, host and transport tests). A specification change: needs the owner's sign-off |
+| 5 | Governor cut does nothing at low rates (medium) | **resolved** (test at 2, 8 and 30 requests/s) |
+| 6 | Regret guard reverts a healthy, noisy tuner (medium) | **resolved, at a price the owner must accept.** The rule `fail if lr > deadband + 3 x abs(ln(tuned2 / tuned1))` cuts false reverts (1% to 5% in 24 h at sub-epoch sigma 0.05 to 0.10; 89% to 100% with the old rule) but also slows true reverts. Gate simulation, 400 runs per cell, median time to revert at one round per 5 minutes: 10% worse at sigma 0.05: 11 h (old rule 15 min), 82% reverted within 24 h; 25% worse at sigma 0.10: 2.8 h (old 15 min); 10% worse at sigma 0.10: 27 h, 45% within 24 h; 50% worse at sigma 0.10: 35 min. Deviation from PLAN's "3 fails in a row at the deadband" |
+| 7 | Oscillation detector misses the sawtooth, fires on workload variance (medium) | **partly resolved.** Both new unit tests pass. In the gate's mixed-operation probes the detector still freezes (2 freezes in 75 s on the stationary mix; 3 freezes and the permanent fallback on a mix that shifts every 60 s, all 3 seeds, and on 2 of 3 seeds at 600 s) |
+| 8 | SPRT false accepts at 3x to 12x alpha (low) | **open.** Kept as an `#[ignore]`d failing test; no A1a knob uses the SPRT |
+| 9 | Probe budget and R_max not enforced (low) | **open** (verified: `ProbeLedger::spend` has no caller). Vacuous in A1a: no loop issues probe requests |
+| 10 | Two estimator and spec-reading points (low) | **not assessed** (accepted by the fix round on reading, untouched; the gate had no detail to test) |
+| 11 | No ceiling or bounds violation in adversarial runs (info) | **holds for the limit** (`[tune-bounds]`: 0 in 2000 seeds). **Refuted for `readahead_max`**: F-a1a-6 |
+| 12 | Kill switch and compatibility (info) | **confirmed** (see the exit table) |
+| 13 | Tuner's 64 MiB readahead default can lower a large-block reader (medium) | **resolved** (`apply_live` never goes below the reader's own default; `fsfast-py` passes the backend's request size), **but the fix opened F-a1a-6** |
+| 14 | A `readahead_max` range is one instance-wide value (low) | **open, and worse in one direction**: by reading, a range still becomes one value computed from the backend request size; F-a1a-6 shows a range with a low upper bound is not applied at all once the tuner runs. The shrink of a large-block reader could not be shown from Python (`block_size` does not change the reader's default there) |
+| 15 | `autotune="profile"` with a bound changes readers (low) | **resolved** (verified: readahead 40 MiB, loops `[]`) |
+| 16 | Bounds for knobs without a loop are ignored (low) | **documented, not changed**: accepted and ignored (`_core.pyi`, CHANGELOG). "Needs the owner" item 3 below is corrected accordingly |
+| 17 | `stats()["tuner"]` misreports (low) | **resolved** (verified: memory with `autotune=True` reports `loops: []`; the top-level `endpoint_concurrency` follows a user range). Left: that entry says `source: "default"` for a value clamped by the user range, and `readahead_max` reports a range value the readers do not use (F-a1a-6) |
+| 18 | An unparseable `FSFAST_AUTOTUNE` or `FSFAST_TUNE_OBJECTIVE` fails every constructor (low) | **open** (verified: `MemoryFileSystem()` raises `ValueError` with either variable set to `banana`) |
+| 19 | Off client sharing a registry with an online client (low, latent) | **open**, for A2b (by reading: `host_with` returns the shared limiter, whose growth the tuner owns) |
+| 20 | Python results were against an older build (low) | **closed by this gate**: `maturin develop --release` first, then the suites |
+| 21 | Disk below 5 GB; unset keeps slow start at 64 (info) | Disk: see above (19 GB free at the end). Slow start: owner flag 1, unchanged |
+| 22 | Convergence oracle is one-sided (high) | **open** (by reading: only `worse_than(best static)`; `PerfModel` has no interior optimum; no "always hi" mutant) |
+| 23 | `[tune-stability]` has no power over the steady controller (high) | **open** (not re-run; nothing in the tree addresses it) |
+| 24 | Most tuned seeds never leave STARTUP (medium) | **made visible, not fixed**: `tune:startup-exit` on 253 of 2000 seeds (8 in the 120 s budget run of 66 world-seeds) |
+| 25 | Loop 7 not exercised by the swarm budget (medium) | **open**: `tune:readahead-set` never in the 120 s budget run (66 world-seeds) and on 45 of 2000 seeds; `dst run` exits 0 with a counter at zero |
+| 26 | Exit criterion met only through demotions (medium) | **open** (numbers above) |
+| 27 | No loom or shuttle model for `HostTuner`, `RateGate`, `LiveKnobs` (medium) | **open**; the site list no longer claims the tune world models them (`planned: shuttle model`) |
+| 28 | Oracles read a 256-entry ring (low) | **resolved**: `[tune-log]` fails a run whose decisions outnumber the ring (0 in 2000 seeds) |
+| 29 | Slow-consumer mutant not caught by the world; documents disagreed (low) | **documents agree now**; the world still has no mutant behind `[tune-slow-consumer]` |
+| 30 | Determinism (info) | **confirmed** |
+
+### Defects found by the gate
+
+Details and numbers are in `findings.md` ("A1a findings of the final gate").
+
+- **F-a1a-5 (high)**: a stationary mix of fast and slow operations collapses
+  the limit to 1 within 7 s; the regret guard reverts at about 135 s.
+- **F-a1a-6 (medium)**: a `readahead_max` range with an upper bound below
+  the reader's default is ignored by readers once the tuner has run, and
+  `stats()` still reports the range value. Shown end to end from Python.
+- **F-a1a-7 (medium)**: the remainder of issue 1.
+- **Stale mutants (test infrastructure)**: the three patches above need
+  their hunks refreshed against the current `governor.rs` (the dedup `if`
+  moved below the new `Retry-After` cluster code), `limit.rs` (`queueing`
+  now multiplies by `scatter`; `on_epoch` became `on_epoch_inner`) and
+  `core.rs`, and then a `mutants.py run --no-models tune-`.
+- **Not A1a, engine budget**: `budget::tests::concurrent_ops_never_deadlock_or_leak`
+  fails deterministically for `cap = 158`, `ops = [AcquireAbort{bytes 1,
+  hold 5, after 5}, AcquireAbort{bytes 158, hold 0, after 5}, Sleep(5),
+  Resize(1)]` at `assert!(!b.is_overcommitted())` (reproduced by the gate
+  with a direct call of `run_budget_ops`, 200 of 200). `budget.rs` is
+  unchanged since before A1a; random runs rarely draw the case (it passed in
+  all three engine runs of the gate and in a run with `PROPTEST_CASES=20000`). It needs its
+  own fix or a ruling on the assertion.
+- Observation, no regression against the defaults: on a slow endpoint (200 ms
+  base latency, capacity 16) loop 2 runs to its ceiling (256 in the probe)
+  because a request issued during the 200 ms floor re-measurement does not
+  complete inside it. In production the ceiling is the limiter's own
+  maximum, which a plain limiter also reaches.
+
+### Deviations from PLAN that need the owner's sign-off
+
+1. Regret guard: a round fails only beyond deadband plus three times the
+   disagreement of the two tuned sub-epochs (issue 6; numbers above).
+2. `Retry-After`: a host-wide hold needs three reports within 2 s and lasts
+   at most 2 s (issue 4).
+3. Regret sub-epochs stretch with the request duration, up to 60 s (issue 3).
+4. Loop 2 compares smoothed medians, widens its slacks by the measured
+   scatter and lets the reference creep up 0.1% per epoch (issue 2); the
+   slacks 1.1 and 1.5 are still uncalibrated.
+5. The earlier ones stand: D-4, D-8, D-10, the three-state kill switch
+   (flag 1), closed probe directions (A1a-2, deviation 1), the governor
+   lifting its rate limit at 2 x K.
+
+### Deferred
+
+Backstop that hands growth back after N seconds without a decision; TTFB
+per operation kind; governor inside the regret guard; a re-armable revert;
+doubling regrowth after a loss cut (F-a1a-1); reference refresh after an RTT
+step (F-a1a-2); control rounds for workloads below the default limit
+(F-a1a-3); interior optimum in `PerfModel`, "always hi" and oscillation
+mutants, a loop 7 scenario, an operation-mix scenario; shuttle models for
+`HostTuner`, `RateGate`, `LiveKnobs`; `PerfModel` validation against netem;
+SPRT sigma estimate; probe ledger wiring; environment parsing only for
+backends that run a tuner; shared-registry semantics (A2b).
+
+### Open decisions
+
+Flags 1 to 9 of "Needs the owner" below are unchanged. New: the four
+sign-offs above; whether A1a may be declared done with F-a1a-1 and F-a1a-5
+open (both high) or stays "experimental, exit criterion not met" until loop
+2 handles loss cuts and operation mixes; whether the ignored SPRT test may
+stay ignored.
+
 ## Binding design decisions (lead)
 
 - D-1 Time: pure controllers take `Micros(u64)` since tuner creation. Only the live shell (package 5) reads `fsfast_core::clock::monotonic_now()`. No `Instant` in pure code.
@@ -30,7 +197,7 @@ mutants.
 
 1. Kill switch versus the unset default. I implement three states: unset keeps today's behaviour including slow start at 64; explicit `autotune=False` or `FSFAST_AUTOTUNE=0` sets the threshold to 0. The other reading (default off means kill switch) would remove the measured ×1.9 to ×2.5 HTTP small-file gain for every default user without sweep support (decision 12). It is one function (`AutotuneOptions::slow_start_threshold`) to flip.
 2. Loop 7 as written in PLAN cannot be validated by the paired test and would usually lower readahead from 64 MiB to a few MiB. D-8 is the safe subset; a reader-level efficiency signal is needed (A1b, level 2).
-3. Decision 9 is still open, so `coalesce_gap`, `max_coalesced`, `readahead_max`, `http2_connections` and `hedge_after` are not added. Pinning goes through `autotune_bounds` (lo equal to hi).
+3. Decision 9 is still open, so `coalesce_gap`, `max_coalesced`, `readahead_max`, `http2_connections` and `hedge_after` are not added. `autotune_bounds` (lo equal to hi) pins only `endpoint_concurrency` and `readahead_max` in A1a; entries for other knobs are accepted and ignored until their loops exist (final gate, issue 16).
 4. The roadmap prerequisite "Simulation performance model" has not landed. Package 6 builds only a request-level subset, not validated against netem.
 5. D-4 (per-host controller state) and the env precedence in D-10.
 6. The built-in price estimates need a review before A1b wires them.
@@ -796,6 +963,9 @@ sub-epoch with the epoch length). Neither test was changed.
     unit comment on `PerfModel` and `perf.rs` fixed.
 
 ### Exit criteria (commands run; `cd /home/user/fsfast`, services env loaded)
+
+Superseded by "Final gate" at the top: these numbers are from before the
+adversarial review's fixes (three of the six mutants are stale since).
 
 | Command | Result |
 |---|---|

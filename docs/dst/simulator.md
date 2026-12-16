@@ -226,6 +226,44 @@ each, plus the empty short chunk itself. `get_file` must also keep no
 more in flight than the world's budget (F-p1-005). Each run's totals are
 recorded in the trace.
 
+## The tune world (autotuner phase A1a)
+
+`src/worlds/tune.rs` (worlds `tune` and `tune-strict`) and `src/perf.rs`
+(`PerfModel`). `Env::attempt` mirrors `HttpClient::attempt` against the real
+`HostTuner`, `AimdLimiter`, `RateGate`, `LiveKnobs` and a `FileReader`, over
+a request-level performance model (RTT, server time, a shared link with a
+per-connection cap, a knee, a throttle token bucket, timeouts). Scenarios:
+stationary, RTT step, bandwidth step down, throttle bursts, slow consumer,
+1% timeouts, bad start, kill switch. Oracles: `[tune-bounds]`,
+`[tune-throttle-epoch]`, `[tune-convergence]`, `[tune-regret]` (against a
+plain limiter on the same seed), `[tune-rmax]`, `[tune-stability]`,
+`[tune-slow-consumer]`, `[tune-off]`, `[tune-leak]`, `[tune-log]` (the
+decision ring must hold every decision the oracles read) and the double-run
+hash. The world is in the CI world loop (`.github/workflows/dst.yml`).
+
+What it does not show (docs/autotune/a1a-status.md, "Final gate"):
+
+- `PerfModel` is a request-level subset and is **not validated** against
+  the netem or fault-proxy tiers, so convergence here says the controller
+  logic runs, not that it is right on a real link.
+- `[tune-convergence]` is one-sided: the model has no interior optimum, so
+  a controller that always publishes the top of its range passes.
+  `[tune-stability]` did not catch a planted +/-30% oscillation in the
+  steady controller. Neither has a stored mutant.
+- Most tuned seeds end without the tuner leaving STARTUP:
+  `tune:startup-exit` was reached on 253 of 2000 seeds (239 of them ran
+  with the tuner off) in the final-gate run. Loop 7 (`tune:readahead-set`)
+  was reached on 45 of 2000 seeds and never in a 120 s budget run (66
+  world-seeds), and `dst run` does not fail on a counter that stays at zero.
+- Each run has one operation shape, so a mix of fast and slow operations
+  (F-a1a-5) is not in the swarm.
+- The world is single-threaded: `HostTuner`, `RateGate` and `LiveKnobs`
+  have no loom or shuttle model yet (`shared-state-sites.txt` lists them as
+  planned).
+- `tune-convergence`, `tune-regret` and `tune-rmax` are demoted to
+  `finding:<tag>` on the scenarios of F-a1a-1, -2 and -4; `tune-strict`
+  fails on them.
+
 ## Determinism self-check
 
 `check.rs` and `dst selfcheck`:

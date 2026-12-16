@@ -1,8 +1,9 @@
 """Autotuner phase A1a-4: the ``autotune*`` options are accepted everywhere,
 reported in ``stats()["tuner"]`` and the kill switch works (docs/PLAN.md
-§4.9 "Python API", docs/autotune/a1a-status.md). No tuner is attached yet:
-``autotune=True`` moves no knob, ``autotune=False`` (or ``FSFAST_AUTOTUNE=0``)
-turns the limiter's slow start off.
+§4.9 "Python API", docs/autotune/a1a-status.md). Written for A1a-4, when no
+tuner was attached; since A1a-5 ``autotune=True`` attaches the loops on the
+HTTP-based backends (``test_a1a_autotune_loops.py``). ``autotune=False`` (or
+``FSFAST_AUTOTUNE=0``) turns the limiter's slow start off.
 """
 
 from __future__ import annotations
