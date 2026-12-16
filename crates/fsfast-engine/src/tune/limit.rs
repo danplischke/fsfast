@@ -30,8 +30,12 @@ pub struct LimitCfg {
     /// after each accepted probe and resets after a rejected one.
     pub probe_step: f64,
     /// An upward probe is kept when the delivered rate rose by at least this
-    /// factor.
-    pub min_gain: f64,
+    /// fraction of the step it took (a 50% larger limit must buy 3.5%), but
+    /// never by less than `min_gain_floor`. Small real gains count: a plain
+    /// bigger limit would have collected them.
+    pub min_gain_per_step: f64,
+    /// The smallest gain an upward probe is kept for, as a factor.
+    pub min_gain_floor: f64,
     /// A downward probe is kept when the delivered rate stayed at or above
     /// this fraction of the baseline: a lower limit that delivers the same
     /// is cheaper and queues less.
@@ -51,10 +55,11 @@ impl Default for LimitCfg {
         LimitCfg {
             min_ttfb_samples: 8,
             probe_step: 0.25,
-            min_gain: 1.05,
+            min_gain_per_step: 0.07,
+            min_gain_floor: 1.02,
             down_keep: 0.98,
             settle_epochs: 2,
-            measure_epochs: 3,
+            measure_epochs: 4,
             hold_min: 10,
             hold_max: 600,
         }
@@ -141,6 +146,10 @@ impl FloorClock {
     }
 }
 
+/// A probe starts only when this fraction of the epoch was backlogged: the
+/// rate of mostly app-limited traffic says nothing about what a limit buys.
+const PROBE_BACKLOG: f64 = 0.9;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
     Startup {
@@ -192,8 +201,14 @@ pub struct LimitCtl {
     hold: u32,
     /// Current probe size, as a fraction of the limit.
     step: f64,
+    /// The size of the probe in flight, as a fraction of the limit.
+    probe_frac: f64,
     /// Direction of the next probe: it flips after each rejected probe.
     dir: Dir,
+    /// The rate a chain of downward probes is compared with: the baseline
+    /// when the chain began. Comparing each step with the one before would
+    /// let small losses add up.
+    down_ref: Option<f64>,
     /// The highest limit that was held and measured (zero: not yet known).
     /// Downward probes never go below half of it, so a rate that is flat for
     /// reasons other than saturation cannot walk the limit away.
@@ -233,7 +248,9 @@ impl LimitCtl {
             base_n: 0,
             hold: cfg.hold_min,
             step: cfg.probe_step,
+            probe_frac: cfg.probe_step,
             dir: Dir::Up,
+            down_ref: None,
             best: 0,
             probe_event: false,
             expected: start,
@@ -277,6 +294,7 @@ impl LimitCtl {
         self.hold = self.cfg.hold_min;
         self.step = self.cfg.probe_step;
         self.dir = Dir::Up;
+        self.down_ref = None;
         self.best = 0;
     }
 
@@ -434,7 +452,7 @@ impl LimitCtl {
                 }
                 // Due. A probe needs a utilized limit and a baseline;
                 // otherwise stay due and look again next epoch.
-                if !e.utilized || self.base_n < 2 {
+                if !e.utilized || e.backlogged_fraction < PROBE_BACKLOG || self.base_n < 2 {
                     self.phase = Phase::Hold { left: 1 };
                     return hold;
                 }
@@ -446,6 +464,7 @@ impl LimitCtl {
                     Dir::Down => (self.step * 0.5).min(0.5),
                 };
                 let step = (f64::from(lim) * frac).round().max(1.0) as u64;
+                self.probe_frac = step as f64 / f64::from(lim.max(1));
                 let new = match dir {
                     Dir::Up => self.clamp(u64::from(lim).saturating_add(step)),
                     Dir::Down => {
@@ -465,6 +484,14 @@ impl LimitCtl {
                     };
                     self.phase = Phase::Hold { left: self.hold };
                     return hold;
+                }
+                // The anchor of downward probes only ever rises (until an
+                // upward probe is kept, or the controller restarts): losses
+                // too small to see in one step must not add up over many.
+                if dir == Dir::Down
+                    && let Some(b) = self.base_rate
+                {
+                    self.down_ref = Some(self.down_ref.map_or(b, |d| d.max(b)));
                 }
                 self.phase = Phase::Settle {
                     left: self.cfg.settle_epochs.max(1),
@@ -516,9 +543,14 @@ impl LimitCtl {
                     return hold;
                 }
                 let mean = (n >= 2).then(|| sum / f64::from(n));
-                let gain = mean.zip(self.base_rate).map(|(m, b)| m / b);
+                let reference = match dir {
+                    Dir::Up => self.base_rate,
+                    Dir::Down => self.down_ref.or(self.base_rate),
+                };
+                let gain = mean.zip(reference).map(|(m, b)| m / b);
                 let need = match dir {
-                    Dir::Up => self.cfg.min_gain,
+                    Dir::Up => (1.0 + self.cfg.min_gain_per_step * self.probe_frac)
+                        .max(self.cfg.min_gain_floor),
                     Dir::Down => self.cfg.down_keep,
                 };
                 if let Some(g) = gain
@@ -526,8 +558,16 @@ impl LimitCtl {
                 {
                     // Kept: probe further the same way, and faster.
                     self.base_rate = mean;
+                    if dir == Dir::Up {
+                        // A new regime: the old anchor is out of date.
+                        self.down_ref = None;
+                    }
                     self.step = (self.step * 2.0).min(1.0);
-                    self.hold = self.cfg.hold_min;
+                    // Only a clear climb resets the wait: a gain that noise
+                    // can produce must not keep a plateau probed.
+                    if dir == Dir::Up && gain.is_some_and(|g| g >= need + 0.05) {
+                        self.hold = self.cfg.hold_min;
+                    }
                     self.phase = Phase::Hold { left: 1 };
                     return hold;
                 }
@@ -888,8 +928,9 @@ mod tests {
             let t = run(&mut c, &Plant::knee(64), 64, 1500, seed, |_, e, _| {
                 e.ttfb_short = Some(if mix.unit() < 0.5 { 5_000.0 } else { 60_000.0 });
             });
+            // Downward probes dip below the knee for a few epochs by design.
             let low = *t.limits.iter().min().unwrap();
-            assert!(low >= 56, "seed {seed}: collapsed to {low}");
+            assert!(low >= 40, "seed {seed}: collapsed to {low}");
             let got: f64 = t.rates.iter().sum();
             assert!(got >= 0.95 * 64e6 * 1500.0, "seed {seed}: {got}");
         }
@@ -1017,6 +1058,52 @@ mod tests {
             }
         }
         panic!("no probe, or no revert");
+    }
+
+    #[test]
+    fn a_chain_of_down_probes_cannot_lose_more_than_the_tolerance() {
+        // Each step down loses less than the tolerance, but a chain of them
+        // must not add up: the comparison stays with the rate at the start
+        // of the chain.
+        let plant = |l: u32| 100e6 * (f64::from(l) / 64.0).powf(0.05);
+        let mut c = steady_ctl(64, B);
+        let mut cur = 64u32;
+        for i in 0..4000u64 {
+            let mut e = ep(cur);
+            e.delivery_rate = Some(plant(cur));
+            if let LimitDecision::Set { limit, .. } = c.on_epoch(&e, Micros(i)) {
+                cur = limit;
+            }
+        }
+        assert!(plant(cur) >= 0.975 * plant(64), "walked down to {cur}");
+    }
+
+    #[test]
+    fn probes_need_backlogged_traffic() {
+        // Mostly app-limited traffic (not enough to stop the epoch counting)
+        // cannot say anything about what a limit buys.
+        let mut c = steady_ctl(40, B);
+        let mut e = ep(40);
+        e.backlogged_fraction = 0.7;
+        for i in 0..500 {
+            assert!(
+                matches!(c.on_epoch(&e, Micros(i)), LimitDecision::Hold(_)),
+                "probed on epoch {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn noise_accepted_probes_do_not_reset_the_backoff() {
+        // A plateau with noise: accepted probes happen by chance, but the
+        // wait between probes still grows.
+        for seed in 0..6 {
+            let mut c = steady_ctl(64, B);
+            let t = run(&mut c, &Plant::knee(32), 64, 20000, seed, no_hook);
+            let moves = |s: &[u32]| s.windows(2).filter(|w| w[0] != w[1]).count();
+            let late = moves(&t.limits[10000..]);
+            assert!(late <= 40, "seed {seed}: {late} moves in the second half");
+        }
     }
 
     #[test]

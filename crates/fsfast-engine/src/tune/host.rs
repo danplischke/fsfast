@@ -859,7 +859,7 @@ mod tests {
             rc.ok = sig == Signal::None;
             r.t.complete(tk, &rc, sig, None);
         }
-        assert!(r.t.decisions().len() <= 256);
+        assert!(r.t.decisions().len() <= super::super::decision::LOG_CAPACITY);
         assert!(
             r.t.last_changes().contains_key(&Knob::RequestRate),
             "the knob's move is remembered"

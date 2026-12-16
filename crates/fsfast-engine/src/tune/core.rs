@@ -903,7 +903,17 @@ impl TunerCore {
         let e = LimitEpoch {
             limit_now,
             utilized: s.utilized,
-            backlogged_fraction: s.backlogged_fraction,
+            // Wall coverage of the backlogged requests, scaled by their share
+            // of the epoch's requests: a few long backlogged requests among
+            // many app-limited ones leave the epoch mostly app-limited.
+            backlogged_fraction: s.backlogged_fraction * {
+                let total = s.backlogged + s.app_limited;
+                if total == 0 {
+                    1.0
+                } else {
+                    s.backlogged as f64 / total as f64
+                }
+            },
             // `LimitEpoch` wants microseconds; the epoch summary is in seconds.
             ttfb_short: s.ttfb_median.map(|v| v * 1e6),
             ttfb_samples: ttfb_n,

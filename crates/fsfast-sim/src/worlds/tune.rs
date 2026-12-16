@@ -1507,9 +1507,12 @@ fn check_slow_consumer(w: &World, sw: &Swarm, out: &Out, decisions: &[Decision])
             d.knob,
             Knob::EndpointConcurrency | Knob::ReadaheadMax | Knob::RequestRate
         ) && d.to < d.from
-            // The floor re-measurement halves the limit by design (every
-            // 10 s for 200 ms).
-            && !matches!(d.reason, Reason::ProbeRtt | Reason::Control)
+            // A control round swaps the limit by design, and a reverted
+            // probe restores the limit it had.
+            && !matches!(
+                d.reason,
+                Reason::ProbeRtt | Reason::Control | Reason::ProbeRevert
+            )
     };
     for d in decisions.iter().filter(lowers) {
         if first.is_none_or(|t| t > d.at.0) {
