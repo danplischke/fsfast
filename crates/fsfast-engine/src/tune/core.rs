@@ -62,6 +62,12 @@ const MAX_CARRY_EPOCHS: u64 = 16;
 const TIMEOUT_WINDOW: usize = 50;
 /// Timeouts within [`TIMEOUT_WINDOW`] requests that count as a throttle.
 const TIMEOUTS_TO_THROTTLE: usize = 3;
+/// Age after which an unmatched RTT floor is replaced by the lowest later sample.
+const FLOOR_MAX_AGE: Micros = Micros(10_000_000);
+/// How far above the floor the lowest recent sample must sit to replace it.
+const FLOOR_RISE: f64 = 1.5;
+/// Epochs the stability detector skips after a probe move.
+const OSC_COOL_EPOCHS: u8 = 3;
 const SETTLE_STARTUP: u8 = 1;
 const SETTLE_PROBE_END: u8 = 2;
 /// Token holders remembered for inspection.
@@ -265,6 +271,14 @@ pub struct TunerCore {
     // Estimation.
     est: Estimators,
     floor: FloorClock,
+    /// Lowest bodyless TTFB seen since the floor was last matched: where the
+    /// floor moves to when it expires (a lasting RTT rise). Passive: the
+    /// limit is no longer halved to re-measure it.
+    floor_window_min: Option<Micros>,
+    /// When that window started.
+    floor_window_start: Micros,
+    /// Epochs the stability detector skips after a probe move.
+    osc_cool: u8,
     /// When the running floor re-measurement halved the limit, and the
     /// lowest TTFB of the requests issued since (BBR sets RTprop to it).
     probe_since: Option<Micros>,
@@ -344,6 +358,9 @@ impl TunerCore {
             now,
             est: Estimators::new(DEFAULT_EPOCH),
             floor: FloorClock::default(),
+            floor_window_min: None,
+            floor_window_start: Micros::ZERO,
+            osc_cool: 0,
             probe_since: None,
             probe_until: None,
             probe_min: None,
@@ -583,6 +600,18 @@ impl TunerCore {
             && obs.bytes_out == 0
             && let Some(t) = obs.ttfb
         {
+            // The window is the last `FLOOR_MAX_AGE`: samples from before a
+            // lasting rise must not hold the minimum down.
+            if obs.at.saturating_sub(self.floor_window_start) > FLOOR_MAX_AGE {
+                self.floor_window_min = None;
+                self.floor_window_start = obs.at;
+            }
+            if self.floor.min().is_none_or(|m| t <= m) {
+                self.floor_window_min = None;
+                self.floor_window_start = obs.at;
+            } else {
+                self.floor_window_min = Some(self.floor_window_min.map_or(t, |m| m.min(t)));
+            }
             self.floor.observe(t, obs.issued_at.saturating_add(t));
             if let Some(since) = self.probe_since
                 && obs.issued_at >= since
@@ -850,7 +879,7 @@ impl TunerCore {
         a: &mut Actions,
     ) {
         let bounds = self.limit_spec.bounds;
-        if !self.limit_ctl.in_probe_rtt() {
+        if !self.limit_ctl.in_probe_rtt() && !self.limit_ctl.in_probe() {
             // A loss cut can have taken the limit below the range: the
             // limit the tuner would restore after a control round stays
             // inside it.
@@ -858,6 +887,19 @@ impl TunerCore {
         }
         let delivery_rate = (s.cost.backlogged_secs > 0.0 && s.cost.useful_units > 0)
             .then(|| s.cost.useful_units as f64 / s.cost.backlogged_secs);
+        // A floor that no sample has matched for `FLOOR_MAX_AGE` moves to the
+        // lowest sample since: after a lasting RTT rise the epoch length and
+        // the readahead formula must not stay on the old floor.
+        if self.floor.age(end) > FLOOR_MAX_AGE
+            && let Some(m) = self.floor_window_min
+            && let Some(f) = self.floor.min()
+            && m.0 as f64 >= FLOOR_RISE * f.0 as f64
+        {
+            // Only a clear rise: a little queueing at the limit puts every
+            // sample slightly above the floor and is not a new floor.
+            self.floor_window_min = None;
+            self.floor.rebase(m, end);
+        }
         let e = LimitEpoch {
             limit_now,
             utilized: s.utilized,
@@ -912,14 +954,23 @@ impl TunerCore {
             | LimitDecision::Hold(Reason::ProbeRttEnd) => self.settle = SETTLE_PROBE_END,
             _ => {}
         }
-        let mut probing =
-            self.limit_ctl.in_probe_rtt() || was_startup || self.limit_ctl.in_startup();
+        let mut probing = self.limit_ctl.in_probe_rtt()
+            || self.limit_ctl.in_probe()
+            || was_startup
+            || self.limit_ctl.in_startup();
         match dec {
             LimitDecision::Hold(r) => {
                 probing |= matches!(r, Reason::ProbeRtt | Reason::ProbeRttEnd);
             }
             LimitDecision::Set { limit, reason } => {
-                probing |= matches!(reason, Reason::ProbeRtt | Reason::ProbeRttEnd);
+                probing |= matches!(
+                    reason,
+                    Reason::ProbeRtt
+                        | Reason::ProbeRttEnd
+                        | Reason::ProbeUp
+                        | Reason::ProbeDown
+                        | Reason::ProbeRevert
+                );
                 let to = clamp_u32(bounds.clamp(u64::from(limit)));
                 if to != limit_now {
                     a.set_limit = Some(to);
@@ -936,12 +987,27 @@ impl TunerCore {
                         a,
                     );
                 }
-                if reason != Reason::ProbeRtt {
+                // A probe's limit is on trial, not the held configuration.
+                if reason != Reason::ProbeRtt
+                    && !matches!(reason, Reason::ProbeUp | Reason::ProbeDown)
+                {
                     self.tuned_limit = to;
                 }
             }
         }
+        // The first epochs after a probe started, ended or was aborted still
+        // carry its transient.
+        if self.limit_ctl.take_probe_event() {
+            // A deliberate move is a regime change, not an oscillation: the
+            // detector starts a fresh history.
+            self.osc.clear();
+            self.osc_cool = OSC_COOL_EPOCHS;
+        }
         if probing || bounds.is_pinned() {
+            return;
+        }
+        if self.osc_cool > 0 {
+            self.osc_cool -= 1;
             return;
         }
         // An epoch with few backlogged samples is too noisy to judge.
@@ -1627,13 +1693,19 @@ mod tests {
         let mut core = TunerCore::new(c, Micros::ZERO);
         let mut d = Driver::new(ep(32), 32, 5);
         d.run(Some(&mut core), secs(30));
-        let before = core.snapshot().estimators.btlbw;
-        assert!(before.is_some_and(|b| b > 0.0), "{before:?}");
-        let moves = d.log.set_limit.len();
-        // The same endpoint, but the clients now think for half a second:
-        // the limit is no longer reached.
+        assert!(
+            core.snapshot().estimators.btlbw.is_some_and(|b| b > 0.0),
+            "no BtlBw"
+        );
+        // The clients now think for half a second, and the limit sits above
+        // the number of clients (as a user raising it would leave it): no
+        // request waits for a permit any more.
         d.ep.think_time = Micros(500_000);
-        d.run(Some(&mut core), secs(90));
+        d.limit = 64;
+        d.run(Some(&mut core), secs(45));
+        let before = core.snapshot().estimators.btlbw;
+        let moves = d.log.set_limit.len();
+        d.run(Some(&mut core), secs(120));
         let after = core.snapshot().estimators.btlbw;
         assert_eq!(after, before, "app-limited samples never move BtlBw");
         assert_eq!(
@@ -2051,11 +2123,14 @@ mod tests {
         c.limit = spec(4, 16, 1, 64);
         let mut core = TunerCore::new(c, Micros::ZERO);
         let mut limit = 4u32;
-        let mut t = 100_000u64;
+        let mut t = 200_000u64;
         while t < 40_000_000 {
-            let n = 50u64;
+            // The delivered rate follows the limit up to 16.
+            // One timeout in fifty requests at most (not yet a throttle).
+            let n = 50 * u64::from(limit.min(16)) / 4;
+            let gap = 100_000 / n;
             for i in 0..n {
-                let at = t - (n - i) * 1_000;
+                let at = t - (n - i) * gap;
                 let o = if i == 0 {
                     mk_obs(at - 50_000, at, false, Signal::Timeout, limit)
                 } else {
@@ -2239,7 +2314,12 @@ mod tests {
             // is oscillation.
             let by_design = matches!(
                 dec.reason,
-                Reason::Control | Reason::ProbeRtt | Reason::ProbeRttEnd
+                Reason::Control
+                    | Reason::ProbeRtt
+                    | Reason::ProbeRttEnd
+                    | Reason::ProbeUp
+                    | Reason::ProbeDown
+                    | Reason::ProbeRevert
             );
             if dec.knob == Knob::EndpointConcurrency && !by_design {
                 let lr = (dec.to as f64 / dec.from as f64).ln();
@@ -2296,7 +2376,12 @@ mod tests {
         d.ep.rtt = Micros(200_000);
         d.run(Some(&mut core), secs(200));
         let m = core.floor.min().expect("floor");
-        assert!(m >= Micros(150_000), "floor stuck at {m:?}");
+        assert!(
+            m >= Micros(150_000),
+            "floor stuck at {m:?}, window {:?}, age {:?}",
+            core.floor_window_min,
+            core.floor.age(core.now)
+        );
     }
 
     /// A stationary endpoint, long enough for dozens of floor

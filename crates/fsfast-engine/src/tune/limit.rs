@@ -1,11 +1,19 @@
-//! Loop 2, the per-endpoint limit controller (PLAN §4.9 loop 2): a
-//! Gradient2-style controller on TTFB, a BBR-style STARTUP, and floor
-//! re-measurement ("ProbeRtt"). Utilization-gated: an unused limit never
-//! creeps upwards, and app-limited epochs change nothing.
+//! Loop 2, the per-endpoint limit controller (PLAN §4.9 loop 2).
 //!
-//! Pure state machine fed one [`LimitEpoch`] per epoch. It always starts
-//! from the limit the real limiter reports (`limit_now`): AIMD may have cut
-//! it since the last epoch.
+//! It steers by **delivered throughput**, not by latency: a BBR-style
+//! STARTUP doubles the limit while the delivery rate keeps growing, and the
+//! steady state is a throughput hill climb. It holds the limit, then probes
+//! a larger one, and keeps the larger one only if the delivered rate rose;
+//! otherwise it returns to the limit that was in place and waits twice as
+//! long before the next probe. The controller never lowers the limit by
+//! itself: cuts come from the limiter's own multiplicative decrease on
+//! throttles and timeouts, and the controller then continues from the real
+//! limit. So a shift in the mix of operations (which moves latency and rate
+//! without any queueing) can neither collapse the limit nor stop it from
+//! regrowing, and growth needs no first-byte samples.
+//!
+//! Pure state machine fed one [`LimitEpoch`] per epoch. Utilization-gated:
+//! an unused limit never grows, and app-limited epochs change nothing.
 
 use super::bounds::KnobBounds;
 use super::decision::Reason;
@@ -14,41 +22,41 @@ use super::observe::Micros;
 /// Controller constants.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LimitCfg {
-    /// Short-over-long TTFB ratio tolerated before the limit shrinks.
-    pub tolerance: f64,
-    /// Weight of the new value in `limit' = (1 - s) x limit + s x new`.
-    pub smoothing: f64,
-    /// EWMA weight of the short TTFB in the long-term TTFB.
-    pub long_alpha: f64,
-    /// Fewer TTFB samples than this in an epoch decide nothing.
+    /// Fewer first-byte samples than this make an epoch's median unusable
+    /// for the readers of that median (the shell's carry logic). The limit
+    /// controller itself does not look at them.
     pub min_ttfb_samples: u32,
-    /// Floor re-measurement when the min RTT is older than this.
-    pub rtprop_max_age: Micros,
-    /// The limit stays halved for at least this long.
-    pub probe_rtt_min: Micros,
-    /// The steady controller grows the limit only while the short-term
-    /// TTFB is within this factor of the floor: above it there is a queue,
-    /// and a larger limit buys latency, not throughput. (The long-term
-    /// TTFB drifts up with the queue, so the gradient alone never stops
-    /// the growth.)
-    pub growth_slack: f64,
-    /// The steady controller shrinks the limit when the short-term TTFB
-    /// exceeds the reference by more than this factor (the reference is the
-    /// lowest epoch median seen, re-measured while the limit is halved).
-    pub shrink_slack: f64,
+    /// First probe size, as a fraction of the limit. Doubles (up to 1.0)
+    /// after each accepted probe and resets after a rejected one.
+    pub probe_step: f64,
+    /// An upward probe is kept when the delivered rate rose by at least this
+    /// factor.
+    pub min_gain: f64,
+    /// A downward probe is kept when the delivered rate stayed at or above
+    /// this fraction of the baseline: a lower limit that delivers the same
+    /// is cheaper and queues less.
+    pub down_keep: f64,
+    /// Epochs ignored after a probe's limit takes effect.
+    pub settle_epochs: u32,
+    /// Epochs averaged to judge a probe.
+    pub measure_epochs: u32,
+    /// Epochs to wait before probing, after a change or an accepted probe.
+    pub hold_min: u32,
+    /// Longest wait: the wait doubles after each rejected probe.
+    pub hold_max: u32,
 }
 
 impl Default for LimitCfg {
     fn default() -> Self {
         LimitCfg {
-            tolerance: 2.0,
-            smoothing: 0.2,
-            long_alpha: 0.1,
             min_ttfb_samples: 8,
-            rtprop_max_age: Micros(10_000_000),
-            probe_rtt_min: Micros(200_000),
-            growth_slack: 1.1,
-            shrink_slack: 1.5,
+            probe_step: 0.25,
+            min_gain: 1.05,
+            down_keep: 0.98,
+            settle_epochs: 2,
+            measure_epochs: 3,
+            hold_min: 10,
+            hold_max: 600,
         }
     }
 }
@@ -133,17 +141,6 @@ impl FloorClock {
     }
 }
 
-/// The mode to return to after a floor re-measurement.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Resume {
-    Startup {
-        flat: u32,
-        last_rate: Option<f64>,
-        grown_at: Option<u32>,
-    },
-    Steady,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
     Startup {
@@ -154,14 +151,30 @@ enum Mode {
         grown_at: Option<u32>,
     },
     Steady,
-    ProbeRtt {
-        until: Micros,
-        /// The limit before the halving.
-        restore: u32,
-        /// The halved limit that was published.
-        halved: u32,
-        resume: Resume,
+}
+
+/// Where the steady hill climb is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Phase {
+    /// Wait; probe when `left` reaches one and a baseline exists.
+    Hold { left: u32 },
+    /// A probe's limit is out: ignore its transient.
+    Settle { left: u32, from: u32, dir: Dir },
+    /// Average the delivered rate at the probe's limit.
+    Measure {
+        left: u32,
+        from: u32,
+        dir: Dir,
+        sum: f64,
+        n: u32,
     },
+}
+
+/// Direction of a probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dir {
+    Up,
+    Down,
 }
 
 /// The limit controller.
@@ -170,38 +183,31 @@ pub struct LimitCtl {
     cfg: LimitCfg,
     bounds: KnobBounds,
     mode: Mode,
-    /// Fractional limit state of the steady controller.
-    limit_f: f64,
-    /// Long-term TTFB in microseconds.
-    long: Option<f64>,
-    /// The lowest epoch-median TTFB seen (microseconds): what the endpoint
-    /// does without a queue. Compared with epoch medians, so a heavy tail
-    /// does not read as queueing.
-    ref_ttfb: Option<f64>,
-    /// The lowest epoch median seen during the running floor re-measurement.
-    probe_ref: Option<f64>,
-    /// EWMA of the epoch medians (the reference is the minimum of this, so
-    /// that noise in one epoch does not set a record low).
-    smooth: Option<f64>,
-    /// EWMA of `|ln(median / smoothed median)|`: how much the epoch
-    /// medians scatter without any change of the limit. The queueing
-    /// slacks are widened by it, so that noise (or a stationary mix of fast
-    /// and slow requests) is not read as a queue.
-    disp: f64,
-    /// The scatter including the latest epoch (used from the next one).
-    disp_next: f64,
-    /// The previous epoch's TTFB shift is explained (STARTUP, a floor
-    /// re-measurement or a large limit move): it is no scatter.
-    skip_dev: bool,
-    /// The previous epoch's raw median.
-    prev_raw: Option<f64>,
-    /// When the last floor re-measurement ended: the next one waits for
-    /// `rtprop_max_age` after it, as BBR refreshes its stamp on exit.
-    last_probe_end: Option<Micros>,
+    phase: Phase,
+    /// Smoothed delivered rate at the held limit.
+    base_rate: Option<f64>,
+    /// Usable epochs behind `base_rate`.
+    base_n: u32,
+    /// Current wait between probes (doubles on a rejected probe).
+    hold: u32,
+    /// Current probe size, as a fraction of the limit.
+    step: f64,
+    /// Direction of the next probe: it flips after each rejected probe.
+    dir: Dir,
+    /// The highest limit that was held and measured (zero: not yet known).
+    /// Downward probes never go below half of it, so a rate that is flat for
+    /// reasons other than saturation cannot walk the limit away.
+    best: u32,
+    /// A probe started, ended or was aborted since the last
+    /// [`LimitCtl::take_probe_event`].
+    probe_event: bool,
+    /// The limit this controller left in place at the end of the last epoch:
+    /// a different `limit_now` means the limiter moved it (an AIMD cut).
+    expected: u32,
 }
 
 impl LimitCtl {
-    /// Fewer TTFB samples than this in an epoch decide nothing.
+    /// Fewer TTFB samples than this in an epoch make its median unusable.
     pub fn min_ttfb_samples(&self) -> u32 {
         self.cfg.min_ttfb_samples
     }
@@ -222,22 +228,34 @@ impl LimitCtl {
             cfg,
             bounds,
             mode,
-            limit_f: f64::from(start),
-            long: None,
-            ref_ttfb: None,
-            probe_ref: None,
-            smooth: None,
-            disp: 0.0,
-            disp_next: 0.0,
-            skip_dev: false,
-            prev_raw: None,
-            last_probe_end: None,
+            phase: Phase::Hold { left: cfg.hold_min },
+            base_rate: None,
+            base_n: 0,
+            hold: cfg.hold_min,
+            step: cfg.probe_step,
+            dir: Dir::Up,
+            best: 0,
+            probe_event: false,
+            expected: start,
         }
     }
 
-    /// Whether floor re-measurement is in progress.
+    /// Always false: the controller no longer halves the limit to re-measure
+    /// a latency floor. Kept until the shell's floor handling is removed.
     pub fn in_probe_rtt(&self) -> bool {
-        matches!(self.mode, Mode::ProbeRtt { .. })
+        false
+    }
+
+    /// Whether a probe's limit is out and being judged. Epochs during it are
+    /// moves by design: the stability detector must not read them.
+    pub fn in_probe(&self) -> bool {
+        matches!(self.phase, Phase::Settle { .. } | Phase::Measure { .. })
+    }
+
+    /// Whether a probe started, ended (kept or not) or was aborted since the
+    /// last call: the next epochs still carry its transient.
+    pub fn take_probe_event(&mut self) -> bool {
+        std::mem::take(&mut self.probe_event)
     }
 
     /// Whether STARTUP is still running.
@@ -249,146 +267,63 @@ impl LimitCtl {
         u32::try_from(self.bounds.clamp(v)).unwrap_or(u32::MAX)
     }
 
+    /// Forget the baseline and probe state: conditions changed.
+    fn restart(&mut self) {
+        self.phase = Phase::Hold {
+            left: self.cfg.hold_min,
+        };
+        self.base_rate = None;
+        self.base_n = 0;
+        self.hold = self.cfg.hold_min;
+        self.step = self.cfg.probe_step;
+        self.dir = Dir::Up;
+        self.best = 0;
+    }
+
     /// One epoch.
-    pub fn on_epoch(&mut self, e: &LimitEpoch, now: Micros) -> LimitDecision {
-        let d = self.on_epoch_inner(e, now);
-        self.skip_dev = !matches!(self.mode, Mode::Steady)
-            || matches!(d, LimitDecision::Set { limit, .. }
-            if {
-                let r = f64::from(limit) / f64::from(e.limit_now.max(1));
-                !(0.9..=1.1).contains(&r)
-            });
+    pub fn on_epoch(&mut self, e: &LimitEpoch, _now: Micros) -> LimitDecision {
+        let before = (self.in_probe(),);
+        let d = self.on_epoch_inner(e);
+        if before.0
+            || self.in_probe()
+            || matches!(
+                d,
+                LimitDecision::Set {
+                    reason: Reason::ProbeUp | Reason::ProbeDown | Reason::ProbeRevert,
+                    ..
+                }
+            )
+        {
+            self.probe_event = true;
+        }
+        self.expected = match d {
+            LimitDecision::Set { limit, .. } => limit,
+            LimitDecision::Hold(_) => e.limit_now,
+        };
         d
     }
 
-    fn on_epoch_inner(&mut self, e: &LimitEpoch, now: Micros) -> LimitDecision {
+    fn on_epoch_inner(&mut self, e: &LimitEpoch) -> LimitDecision {
         // 1. Pinned.
         if self.bounds.is_pinned() {
             return LimitDecision::Hold(Reason::Pinned);
         }
-        let short_valid = e
-            .ttfb_short
-            .filter(|s| e.ttfb_samples >= self.cfg.min_ttfb_samples && s.is_finite() && *s > 0.0)
-            .map(|s| {
-                // The scatter used for this epoch's decision excludes this
-                // epoch: a step to a queued level must not widen its own
-                // slack.
-                self.disp = self.disp_next;
-                // Epoch to epoch change of the raw median (not its distance
-                // to the smoothed value, which lags a real shift for many
-                // epochs and would read it as scatter).
-                if let Some(m) = self.prev_raw.filter(|_| !self.skip_dev) {
-                    self.disp_next = 0.8 * self.disp_next + 0.2 * 0.7 * (s / m).ln().abs();
-                }
-                self.prev_raw = Some(s);
-                let v = self.smooth.map_or(s, |m| 0.7 * m + 0.3 * s);
-                self.smooth = Some(v);
-                (s, v)
-            });
-        // 2. Floor re-measurement in progress.
-        if let Mode::ProbeRtt {
-            until,
-            restore,
-            halved,
-            resume,
-        } = self.mode
-        {
-            // The raw median: two epochs are too few for the smoothed value,
-            // which would still carry the queue from before the halving.
-            if let Some((raw, _)) = short_valid {
-                self.probe_ref = Some(self.probe_ref.map_or(raw, |p| p.min(raw)));
-            }
-            if now >= until {
-                // With the limit halved the endpoint is as close to unqueued
-                // as it gets: that median is the new reference (the old one
-                // may be stale after a lasting latency change).
-                if let Some(p) = self.probe_ref.take() {
-                    self.ref_ttfb = Some(p);
-                }
-                self.mode = match resume {
-                    Resume::Startup {
-                        flat,
-                        last_rate,
-                        grown_at,
-                    } => Mode::Startup {
-                        flat,
-                        last_rate,
-                        grown_at,
-                    },
-                    Resume::Steady => Mode::Steady,
-                };
-                self.last_probe_end = Some(now);
-                // The limiter was cut below the halved value (AIMD) or the
-                // epoch saw a throttle: undoing that would fight the cut.
-                // Continue from the real limit.
-                if e.throttled || e.limit_now < halved {
-                    self.limit_f = f64::from(e.limit_now);
-                    return LimitDecision::Hold(Reason::ProbeRttEnd);
-                }
-                let limit = self.clamp(u64::from(restore));
-                self.limit_f = f64::from(limit);
-                if limit == e.limit_now {
-                    return LimitDecision::Hold(Reason::ProbeRttEnd);
-                }
-                return LimitDecision::Set {
-                    limit,
-                    reason: Reason::ProbeRttEnd,
-                };
-            }
-            return LimitDecision::Hold(Reason::ProbeRtt);
-        }
-        // 3. App-limited: no state change.
+        // 2. App-limited: no state change, except that a probe in flight
+        // cannot be judged (and its limit would then stay out unobserved):
+        // back to the limit that was in place.
         if e.backlogged_fraction.is_nan() || e.backlogged_fraction < 0.5 {
+            if let Phase::Settle { from, .. } | Phase::Measure { from, .. } = self.phase {
+                self.phase = Phase::Hold { left: self.hold };
+                if from != e.limit_now {
+                    return LimitDecision::Set {
+                        limit: from,
+                        reason: Reason::ProbeRevert,
+                    };
+                }
+            }
             return LimitDecision::Hold(Reason::AppLimited);
         }
-        if let Some((_, sv)) = short_valid {
-            // The reference is a low quantile of the smoothed medians, not
-            // their all-time minimum: it creeps up (0.1% per epoch) so that
-            // a lucky run of epochs does not set a record that every later
-            // epoch then reads as queueing.
-            self.ref_ttfb = Some(self.ref_ttfb.map_or(sv, |r| (r * 1.001).min(sv)));
-        }
-        // 4. Stale floor: halve for max(1 RTT, 200 ms). Needs a floor, and
-        // not again within `rtprop_max_age` of the last re-measurement even
-        // if the shell keeps reporting a stale age.
-        if let Some(min_rtt) = e.min_rtt
-            && e.min_rtt_age > self.cfg.rtprop_max_age
-            && self
-                .last_probe_end
-                .is_none_or(|t| now.saturating_sub(t) >= self.cfg.rtprop_max_age)
-        {
-            let dur = min_rtt.max(self.cfg.probe_rtt_min);
-            let halved = self.clamp(u64::from(e.limit_now / 2));
-            let resume = match self.mode {
-                Mode::Startup {
-                    flat,
-                    last_rate,
-                    grown_at,
-                } => Resume::Startup {
-                    flat,
-                    last_rate,
-                    grown_at,
-                },
-                _ => Resume::Steady,
-            };
-            self.probe_ref = None;
-            self.mode = Mode::ProbeRtt {
-                until: now.saturating_add(dur),
-                restore: e.limit_now,
-                halved,
-                resume,
-            };
-            self.limit_f = f64::from(halved);
-            return if halved == e.limit_now {
-                LimitDecision::Hold(Reason::ProbeRtt)
-            } else {
-                LimitDecision::Set {
-                    limit: halved,
-                    reason: Reason::ProbeRtt,
-                }
-            };
-        }
-        // 5. STARTUP.
+        // 3. STARTUP.
         if let Mode::Startup {
             flat,
             last_rate,
@@ -397,8 +332,8 @@ impl LimitCtl {
         {
             return self.startup(e, flat, last_rate, grown_at);
         }
-        // 6. Steady state.
-        self.steady(e, short_valid.map(|(_, v)| v))
+        // 4. Steady state.
+        self.steady(e)
     }
 
     fn startup(
@@ -409,7 +344,8 @@ impl LimitCtl {
         grown_at: Option<u32>,
     ) -> LimitDecision {
         if e.throttled {
-            self.leave_startup(e);
+            self.mode = Mode::Steady;
+            self.restart();
             return LimitDecision::Hold(Reason::Throttle);
         }
         let grew = e.utilized
@@ -421,6 +357,7 @@ impl LimitCtl {
             let at_ceiling = u64::from(limit) >= self.bounds.hi;
             if at_ceiling {
                 self.mode = Mode::Steady;
+                self.restart();
             } else {
                 self.mode = Mode::Startup {
                     flat: 0,
@@ -434,7 +371,6 @@ impl LimitCtl {
                     },
                 };
             }
-            self.limit_f = f64::from(limit);
             if limit == e.limit_now {
                 return LimitDecision::Hold(Reason::Startup);
             }
@@ -445,13 +381,13 @@ impl LimitCtl {
         }
         let flat = flat + 1;
         if flat >= 3 {
-            self.leave_startup(e);
+            self.mode = Mode::Steady;
+            self.restart();
             // Drain: the doublings after the last confirmed growth bought
             // nothing but queueing, so return to the limit that did.
             if let Some(back) = grown_at.map(|g| self.clamp(u64::from(g)))
                 && back < e.limit_now
             {
-                self.limit_f = f64::from(back);
                 return LimitDecision::Set {
                     limit: back,
                     reason: Reason::Startup,
@@ -467,61 +403,150 @@ impl LimitCtl {
         LimitDecision::Hold(Reason::Startup)
     }
 
-    fn leave_startup(&mut self, e: &LimitEpoch) {
-        self.mode = Mode::Steady;
-        self.limit_f = f64::from(e.limit_now);
-    }
-
-    fn steady(&mut self, e: &LimitEpoch, smoothed: Option<f64>) -> LimitDecision {
-        let raw = match e.ttfb_short {
-            Some(s) if e.ttfb_samples >= self.cfg.min_ttfb_samples && s.is_finite() && s > 0.0 => s,
-            _ => return LimitDecision::Hold(Reason::NoSamples),
-        };
-        // Smoothed against smoothed: a raw median compared with a (smoothed)
-        // reference reads noise as queueing.
-        let short = smoothed.unwrap_or(raw);
-        // Slack widened by the measured scatter of the epoch medians.
-        let scatter = self.disp.exp();
-        // The real limiter may have moved (AIMD cut): start from it, but
-        // keep the fraction while nobody else has touched the limit.
-        if self.limit_f.round() as u64 != u64::from(e.limit_now) {
-            self.limit_f = f64::from(e.limit_now);
+    /// The steady hill climb.
+    fn steady(&mut self, e: &LimitEpoch) -> LimitDecision {
+        let lim = e.limit_now;
+        // A throttle, or a limit somebody else moved (an AIMD cut): the
+        // baseline no longer describes this limit. Continue from the real
+        // limit; the probes regrow it without needing latency samples.
+        if e.throttled || lim != self.expected {
+            self.restart();
+            return LimitDecision::Hold(if e.throttled {
+                Reason::Throttle
+            } else {
+                Reason::Gradient
+            });
         }
-        let mut long = match self.long {
-            None => short,
-            Some(l) => (1.0 - self.cfg.long_alpha) * l + self.cfg.long_alpha * short,
-        };
-        if long / short > self.cfg.tolerance {
-            long *= 0.95;
-        }
-        self.long = Some(long);
-        let reference = self.ref_ttfb.unwrap_or(short);
-        // The long-term value drifts up with a standing queue, so on its own
-        // the gradient never sees one: anchor to the unqueued reference too.
-        let gradient = (self.cfg.tolerance * long / short)
-            .min(self.cfg.shrink_slack * scatter * reference / short)
-            .clamp(0.5, 1.0);
-        let limit = self.limit_f;
-        // No growth in an epoch that saw a throttle: it would work against
-        // the AIMD cut and the governor.
-        let queueing = short > self.cfg.growth_slack * scatter * reference;
-        let growth = if e.utilized && !e.throttled && !queueing {
-            limit.sqrt()
-        } else {
-            0.0
-        };
-        let new = limit * gradient + growth;
-        self.limit_f = (1.0 - self.cfg.smoothing) * limit + self.cfg.smoothing * new;
-        let published = self.clamp(self.limit_f.round() as u64);
-        self.limit_f = self
-            .limit_f
-            .clamp(self.bounds.lo as f64, self.bounds.hi as f64);
-        if published == e.limit_now {
-            LimitDecision::Hold(Reason::Gradient)
-        } else {
-            LimitDecision::Set {
-                limit: published,
-                reason: Reason::Gradient,
+        let rate = e
+            .delivery_rate
+            .filter(|r| e.utilized && r.is_finite() && *r > 0.0);
+        let hold = LimitDecision::Hold(Reason::Gradient);
+        match self.phase {
+            Phase::Hold { left } => {
+                if let Some(r) = rate {
+                    self.base_rate = Some(self.base_rate.map_or(r, |b| 0.7 * b + 0.3 * r));
+                    self.base_n += 1;
+                    self.best = self.best.max(lim);
+                }
+                if left > 1 {
+                    self.phase = Phase::Hold { left: left - 1 };
+                    return hold;
+                }
+                // Due. A probe needs a utilized limit and a baseline;
+                // otherwise stay due and look again next epoch.
+                if !e.utilized || self.base_n < 2 {
+                    self.phase = Phase::Hold { left: 1 };
+                    return hold;
+                }
+                let dir = self.dir;
+                let frac = match dir {
+                    Dir::Up => self.step,
+                    // Down steps start half as large and never exceed half
+                    // the limit.
+                    Dir::Down => (self.step * 0.5).min(0.5),
+                };
+                let step = (f64::from(lim) * frac).round().max(1.0) as u64;
+                let new = match dir {
+                    Dir::Up => self.clamp(u64::from(lim).saturating_add(step)),
+                    Dir::Down => {
+                        let floor = self.clamp(u64::from(self.best / 2).max(1));
+                        self.clamp(u64::from(lim).saturating_sub(step)).max(floor)
+                    }
+                };
+                let moves = match dir {
+                    Dir::Up => new > lim,
+                    Dir::Down => new < lim,
+                };
+                if !moves {
+                    // Nowhere to go that way: try the other way next time.
+                    self.dir = match dir {
+                        Dir::Up => Dir::Down,
+                        Dir::Down => Dir::Up,
+                    };
+                    self.phase = Phase::Hold { left: self.hold };
+                    return hold;
+                }
+                self.phase = Phase::Settle {
+                    left: self.cfg.settle_epochs.max(1),
+                    from: lim,
+                    dir,
+                };
+                LimitDecision::Set {
+                    limit: new,
+                    reason: match dir {
+                        Dir::Up => Reason::ProbeUp,
+                        Dir::Down => Reason::ProbeDown,
+                    },
+                }
+            }
+            Phase::Settle { left, from, dir } => {
+                self.phase = if left > 1 {
+                    Phase::Settle {
+                        left: left - 1,
+                        from,
+                        dir,
+                    }
+                } else {
+                    Phase::Measure {
+                        left: self.cfg.measure_epochs.max(1),
+                        from,
+                        dir,
+                        sum: 0.0,
+                        n: 0,
+                    }
+                };
+                hold
+            }
+            Phase::Measure {
+                left,
+                from,
+                dir,
+                sum,
+                n,
+            } => {
+                let (sum, n) = rate.map_or((sum, n), |r| (sum + r, n + 1));
+                if left > 1 {
+                    self.phase = Phase::Measure {
+                        left: left - 1,
+                        from,
+                        dir,
+                        sum,
+                        n,
+                    };
+                    return hold;
+                }
+                let mean = (n >= 2).then(|| sum / f64::from(n));
+                let gain = mean.zip(self.base_rate).map(|(m, b)| m / b);
+                let need = match dir {
+                    Dir::Up => self.cfg.min_gain,
+                    Dir::Down => self.cfg.down_keep,
+                };
+                if let Some(g) = gain
+                    && g >= need
+                {
+                    // Kept: probe further the same way, and faster.
+                    self.base_rate = mean;
+                    self.step = (self.step * 2.0).min(1.0);
+                    self.hold = self.cfg.hold_min;
+                    self.phase = Phase::Hold { left: 1 };
+                    return hold;
+                }
+                // No gain, or nothing to judge by: back to the limit that
+                // was in place, and wait twice as long next time.
+                self.step = self.cfg.probe_step;
+                self.dir = match dir {
+                    Dir::Up => Dir::Down,
+                    Dir::Down => Dir::Up,
+                };
+                self.hold = (self.hold * 2).min(self.cfg.hold_max);
+                self.phase = Phase::Hold { left: self.hold };
+                if from == lim {
+                    return hold;
+                }
+                LimitDecision::Set {
+                    limit: from,
+                    reason: Reason::ProbeRevert,
+                }
             }
         }
     }
@@ -576,99 +601,6 @@ mod tests {
                 LimitDecision::Hold(Reason::Gradient)
             );
         }
-    }
-
-    #[test]
-    fn sqrt_growth_when_utilized_and_ttfb_flat() {
-        let mut c = steady_ctl(100, B);
-        // limit' = 0.8 L + 0.2 (L + sqrt L) = L + 0.2 sqrt L = 102 at L = 100.
-        let d = c.on_epoch(&ep(100), Micros(0));
-        assert_eq!(
-            d,
-            LimitDecision::Set {
-                limit: 102,
-                reason: Reason::Gradient
-            }
-        );
-        // Keeps climbing while flat.
-        let mut cur = 102;
-        for i in 1..20 {
-            let d = c.on_epoch(&ep(cur), Micros(i * 1_000_000));
-            if let LimitDecision::Set { limit, .. } = d {
-                assert!(limit > cur);
-                cur = limit;
-            }
-        }
-        assert!(cur > 110);
-    }
-
-    #[test]
-    fn gradient_halves_at_most_per_epoch() {
-        let mut c = steady_ctl(100, B);
-        // Warm the long-term TTFB at 50 ms, then a 100x spike.
-        for i in 0..10 {
-            c.on_epoch(&ep(100), Micros(i));
-        }
-        let mut e = ep(100);
-        e.ttfb_short = Some(5_000_000.0);
-        e.utilized = false;
-        let l = set_of(c.on_epoch(&e, Micros(100)));
-        // new >= 0.5 L, smoothing 0.2: limit' >= 0.9 L.
-        assert!((90..100).contains(&l), "{l}");
-    }
-
-    #[test]
-    fn ttfb_inflation_above_tolerance_shrinks_the_limit() {
-        let mut c = steady_ctl(100, B);
-        for i in 0..20 {
-            c.on_epoch(&ep(100), Micros(i));
-        }
-        let mut cur = 100;
-        let mut e = ep(cur);
-        e.ttfb_short = Some(250_000.0); // 5x the long-term value
-        e.utilized = false;
-        for i in 0..10 {
-            e.limit_now = cur;
-            let d = c.on_epoch(&e, Micros(1000 + i));
-            if let LimitDecision::Set { limit, .. } = d {
-                assert!(limit < cur);
-                cur = limit;
-            }
-        }
-        assert!(cur < 90, "{cur}");
-        // Inflation below the tolerance (1.5x) does not shrink.
-        let mut c = steady_ctl(100, B);
-        for i in 0..20 {
-            c.on_epoch(&ep(100), Micros(i));
-        }
-        let mut e = ep(100);
-        e.ttfb_short = Some(75_000.0);
-        e.utilized = false;
-        assert_eq!(
-            c.on_epoch(&e, Micros(99)),
-            LimitDecision::Hold(Reason::Gradient)
-        );
-    }
-
-    #[test]
-    fn needs_eight_ttfb_samples() {
-        let mut c = steady_ctl(100, B);
-        let mut e = ep(100);
-        e.ttfb_samples = 7;
-        assert_eq!(
-            c.on_epoch(&e, Micros(0)),
-            LimitDecision::Hold(Reason::NoSamples)
-        );
-        e.ttfb_samples = 8;
-        assert!(matches!(
-            c.on_epoch(&e, Micros(1)),
-            LimitDecision::Set { .. }
-        ));
-        e.ttfb_short = None;
-        assert_eq!(
-            c.on_epoch(&e, Micros(2)),
-            LimitDecision::Hold(Reason::NoSamples)
-        );
     }
 
     #[test]
@@ -748,27 +680,6 @@ mod tests {
     }
 
     #[test]
-    fn steady_does_not_grow_when_ttfb_is_inflated_over_the_reference() {
-        let mut c = steady_ctl(100, B);
-        // Unqueued: 40 ms.
-        let mut e = ep(100);
-        e.ttfb_short = Some(40_000.0);
-        c.on_epoch(&e, Micros(0));
-        // Now the median is at 2x: there is a queue.
-        e.ttfb_short = Some(80_000.0);
-        let mut cur = 100;
-        for i in 1..30 {
-            e.limit_now = cur;
-            let d = c.on_epoch(&e, Micros(i * 1_000_000));
-            if let LimitDecision::Set { limit, .. } = d {
-                assert!(limit < cur, "grew at epoch {i}: {d:?}");
-                cur = limit;
-            }
-        }
-        assert!(cur < 100, "a standing queue shrinks the limit: {cur}");
-    }
-
-    #[test]
     fn floor_clock_can_be_rebased_above_the_old_floor() {
         let mut f = FloorClock::default();
         f.observe(Micros(50_000), Micros(1_000_000));
@@ -819,242 +730,6 @@ mod tests {
     }
 
     #[test]
-    fn stale_min_rtt_halves_for_at_least_200ms_then_restores() {
-        let mut c = steady_ctl(64, B);
-        let mut e = ep(64);
-        e.min_rtt_age = Micros(10_000_001);
-        e.min_rtt = Some(Micros(30_000));
-        let t0 = Micros(50_000_000);
-        assert_eq!(
-            c.on_epoch(&e, t0),
-            LimitDecision::Set {
-                limit: 32,
-                reason: Reason::ProbeRtt
-            }
-        );
-        assert!(c.in_probe_rtt());
-        // Still halved before 200 ms are over, whatever the epoch says.
-        e.limit_now = 32;
-        e.backlogged_fraction = 0.0;
-        assert_eq!(
-            c.on_epoch(&e, Micros(t0.0 + 199_999)),
-            LimitDecision::Hold(Reason::ProbeRtt)
-        );
-        assert_eq!(
-            c.on_epoch(&e, Micros(t0.0 + 200_000)),
-            LimitDecision::Set {
-                limit: 64,
-                reason: Reason::ProbeRttEnd
-            }
-        );
-        assert!(!c.in_probe_rtt());
-        // A long RTT stretches the hold.
-        let mut c = steady_ctl(64, B);
-        let mut e = ep(64);
-        e.min_rtt_age = Micros(11_000_000);
-        e.min_rtt = Some(Micros(500_000));
-        c.on_epoch(&e, t0);
-        e.limit_now = 32;
-        assert_eq!(
-            c.on_epoch(&e, Micros(t0.0 + 499_999)),
-            LimitDecision::Hold(Reason::ProbeRtt)
-        );
-        assert!(matches!(
-            c.on_epoch(&e, Micros(t0.0 + 500_000)),
-            LimitDecision::Set { limit: 64, .. }
-        ));
-    }
-
-    #[test]
-    fn halving_respects_the_floor() {
-        let b = KnobBounds { lo: 8, hi: 256 };
-        let mut c = steady_ctl(10, b);
-        let mut e = ep(10);
-        e.min_rtt_age = Micros(20_000_000);
-        assert_eq!(
-            c.on_epoch(&e, Micros(0)),
-            LimitDecision::Set {
-                limit: 8,
-                reason: Reason::ProbeRtt
-            }
-        );
-    }
-
-    #[test]
-    fn starts_from_the_real_limit_after_an_aimd_cut() {
-        let mut c = steady_ctl(100, B);
-        let d = c.on_epoch(&ep(100), Micros(0));
-        assert_eq!(set_of(d), 102);
-        // AIMD halves the limiter; the controller continues from 51, not 102.
-        let d = c.on_epoch(&ep(51), Micros(1));
-        let l = set_of(d);
-        assert!((51..=52).contains(&l), "{l}");
-    }
-
-    #[test]
-    fn app_limited_epoch_holds_before_the_stale_rtt_rule() {
-        let mut c = steady_ctl(64, B);
-        let mut e = ep(64);
-        e.backlogged_fraction = 0.49;
-        e.min_rtt_age = Micros(99_000_000);
-        assert_eq!(
-            c.on_epoch(&e, Micros(0)),
-            LimitDecision::Hold(Reason::AppLimited)
-        );
-        assert!(!c.in_probe_rtt());
-    }
-
-    #[test]
-    fn stable_under_noise() {
-        let mut rng = TuneRng::new(11);
-        let mut c = steady_ctl(256, B);
-        let mut cur = 256u32;
-        for i in 0..1000u64 {
-            let mut e = ep(cur);
-            let noise = 1.0 + 0.1 * super::super::synth::gauss(&mut rng);
-            e.ttfb_short = Some(50_000.0 * noise.max(0.05));
-            if let LimitDecision::Set { limit, .. } = c.on_epoch(&e, Micros(i * 100_000)) {
-                let ratio = (f64::from(limit) / f64::from(cur)).ln().abs();
-                assert!(ratio < 1.05f64.ln(), "{cur} -> {limit}");
-                cur = limit;
-            }
-        }
-    }
-
-    fn stale(mut e: LimitEpoch) -> LimitEpoch {
-        e.min_rtt_age = Micros(20_000_000);
-        e
-    }
-
-    #[test]
-    fn probe_rtt_runs_at_most_once_per_max_age_even_if_the_age_stays_stale() {
-        let mut c = steady_ctl(64, B);
-        let mut cur = 64u32;
-        let mut entries = 0;
-        let mut below = 0;
-        // 100 ms epochs for 30 s with a permanently stale floor.
-        for i in 0..300u64 {
-            let mut e = stale(ep(cur));
-            e.ttfb_samples = 0;
-            match c.on_epoch(&e, Micros(50_000_000 + i * 100_000)) {
-                LimitDecision::Set { limit, reason } => {
-                    if reason == Reason::ProbeRtt {
-                        entries += 1;
-                    }
-                    cur = limit;
-                }
-                LimitDecision::Hold(_) => {}
-            }
-            if cur < 64 {
-                below += 1;
-            }
-        }
-        // 30 s at one probe per 10 s: at most 3 entries (the first at once),
-        // each 200 ms, so at most ~6 epochs below the limit per probe.
-        assert!(entries <= 3, "{entries} ProbeRtt entries");
-        assert!(below <= 3 * 3, "{below} epochs below 64");
-        assert_eq!(cur, 64);
-    }
-
-    #[test]
-    fn stale_age_without_a_min_rtt_never_probes() {
-        let mut c = steady_ctl(64, B);
-        for i in 0..50u64 {
-            let mut e = stale(ep(64));
-            e.min_rtt = None;
-            assert!(!matches!(
-                c.on_epoch(&e, Micros(i * 1_000_000)),
-                LimitDecision::Set {
-                    reason: Reason::ProbeRtt,
-                    ..
-                }
-            ));
-            assert!(!c.in_probe_rtt());
-        }
-    }
-
-    fn enter_probe_rtt(c: &mut LimitCtl, limit: u32, t0: Micros) {
-        let d = c.on_epoch(&stale(ep(limit)), t0);
-        assert_eq!(
-            d,
-            LimitDecision::Set {
-                limit: limit / 2,
-                reason: Reason::ProbeRtt
-            }
-        );
-    }
-
-    #[test]
-    fn probe_rtt_end_keeps_an_aimd_cut_made_during_the_probe() {
-        let mut c = steady_ctl(64, B);
-        let t0 = Micros(50_000_000);
-        enter_probe_rtt(&mut c, 64, t0);
-        // AIMD cut the limiter to 8 while probing, and the epoch saw a throttle.
-        let mut e = ep(8);
-        e.throttled = true;
-        let d = c.on_epoch(&e, Micros(t0.0 + 300_000));
-        assert_eq!(d, LimitDecision::Hold(Reason::ProbeRttEnd));
-        assert!(!c.in_probe_rtt());
-        // Steady state continues from the real limit.
-        let l = match c.on_epoch(&ep(8), Micros(t0.0 + 400_000)) {
-            LimitDecision::Set { limit, .. } => limit,
-            LimitDecision::Hold(_) => 8,
-        };
-        assert!((8..=9).contains(&l), "{l}");
-    }
-
-    #[test]
-    fn probe_rtt_end_does_not_restore_over_a_throttled_epoch() {
-        let mut c = steady_ctl(64, B);
-        let t0 = Micros(50_000_000);
-        enter_probe_rtt(&mut c, 64, t0);
-        let mut e = ep(32);
-        e.throttled = true;
-        assert_eq!(
-            c.on_epoch(&e, Micros(t0.0 + 300_000)),
-            LimitDecision::Hold(Reason::ProbeRttEnd)
-        );
-    }
-
-    #[test]
-    fn probe_rtt_end_with_the_limit_already_restored_holds() {
-        let mut c = steady_ctl(64, B);
-        let t0 = Micros(50_000_000);
-        enter_probe_rtt(&mut c, 64, t0);
-        assert_eq!(
-            c.on_epoch(&ep(64), Micros(t0.0 + 300_000)),
-            LimitDecision::Hold(Reason::ProbeRttEnd)
-        );
-    }
-
-    #[test]
-    fn probe_rtt_during_startup_returns_to_startup() {
-        let mut c = LimitCtl::new(4, B, LimitCfg::default());
-        let t0 = Micros(50_000_000);
-        // A stale floor on the very first epoch: halve (4 -> 2) ...
-        assert_eq!(
-            c.on_epoch(&stale(ep(4)), t0),
-            LimitDecision::Set {
-                limit: 2,
-                reason: Reason::ProbeRtt
-            }
-        );
-        // ... restore at the end ...
-        assert_eq!(
-            c.on_epoch(&ep(2), Micros(t0.0 + 300_000)),
-            LimitDecision::Set {
-                limit: 4,
-                reason: Reason::ProbeRttEnd
-            }
-        );
-        // ... and STARTUP is still running.
-        assert!(c.in_startup());
-        let mut e = ep(4);
-        e.delivery_rate = Some(1e6);
-        assert_eq!(set_of(c.on_epoch(&e, Micros(t0.0 + 400_000))), 8);
-    }
-
-    #[test]
     fn startup_zero_delivery_rate_is_not_growth() {
         let mut c = LimitCtl::new(4, B, LimitCfg::default());
         let mut e = ep(4);
@@ -1079,20 +754,6 @@ mod tests {
     }
 
     #[test]
-    fn no_growth_in_an_epoch_with_a_throttle() {
-        let mut c = steady_ctl(100, B);
-        let mut e = ep(100);
-        e.throttled = true;
-        // Flat TTFB, utilized, but throttled: no sqrt growth.
-        match c.on_epoch(&e, Micros(0)) {
-            LimitDecision::Hold(_) => {}
-            LimitDecision::Set { limit, .. } => assert!(limit <= 100, "{limit}"),
-        }
-    }
-
-    // ----- the min-RTT age contract -----
-
-    #[test]
     fn floor_clock_ages_from_the_last_time_the_minimum_was_matched() {
         let mut f = FloorClock::default();
         assert_eq!(f.min(), None);
@@ -1109,57 +770,294 @@ mod tests {
         assert_eq!(f.min(), Some(Micros(30_000)));
     }
 
-    #[test]
-    fn floor_remeasurement_happens_after_ten_seconds_of_inflated_rtt() {
-        use crate::stats::{OpKind, PriceClass};
-        use crate::tune::estimate::Estimators;
-        use crate::tune::observe::{Observation, Signal};
-        let head = |issued: u64, ttfb: u64| Observation {
-            issued_at: Micros(issued),
-            at: Micros(issued + ttfb),
-            op: OpKind::Info,
-            class: PriceClass::Get,
-            ok: true,
-            signal: Signal::None,
-            retry_after: None,
-            ttfb: Some(Micros(ttfb)),
-            bytes_in: 0,
-            bytes_out: 0,
-            in_flight_at_issue: 8,
-            limit_at_issue: 8,
-            waiter: true,
-        };
-        let mut est = Estimators::new(Micros(100_000));
-        let mut floor = FloorClock::default();
-        let mut c = steady_ctl(64, B);
-        // One uncongested sample, then 15 s of queue-inflated ones.
-        est.observe(&head(0, 20_000), false);
-        floor.observe(Micros(20_000), Micros(20_000));
-        let mut probed_at = None;
-        for i in 1..150u64 {
-            let t = i * 100_000;
-            est.observe(&head(t, 80_000), false);
-            floor.observe(Micros(80_000), Micros(t + 80_000));
-            let now = Micros(t + 80_000);
-            let snap = est.snapshot();
-            // The windowed estimator forgets the old floor: its age never
-            // exceeds its 10 s window, so it cannot drive ProbeRtt itself.
-            assert!(snap.rtprop_age.unwrap() <= Micros(10_000_000));
-            let mut e = ep(64);
-            e.min_rtt = floor.min();
-            e.min_rtt_age = floor.age(now);
-            if let LimitDecision::Set {
-                reason: Reason::ProbeRtt,
-                ..
-            } = c.on_epoch(&e, now)
-            {
-                probed_at = Some(now);
-                break;
+    // ----- the steady controller steers by delivered throughput -----
+
+    /// A plant whose delivered rate follows the limit up to a knee.
+    struct Plant {
+        per_conn: f64,
+        cap: f64,
+        /// Above this limit the rate falls by `slope` per knee of excess.
+        decline_above: Option<(u32, f64)>,
+    }
+
+    impl Plant {
+        fn knee(knee: u32) -> Self {
+            Plant {
+                per_conn: 1e6,
+                cap: f64::from(knee) * 1e6,
+                decline_above: None,
             }
         }
-        let at = probed_at.expect("no floor re-measurement");
-        assert!(at > Micros(10_020_000), "{at:?}");
-        assert!(at < Micros(10_300_000), "{at:?}");
+
+        fn rate(&self, l: u32) -> f64 {
+            let mut r = (f64::from(l) * self.per_conn).min(self.cap);
+            if let Some((k, slope)) = self.decline_above
+                && l > k
+            {
+                r *= (1.0 - slope * f64::from(l - k) / f64::from(k)).max(0.1);
+            }
+            r
+        }
+    }
+
+    struct Trace {
+        limits: Vec<u32>,
+        rates: Vec<f64>,
+    }
+
+    /// Closed loop: each epoch the plant reports its rate (3% noise) at the
+    /// current limit; `hook` may rewrite the epoch or cut the limit (the
+    /// limiter's own AIMD). Returns the limit and the ideal-rate series.
+    fn run(
+        c: &mut LimitCtl,
+        plant: &Plant,
+        start: u32,
+        epochs: u64,
+        seed: u64,
+        mut hook: impl FnMut(u64, &mut LimitEpoch, &mut u32),
+    ) -> Trace {
+        let mut rng = TuneRng::new(seed);
+        let mut cur = start;
+        let mut t = Trace {
+            limits: vec![],
+            rates: vec![],
+        };
+        for i in 0..epochs {
+            let mut e = ep(cur);
+            hook(i, &mut e, &mut cur);
+            e.limit_now = cur;
+            let noise = 1.0 + 0.03 * super::super::synth::gauss(&mut rng);
+            let r = plant.rate(cur) * noise.max(0.1);
+            e.delivery_rate.get_or_insert(r);
+            if e.delivery_rate == Some(1e8) {
+                e.delivery_rate = Some(r);
+            }
+            if let LimitDecision::Set { limit, .. } = c.on_epoch(&e, Micros(i * 100_000)) {
+                cur = limit;
+            }
+            t.limits.push(cur);
+            t.rates.push(plant.rate(cur));
+        }
+        t
+    }
+
+    fn no_hook(_: u64, _: &mut LimitEpoch, _: &mut u32) {}
+
+    #[test]
+    fn climbs_to_the_knee_and_holds() {
+        for seed in 0..8 {
+            let mut c = steady_ctl(4, B);
+            let t = run(&mut c, &Plant::knee(40), 4, 1500, seed, no_hook);
+            let last = *t.limits.last().unwrap();
+            assert!((34..=80).contains(&last), "seed {seed}: ended at {last}");
+            let low = t.limits[600..].iter().min().unwrap();
+            assert!(*low >= 32, "seed {seed}: fell to {low}");
+        }
+    }
+
+    #[test]
+    fn startup_then_steady_reaches_the_knee() {
+        let mut c = LimitCtl::new(4, B, LimitCfg::default());
+        let t = run(&mut c, &Plant::knee(40), 4, 1500, 3, no_hook);
+        let last = *t.limits.last().unwrap();
+        assert!((32..=80).contains(&last), "ended at {last}");
+    }
+
+    #[test]
+    fn a_plateau_is_probed_ever_more_rarely_and_never_far() {
+        let mut c = steady_ctl(40, B);
+        let t = run(&mut c, &Plant::knee(40), 40, 4000, 5, no_hook);
+        let max = *t.limits.iter().max().unwrap();
+        assert!(max <= 80, "crept to {max}");
+        let probes = |s: &[u32]| s.windows(2).filter(|w| w[1] > w[0]).count();
+        let early = probes(&t.limits[..2000]);
+        let late = probes(&t.limits[2000..]);
+        assert!(
+            late <= early,
+            "probing did not back off: {early} then {late}"
+        );
+    }
+
+    #[test]
+    fn bimodal_ttfb_does_not_collapse_the_limit() {
+        // F-a1a-5: a stationary mix of 5 ms and 60 ms operations makes the
+        // epoch median jump 12x. Nothing queues; the limit must not move.
+        for seed in 0..6 {
+            let mut c = steady_ctl(64, B);
+            let mut mix = TuneRng::new(100 + seed);
+            let t = run(&mut c, &Plant::knee(64), 64, 1500, seed, |_, e, _| {
+                e.ttfb_short = Some(if mix.unit() < 0.5 { 5_000.0 } else { 60_000.0 });
+            });
+            let low = *t.limits.iter().min().unwrap();
+            assert!(low >= 56, "seed {seed}: collapsed to {low}");
+            let got: f64 = t.rates.iter().sum();
+            assert!(got >= 0.95 * 64e6 * 1500.0, "seed {seed}: {got}");
+        }
+    }
+
+    #[test]
+    fn regrows_after_a_cut_without_any_ttfb_samples() {
+        // F-a1a-7: long requests leave an epoch with no first-byte samples.
+        // Growth must not depend on them.
+        let mut c = steady_ctl(40, B);
+        let t = run(&mut c, &Plant::knee(40), 40, 700, 9, |i, e, cur| {
+            e.ttfb_short = None;
+            e.ttfb_samples = 0;
+            if i == 50 {
+                *cur = 1;
+            }
+        });
+        let last = *t.limits.last().unwrap();
+        assert!(last >= 32, "stuck at {last}");
+    }
+
+    #[test]
+    fn a_cut_by_the_limiter_is_followed_not_fought() {
+        let mut c = steady_ctl(100, B);
+        let t = run(&mut c, &Plant::knee(100), 100, 80, 2, |i, _, cur| {
+            if i == 30 {
+                *cur = 20;
+            }
+        });
+        // Right after the cut the controller never undoes it in one jump.
+        assert!(
+            t.limits[31..36].iter().all(|l| *l <= 40),
+            "{:?}",
+            &t.limits[28..40]
+        );
+        assert!(t.limits[31..].iter().all(|l| *l >= 20));
+    }
+
+    #[test]
+    fn a_throttled_epoch_holds_and_pauses_probing() {
+        let mut c = steady_ctl(40, B);
+        for i in 0..4 {
+            c.on_epoch(&ep(40), Micros(i));
+        }
+        let mut e = ep(40);
+        e.throttled = true;
+        assert_eq!(
+            c.on_epoch(&e, Micros(10)),
+            LimitDecision::Hold(Reason::Throttle)
+        );
+        for i in 0..5 {
+            let d = c.on_epoch(&ep(40), Micros(11 + i));
+            assert!(matches!(d, LimitDecision::Hold(_)), "probed at {i}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn a_probe_that_loses_rate_is_reverted() {
+        let plant = Plant {
+            per_conn: 1e6,
+            cap: 30e6,
+            decline_above: Some((30, 0.5)),
+        };
+        let mut c = steady_ctl(30, B);
+        let t = run(&mut c, &plant, 30, 1500, 4, no_hook);
+        let last = *t.limits.last().unwrap();
+        assert!((28..=33).contains(&last), "ended at {last}");
+    }
+
+    #[test]
+    fn a_rate_drop_from_a_mix_shift_does_not_cut_the_limit() {
+        let mut c = steady_ctl(40, B);
+        let t = run(&mut c, &Plant::knee(40), 40, 900, 6, |i, e, _| {
+            if i >= 300 {
+                e.delivery_rate = Some(0.4 * 40e6);
+            }
+        });
+        // The rate no longer depends on the limit, so a lower limit is as
+        // good as the old one: it may walk down, but never below half.
+        let at_shift = t.limits[299];
+        let low = *t.limits[300..].iter().min().unwrap();
+        assert!(low >= at_shift / 2, "cut from {at_shift} to {low}");
+    }
+
+    #[test]
+    fn an_overshoot_is_walked_back_toward_the_knee() {
+        // STARTUP can overshoot a knee when the ceiling is the next double.
+        let mut c = steady_ctl(64, KnobBounds { lo: 1, hi: 64 });
+        let t = run(&mut c, &Plant::knee(32), 64, 2000, 8, no_hook);
+        let last = *t.limits.last().unwrap();
+        assert!((32..=50).contains(&last), "ended at {last}");
+        assert!(
+            t.limits.iter().all(|l| *l >= 32),
+            "went below half the best"
+        );
+    }
+
+    #[test]
+    fn a_downward_probe_that_loses_rate_is_reverted() {
+        let mut c = steady_ctl(40, B);
+        let t = run(&mut c, &Plant::knee(40), 40, 3000, 12, no_hook);
+        let low = *t.limits[500..].iter().min().unwrap();
+        assert!(low >= 34, "settled below the knee: {low}");
+    }
+
+    #[test]
+    fn an_app_limited_epoch_ends_a_probe_at_the_old_limit() {
+        let mut c = steady_ctl(40, B);
+        let plant = Plant::knee(100);
+        let mut cur = 40;
+        let mut probed = false;
+        for i in 0..100u64 {
+            let mut e = ep(cur);
+            e.delivery_rate = Some(plant.rate(cur));
+            if probed {
+                e.backlogged_fraction = 0.1;
+            }
+            if let LimitDecision::Set { limit, reason } = c.on_epoch(&e, Micros(i)) {
+                if probed {
+                    assert_eq!((limit, reason), (40, Reason::ProbeRevert));
+                    return;
+                }
+                probed = limit > cur;
+                cur = limit;
+            }
+        }
+        panic!("no probe, or no revert");
+    }
+
+    #[test]
+    fn an_unused_limit_never_grows() {
+        let mut c = steady_ctl(40, B);
+        let t = run(&mut c, &Plant::knee(100), 40, 500, 1, |_, e, _| {
+            e.utilized = false;
+        });
+        assert!(t.limits.iter().all(|l| *l == 40));
+    }
+
+    #[test]
+    fn an_inconclusive_probe_is_reverted() {
+        let mut c = steady_ctl(40, B);
+        let plant = Plant::knee(100);
+        let mut cur = 40;
+        let mut probed_from = None;
+        let mut reverted = false;
+        for i in 0..200u64 {
+            let mut e = ep(cur);
+            e.limit_now = cur;
+            e.delivery_rate = Some(plant.rate(cur));
+            // Once a probe is out, the application goes quiet.
+            if probed_from.is_some() {
+                e.utilized = false;
+            }
+            match c.on_epoch(&e, Micros(i * 100_000)) {
+                LimitDecision::Set { limit, .. } => {
+                    if probed_from.is_none() && limit > cur {
+                        probed_from = Some(cur);
+                    } else if Some(limit) == probed_from {
+                        reverted = true;
+                        break;
+                    }
+                    cur = limit;
+                }
+                LimitDecision::Hold(_) => {}
+            }
+        }
+        assert!(probed_from.is_some(), "never probed");
+        assert!(reverted, "never reverted");
     }
 
     fn arb_epoch() -> impl Strategy<Value = LimitEpoch> {
