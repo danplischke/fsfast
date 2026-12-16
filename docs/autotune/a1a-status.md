@@ -7,6 +7,37 @@ attached; 5 attaches the three loops (throttle governor, per-endpoint
 limiter, readahead maximum) to live traffic; 6 is the DST world, oracles and
 mutants.
 
+## Controller change (2026-12-16, after the final gate)
+
+The limit controller (loop 2) was replaced: it steered by the epoch's
+median TTFB (Gradient2-style) and now steers by delivered throughput (a hill
+climb that probes up and down and keeps a probe only if the rate says so;
+PLAN §4.9 loop 2). Why: the gate's F-a1a-5 (a mix of fast and slow
+operations cut the limit from 64 to 1, 6% to 12% of the defaults'
+throughput) and F-a1a-7 (no regrowth without first-byte samples) were the
+same flaw: latency is the wrong signal for these endpoints. Both are fixed
+by construction and by new tests (`limit.rs`: `bimodal_ttfb_does_not_collapse_the_limit`,
+`regrows_after_a_cut_without_any_ttfb_samples`, `climbs_to_the_knee_and_holds`,
+`an_overshoot_is_walked_back_toward_the_knee`, `a_chain_of_down_probes_cannot_lose_more_than_the_tolerance`
+and others; they failed on the old controller).
+
+Side changes: no more floor re-measurement by halving the limit (the floor
+moves passively); probe moves are kept out of the stability detector; the
+decision ring holds 1024; the stale mutants were regenerated; the DST
+oracles exempt probe moves and bound them.
+
+Measured after the change: engine, http-transport and sim tests pass; the
+`tune` world over 400 seeds (`--seed-base a1a-newctl`) has 2 failing seeds
+(both `[tune-regret]`, a `BadStart` run that stays 18% to 20% above the
+defaults' cost, the F-a1a-1 shape) against 9 with the first version of the
+new controller; 46 further seeds carry the known F-a1a-1 demotion. Not
+re-run after the change: the 2000-seed sweep, `tune-strict`, the Python
+suite, and real networks. Known weaknesses of the new controller: a plateau
+is probed (the waits double up to 600 epochs) and noise can move the limit
+by a probe step; small real gains (under about 2%) are not detected, so a
+slowly rising plateau is climbed only by chance; probes dip the limit for
+about six epochs.
+
 ## Final gate (2026-12-16)
 
 Independent re-run of every check on the tree at `ec5b502` (the fix round

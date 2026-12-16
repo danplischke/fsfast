@@ -1,13 +1,13 @@
 Mutant: tune-limit-never-grows
 Tier: simulator
 Source: A1a-6, reviewer finding (a broken controller passed the world)
-What: the limit controller never grows the limit (STARTUP and the gradient's additive term are off) while the tuner owns growth: any limit the limiter cut or the start left low stays there, and the tuned run falls behind the defaults
-Check: dst tune 150 [tune-regret]
+What: the limit controller never grows the limit (STARTUP's doubling and the hill climb's upward probes are off) while the tuner owns growth: any limit the limiter cut or the start left low stays there, and the tuned run falls behind the defaults
+Check: test fsfast-engine --lib tune::limit::tests::climbs_to_the_knee_and_holds
 
---- a/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 03:36:21.113947787 +0000
-+++ b/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 03:36:21.114227031 +0000
-@@ -412,7 +412,7 @@
-             self.leave_startup(e);
+--- a/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 15:54:45.133797379 +0000
++++ b/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 15:54:45.133917711 +0000
+@@ -366,7 +366,7 @@
+             self.restart();
              return LimitDecision::Hold(Reason::Throttle);
          }
 -        let grew = e.utilized
@@ -15,12 +15,12 @@ Check: dst tune 150 [tune-regret]
              // A zero rate (a stalled or all-failing endpoint) is no growth.
              && e.delivery_rate
                  .is_some_and(|r| r.is_finite() && r > 0.0 && last_rate.is_none_or(|l| r >= 1.25 * l));
-@@ -505,7 +505,7 @@
-         // No growth in an epoch that saw a throttle: it would work against
-         // the AIMD cut and the governor.
-         let queueing = short > self.cfg.growth_slack * scatter * reference;
--        let growth = if e.utilized && !e.throttled && !queueing {
-+        let growth = if false && e.utilized && !e.throttled && !queueing { // MUTANT: never grows
-             limit.sqrt()
-         } else {
-             0.0
+@@ -466,7 +466,7 @@
+                 let step = (f64::from(lim) * frac).round().max(1.0) as u64;
+                 self.probe_frac = step as f64 / f64::from(lim.max(1));
+                 let new = match dir {
+-                    Dir::Up => self.clamp(u64::from(lim).saturating_add(step)),
++                    Dir::Up => lim, // MUTANT: an upward probe never goes up
+                     Dir::Down => {
+                         let floor = self.clamp(u64::from(self.best / 2).max(1));
+                         self.clamp(u64::from(lim).saturating_sub(step)).max(floor)

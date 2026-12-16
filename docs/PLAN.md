@@ -479,7 +479,7 @@ never probed on their own.
 
 | Knob | Backends (option names) | Default today | Adaptive today? | What the tuner will do | Level |
 |---|---|---|---|---|---|
-| Concurrent requests per endpoint (**owner of total in-flight requests**) | S3/GCS/Azure/HTTP: `limit_per_host`, S3 `config_kwargs.max_pool_connections` (`crates/fsfast-http-transport/src/config.rs:390`, `crates/fsfast-s3/src/options.rs:325`) | AIMD starts at 16 (`config.rs:49`), capped at 64 (`:46`) | Yes: loss-based AIMD per host, per client | Move the limiter into the per-endpoint registry so instances share it; keep learned state when an idle entry is evicted. Add a utilization-gated latency-gradient decrease based on TTFB. Throttle governor in front of it | 1 |
+| Concurrent requests per endpoint (**owner of total in-flight requests**) | S3/GCS/Azure/HTTP: `limit_per_host`, S3 `config_kwargs.max_pool_connections` (`crates/fsfast-http-transport/src/config.rs:390`, `crates/fsfast-s3/src/options.rs:325`) | AIMD starts at 16 (`config.rs:49`), capped at 64 (`:46`) | Yes: loss-based AIMD per host, per client | Move the limiter into the per-endpoint registry so instances share it; keep learned state when an idle entry is evicted. Add a utilization-gated throughput hill climb (probe up and down on the delivered rate). Throttle governor in front of it | 1 |
 | Throttle recovery / adaptive retry | S3 `retries.mode` (accepted, **ignored**: `crates/fsfast-s3/src/options.rs:407`); GCS retry delays (`crates/fsfast-gcs/src/options.rs:150-156`) | Retry with full jitter, 100 ms–20 s (`crates/fsfast-engine/src/retry.rs:43-50`); `Retry-After` honoured | Partly: one AIMD cut per decrease generation | Token-bucket rate governor with CUBIC-style recovery and a time-based epoch. Makes `retries.mode="adaptive"` real | 1 |
 | HTTP connections per host (h2) | `http2` (`config.rs:213`, on by default); GCS and Azure negotiate h2 by ALPN | One h2 connection per host carries all streams | No | For h2 endpoints, the number of h2 connections is the knob that adds bandwidth (streams on one connection share one congestion window). Probed on the per-connection rate | 1 |
 | Ranged-GET part size | S3/GCS/Azure `request_size`; HTTP `block_size`; Python `open(block_size=…)` | 8 MiB in Rust, the CLI and Python `open()` (Python's `block_size` class default, 50 MiB for S3 and 16 MiB for GCS, sizes only block-cache blocks and upload parts, not ranged GETs; F-a0-011); HTTP 5 MiB (`crates/fsfast-http/src/lib.rs:67`) | No | Part size from the single-connection rate × TTFB plus a retransmit-cost term, within [4 MiB, 64 MiB] in 1 MiB steps | 1 |
@@ -593,7 +593,7 @@ random phase per process so that processes do not probe in lockstep.
 | Loop | Owns | Reacts every | Signal |
 |---|---|---|---|
 | Throttle governor | Request rate ceiling | Response (ms), at most one cut per time epoch | 429, 503 SlowDown, credit starvation, SFTP stall, timeouts |
-| Per-endpoint limiter | Total in-flight requests (streams per read, upload concurrency, batch and listing fan-out are derived shares) | Time epoch: max(2 × min RTT, 100 ms) | Delivery rate, TTFB gradient, utilization |
+| Per-endpoint limiter | Total in-flight requests (streams per read, upload concurrency, batch and listing fan-out are derived shares) | Time epoch: max(2 × min RTT, 100 ms) | Delivery rate (hill climb), utilization |
 | Size knobs (part, request, chunk, gap, readahead maximum, h2 connections, SMB/SFTP connections) | Their own value | Size epoch: ≥ 2 s and ≥ 32 backlogged samples (constants calibrated, see "Objective") | Per-request efficiency |
 | Per-file strategy | One file's readahead and cache | Per open file | Access pattern |
 | Profiles | Starting values | Per session | Aggregated estimates |
@@ -650,17 +650,31 @@ The loops:
    error is not congestion (see DST_PLAN §8.1, candidate 7: `retry.rs:201`,
    `aimd.rs:113`).
 2. **Per-endpoint limiter** (the owner of total in-flight requests). AIMD
-   stays for loss. A Gradient2-style controller is added: gradient =
-   clamp(long-term TTFB × 2 ÷ short-term TTFB, 0.5, 1.0), new limit =
-   limit × gradient + √limit, where the √limit growth term applies only
-   when the limit was utilized in the epoch (`in_flight × 2 ≥ limit`, the
-   rule the existing AIMD already uses), so an unused limit does not creep
-   upwards. It uses TTFB, not total duration, because large GETs make
-   duration a measure of bytes, not of queueing. This replaces the dormant
-   `latency_aimd` path. On h2 endpoints, total streams and the number of
-   h2 connections are separate: the limiter owns streams, and the
-   connection count is a size knob probed on the per-connection rate.
-   Derived shares (streams per read, upload concurrency, batch and listing
+   stays for loss. A throughput hill climb is added (changed 2026-12-16;
+   the first design was a Gradient2-style latency controller, which read a
+   stationary mix of fast and slow operations as queueing and cut the limit
+   to 1, and could not regrow without first-byte samples: findings F-a1a-5
+   and F-a1a-7). STARTUP doubles the limit while the delivery rate keeps
+   growing. The steady state holds the limit, then probes a larger one
+   (+25%, doubling after each kept probe) and keeps it only if the
+   delivered rate rose by at least 7% of the step (never less than 2%);
+   otherwise it returns to the limit that was in place and waits twice as
+   long (10 epochs, up to 600). After a rejected upward probe it tries a
+   smaller limit (never below half the best limit seen, and compared with
+   the rate at the start of the chain so that small losses cannot add up)
+   and keeps it when the rate stays within 2%. It never lowers the limit
+   by itself: cuts come from AIMD on throttles and timeouts, and the
+   controller continues from the real limit. Probes run only on backlogged
+   epochs (an app-limited epoch ends a probe at its old limit) and need no
+   first-byte samples. The same utilization gate applies as before
+   (`in_flight × 2 ≥ limit`). TTFB is no longer a control signal; it still
+   feeds the RTT floor (which moves passively to the lowest recent sample
+   after 10 s, on a rise of at least 1.5×), the epoch length and loop 7.
+   This replaces the dormant `latency_aimd` path. On h2 endpoints, total
+   streams and the number of h2 connections are separate: the limiter owns
+   streams, and the connection count is a size knob probed on the
+   per-connection rate. Derived shares (streams per read, upload
+   concurrency, batch and listing
    fan-out, hedges) are recomputed from the limit each epoch, never probed.
 3. **Ranged GET: part size, with derived streams** (S3, GCS, Azure, HTTP).
    The joint target is streams × part ≈ 2 × BDP, where BDP = BtlBw × min

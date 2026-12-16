@@ -4,9 +4,9 @@ Source: A1a-6, DST_PLAN 4.5 (autotuner mutants)
 What: a pinned limit (lo equal to hi) is not honoured: the controller runs and nothing clamps to the lower bound, so the floor re-measurement halves it
 Check: test-sim fsfast-sim --test tune_world pinned_limit_stays_on_the_pin
 
---- a/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 03:36:21.117698035 +0000
-+++ b/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 03:36:21.117843680 +0000
-@@ -246,7 +246,7 @@
+--- a/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 15:54:45.137852988 +0000
++++ b/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 15:54:45.137949163 +0000
+@@ -281,7 +281,7 @@
      }
  
      fn clamp(&self, v: u64) -> u32 {
@@ -14,22 +14,22 @@ Check: test-sim fsfast-sim --test tune_world pinned_limit_stays_on_the_pin
 +        u32::try_from(v.min(self.bounds.hi)).unwrap_or(u32::MAX) // MUTANT: no clamp to lo
      }
  
-     /// One epoch.
-@@ -263,7 +263,7 @@
+     /// Forget the baseline and probe state: conditions changed.
+@@ -323,7 +323,7 @@
  
-     fn on_epoch_inner(&mut self, e: &LimitEpoch, now: Micros) -> LimitDecision {
+     fn on_epoch_inner(&mut self, e: &LimitEpoch) -> LimitDecision {
          // 1. Pinned.
 -        if self.bounds.is_pinned() {
 +        if false && self.bounds.is_pinned() { // MUTANT: a pin is not honoured
              return LimitDecision::Hold(Reason::Pinned);
          }
-         let short_valid = e
---- a/crates/fsfast-engine/src/tune/core.rs	2026-12-16 03:36:21.120928682 +0000
-+++ b/crates/fsfast-engine/src/tune/core.rs	2026-12-16 03:36:21.121440698 +0000
-@@ -920,7 +920,7 @@
-             }
-             LimitDecision::Set { limit, reason } => {
-                 probing |= matches!(reason, Reason::ProbeRtt | Reason::ProbeRttEnd);
+         // 2. App-limited: no state change, except that a probe in flight
+--- a/crates/fsfast-engine/src/tune/core.rs	2026-12-16 15:54:45.141674003 +0000
++++ b/crates/fsfast-engine/src/tune/core.rs	2026-12-16 15:54:45.141949469 +0000
+@@ -981,7 +981,7 @@
+                         | Reason::ProbeDown
+                         | Reason::ProbeRevert
+                 );
 -                let to = clamp_u32(bounds.clamp(u64::from(limit)));
 +                let to = clamp_u32(u64::from(limit).min(bounds.hi)); // MUTANT: no clamp to lo
                  if to != limit_now {

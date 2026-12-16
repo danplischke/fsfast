@@ -4,9 +4,9 @@ Source: A1a-6, DST_PLAN 4.5 (autotuner mutants)
 What: the limit controller and the core skip the clamp to the upper bound of autotune_bounds: a backlogged endpoint grows the limit past the user's range
 Check: dst tune 150 [tune-bounds]
 
---- a/crates/fsfast-engine/src/tune/limit.rs	2026-12-15 17:19:20.644590957 +0000
-+++ b/crates/fsfast-engine/src/tune/limit.rs	2026-12-15 17:19:20.644645770 +0000
-@@ -230,7 +230,7 @@
+--- a/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 15:54:45.120956578 +0000
++++ b/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 15:54:45.121338803 +0000
+@@ -281,7 +281,7 @@
      }
  
      fn clamp(&self, v: u64) -> u32 {
@@ -14,13 +14,13 @@ Check: dst tune 150 [tune-bounds]
 +        u32::try_from(v.max(self.bounds.lo)).unwrap_or(u32::MAX) // MUTANT: no clamp to hi
      }
  
-     /// One epoch.
---- a/crates/fsfast-engine/src/tune/core.rs	2026-12-15 17:19:20.646454707 +0000
-+++ b/crates/fsfast-engine/src/tune/core.rs	2026-12-15 17:19:20.646600676 +0000
-@@ -891,7 +891,7 @@
-             }
-             LimitDecision::Set { limit, reason } => {
-                 probing |= matches!(reason, Reason::ProbeRtt | Reason::ProbeRttEnd);
+     /// Forget the baseline and probe state: conditions changed.
+--- a/crates/fsfast-engine/src/tune/core.rs	2026-12-16 15:54:45.126208948 +0000
++++ b/crates/fsfast-engine/src/tune/core.rs	2026-12-16 15:54:45.126436258 +0000
+@@ -981,7 +981,7 @@
+                         | Reason::ProbeDown
+                         | Reason::ProbeRevert
+                 );
 -                let to = clamp_u32(bounds.clamp(u64::from(limit)));
 +                let to = clamp_u32(u64::from(limit).max(bounds.lo)); // MUTANT: no clamp to hi
                  if to != limit_now {
