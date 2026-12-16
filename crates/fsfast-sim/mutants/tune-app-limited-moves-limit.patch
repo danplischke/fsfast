@@ -4,14 +4,14 @@ Source: A1a-6, DST_PLAN 4.5 (autotuner mutants)
 What: the limit controller ignores backlogged_fraction: an app-limited epoch (a slow consumer) is read as a congested one and lowers the limit. NOT visible to the DST tune world: a slow consumer's epochs show no TTFB inflation, so the mutated controller holds anyway (150 seeds, also with a noisy endpoint); the engine's own app-limited tests catch it
 Check: test fsfast-engine --lib app_limited
 
---- a/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 15:54:45.130460044 +0000
-+++ b/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 15:54:45.130557379 +0000
+--- a/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 17:26:40.509955144 +0000
++++ b/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 17:26:40.510282417 +0000
 @@ -329,7 +329,7 @@
          // 2. App-limited: no state change, except that a probe in flight
          // cannot be judged (and its limit would then stay out unobserved):
          // back to the limit that was in place.
 -        if e.backlogged_fraction.is_nan() || e.backlogged_fraction < 0.5 {
 +        if false && (e.backlogged_fraction.is_nan() || e.backlogged_fraction < 0.5) { // MUTANT: app-limited epochs move the limit
-             if let Phase::Settle { from, .. } | Phase::Measure { from, .. } = self.phase {
-                 self.phase = Phase::Hold { left: self.hold };
-                 if from != e.limit_now {
+             if let Phase::Settle { from, dir, .. } | Phase::Measure { from, dir, .. } = self.phase {
+                 // An interrupted probe taught nothing, but trying the same
+                 // direction again would only be interrupted again on a
