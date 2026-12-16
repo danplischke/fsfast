@@ -27,7 +27,11 @@ fn canaries_with_interposer() {
 
 #[test]
 fn selfcheck_with_interposer() {
-    let (ok, text) = dst(&["selfcheck", "--seeds", "2"]);
+    // The tune world's seed 0x5e1f takes about 75 s in a debug build on a
+    // fast machine and has crossed the default 120 s wall watchdog on a
+    // loaded CI runner (the run then reports hash 0, which reads as a
+    // divergence). The watchdog only guards against hangs, so it is widened.
+    let (ok, text) = dst(&["selfcheck", "--seeds", "2", "--wall-timeout", "600s"]);
     assert!(ok, "{text}");
 }
 
