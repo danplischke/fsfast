@@ -117,7 +117,9 @@ fn kill_switch_world_has_no_tuner() {
 /// virtual time.
 const COVERAGE_SEEDS: &[(&str, u64)] = &[
     ("tune:throttle-cut", 0x7e_0001),
-    ("tune:probe-rtt", 0x7e_0000),
+    ("tune:probe-up", 0x7e_0000),
+    ("tune:probe-down", 0x7e_0000),
+    ("tune:probe-revert", 0x7e_0000),
     ("tune:control-round", 0x7e_0000),
     ("tune:regret-revert", 0x7e_0012),
     ("tune:app-limited-epoch", 0x7e_0000),

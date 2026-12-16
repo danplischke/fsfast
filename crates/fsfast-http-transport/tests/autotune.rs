@@ -319,7 +319,7 @@ async fn not_found_is_not_a_congestion_signal() {
 }
 
 #[tokio::test]
-async fn ttfb_inflation_lowers_the_limit() {
+async fn a_saturated_server_walks_the_limit_below_the_startup_peak() {
     let (addr, st) = serve().await;
     st.knee.store(6, Ordering::SeqCst);
     let c = HttpClient::new(cfg(online(6))).unwrap();
@@ -327,11 +327,12 @@ async fn ttfb_inflation_lowers_the_limit() {
     let t = tuner_of(&c, addr);
     assert_eq!(c.host_limit(&url), 16);
     // STARTUP first raises the limit (the load is backlogged); once the
-    // server's heads slow down beyond its knee, the gradient lowers it.
+    // server saturates (heads slow down, throughput stays flat) a downward
+    // probe that costs no throughput is kept, so the limit settles lower.
     let gradient_cut = |t: &fsfast_engine::tune::host::HostTuner| {
         t.decisions().iter().any(|d| {
             d.knob == Knob::EndpointConcurrency
-                && d.reason == fsfast_engine::tune::decision::Reason::Gradient
+                && d.reason == fsfast_engine::tune::decision::Reason::ProbeDown
                 && d.to < d.from
         })
     };
@@ -339,11 +340,7 @@ async fn ttfb_inflation_lowers_the_limit() {
     while Instant::now() < deadline && !gradient_cut(&t) {
         waves(&c, addr, "/inflate", 1, 150).await;
     }
-    assert!(
-        gradient_cut(&t),
-        "no gradient decrease: {:?}",
-        t.decisions()
-    );
+    assert!(gradient_cut(&t), "no downward probe: {:?}", t.decisions());
     let peak = t
         .decisions()
         .iter()

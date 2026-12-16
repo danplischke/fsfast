@@ -120,7 +120,7 @@ impl Reason {
 }
 
 /// Decisions kept in the ring.
-pub const LOG_CAPACITY: usize = 256;
+pub const LOG_CAPACITY: usize = 1024;
 
 /// One change (or deliberate non-change) of a knob, with everything needed
 /// to explain it afterwards (PLAN "Observability").
@@ -353,20 +353,21 @@ mod tests {
     }
 
     #[test]
-    fn ring_keeps_last_256_and_counts_all() {
+    fn ring_keeps_the_last_capacity_and_counts_all() {
+        let total = (LOG_CAPACITY * 4) as u64;
         let mut log = DecisionLog::new();
         assert!(log.is_empty());
-        for i in 0..1000 {
+        for i in 0..total {
             log.push(dec(i));
         }
-        assert_eq!(log.total(), 1000);
-        assert_eq!(log.len(), 256);
+        assert_eq!(log.total(), total);
+        assert_eq!(log.len(), LOG_CAPACITY);
         let seqs: Vec<u64> = log.iter().map(|d| d.seq).collect();
-        assert_eq!(seqs.first(), Some(&744));
-        assert_eq!(seqs.last(), Some(&999));
+        assert_eq!(seqs.first(), Some(&(total - LOG_CAPACITY as u64)));
+        assert_eq!(seqs.last(), Some(&(total - 1)));
         // The hash covers dropped decisions too.
         let mut other = DecisionLog::new();
-        for i in 1..1000 {
+        for i in 1..total {
             other.push(dec(i));
         }
         assert_ne!(log.fold_hash(), other.fold_hash());

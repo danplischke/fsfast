@@ -129,7 +129,9 @@ fn known_tag(sw: &Swarm, tag: &str) -> Option<&'static str> {
 /// not vacuous).
 pub const COUNTERS: &[&str] = &[
     "tune:throttle-cut",
-    "tune:probe-rtt",
+    "tune:probe-up",
+    "tune:probe-down",
+    "tune:probe-revert",
     "tune:control-round",
     "tune:regret-revert",
     "tune:app-limited-epoch",
@@ -1293,7 +1295,7 @@ async fn tuned(w: &World, sw: &Arc<Swarm>) {
     };
     let decisions = tuner.decisions();
     let snap = tuner.snapshot();
-    // The decision log is a ring (256): the oracles below read it once at
+    // The decision log is a ring (LOG_CAPACITY): the oracles below read it once at
     // the end, so an evicted decision would silently go unchecked.
     if snap.counters.decisions > decisions.len() as u64 {
         sim.fail(format!(
@@ -1350,7 +1352,15 @@ fn count_coverage(
             Reason::Throttle if d.knob == Knob::RequestRate && d.from != d.to => {
                 sometimes(sim, "tune:throttle-cut");
             }
-            Reason::ProbeRtt => sometimes(sim, "tune:probe-rtt"),
+            Reason::ProbeUp if d.knob == Knob::EndpointConcurrency => {
+                sometimes(sim, "tune:probe-up");
+            }
+            Reason::ProbeDown if d.knob == Knob::EndpointConcurrency => {
+                sometimes(sim, "tune:probe-down");
+            }
+            Reason::ProbeRevert if d.knob == Knob::EndpointConcurrency => {
+                sometimes(sim, "tune:probe-revert");
+            }
             Reason::RegretRevert => sometimes(sim, "tune:regret-revert"),
             Reason::AppLimited => sometimes(sim, "tune:app-limited-epoch"),
             _ => {}
@@ -1630,10 +1640,15 @@ fn check_request_bound(w: &World, tuned: &Out, defaults: &Out) {
     }
 }
 
+/// Probe moves (starts, reverts) the steady window of a stationary endpoint
+/// may hold: the waits double up to 600 epochs, accepted probes reset them.
+const MAX_STEADY_PROBE_MOVES: u32 = 24;
+
 /// `[tune-stability]`.
 fn check_stability(w: &World, out: &Out, decisions: &[Decision]) {
     let from = (out.dur_us as f64 * 0.6) as u64;
     let limit = 1.05f64.ln();
+    let mut probe_moves = 0u32;
     for d in decisions.iter().filter(|d| d.at.0 >= from) {
         // The floor re-measurement halves and restores the limit by design,
         // and a regret control round switches to the defaults and back.
@@ -1641,6 +1656,16 @@ fn check_stability(w: &World, out: &Out, decisions: &[Decision]) {
             d.reason,
             Reason::ProbeRtt | Reason::ProbeRttEnd | Reason::Control | Reason::ControlFail
         ) {
+            continue;
+        }
+        // The hill climb's probes move the limit by design; what must hold
+        // is that they back off on a stationary endpoint (checked below).
+        if matches!(
+            d.reason,
+            Reason::ProbeUp | Reason::ProbeDown | Reason::ProbeRevert
+        ) && d.knob == Knob::EndpointConcurrency
+        {
+            probe_moves += 1;
             continue;
         }
         if matches!(d.reason, Reason::Freeze | Reason::Fallback) {
@@ -1667,6 +1692,16 @@ fn check_stability(w: &World, out: &Out, decisions: &[Decision]) {
             );
             break;
         }
+    }
+    // On a stationary endpoint the waits between probes double after each
+    // rejected one: a long steady window holds only a few probe moves.
+    if probe_moves > MAX_STEADY_PROBE_MOVES {
+        w.violation(
+            "tune-stability",
+            format!(
+                "{probe_moves} limit probe moves in the steady window of a stationary endpoint"
+            ),
+        );
     }
 }
 
