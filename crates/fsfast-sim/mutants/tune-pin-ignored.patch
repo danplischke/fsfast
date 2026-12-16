@@ -4,9 +4,9 @@ Source: A1a-6, DST_PLAN 4.5 (autotuner mutants)
 What: a pinned limit (lo equal to hi) is not honoured: the controller runs and nothing clamps to the lower bound, so the floor re-measurement halves it
 Check: test-sim fsfast-sim --test tune_world pinned_limit_stays_on_the_pin
 
---- a/crates/fsfast-engine/src/tune/limit.rs	2026-12-15 17:19:20.650064237 +0000
-+++ b/crates/fsfast-engine/src/tune/limit.rs	2026-12-15 17:19:20.650114475 +0000
-@@ -230,7 +230,7 @@
+--- a/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 03:36:21.117698035 +0000
++++ b/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 03:36:21.117843680 +0000
+@@ -246,7 +246,7 @@
      }
  
      fn clamp(&self, v: u64) -> u32 {
@@ -15,20 +15,18 @@ Check: test-sim fsfast-sim --test tune_world pinned_limit_stays_on_the_pin
      }
  
      /// One epoch.
---- a/crates/fsfast-engine/src/tune/limit.rs	2026-12-15 17:19:20.651841755 +0000
-+++ b/crates/fsfast-engine/src/tune/limit.rs	2026-12-15 17:19:20.651972033 +0000
-@@ -236,7 +236,7 @@
-     /// One epoch.
-     pub fn on_epoch(&mut self, e: &LimitEpoch, now: Micros) -> LimitDecision {
+@@ -263,7 +263,7 @@
+ 
+     fn on_epoch_inner(&mut self, e: &LimitEpoch, now: Micros) -> LimitDecision {
          // 1. Pinned.
 -        if self.bounds.is_pinned() {
 +        if false && self.bounds.is_pinned() { // MUTANT: a pin is not honoured
              return LimitDecision::Hold(Reason::Pinned);
          }
          let short_valid = e
---- a/crates/fsfast-engine/src/tune/core.rs	2026-12-15 17:19:20.653785761 +0000
-+++ b/crates/fsfast-engine/src/tune/core.rs	2026-12-15 17:19:20.653955894 +0000
-@@ -891,7 +891,7 @@
+--- a/crates/fsfast-engine/src/tune/core.rs	2026-12-16 03:36:21.120928682 +0000
++++ b/crates/fsfast-engine/src/tune/core.rs	2026-12-16 03:36:21.121440698 +0000
+@@ -920,7 +920,7 @@
              }
              LimitDecision::Set { limit, reason } => {
                  probing |= matches!(reason, Reason::ProbeRtt | Reason::ProbeRttEnd);

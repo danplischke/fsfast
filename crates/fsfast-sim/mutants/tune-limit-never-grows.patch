@@ -4,20 +4,9 @@ Source: A1a-6, reviewer finding (a broken controller passed the world)
 What: the limit controller never grows the limit (STARTUP and the gradient's additive term are off) while the tuner owns growth: any limit the limiter cut or the start left low stays there, and the tuned run falls behind the defaults
 Check: dst tune 150 [tune-regret]
 
---- a/crates/fsfast-engine/src/tune/limit.rs	2026-12-15 17:19:20.662745297 +0000
-+++ b/crates/fsfast-engine/src/tune/limit.rs	2026-12-15 17:19:20.662797590 +0000
-@@ -458,7 +458,7 @@
-         // No growth in an epoch that saw a throttle: it would work against
-         // the AIMD cut and the governor.
-         let queueing = short > self.cfg.growth_slack * reference;
--        let growth = if e.utilized && !e.throttled && !queueing {
-+        let growth = if false && e.utilized && !e.throttled && !queueing { // MUTANT: never grows
-             limit.sqrt()
-         } else {
-             0.0
---- a/crates/fsfast-engine/src/tune/limit.rs	2026-12-15 17:19:20.664547673 +0000
-+++ b/crates/fsfast-engine/src/tune/limit.rs	2026-12-15 17:19:20.664644308 +0000
-@@ -370,7 +370,7 @@
+--- a/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 03:36:21.113947787 +0000
++++ b/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 03:36:21.114227031 +0000
+@@ -412,7 +412,7 @@
              self.leave_startup(e);
              return LimitDecision::Hold(Reason::Throttle);
          }
@@ -26,3 +15,12 @@ Check: dst tune 150 [tune-regret]
              // A zero rate (a stalled or all-failing endpoint) is no growth.
              && e.delivery_rate
                  .is_some_and(|r| r.is_finite() && r > 0.0 && last_rate.is_none_or(|l| r >= 1.25 * l));
+@@ -505,7 +505,7 @@
+         // No growth in an epoch that saw a throttle: it would work against
+         // the AIMD cut and the governor.
+         let queueing = short > self.cfg.growth_slack * scatter * reference;
+-        let growth = if e.utilized && !e.throttled && !queueing {
++        let growth = if false && e.utilized && !e.throttled && !queueing { // MUTANT: never grows
+             limit.sqrt()
+         } else {
+             0.0
