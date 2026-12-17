@@ -148,7 +148,7 @@ impl MemoryBudget {
 
     /// Whether forced acquisitions currently exceed the capacity.
     pub fn is_overcommitted(&self) -> bool {
-        self.inner.core.debt() > 0
+        self.inner.core.overcommit() > 0
     }
 
     /// Whether `self` and `other` are the same budget.
@@ -790,6 +790,30 @@ mod tests {
             assert!(!b.is_overcommitted());
             peak.load(Ordering::SeqCst)
         })
+    }
+
+    /// A waiter holding tokio's partial grant is cancelled after a shrink
+    /// turned the shrink into debt: the grant comes back raw and must settle
+    /// the debt, also when no one acquires afterwards (proptest regression).
+    #[test]
+    fn cancelled_partial_grant_after_shrink_settles_the_debt() {
+        run_budget_ops(
+            158,
+            vec![
+                BudgetOp::AcquireAbort {
+                    bytes: 1,
+                    hold: 5,
+                    after: 5,
+                },
+                BudgetOp::AcquireAbort {
+                    bytes: 158,
+                    hold: 0,
+                    after: 5,
+                },
+                BudgetOp::Sleep(5),
+                BudgetOp::Resize(1),
+            ],
+        );
     }
 
     proptest::proptest! {

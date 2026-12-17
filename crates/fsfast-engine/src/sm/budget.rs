@@ -60,9 +60,16 @@ impl BudgetCore {
         (self.capacity() + self.sem.debt()).saturating_sub(self.sem.raw_available())
     }
 
-    /// Outstanding over-commit.
+    /// Outstanding over-commit (raw: may stand next to idle permits that
+    /// settle it at the next acquisition; see [`BudgetCore::overcommit`]).
     pub(crate) fn debt(&self) -> usize {
         self.sem.debt()
+    }
+
+    /// Bytes held beyond the capacity right now: the debt net of permits
+    /// already returned to the pool.
+    pub(crate) fn overcommit(&self) -> usize {
+        self.sem.net_debt()
     }
 
     /// Bytes sitting in the semaphore, not net of debt (the models check

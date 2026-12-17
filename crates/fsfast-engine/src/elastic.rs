@@ -168,6 +168,15 @@ impl ElasticSemaphore {
     pub(crate) fn debt(&self) -> usize {
         self.debt.load(Ordering::Acquire)
     }
+
+    /// Debt not covered by permits idle in the pool. A cancelled waiter's
+    /// partial grant comes back raw and settles the debt only at the next
+    /// acquisition (see the module docs); until then both counters stand,
+    /// but the permits are already back, so nothing is over-committed.
+    pub(crate) fn net_debt(&self) -> usize {
+        let debt = self.debt.load(Ordering::Acquire);
+        debt.saturating_sub(self.sem.available_permits())
+    }
 }
 
 #[cfg(test)]
