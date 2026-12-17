@@ -84,6 +84,7 @@ struct Round {
 #[derive(Debug, Clone)]
 pub struct RegretGuard {
     deadband: f64,
+    #[cfg(test)]
     first_due: Micros,
     next_due: Micros,
     last_end: Micros,
@@ -101,6 +102,7 @@ impl RegretGuard {
         let first = Micros(seeded_phase(rng, ROUND_EVERY.0));
         RegretGuard {
             deadband,
+            #[cfg(test)]
             first_due: first,
             next_due: first,
             last_end: Micros::ZERO,
@@ -112,6 +114,7 @@ impl RegretGuard {
     }
 
     /// When the first round is due by time alone.
+    #[cfg(test)]
     pub fn first_due(&self) -> Micros {
         self.first_due
     }
@@ -145,11 +148,13 @@ impl RegretGuard {
     }
 
     /// Whether a round is running.
+    #[cfg(test)]
     pub fn in_round(&self) -> bool {
         self.round.is_some()
     }
 
     /// The configuration of the running sub-epoch (`Tuned` outside rounds).
+    #[cfg(test)]
     pub fn config(&self) -> Config {
         match self.round {
             Some(Round { stage: 1, .. }) => Config::Defaults,
@@ -166,6 +171,7 @@ impl RegretGuard {
     /// the time epoch length and the backlogged samples seen. It ends after
     /// max(4 time epochs, the time to see 8 backlogged samples), but no
     /// later than 2 s.
+    #[cfg(test)]
     pub fn sub_epoch_done(&self, elapsed: Micros, epoch_len: Micros, backlogged: u32) -> bool {
         self.sub_epoch_done_within(elapsed, epoch_len, backlogged, SUB_EPOCH_MAX)
     }
@@ -245,11 +251,13 @@ impl RegretGuard {
     }
 
     /// Failed rounds in a row.
+    #[cfg(test)]
     pub fn fails(&self) -> u8 {
         self.fails
     }
 
     /// Whether the guard reverted for the session.
+    #[cfg(test)]
     pub fn reverted(&self) -> bool {
         self.reverted
     }
@@ -507,7 +515,7 @@ mod tests {
     /// Rounds of lognormal sub-epoch costs: `tuned_ln` is the true log cost
     /// of the tuned configuration relative to the defaults.
     fn reverts_within(rounds: usize, sigma: f64, tuned_ln: f64, seed: u64) -> bool {
-        use crate::tune::synth::gauss;
+        use crate::synth::gauss;
         let mut rng = TuneRng::new(seed);
         let mut g = RegretGuard::new(DB, &mut TuneRng::new(seed ^ 0x55));
         for i in 0..rounds {

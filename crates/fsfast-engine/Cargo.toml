@@ -13,13 +13,14 @@ repository.workspace = true
 testing = []
 # Test-only: forwards to `fsfast-core/sim` (simulation hooks in the
 # determinism seams), so the engine's seam tests can run.
-sim = ["fsfast-core/sim"]
+sim = ["fsfast-core/sim", "fsfast-tune/sim"]
 # Workload trace schema and the recording filesystem decorator
 # (`tune::trace`, ADR-0004 §8): JSON lines through serde.
 trace = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 fsfast-core.workspace = true
+fsfast-tune = { path = "../fsfast-tune" }
 async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true

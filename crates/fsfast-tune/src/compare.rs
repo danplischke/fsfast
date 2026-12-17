@@ -245,8 +245,8 @@ pub fn mann_whitney(a: &[f64], b: &[f64]) -> MwResult {
 mod tests {
     use proptest::prelude::*;
 
-    use super::super::rng::TuneRng;
     use super::*;
+    use crate::rng::TuneRng;
 
     fn gauss(r: &mut TuneRng) -> f64 {
         let u1 = 1.0 - r.unit();

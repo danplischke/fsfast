@@ -69,7 +69,9 @@ const FLOOR_RISE: f64 = 1.5;
 /// Epochs the stability detector skips after a probe move.
 const OSC_COOL_EPOCHS: u8 = 3;
 const SETTLE_STARTUP: u8 = 1;
-const SETTLE_PROBE_END: u8 = 2;
+/// Epochs skipped after a configuration switch (an unfreeze, a control
+/// round): their completions were issued under the other configuration.
+const SETTLE_SWITCH: u8 = 2;
 /// Token holders remembered for inspection.
 const HOLDER_HISTORY: usize = 64;
 
@@ -182,7 +184,7 @@ pub struct Counters {
 /// [`KnobState`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct TunerSnapshot {
-    /// `"startup"`, `"steady"`, `"probe_rtt"`, `"control"`, `"frozen"`,
+    /// `"startup"`, `"steady"`, `"control"`, `"frozen"`,
     /// `"fallback"` or `"reverted"`.
     pub state: &'static str,
     /// The seed in use.
@@ -279,13 +281,6 @@ pub struct TunerCore {
     floor_window_start: Micros,
     /// Epochs the stability detector skips after a probe move.
     osc_cool: u8,
-    /// When the running floor re-measurement halved the limit, and the
-    /// lowest TTFB of the requests issued since (BBR sets RTprop to it).
-    probe_since: Option<Micros>,
-    /// Set once the re-measurement ended: requests issued before it
-    /// (halved limit) may still be in flight and complete after it.
-    probe_until: Option<Micros>,
-    probe_min: Option<Micros>,
     /// Epochs the limit controller sits out after a configuration switch:
     /// their completions were issued under the old limit.
     settle: u8,
@@ -361,9 +356,6 @@ impl TunerCore {
             floor_window_min: None,
             floor_window_start: Micros::ZERO,
             osc_cool: 0,
-            probe_since: None,
-            probe_until: None,
-            probe_min: None,
             settle: 0,
             epoch_start: now,
             acc: EpochAcc::new(now),
@@ -594,8 +586,7 @@ impl TunerCore {
         let now = obs.at.max(self.now);
         self.advance(now, limit_now, &mut a);
 
-        let probe_rtt = self.limit_ctl.in_probe_rtt();
-        self.est.observe(obs, probe_rtt);
+        self.est.observe(obs);
         if obs.ok
             && obs.bytes_out == 0
             && let Some(t) = obs.ttfb
@@ -613,30 +604,6 @@ impl TunerCore {
                 self.floor_window_min = Some(self.floor_window_min.map_or(t, |m| m.min(t)));
             }
             self.floor.observe(t, obs.issued_at.saturating_add(t));
-            if let Some(since) = self.probe_since
-                && obs.issued_at >= since
-            {
-                match self.probe_until {
-                    Some(until) if obs.issued_at >= until => {
-                        // Past the window: nothing more to learn from it.
-                        self.probe_since = None;
-                        self.probe_until = None;
-                        self.probe_min = None;
-                    }
-                    until => {
-                        let m = self.probe_min.map_or(t, |m| m.min(t));
-                        self.probe_min = Some(m);
-                        // A request issued during the halving can finish
-                        // after the re-measurement ended (the hold is one
-                        // old RTT, the RTT may have risen): rebase on
-                        // arrival. (BBR sets RTprop to this minimum, even
-                        // when it is higher than the old floor.)
-                        if until.is_some() {
-                            self.floor.rebase(m, obs.at);
-                        }
-                    }
-                }
-            }
         }
         if obs.ok {
             let d = obs.at.saturating_sub(obs.issued_at).0 as f64;
@@ -751,7 +718,6 @@ impl TunerCore {
         // still closes epochs.
         if self.mode == Mode::Normal
             && self.sub.is_none()
-            && !self.limit_ctl.in_probe_rtt()
             && self.ttfb_n < self.limit_ctl.min_ttfb_samples()
             && end.saturating_sub(self.acc.start())
                 < Micros(self.epoch_len().0.saturating_mul(MAX_CARRY_EPOCHS))
@@ -761,7 +727,7 @@ impl TunerCore {
             return true;
         }
         let acc = std::mem::replace(&mut self.acc, EpochAcc::new(end));
-        let ttfb_n = std::mem::take(&mut self.ttfb_n);
+        self.ttfb_n = 0;
         let summary = acc.close(end);
         self.epoch_start = end;
         self.governor_epoch(end, a);
@@ -775,7 +741,7 @@ impl TunerCore {
                         a.external_growth = Some(true);
                     }
                     self.osc.clear();
-                    self.settle = SETTLE_PROBE_END;
+                    self.settle = SETTLE_SWITCH;
                     self.log_change(
                         end,
                         Change {
@@ -810,9 +776,8 @@ impl TunerCore {
                 if self.sub.is_some() {
                     self.regret_tick(end, limit_now, a);
                 } else {
-                    self.limit_epoch(&summary, ttfb_n, limit_now, end, a);
+                    self.limit_epoch(&summary, limit_now, end, a);
                     if self.mode == Mode::Normal
-                        && !self.limit_ctl.in_probe_rtt()
                         && self.regret.due(
                             end,
                             self.requests_since_round,
@@ -870,16 +835,9 @@ impl TunerCore {
         }
     }
 
-    fn limit_epoch(
-        &mut self,
-        s: &EpochSummary,
-        ttfb_n: u32,
-        limit_now: u32,
-        end: Micros,
-        a: &mut Actions,
-    ) {
+    fn limit_epoch(&mut self, s: &EpochSummary, limit_now: u32, end: Micros, a: &mut Actions) {
         let bounds = self.limit_spec.bounds;
-        if !self.limit_ctl.in_probe_rtt() && !self.limit_ctl.in_probe() {
+        if !self.limit_ctl.in_probe() {
             // A loss cut can have taken the limit below the range: the
             // limit the tuner would restore after a control round stays
             // inside it.
@@ -924,11 +882,7 @@ impl TunerCore {
                 }
             },
             // `LimitEpoch` wants microseconds; the epoch summary is in seconds.
-            ttfb_short: s.ttfb_median.map(|v| v * 1e6),
-            ttfb_samples: ttfb_n,
             delivery_rate,
-            min_rtt: self.floor.min(),
-            min_rtt_age: self.floor.age(end),
             // One throttle or timeout in fifty requests is the endpoint's
             // noise (the governor still sees every one): only a larger
             // share stops the growth and ends STARTUP.
@@ -940,55 +894,26 @@ impl TunerCore {
         // STARTUP's doubling is growth, not oscillation: its epochs differ in
         // cost by construction, so they must not reach the detector (the
         // CoV rule fired on the first ramp-up).
-        if self.settle > 0 && !self.limit_ctl.in_probe_rtt() {
+        if self.settle > 0 {
             self.settle -= 1;
             return;
         }
         let was_startup = self.limit_ctl.in_startup();
-        let was_probe = self.limit_ctl.in_probe_rtt();
         let dec = self.limit_ctl.on_epoch(&e, end);
-        let is_probe = self.limit_ctl.in_probe_rtt();
-        if !was_probe && is_probe {
-            self.probe_since = Some(end);
-            self.probe_until = None;
-            self.probe_min = None;
-        } else if was_probe && !is_probe {
-            // The limit was halved: the lowest TTFB since is the unqueued
-            // floor, even when it is higher than the old one (a lasting RTT
-            // rise must not leave the epoch length on a stale floor).
-            if let Some(m) = self.probe_min {
-                self.floor.rebase(m, end);
-            }
-            self.probe_until = Some(end);
+        if let LimitDecision::Set {
+            reason: Reason::Startup,
+            ..
+        } = dec
+        {
+            self.settle = SETTLE_STARTUP;
         }
+        let mut probing = self.limit_ctl.in_probe() || was_startup || self.limit_ctl.in_startup();
         match dec {
-            LimitDecision::Set {
-                reason: Reason::Startup,
-                ..
-            } => self.settle = SETTLE_STARTUP,
-            LimitDecision::Set {
-                reason: Reason::ProbeRttEnd,
-                ..
-            }
-            | LimitDecision::Hold(Reason::ProbeRttEnd) => self.settle = SETTLE_PROBE_END,
-            _ => {}
-        }
-        let mut probing = self.limit_ctl.in_probe_rtt()
-            || self.limit_ctl.in_probe()
-            || was_startup
-            || self.limit_ctl.in_startup();
-        match dec {
-            LimitDecision::Hold(r) => {
-                probing |= matches!(r, Reason::ProbeRtt | Reason::ProbeRttEnd);
-            }
+            LimitDecision::Hold(_) => {}
             LimitDecision::Set { limit, reason } => {
                 probing |= matches!(
                     reason,
-                    Reason::ProbeRtt
-                        | Reason::ProbeRttEnd
-                        | Reason::ProbeUp
-                        | Reason::ProbeDown
-                        | Reason::ProbeRevert
+                    Reason::ProbeUp | Reason::ProbeDown | Reason::ProbeRevert
                 );
                 let to = clamp_u32(bounds.clamp(u64::from(limit)));
                 if to != limit_now {
@@ -1007,9 +932,7 @@ impl TunerCore {
                     );
                 }
                 // A probe's limit is on trial, not the held configuration.
-                if reason != Reason::ProbeRtt
-                    && !matches!(reason, Reason::ProbeUp | Reason::ProbeDown)
-                {
+                if !matches!(reason, Reason::ProbeUp | Reason::ProbeDown) {
                     self.tuned_limit = to;
                 }
             }
@@ -1224,7 +1147,7 @@ impl TunerCore {
                 }
                 // The epochs right after the round drain requests issued
                 // under the other configuration.
-                self.settle = SETTLE_PROBE_END;
+                self.settle = SETTLE_SWITCH;
                 if let RoundVerdict::Fail { log_ratio } = v {
                     self.log_change(
                         end,
@@ -1347,8 +1270,6 @@ impl TunerCore {
             Mode::Normal => {
                 if self.in_control {
                     "control"
-                } else if self.limit_ctl.in_probe_rtt() {
-                    "probe_rtt"
                 } else if self.limit_ctl.in_startup() {
                     "startup"
                 } else {
@@ -1450,10 +1371,10 @@ impl TunerCore {
 mod tests {
     use proptest::prelude::*;
 
-    use super::super::synth::{Driver, SynthEndpoint};
     use super::*;
-    use crate::stats::{OpKind, PriceClass};
-    use crate::tune::probe::Ladder;
+    use crate::kinds::{OpKind, PriceClass};
+    use crate::probe::Ladder;
+    use crate::synth::{Driver, SynthEndpoint};
 
     const MIB: u64 = 1 << 20;
     const DB: f64 = 0.048_790_164_169_432_01;
@@ -2328,17 +2249,11 @@ mod tests {
         let cut = Micros(total.0 * 6 / 10);
         for dec in core.decisions().iter().filter(|x| x.at >= cut) {
             // Control rounds swap in the defaults on purpose (bounded by the
-            // regret guard's own tests) and the floor re-measurement halves
-            // the limit for max(RTT, 200 ms) every 10 s by design; neither
-            // is oscillation.
+            // regret guard's own tests) and probes move the limit by design;
+            // neither is oscillation.
             let by_design = matches!(
                 dec.reason,
-                Reason::Control
-                    | Reason::ProbeRtt
-                    | Reason::ProbeRttEnd
-                    | Reason::ProbeUp
-                    | Reason::ProbeDown
-                    | Reason::ProbeRevert
+                Reason::Control | Reason::ProbeUp | Reason::ProbeDown | Reason::ProbeRevert
             );
             if dec.knob == Knob::EndpointConcurrency && !by_design {
                 let lr = (dec.to as f64 / dec.from as f64).ln();

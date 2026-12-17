@@ -14,12 +14,9 @@ use super::pins::Knob;
 pub enum Reason {
     /// STARTUP doubling.
     Startup,
-    /// Gradient (TTFB) control of the limit.
-    Gradient,
-    /// Floor re-measurement started: the limit is halved.
-    ProbeRtt,
-    /// Floor re-measurement ended: the limit is restored.
-    ProbeRttEnd,
+    /// The steady-state limit controller held, or followed a limit it did
+    /// not set.
+    Steady,
     /// A throttle or timeout cut the rate.
     Throttle,
     /// The rate recovers after a cut.
@@ -67,11 +64,9 @@ impl Reason {
     }
 
     /// Every variant, in declaration order.
-    pub const ALL: [Reason; 21] = [
+    pub const ALL: [Reason; 19] = [
         Reason::Startup,
-        Reason::Gradient,
-        Reason::ProbeRtt,
-        Reason::ProbeRttEnd,
+        Reason::Steady,
         Reason::Throttle,
         Reason::Recovery,
         Reason::RetryAfter,
@@ -95,9 +90,7 @@ impl Reason {
     pub fn as_str(self) -> &'static str {
         match self {
             Reason::Startup => "startup",
-            Reason::Gradient => "gradient",
-            Reason::ProbeRtt => "probe_rtt",
-            Reason::ProbeRttEnd => "probe_rtt_end",
+            Reason::Steady => "steady",
             Reason::Throttle => "throttle",
             Reason::Recovery => "recovery",
             Reason::RetryAfter => "retry_after",
@@ -389,7 +382,7 @@ mod tests {
             Box::new(|d| d.knob = Knob::ReadaheadMax),
             Box::new(|d| d.from += 1),
             Box::new(|d| d.to += 1),
-            Box::new(|d| d.reason = Reason::Gradient),
+            Box::new(|d| d.reason = Reason::Steady),
             Box::new(|d| d.stat = None),
             Box::new(|d| d.stat = Some(1.5000001)),
             Box::new(|d| d.log_ratio = None),

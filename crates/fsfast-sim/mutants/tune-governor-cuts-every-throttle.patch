@@ -4,8 +4,8 @@ Source: A1a-6, DST_PLAN 4.5 (autotuner mutants)
 What: the governor's dedup is removed: every throttle in a time epoch cuts the rate again, so a burst of refusals cuts many times where the contract is one cut per time epoch
 Check: dst tune 150 [tune-throttle-epoch]
 
---- a/crates/fsfast-engine/src/tune/governor.rs	2026-12-16 03:36:21.100827476 +0000
-+++ b/crates/fsfast-engine/src/tune/governor.rs	2026-12-16 03:36:21.101058970 +0000
+--- a/crates/fsfast-tune/src/governor.rs	2026-12-16 03:36:21.100827476 +0000
++++ b/crates/fsfast-tune/src/governor.rs	2026-12-16 03:36:21.101058970 +0000
 @@ -142,6 +142,7 @@
              }
          }

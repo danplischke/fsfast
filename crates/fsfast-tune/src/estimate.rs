@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use super::objective::EpochCost;
 use super::observe::{Micros, Observation, Signal};
-use crate::stats::{OpKind, PriceClass};
+use crate::kinds::{OpKind, PriceClass};
 
 /// Epochs the windowed max (BtlBw, r1) remembers.
 pub const MAX_WINDOW_EPOCHS: u64 = 10;
@@ -210,6 +210,7 @@ impl RateRing {
     }
 
     /// Bytes credited to bucket `idx` (zero if it has aged out).
+    #[cfg(test)]
     pub fn bytes_in_bucket(&self, idx: u64) -> f64 {
         self.buckets.get(&idx).map_or(0.0, |s| s.0)
     }
@@ -504,9 +505,8 @@ impl Estimators {
         }
     }
 
-    /// Fold in a completed request; `probe_rtt_phase` is true while the
-    /// scheduler holds the endpoint nearly idle to measure RTprop and r1.
-    pub fn observe(&mut self, o: &Observation, probe_rtt_phase: bool) {
+    /// Fold in a completed request.
+    pub fn observe(&mut self, o: &Observation) {
         self.now = self.now.max(o.at);
         let al = o.app_limited();
         let throttled = !o.ok && o.signal == Signal::Throttle;
@@ -530,7 +530,7 @@ impl Estimators {
             && o.op == OpKind::Read
             && o.bytes_in >= R1_MIN_BODY
             && let Some(ttfb) = o.ttfb
-            && ((1..=R1_MAX_IN_FLIGHT).contains(&o.in_flight_at_issue) || probe_rtt_phase)
+            && (1..=R1_MAX_IN_FLIGHT).contains(&o.in_flight_at_issue)
         {
             let body =
                 o.at.saturating_sub(o.issued_at.saturating_add(ttfb))
@@ -566,6 +566,7 @@ impl Estimators {
     }
 
     /// Whether at least one valid r1 sample exists.
+    #[cfg(test)]
     pub fn r1_confident(&self) -> bool {
         self.r1_last.is_some()
     }
@@ -606,8 +607,8 @@ impl Estimators {
 mod tests {
     use proptest::prelude::*;
 
-    use super::super::objective::Objective;
     use super::*;
+    use crate::objective::Objective;
 
     const S: u64 = 1_000_000;
 
@@ -718,7 +719,7 @@ mod tests {
                 let at = (at + dur) * S;
                 let mut o = obs(at - dur * S, at);
                 o.bytes_in = mib << 20;
-                e.observe(&o, false);
+                e.observe(&o);
             }
             let before = e.snapshot().btlbw;
             for &(at, dur, mib, in_flight, waiter, ok, write) in &extra {
@@ -735,13 +736,13 @@ mod tests {
                 o.limit_at_issue = 16; // in_flight < limit: app-limited
                 o.waiter = waiter;
                 prop_assert!(o.app_limited());
-                e.observe(&o, false);
+                e.observe(&o);
                 prop_assert_eq!(e.snapshot().btlbw, before);
             }
             // Non-waiting requests are app-limited whatever the limit.
             let mut o = obs(0, 100 * S);
             o.waiter = false;
-            e.observe(&o, false);
+            e.observe(&o);
             prop_assert_eq!(e.snapshot().btlbw, before);
         }
     }
@@ -754,37 +755,35 @@ mod tests {
         let mut o = obs(0, S + 10_000);
         o.bytes_in = 8 << 20;
         o.ttfb = Some(Micros(10_000));
-        e.observe(&o, false);
+        e.observe(&o);
         // Bucket 1 is still open at its own completion time.
         assert_eq!(e.snapshot().btlbw, None);
         let mut o2 = obs(S, 2 * S + 5);
         o2.bytes_in = 1 << 20;
-        e.observe(&o2, false);
+        e.observe(&o2);
         let bw = e.snapshot().btlbw.unwrap();
         assert!(bw > 0.0 && bw <= (8 << 20) as f64, "{bw}");
     }
 
     #[test]
-    fn r1_needs_few_in_flight_or_probe_rtt() {
+    fn r1_needs_few_in_flight() {
         let mut e = Estimators::new(Micros(S));
         let mut o = obs(0, S);
         o.bytes_in = 10 << 20;
         o.ttfb = Some(Micros(0));
         o.in_flight_at_issue = 8;
-        e.observe(&o, false);
+        e.observe(&o);
         assert!(!e.r1_confident());
         assert_eq!(e.snapshot().r1, None);
-        e.observe(&o, true);
-        assert!(e.r1_confident());
-        assert_eq!(e.snapshot().r1, Some((10 << 20) as f64));
         let mut e2 = Estimators::new(Micros(S));
         o.in_flight_at_issue = 2;
-        e2.observe(&o, false);
+        e2.observe(&o);
         assert!(e2.snapshot().r1_confident);
+        assert_eq!(e2.snapshot().r1, Some((10 << 20) as f64));
         // Failed reads give no sample.
         let mut e3 = Estimators::new(Micros(S));
         o.ok = false;
-        e3.observe(&o, true);
+        e3.observe(&o);
         assert!(!e3.r1_confident());
     }
 
@@ -810,7 +809,7 @@ mod tests {
             o.bytes_in = rate * body_us / S;
             o.in_flight_at_issue = 16;
             o.limit_at_issue = 16;
-            e.observe(&o, false);
+            e.observe(&o);
         }
         e.snapshot().btlbw.expect("btlbw")
     }
@@ -879,11 +878,11 @@ mod tests {
         o.bytes_in = 4 << 20;
         o.ttfb = Some(Micros(0));
         o.in_flight_at_issue = 1;
-        e.observe(&o, false);
+        e.observe(&o);
         let want = e.snapshot().r1.expect("r1");
         for i in 1..=100u64 {
             // Busy traffic: no sample qualifies.
-            e.observe(&obs(i * 100_000, (i + 1) * 100_000), false);
+            e.observe(&obs(i * 100_000, (i + 1) * 100_000));
         }
         let s = e.snapshot();
         assert!(s.r1_confident);
@@ -894,7 +893,7 @@ mod tests {
         fresh.bytes_in = 8 << 20;
         fresh.ttfb = Some(Micros(0));
         fresh.in_flight_at_issue = 1;
-        e.observe(&fresh, false);
+        e.observe(&fresh);
         let s = e.snapshot();
         assert_eq!(s.r1, Some((8 << 20) as f64 / 0.1));
         assert_eq!(s.r1_age, Some(Micros::ZERO));
@@ -909,15 +908,15 @@ mod tests {
         let mut e = Estimators::new(Micros(S));
         o.in_flight_at_issue = 0;
         o.limit_at_issue = 0;
-        e.observe(&o, false);
+        e.observe(&o);
         assert!(!e.r1_confident());
         // No TTFB: the body time is unknown.
         o.in_flight_at_issue = 1;
         o.ttfb = None;
-        e.observe(&o, false);
+        e.observe(&o);
         assert!(!e.r1_confident());
         o.ttfb = Some(Micros(0));
-        e.observe(&o, false);
+        e.observe(&o);
         assert!(e.r1_confident());
     }
 
@@ -927,17 +926,17 @@ mod tests {
         let mut o = obs(0, S);
         o.bytes_in = (1 << 20) - 1;
         o.in_flight_at_issue = 1;
-        e.observe(&o, true);
+        e.observe(&o);
         assert!(!e.r1_confident());
         o.bytes_in = 1 << 20;
-        e.observe(&o, true);
+        e.observe(&o);
         assert!(e.r1_confident());
         // The windowed max keeps the best of the recent epochs.
         let mut fast = obs(S, S + 100_000);
         fast.bytes_in = 4 << 20;
         fast.ttfb = Some(Micros(0));
         fast.in_flight_at_issue = 1;
-        e.observe(&fast, false);
+        e.observe(&fast);
         assert_eq!(e.snapshot().r1, Some((4 << 20) as f64 / 0.1));
     }
 
@@ -946,14 +945,14 @@ mod tests {
         let mut e = Estimators::new(Micros(S));
         let mut a = obs(0, S);
         a.ttfb = Some(Micros(30_000));
-        e.observe(&a, false);
+        e.observe(&a);
         let mut b = obs(S, 2 * S);
         b.ttfb = Some(Micros(12_000));
-        e.observe(&b, false);
+        e.observe(&b);
         let mut w = obs(2 * S, 3 * S);
         w.bytes_out = 1 << 20; // an upload's TTFB includes the body
         w.ttfb = Some(Micros(1_000));
-        e.observe(&w, false);
+        e.observe(&w);
         let s = e.snapshot();
         assert_eq!(s.rtprop, Some(0.012));
         // Timestamped when the first byte arrived (issued + ttfb).
@@ -962,7 +961,7 @@ mod tests {
         let mut c = obs(3 * S, 4 * S);
         c.waiter = false;
         c.ttfb = Some(Micros(5_000));
-        e.observe(&c, false);
+        e.observe(&c);
         assert_eq!(e.snapshot().rtprop, Some(0.005));
     }
 
@@ -1072,18 +1071,18 @@ mod tests {
         let mut bad = obs(0, S);
         bad.ok = false;
         for n in 1..=5 {
-            e.observe(&bad, false);
+            e.observe(&bad);
             let want = 1.0 - (1.0 - ERROR_ALPHA).powi(n);
             assert!((e.snapshot().error_rate - want).abs() < 1e-12);
         }
         let before = e.snapshot().error_rate;
-        e.observe(&obs(0, S), false);
+        e.observe(&obs(0, S));
         assert!((e.snapshot().error_rate - before * (1.0 - ERROR_ALPHA)).abs() < 1e-12);
         // 8/8 in flight is backlogged, so no app-limited share yet.
         assert_eq!(e.snapshot().app_limited_fraction, 0.0);
         let mut al = obs(0, S);
         al.waiter = false;
-        e.observe(&al, false);
+        e.observe(&al);
         assert!((e.snapshot().app_limited_fraction - EWMA_ALPHA).abs() < 1e-12);
     }
 
@@ -1093,14 +1092,14 @@ mod tests {
         let mut throttled = obs(0, S);
         throttled.ok = false;
         throttled.signal = Signal::Throttle;
-        e.observe(&throttled, false);
+        e.observe(&throttled);
         let s = e.snapshot();
         assert!((s.throttle_rate - ERROR_ALPHA).abs() < 1e-12);
         assert_eq!(s.other_error_rate, 0.0);
         let mut timeout = obs(0, S);
         timeout.ok = false;
         timeout.signal = Signal::Timeout;
-        e.observe(&timeout, false);
+        e.observe(&timeout);
         let s = e.snapshot();
         assert!((s.other_error_rate - ERROR_ALPHA).abs() < 1e-12);
         assert!(s.throttle_rate < ERROR_ALPHA);

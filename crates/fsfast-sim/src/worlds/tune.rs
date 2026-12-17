@@ -1511,7 +1511,7 @@ fn check_slow_consumer(w: &World, sw: &Swarm, out: &Out, decisions: &[Decision])
             // probe restores the limit it had.
             && !matches!(
                 d.reason,
-                Reason::ProbeRtt | Reason::Control | Reason::ProbeRevert
+                Reason::Control | Reason::ProbeRevert
             )
     };
     for d in decisions.iter().filter(lowers) {
@@ -1653,12 +1653,8 @@ fn check_stability(w: &World, out: &Out, decisions: &[Decision]) {
     let limit = 1.05f64.ln();
     let mut probe_moves = 0u32;
     for d in decisions.iter().filter(|d| d.at.0 >= from) {
-        // The floor re-measurement halves and restores the limit by design,
-        // and a regret control round switches to the defaults and back.
-        if matches!(
-            d.reason,
-            Reason::ProbeRtt | Reason::ProbeRttEnd | Reason::Control | Reason::ControlFail
-        ) {
+        // A regret control round switches to the defaults and back.
+        if matches!(d.reason, Reason::Control | Reason::ControlFail) {
             continue;
         }
         // The hill climb's probes move the limit by design; what must hold

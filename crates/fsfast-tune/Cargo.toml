@@ -1,0 +1,18 @@
+[package]
+name = "fsfast-tune"
+description = "The fsfast autotuner's pure controller: observations, estimators, the limit, throttle and readahead controllers, the regret guard and their composition. No I/O, no clock, no runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Test hooks for the deterministic simulation (planting a controller).
+sim = []
+
+[dependencies]
+fsfast-core.workspace = true
+
+[dev-dependencies]
+proptest = "1.5"

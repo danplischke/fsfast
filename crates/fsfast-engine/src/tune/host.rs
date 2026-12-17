@@ -34,7 +34,7 @@ use super::core::{Actions, KnobSpec, TunerConfig, TunerCore, TunerSnapshot};
 use super::decision::{Decision, Reason};
 use super::gate::RateGate;
 use super::hints::LiveKnobs;
-use super::observe::{Micros, Observation, Signal};
+use super::observe::{Micros, Signal};
 use super::options::AutotuneOptions;
 use super::pins::{Knob, KnobSource};
 use super::ra::ra_bounds;
@@ -283,7 +283,7 @@ impl HostTuner {
         retry_after: Option<Duration>,
     ) {
         let now = self.now();
-        let obs = Observation::from_record(
+        let obs = super::record::observation(
             record,
             ticket.issued_at,
             now,
@@ -410,7 +410,7 @@ impl HostTuner {
             && matches!(
                 d.reason,
                 Reason::Startup
-                    | Reason::Gradient
+                    | Reason::Steady
                     | Reason::Throttle
                     | Reason::Recovery
                     | Reason::RetryAfter

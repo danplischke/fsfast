@@ -86,7 +86,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::core::{Actions, TunerCore};
 use super::observe::{Micros, Observation, Signal};
-use crate::stats::{OpKind, PriceClass};
+use crate::kinds::{OpKind, PriceClass};
 
 /// A synthetic endpoint: `clients` closed-loop clients issue requests of
 /// `body` bytes, at most `limit` in flight. Latency is `rtt` while at most

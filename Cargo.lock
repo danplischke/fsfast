@@ -1111,6 +1111,7 @@ dependencies = [
  "fastrand",
  "fsfast-core",
  "fsfast-engine",
+ "fsfast-tune",
  "futures",
  "parking_lot",
  "proptest",
@@ -1417,6 +1418,14 @@ dependencies = [
  "proptest",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "fsfast-tune"
+version = "0.1.0"
+dependencies = [
+ "fsfast-core",
+ "proptest",
 ]
 
 [[package]]

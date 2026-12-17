@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use crate::stats::{OpKind, PriceClass, RequestRecord};
+use crate::kinds::{OpKind, PriceClass};
 
 /// The smallest amount of useful work one successful request counts for
 /// (decision D-6): metadata and small-file traffic have a defined cost per
@@ -107,9 +107,9 @@ pub struct Observation {
 }
 
 impl Observation {
-    /// Whether the request was issued app-limited: the same rule as
-    /// [`RequestRecord::app_limited`] (nobody awaited it, or the endpoint
-    /// had spare permits).
+    /// Whether the request was issued app-limited (nobody awaited it, or
+    /// the endpoint had spare permits): the same rule as the engine's
+    /// `RequestRecord::app_limited`.
     pub fn app_limited(&self) -> bool {
         !self.waiter || (self.limit_at_issue > 0 && self.in_flight_at_issue < self.limit_at_issue)
     }
@@ -128,38 +128,10 @@ impl Observation {
             0
         }
     }
-
-    /// Build an observation from a transport [`RequestRecord`] plus what
-    /// the record does not carry.
-    pub fn from_record(
-        r: &RequestRecord,
-        issued_at: Micros,
-        at: Micros,
-        signal: Signal,
-        retry_after: Option<Micros>,
-    ) -> Observation {
-        Observation {
-            issued_at,
-            at,
-            op: r.op,
-            class: r.class,
-            ok: r.ok,
-            signal,
-            retry_after,
-            ttfb: r.ttfb.map(Micros::from_duration),
-            bytes_in: r.bytes_in,
-            bytes_out: r.bytes_out,
-            in_flight_at_issue: r.in_flight_at_issue,
-            limit_at_issue: r.limit_at_issue,
-            waiter: r.waiter,
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
-
     use super::*;
 
     fn obs(ok: bool, bytes_in: u64, bytes_out: u64) -> Observation {
@@ -177,28 +149,6 @@ mod tests {
             in_flight_at_issue: 1,
             limit_at_issue: 0,
             waiter: true,
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(crate::proptest_cases(256)))]
-
-        #[test]
-        fn app_limited_matches_request_record(
-            waiter in any::<bool>(),
-            in_flight in 0u32..64,
-            limit in 0u32..64,
-            ok in any::<bool>(),
-            ttfb in proptest::option::of(0u64..10_000_000),
-        ) {
-            let mut r = RequestRecord::new(OpKind::Read, Duration::from_millis(1), ok);
-            r.waiter = waiter;
-            r.in_flight_at_issue = in_flight;
-            r.limit_at_issue = limit;
-            r.ttfb = ttfb.map(Duration::from_micros);
-            let o = Observation::from_record(&r, Micros(5), Micros(9), Signal::None, None);
-            prop_assert_eq!(o.app_limited(), r.app_limited());
-            prop_assert_eq!(o.ttfb, ttfb.map(Micros));
         }
     }
 

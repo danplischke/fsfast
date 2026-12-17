@@ -126,12 +126,8 @@ impl Oscillation {
         self.turn_window > 0 && self.turns.len() as u32 >= REVERSALS
     }
 
-    /// Epochs remembered.
-    pub fn len(&self) -> usize {
-        self.window.len()
-    }
-
     /// Whether the history is empty.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.window.is_empty()
     }
@@ -336,11 +332,13 @@ impl FreezeLedger {
     }
 
     /// Freezes currently counted.
+    #[cfg(test)]
     pub fn recent(&self) -> usize {
         self.times.len()
     }
 
     /// Whether the fallback happened.
+    #[cfg(test)]
     pub fn fell_back(&self) -> bool {
         self.fell_back
     }

@@ -29,6 +29,10 @@
 //! is different: it only pauses the direction for a bounded number of
 //! cycles.
 
+// No production knob constructs a cycle yet (the size-knob prober stays
+// unwired until A1b, owner decision 2026-12-15): only the tests do.
+#![cfg_attr(not(test), allow(dead_code))]
+
 use super::bounds::KnobBounds;
 use super::compare::{Calibration, Sprt, Verdict, aba_pair};
 use super::decision::Reason;
@@ -598,8 +602,8 @@ mod tests {
 
     use super::*;
     use crate::proptest_cases;
-    use crate::tune::rng::TuneRng;
-    use crate::tune::synth::Surface;
+    use crate::rng::TuneRng;
+    use crate::synth::Surface;
 
     fn cal() -> Calibration {
         Calibration::DEFAULT

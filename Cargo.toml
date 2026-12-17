@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/fsfast-core",
     "crates/fsfast-engine",
+    "crates/fsfast-tune",
     "crates/fsfast-testkit",
     "crates/fsfast-local",
     "crates/fsfast-memory",

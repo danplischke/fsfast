@@ -39,29 +39,18 @@
 //! D10): no ambient clocks, randomness, hash-order iteration or process
 //! statics apart from the allow-listed registry default.
 
-pub mod bounds;
-pub mod compare;
-pub mod core;
-pub mod decision;
-pub mod estimate;
+// The pure controller lives in `fsfast-tune`; its modules are re-exported
+// here so `fsfast_engine::tune::<module>` paths stay what they were.
+pub use fsfast_tune::{
+    EstimatorSnapshot, bounds, compare, core, decision, limit, objective, observe, pins, ra, sched,
+};
+
 pub mod gate;
-pub mod governor;
 pub mod hints;
 pub mod host;
-pub mod limit;
-pub mod objective;
-pub mod observe;
 pub mod options;
-pub mod pins;
-pub mod probe;
-pub mod ra;
+pub(crate) mod record;
 pub mod registry;
-pub mod regret;
-pub mod rng;
-pub mod sched;
 pub mod signals;
-pub mod stability;
-#[cfg(test)]
-mod synth;
 #[cfg(feature = "trace")]
 pub mod trace;

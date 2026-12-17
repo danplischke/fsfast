@@ -1,12 +1,12 @@
 Mutant: tune-pin-ignored
 Tier: simulator
 Source: A1a-6, DST_PLAN 4.5 (autotuner mutants)
-What: a pinned limit (lo equal to hi) is not honoured: the controller runs and nothing clamps to the lower bound, so the floor re-measurement halves it
+What: a pinned limit (lo equal to hi) is not honoured: the controller runs and nothing clamps to the lower bound, so its downward probes take the limit below the pin
 Check: test-sim fsfast-sim --test tune_world pinned_limit_stays_on_the_pin
 
---- a/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 15:54:45.137852988 +0000
-+++ b/crates/fsfast-engine/src/tune/limit.rs	2026-12-16 15:54:45.137949163 +0000
-@@ -281,7 +281,7 @@
+--- a/crates/fsfast-tune/src/limit.rs
++++ b/crates/fsfast-tune/src/limit.rs
+@@ -286,7 +286,7 @@
      }
  
      fn clamp(&self, v: u64) -> u32 {
@@ -15,7 +15,7 @@ Check: test-sim fsfast-sim --test tune_world pinned_limit_stays_on_the_pin
      }
  
      /// Forget the baseline and probe state: conditions changed.
-@@ -323,7 +323,7 @@
+@@ -329,7 +329,7 @@
  
      fn on_epoch_inner(&mut self, e: &LimitEpoch) -> LimitDecision {
          // 1. Pinned.
@@ -24,11 +24,11 @@ Check: test-sim fsfast-sim --test tune_world pinned_limit_stays_on_the_pin
              return LimitDecision::Hold(Reason::Pinned);
          }
          // 2. App-limited: no state change, except that a probe in flight
---- a/crates/fsfast-engine/src/tune/core.rs	2026-12-16 15:54:45.141674003 +0000
-+++ b/crates/fsfast-engine/src/tune/core.rs	2026-12-16 15:54:45.141949469 +0000
-@@ -981,7 +981,7 @@
-                         | Reason::ProbeDown
-                         | Reason::ProbeRevert
+--- a/crates/fsfast-tune/src/core.rs
++++ b/crates/fsfast-tune/src/core.rs
+@@ -915,7 +915,7 @@
+                     reason,
+                     Reason::ProbeUp | Reason::ProbeDown | Reason::ProbeRevert
                  );
 -                let to = clamp_u32(bounds.clamp(u64::from(limit)));
 +                let to = clamp_u32(u64::from(limit).min(bounds.hi)); // MUTANT: no clamp to lo

@@ -7,7 +7,7 @@
 //! price into seconds through the value of time `V` (currency per hour).
 
 use super::observe::Micros;
-use crate::stats::PriceClass;
+use crate::kinds::PriceClass;
 
 /// Fraction of requests the tuner may spend on probes (safety rule 4).
 pub const PROBE_BUDGET: f64 = 0.02;
