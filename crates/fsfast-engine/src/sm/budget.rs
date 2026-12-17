@@ -62,6 +62,8 @@ impl BudgetCore {
 
     /// Outstanding over-commit (raw: may stand next to idle permits that
     /// settle it at the next acquisition; see [`BudgetCore::overcommit`]).
+    /// The models check the invariant with it.
+    #[allow(dead_code)]
     pub(crate) fn debt(&self) -> usize {
         self.sem.debt()
     }
