@@ -158,6 +158,10 @@ enum Mode {
         /// The limit of the last epoch whose rate grew over its
         /// predecessor's: where to drain back to when growth stops.
         grown_at: Option<u32>,
+        /// Sum of the rates of the epochs since the last growth (`flat` of
+        /// them): whether the doubling lost anything, or only stopped
+        /// gaining.
+        flat_sum: f64,
     },
     Steady,
 }
@@ -197,6 +201,9 @@ pub struct LimitCtl {
     base_rate: Option<f64>,
     /// Usable epochs behind `base_rate`.
     base_n: u32,
+    /// EWMA of the squared relative deviation of an epoch's rate from
+    /// `base_rate`: how noisy a single epoch is at this limit.
+    base_var: f64,
     /// Current wait between probes (doubles on a rejected probe).
     hold: u32,
     /// Current probe size, as a fraction of the limit.
@@ -235,6 +242,7 @@ impl LimitCtl {
                 flat: 0,
                 last_rate: None,
                 grown_at: None,
+                flat_sum: 0.0,
             }
         } else {
             Mode::Steady
@@ -246,6 +254,7 @@ impl LimitCtl {
             phase: Phase::Hold { left: cfg.hold_min },
             base_rate: None,
             base_n: 0,
+            base_var: 0.0,
             hold: cfg.hold_min,
             step: cfg.probe_step,
             probe_frac: cfg.probe_step,
@@ -291,6 +300,7 @@ impl LimitCtl {
         };
         self.base_rate = None;
         self.base_n = 0;
+        self.base_var = 0.0;
         self.hold = self.cfg.hold_min;
         self.step = self.cfg.probe_step;
         self.dir = Dir::Up;
@@ -328,8 +338,19 @@ impl LimitCtl {
         }
         // 2. App-limited: no state change, except that a probe in flight
         // cannot be judged (and its limit would then stay out unobserved):
-        // back to the limit that was in place.
-        if e.backlogged_fraction.is_nan() || e.backlogged_fraction < 0.5 {
+        // back to the limit that was in place. One exception: an upward
+        // probe that clears the queue turns the epochs app-limited while
+        // the larger limit is still in use; the delivered rate then says
+        // whether it bought anything, so it is measured like any other
+        // epoch (a lull in demand shows as a lower rate, or as an unused
+        // limit, and reverts it).
+        let up_probe_in_use = e.utilized
+            && !e.backlogged_fraction.is_nan()
+            && matches!(
+                self.phase,
+                Phase::Settle { dir: Dir::Up, .. } | Phase::Measure { dir: Dir::Up, .. }
+            );
+        if (e.backlogged_fraction.is_nan() || e.backlogged_fraction < 0.5) && !up_probe_in_use {
             if let Phase::Settle { from, dir, .. } | Phase::Measure { from, dir, .. } = self.phase {
                 // An interrupted probe taught nothing, but trying the same
                 // direction again would only be interrupted again on a
@@ -353,9 +374,10 @@ impl LimitCtl {
             flat,
             last_rate,
             grown_at,
+            flat_sum,
         } = self.mode
         {
-            return self.startup(e, flat, last_rate, grown_at);
+            return self.startup(e, flat, last_rate, grown_at, flat_sum);
         }
         // 4. Steady state.
         self.steady(e)
@@ -367,6 +389,7 @@ impl LimitCtl {
         flat: u32,
         last_rate: Option<f64>,
         grown_at: Option<u32>,
+        flat_sum: f64,
     ) -> LimitDecision {
         if e.throttled {
             self.mode = Mode::Steady;
@@ -394,6 +417,7 @@ impl LimitCtl {
                     } else {
                         grown_at
                     },
+                    flat_sum: 0.0,
                 };
             }
             if limit == e.limit_now {
@@ -405,12 +429,23 @@ impl LimitCtl {
             };
         }
         let flat = flat + 1;
+        let rate = e.delivery_rate.filter(|r| e.utilized && r.is_finite());
+        let flat_sum = flat_sum + rate.unwrap_or(0.0);
         if flat >= 3 {
             self.mode = Mode::Steady;
             self.restart();
             // Drain: the doublings after the last confirmed growth bought
-            // nothing but queueing, so return to the limit that did.
-            if let Some(back) = grown_at.map(|g| self.clamp(u64::from(g)))
+            // nothing but queueing, so return to the limit that did. Only
+            // when they bought (almost) nothing, though: growth is confirmed
+            // against a single epoch, which may have read high, and a
+            // doubling that still delivers clearly more (5%) than that is
+            // worth keeping; the steady hill climb fine-tunes from there.
+            // Draining it would put the limit below the demand, where the
+            // load only queues.
+            let flat_mean = flat_sum / f64::from(flat);
+            let bought_nothing = last_rate.is_none_or(|l| flat_mean < 1.05 * l);
+            if bought_nothing
+                && let Some(back) = grown_at.map(|g| self.clamp(u64::from(g)))
                 && back < e.limit_now
             {
                 return LimitDecision::Set {
@@ -424,6 +459,7 @@ impl LimitCtl {
             flat,
             last_rate,
             grown_at,
+            flat_sum,
         };
         LimitDecision::Hold(Reason::Startup)
     }
@@ -449,6 +485,10 @@ impl LimitCtl {
         match self.phase {
             Phase::Hold { left } => {
                 if let Some(r) = rate {
+                    if let Some(b) = self.base_rate {
+                        let d = (r - b) / b;
+                        self.base_var = 0.7 * self.base_var + 0.3 * d * d;
+                    }
                     self.base_rate = Some(self.base_rate.map_or(r, |b| 0.7 * b + 0.3 * r));
                     self.base_n += 1;
                     self.best = self.best.max(lim);
@@ -558,7 +598,14 @@ impl LimitCtl {
                 let need = match dir {
                     Dir::Up => (1.0 + self.cfg.min_gain_per_step * self.probe_frac)
                         .max(self.cfg.min_gain_floor),
-                    Dir::Down => self.cfg.down_keep,
+                    // A smaller limit is kept only when the rate is above the
+                    // tolerance by a standard error of the mean: with few
+                    // completions per epoch (long round trips) a single
+                    // reading varies by 10% or more, and a probe judged on
+                    // noise walks the limit below the demand, where the
+                    // load only queues. Keeping an excess limit costs far
+                    // less, and the next probe tries again.
+                    Dir::Down => self.cfg.down_keep + (self.base_var / f64::from(n.max(1))).sqrt(),
                 };
                 if let Some(g) = gain
                     && g >= need
@@ -1053,7 +1100,9 @@ mod tests {
             let mut e = ep(cur);
             e.delivery_rate = Some(plant.rate(cur));
             if probed {
+                // The application goes quiet: nothing to judge the probe by.
                 e.backlogged_fraction = 0.1;
+                e.utilized = false;
             }
             if let LimitDecision::Set { limit, reason } = c.on_epoch(&e, Micros(i)) {
                 if probed {
@@ -1065,6 +1114,54 @@ mod tests {
             }
         }
         panic!("no probe, or no revert");
+    }
+
+    #[test]
+    fn a_probe_that_clears_the_backlog_is_kept() {
+        // Demand of 60 units on a plant of 10 per connection: at 5 the load
+        // queues, at 6 and above it no longer does (the epochs turn
+        // app-limited, though the limit is still in use). The larger limit
+        // delivers more: the probe is kept, not aborted.
+        for seed in 0..6 {
+            let mut c = steady_ctl(4, B);
+            let mut rng = TuneRng::new(seed);
+            let mut cur = 4u32;
+            for i in 0..3000u64 {
+                let mut e = ep(cur);
+                let cap = 10.0 * f64::from(cur);
+                let demand = 60.0;
+                let noise = 1.0 + 0.03 * super::super::synth::gauss(&mut rng);
+                e.delivery_rate = Some(cap.min(demand) * noise);
+                e.backlogged_fraction = if cap < demand { 1.0 } else { 0.3 };
+                if let LimitDecision::Set { limit, .. } = c.on_epoch(&e, Micros(i * 100_000)) {
+                    cur = limit;
+                }
+            }
+            assert!(cur >= 6, "seed {seed}: stuck at {cur}, below the demand");
+        }
+    }
+
+    #[test]
+    fn startup_does_not_drain_below_a_limit_that_delivered_as_much() {
+        // The rate grows to 4 and then hits demand: 8 delivers as much as 4
+        // did (no growth, no loss). A noisy high reading at 4 must not send
+        // the limit back to 4, where the load queues.
+        let mut c = LimitCtl::new(2, B, LimitCfg::default());
+        let rates = [(2u32, 60.0), (4, 160.0)];
+        let mut cur = 2u32;
+        for i in 0..20u64 {
+            let mut e = ep(cur);
+            let r = rates.iter().find(|(l, _)| *l == cur).map_or(170.0, |x| x.1);
+            e.delivery_rate = Some(r);
+            if let LimitDecision::Set { limit, .. } = c.on_epoch(&e, Micros(i * 100_000)) {
+                cur = limit;
+            }
+            if !c.in_startup() {
+                break;
+            }
+        }
+        assert!(!c.in_startup());
+        assert!(cur >= 8, "drained to {cur}");
     }
 
     #[test]

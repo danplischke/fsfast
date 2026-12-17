@@ -115,6 +115,9 @@ impl FsInner {
             live.set_request_size(rs);
             if let Some((lo, hi)) = autotune.bounds.get(&TKnob::ReadaheadMax) {
                 live.set_readahead_max(Some(readahead_default(rs).clamp(*lo, *hi)));
+                // The range itself bounds every reader last: a tuner's value
+                // and a reader's own default cannot leave it (F-a1a-6).
+                live.set_readahead_bounds(Some((*lo, *hi)));
             }
         }
         // `fsfast.tuning.record`: a transparent decorator when recording.

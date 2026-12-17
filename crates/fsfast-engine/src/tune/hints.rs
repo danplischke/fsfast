@@ -83,6 +83,10 @@ pub struct LiveKnobs {
     /// The wire request size of the instance's backend in bytes (0 =
     /// unknown): what a tuner sizes the readahead default from.
     request_size: AtomicU64,
+    /// A user range on the readahead maximum (`autotune_bounds`), applied
+    /// last; 0 = unset.
+    bound_lo: AtomicU64,
+    bound_hi: AtomicU64,
     writers: Mutex<Writers>,
 }
 
@@ -157,6 +161,50 @@ impl LiveKnobs {
         let mut w = self.writers.lock();
         w.base = v;
         self.publish(&w);
+    }
+
+    /// Set (`Some((lo, hi))`) or clear the user's range on the readahead
+    /// maximum. It bounds every reader's window last, over a tuner's value
+    /// and over a reader's own default alike (F-a1a-6). Clamped to
+    /// `[1, READAHEAD_HARD_MAX]`; `lo` above `hi` is taken as `hi`.
+    pub fn set_readahead_bounds(&self, b: Option<(u64, u64)>) {
+        let (lo, hi) = b.map_or((0, 0), |(lo, hi)| {
+            let hi = hi.clamp(1, READAHEAD_HARD_MAX);
+            (lo.clamp(1, hi), hi)
+        });
+        // Each field is read on its own: storing `hi` first and `lo` last
+        // can expose a mixed pair to a reader for one operation, which
+        // `effective_readahead_max` keeps sane (it never lets lo pass hi).
+        self.bound_hi.store(hi, Ordering::Release);
+        self.bound_lo.store(lo, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The user's range on the readahead maximum, if any.
+    pub fn readahead_bounds(&self) -> Option<(u64, u64)> {
+        match (
+            self.bound_lo.load(Ordering::Acquire),
+            self.bound_hi.load(Ordering::Acquire),
+        ) {
+            (0, _) | (_, 0) => None,
+            (lo, hi) => Some((lo.min(hi), hi)),
+        }
+    }
+
+    /// The readahead maximum a reader whose own default is `default` uses
+    /// for its next operation: a tuner's value only raises the reader's
+    /// default (it was sized from the instance's request size; a reader
+    /// opened with a larger block size keeps its own), the instance's value
+    /// applies exactly, and the user's range bounds the result last.
+    pub fn effective_readahead_max(&self, default: u64) -> u64 {
+        let v = match self.tuned_readahead_max() {
+            Some(t) => t.max(default),
+            None => self.readahead_max().unwrap_or(default),
+        };
+        match self.readahead_bounds() {
+            Some((lo, hi)) => v.clamp(lo, hi),
+            None => v,
+        }
     }
 
     /// A fresh id for a host tuner, for [`Self::set_tuned_readahead_max`].

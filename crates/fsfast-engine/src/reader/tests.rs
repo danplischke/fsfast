@@ -1492,6 +1492,33 @@ async fn live_readahead_max_is_read_per_operation() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_user_readahead_range_bounds_every_reader() {
+    // F-a1a-6: a user range on `readahead_max` is applied last, over a
+    // tuner's value and over a reader's own (larger) default alike.
+    let m = mem(200_000, 1, 0);
+    let live = LiveKnobs::new();
+    live.set_readahead_bounds(Some((300_000, 500_000)));
+    live.set_readahead_max(Some(500_000));
+    let mut r = live_reader(&m, None, Some(live.clone()));
+    r.read(Some(10)).await.unwrap();
+    assert_eq!(ra_max(&r), 500_000, "the reader default (1 MiB) is clamped");
+    // A tuner publishes a value: the rule `max(tuned, reader default)`
+    // would give 1 MiB; the range still caps it.
+    let w = live.new_writer();
+    live.set_tuned_readahead_max(w, Some(300_000));
+    r.read(Some(10)).await.unwrap();
+    assert_eq!(ra_max(&r), 500_000);
+    // Below the range: raised to its floor.
+    live.set_readahead_bounds(Some((600_000, 700_000)));
+    r.read(Some(10)).await.unwrap();
+    assert_eq!(ra_max(&r), 700_000);
+    // No range: the old rule.
+    live.set_readahead_bounds(None);
+    r.read(Some(10)).await.unwrap();
+    assert_eq!(ra_max(&r), 1 << 20);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_tuned_readahead_max_never_lowers_a_readers_own_default() {
     // Review: the tuner sizes its default from the instance's request size,
     // a reader opened with a larger block size has a larger own default.

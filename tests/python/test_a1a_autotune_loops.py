@@ -50,7 +50,7 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             if self.path.startswith("/slow"):
                 time.sleep(0.02)
-            data = self.body
+            data = self.body * 40 if self.path.startswith("/big") else self.body
             status, out = 200, data
             headers = {"Accept-Ranges": "bytes"}
             rng = self.headers.get("Range")
@@ -217,3 +217,15 @@ def test_data_identical_with_autotune_on():
         assert plain.rust.stats()["tuner"]["loops"] == []
     finally:
         plain.rm(bucket, recursive=True)
+
+
+def test_user_readahead_range_bounds_the_readers(server):
+    # F-a1a-6: before the fix a range below the reader default was dropped
+    # once the tuner published its first value: 40 MiB windows and 5 MiB
+    # GETs, exactly as without the range.
+    fs = _http(autotune=True, autotune_bounds={"readahead_max": [MiB, 2 * MiB]})
+    with fs.open(f"{server}/big", "rb") as f:
+        while f.read(MiB):
+            pass
+    ra = fs.rust.stats()["readahead"]
+    assert 0 < ra["window_bytes_max"] <= 2 * MiB, ra
