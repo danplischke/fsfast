@@ -17,7 +17,8 @@ operations cut the limit from 64 to 1, 6% to 12% of the defaults'
 throughput) and F-a1a-7 (no regrowth without first-byte samples) were the
 same flaw: latency is the wrong signal for these endpoints. Both are fixed
 by construction and by new tests (`limit.rs`: `bimodal_ttfb_does_not_collapse_the_limit`,
-`regrows_after_a_cut_without_any_ttfb_samples`, `climbs_to_the_knee_and_holds`,
+`regrows_after_a_cut_without_any_ttfb_samples` (renamed 2026-12-17 to
+`a_stationary_load_does_not_collapse_the_limit` and `regrows_after_a_cut`), `climbs_to_the_knee_and_holds`,
 `an_overshoot_is_walked_back_toward_the_knee`, `a_chain_of_down_probes_cannot_lose_more_than_the_tolerance`
 and others; they failed on the old controller).
 

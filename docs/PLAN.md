@@ -654,19 +654,30 @@ The loops:
    the first design was a Gradient2-style latency controller, which read a
    stationary mix of fast and slow operations as queueing and cut the limit
    to 1, and could not regrow without first-byte samples: findings F-a1a-5
-   and F-a1a-7). STARTUP doubles the limit while the delivery rate keeps
-   growing. The steady state holds the limit, then probes a larger one
-   (+25%, doubling after each kept probe) and keeps it only if the
-   delivered rate rose by at least 7% of the step (never less than 2%);
-   otherwise it returns to the limit that was in place and waits twice as
-   long (10 epochs, up to 600). After a rejected upward probe it tries a
-   smaller limit (never below half the best limit seen, and compared with
-   the rate at the start of the chain so that small losses cannot add up)
-   and keeps it when the rate stays within 2%. It never lowers the limit
+   and F-a1a-7). The signal is the **delivered rate**: useful units of
+   every completed request per second of wall time (changed 2026-12-17; it
+   was the backlogged-only rate of the cost objective, which drops the
+   requests that stop waiting for a permit and so read a probe that relieves
+   the queue as a loss). STARTUP doubles the limit while the delivered rate
+   keeps growing, and drains back to the last growing limit only when the
+   last doubling bought less than 5%. The steady state holds the limit,
+   averaging the rate over up to 64 epochs and tracking its noise, then
+   probes a larger one (+25%, doubling after each kept probe). A probe is
+   measured for as many epochs as the noise needs for a 2.5% standard error
+   (4 to 40) and ends early once it is clearly losing (2 standard errors
+   below its bar). It is kept only if the rate rose by at least 7% of the
+   step (never less than 2%) plus one standard error; otherwise the limit
+   returns to the one that was in place and the wait doubles (10 epochs, up
+   to 600). After a rejected upward probe it tries a smaller limit (never
+   below half the best limit seen, and compared with the rate at the start
+   of the chain so that small losses cannot add up) and keeps it when the
+   rate stays within 2% plus one standard error. It never lowers the limit
    by itself: cuts come from AIMD on throttles and timeouts, and the
-   controller continues from the real limit. Probes run only on backlogged
-   epochs (an app-limited epoch ends a probe at its old limit) and need no
-   first-byte samples. The same utilization gate applies as before
+   controller continues from the real limit. Probes start only on
+   backlogged epochs; an app-limited epoch ends a probe at its old limit,
+   except an upward probe whose larger limit is still in use (relieving the
+   queue is what turns its epochs app-limited). No first-byte samples are
+   needed. The same utilization gate applies as before
    (`in_flight × 2 ≥ limit`). TTFB is no longer a control signal; it still
    feeds the RTT floor (which moves passively to the lowest recent sample
    after 10 s, on a rise of at least 1.5×), the epoch length and loop 7.

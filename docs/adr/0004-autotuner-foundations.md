@@ -728,7 +728,7 @@ impl Metadata {
   further Python→Rust change. Only the construction-time reserved key
   waits for A0b step 6.
 
-### The pin table (`crates/fsfast-engine/src/tune/pins.rs`)
+### The pin table (`crates/fsfast-tune/src/pins.rs`, re-exported as `fsfast_engine::tune::pins`)
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

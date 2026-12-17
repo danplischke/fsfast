@@ -27,16 +27,25 @@
     step of the round-trip time, with requests that run for seconds); see
     `docs/autotune/a1a-status.md` and `docs/autotune/findings.md` before
     turning it on.
-  - **Known issues (final gate, 2026-12-16).** A workload that mixes fast
-    and slow operations on one host (for example small bodyless requests
-    among larger GETs) can take the per-host limit down to 1 within seconds;
-    the regret guard reverts to the defaults after about two minutes and the
-    tuner then stays off for that host (F-a1a-5). An
-    `autotune_bounds["readahead_max"]` **range** whose upper bound is below
-    the readers' default is not applied by the readers once the tuner has
-    run, although `stats()` reports it; a pin (`lo == hi`) works (F-a1a-6).
-    An unparseable `FSFAST_AUTOTUNE` or `FSFAST_TUNE_OBJECTIVE` makes every
-    filesystem constructor raise, including `file` and `memory`.
+  - **Known issues.** An unparseable `FSFAST_AUTOTUNE` or
+    `FSFAST_TUNE_OBJECTIVE` makes every filesystem constructor raise,
+    including `file` and `memory`. The final gate's F-a1a-5 (a mix of fast
+    and slow operations took the limit to 1), F-a1a-6 (a `readahead_max`
+    range below the readers' default was not applied) and F-a1a-7
+    (no regrowth without first-byte samples) are fixed; see below.
+  - **Per-host limit (loop 2), changed 2026-12-16/17.** The limit follows
+    delivered throughput instead of latency: STARTUP doubles while the
+    delivered rate grows, then a hill climb probes larger and smaller limits
+    and keeps one only when the rate says so (a gain beyond the noise it
+    has measured; a probe is measured longer on a noisy endpoint and ends
+    early when it is clearly losing). The rate counts every completed
+    request per second of wall time, so a larger limit that serves a
+    closed-loop workload is kept (a 100 ms, 16-client simulated host now
+    reaches its demand instead of staying 20% below the defaults).
+  - **`autotune_bounds["readahead_max"]` ranges are enforced.** A range
+    (`lo < hi`) now bounds every reader on the instance, also after the
+    tuner has published a value and also below a reader's own default
+    (F-a1a-6). A pin (`lo == hi`) behaved correctly before and still does.
   - **Reporting.** `stats()["tuner"]` has `mode`, `kill_switch`,
     `objective`, `value_of_time`, `egress_billed`, `slack`, `seed`,
     `bounds`, `loops`, the `readahead_max` knob, and per endpoint the state,
@@ -60,7 +69,24 @@
     the option is absent; `FSFAST_TUNE_OBJECTIVE` names the default preset.
     A bad value is a `ValueError` naming the variable, for every backend.
 
+### Fixed
+
+- **Memory budget: an idle budget no longer reports itself
+  over-committed.** After the budget was shrunk, a waiter cancelled while
+  it held part of its grant returned those permits without settling the
+  shrink's debt, so `MemoryBudget::is_overcommitted()` stayed true until
+  the next acquisition. The check now nets the debt against idle permits.
+
 ### Changed
+
+- **The autotuner's pure controller is its own crate, `fsfast-tune`.** It
+  has no runtime dependency; `fsfast-engine` keeps the async shell and
+  re-exports the moved modules, so `fsfast_engine::tune::<module>` paths
+  are unchanged. `OpKind` and `PriceClass` now live in
+  `fsfast_tune::kinds` and are re-exported from `fsfast_engine::stats`.
+  The decision reason `gradient` is now `steady`; `probe_rtt` and
+  `probe_rtt_end` are gone (the limit is no longer halved to re-measure the
+  round-trip floor), and so is the tuner state `"probe_rtt"`.
 
 - **Python `fsfast.S3FileSystem.default_block_size` is now 32 MiB.** It was
   50 MiB, s3fs's value. This is autotuner phase A0c, under owner
