@@ -528,7 +528,19 @@ impl LimitCtl {
                     Dir::Up => self.clamp(u64::from(lim).saturating_add(step)),
                     Dir::Down => {
                         let floor = self.clamp(u64::from(self.best / 2).max(1));
-                        self.clamp(u64::from(lim).saturating_sub(step)).max(floor)
+                        let down = self.clamp(u64::from(lim).saturating_sub(step)).max(floor);
+                        // At a small limit the smallest step is a large cut
+                        // (2 -> 1 halves the capacity) while the most it can
+                        // save is a connection or two; on a lumpy endpoint
+                        // such a probe stays on trial for its whole measure.
+                        // No downward probe takes more than a third: cuts
+                        // below that come from AIMD on throttles and
+                        // timeouts.
+                        if (u64::from(lim) - u64::from(down.min(lim))) * 3 > u64::from(lim) {
+                            lim
+                        } else {
+                            down
+                        }
                     }
                 };
                 let moves = match dir {
@@ -978,6 +990,21 @@ mod tests {
         let t = run(&mut c, &Plant::knee(40), 4, 1500, 3, no_hook);
         let last = *t.limits.last().unwrap();
         assert!((32..=80).contains(&last), "ended at {last}");
+    }
+
+    #[test]
+    fn a_limit_of_two_is_never_probed_down() {
+        // 2 -> 1 is the smallest downward step and halves the capacity.
+        let mut c = steady_ctl(2, B);
+        c.dir = Dir::Down;
+        let t = run(&mut c, &Plant::knee(2), 2, 3000, 4, no_hook);
+        let low = *t.limits.iter().min().unwrap();
+        assert_eq!(low, 2, "probed down to {low}");
+        // Three can still be probed down to two.
+        let mut c = steady_ctl(3, B);
+        c.dir = Dir::Down;
+        let t = run(&mut c, &Plant::knee(2), 3, 3000, 4, no_hook);
+        assert!(t.limits.contains(&2), "3 was never probed down");
     }
 
     #[test]
