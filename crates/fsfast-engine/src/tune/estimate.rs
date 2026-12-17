@@ -275,6 +275,9 @@ pub struct EpochSummary {
     pub backlogged: u64,
     /// Completed requests that were app-limited.
     pub app_limited: u64,
+    /// Useful units of every completed request, app-limited ones included:
+    /// what the application got done in the epoch.
+    pub completed_units: u64,
     /// Completed requests by price class.
     pub by_class: [u64; PriceClass::COUNT],
     /// Failed requests by [`Signal`] (index `Signal::index`).
@@ -301,6 +304,7 @@ pub struct EpochAcc {
     completed: u64,
     backlogged: u64,
     app_limited: u64,
+    completed_units: u64,
     by_class: [u64; PriceClass::COUNT],
     /// Requests by class that count towards the cost (backlogged only).
     cost_by_class: [u64; PriceClass::COUNT],
@@ -328,6 +332,7 @@ impl EpochAcc {
             completed: 0,
             backlogged: 0,
             app_limited: 0,
+            completed_units: 0,
             by_class: [0; PriceClass::COUNT],
             cost_by_class: [0; PriceClass::COUNT],
             errors: [0; Signal::COUNT],
@@ -349,6 +354,7 @@ impl EpochAcc {
     /// Fold in a completed request.
     pub fn observe(&mut self, o: &Observation) {
         self.completed += 1;
+        self.completed_units += o.useful_units();
         self.by_class[o.class as usize] += 1;
         if !o.ok || o.signal != Signal::None {
             self.errors[o.signal.index()] += 1;
@@ -409,6 +415,7 @@ impl EpochAcc {
             completed: self.completed,
             backlogged: self.backlogged,
             app_limited: self.app_limited,
+            completed_units: self.completed_units,
             by_class: self.by_class,
             errors: self.errors,
             backlogged_fraction: if wall == 0 {

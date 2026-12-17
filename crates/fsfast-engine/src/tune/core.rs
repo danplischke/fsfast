@@ -885,8 +885,17 @@ impl TunerCore {
             // inside it.
             self.tuned_limit = clamp_u32(bounds.clamp(u64::from(limit_now)));
         }
-        let delivery_rate = (s.cost.backlogged_secs > 0.0 && s.cost.useful_units > 0)
-            .then(|| s.cost.useful_units as f64 / s.cost.backlogged_secs);
+        // The limit climbs on what the application gets done per second of
+        // wall time, every completion included. The backlogged-only rate the
+        // cost objective uses would hide exactly the gain a higher limit
+        // buys: requests that stop waiting for a permit become app-limited
+        // and leave its numerator while their time still overlaps it (a
+        // closed-loop load just above the limit reads slower at a limit that
+        // serves it). A lull in demand lowers this rate too, which only
+        // makes a probe look worse: the gate below keeps such epochs out.
+        let wall = s.end.0.saturating_sub(s.start.0);
+        let delivery_rate = (wall > 0 && s.completed_units > 0)
+            .then(|| s.completed_units as f64 / Micros(wall).as_secs_f64());
         // A floor that no sample has matched for `FLOOR_MAX_AGE` moves to the
         // lowest sample since: after a lasting RTT rise the epoch length and
         // the readahead formula must not stay on the old floor.

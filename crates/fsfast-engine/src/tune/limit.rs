@@ -42,8 +42,15 @@ pub struct LimitCfg {
     pub down_keep: f64,
     /// Epochs ignored after a probe's limit takes effect.
     pub settle_epochs: u32,
-    /// Epochs averaged to judge a probe.
+    /// Epochs averaged to judge a probe, at least: a noisy endpoint is
+    /// measured longer (see [`LimitCfg::target_se`]).
     pub measure_epochs: u32,
+    /// The relative standard error a probe's mean aims for: the measure
+    /// lasts `(cv / target_se)^2` epochs, within `measure_epochs` and
+    /// `measure_max`.
+    pub target_se: f64,
+    /// Longest measure, in epochs.
+    pub measure_max: u32,
     /// Epochs to wait before probing, after a change or an accepted probe.
     pub hold_min: u32,
     /// Longest wait: the wait doubles after each rejected probe.
@@ -60,6 +67,8 @@ impl Default for LimitCfg {
             down_keep: 0.98,
             settle_epochs: 2,
             measure_epochs: 4,
+            target_se: 0.025,
+            measure_max: 40,
             hold_min: 10,
             hold_max: 600,
         }
@@ -166,6 +175,9 @@ enum Mode {
     Steady,
 }
 
+/// Epochs the baseline mean covers at most.
+const BASE_WINDOW: u32 = 64;
+
 /// Where the steady hill climb is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Phase {
@@ -197,13 +209,16 @@ pub struct LimitCtl {
     bounds: KnobBounds,
     mode: Mode,
     phase: Phase,
-    /// Smoothed delivered rate at the held limit.
+    /// Mean delivered rate at the held limit (over its last
+    /// [`BASE_WINDOW`] epochs at most, so a drift is followed).
     base_rate: Option<f64>,
     /// Usable epochs behind `base_rate`.
     base_n: u32,
     /// EWMA of the squared relative deviation of an epoch's rate from
     /// `base_rate`: how noisy a single epoch is at this limit.
     base_var: f64,
+    /// Epochs the probe in flight is measured for.
+    measure_len: u32,
     /// Current wait between probes (doubles on a rejected probe).
     hold: u32,
     /// Current probe size, as a fraction of the limit.
@@ -255,6 +270,7 @@ impl LimitCtl {
             base_rate: None,
             base_n: 0,
             base_var: 0.0,
+            measure_len: 0,
             hold: cfg.hold_min,
             step: cfg.probe_step,
             probe_frac: cfg.probe_step,
@@ -464,6 +480,18 @@ impl LimitCtl {
         LimitDecision::Hold(Reason::Startup)
     }
 
+    /// Epochs a probe is measured for: enough for the mean to reach
+    /// `target_se` at the noise seen at the held limit.
+    fn measure_len(&self) -> u32 {
+        let lo = self.cfg.measure_epochs.max(1);
+        let hi = self.cfg.measure_max.max(lo);
+        let want = self.base_var / (self.cfg.target_se * self.cfg.target_se);
+        if !want.is_finite() {
+            return hi;
+        }
+        (want.ceil() as u32).clamp(lo, hi)
+    }
+
     /// The steady hill climb.
     fn steady(&mut self, e: &LimitEpoch) -> LimitDecision {
         let lim = e.limit_now;
@@ -485,11 +513,15 @@ impl LimitCtl {
         match self.phase {
             Phase::Hold { left } => {
                 if let Some(r) = rate {
+                    // A plain mean, not a short EWMA: with few completions
+                    // per epoch a single epoch varies by 10% to 25%, and a
+                    // reference that noisy hides any gain worth having.
                     if let Some(b) = self.base_rate {
                         let d = (r - b) / b;
-                        self.base_var = 0.7 * self.base_var + 0.3 * d * d;
+                        self.base_var = 0.8 * self.base_var + 0.2 * d * d;
                     }
-                    self.base_rate = Some(self.base_rate.map_or(r, |b| 0.7 * b + 0.3 * r));
+                    let n = (self.base_n + 1).min(BASE_WINDOW);
+                    self.base_rate = Some(self.base_rate.map_or(r, |b| b + (r - b) / f64::from(n)));
                     self.base_n += 1;
                     self.best = self.best.max(lim);
                 }
@@ -540,6 +572,7 @@ impl LimitCtl {
                 {
                     self.down_ref = Some(self.down_ref.map_or(b, |d| d.max(b)));
                 }
+                self.measure_len = self.measure_len();
                 self.phase = Phase::Settle {
                     left: self.cfg.settle_epochs.max(1),
                     from: lim,
@@ -562,7 +595,7 @@ impl LimitCtl {
                     }
                 } else {
                     Phase::Measure {
-                        left: self.cfg.measure_epochs.max(1),
+                        left: self.measure_len.max(1),
                         from,
                         dir,
                         sum: 0.0,
@@ -595,9 +628,16 @@ impl LimitCtl {
                     Dir::Down => self.down_ref.or(self.base_rate),
                 };
                 let gain = mean.zip(reference).map(|(m, b)| m / b);
+                let se = (self.base_var / f64::from(n.max(1))).sqrt();
                 let need = match dir {
-                    Dir::Up => (1.0 + self.cfg.min_gain_per_step * self.probe_frac)
-                        .max(self.cfg.min_gain_floor),
+                    // A standard error of the probe's mean on top: a probe
+                    // judged on noise alone would win one time in ten, and
+                    // every such win ratchets the limit up a plateau.
+                    Dir::Up => {
+                        (1.0 + self.cfg.min_gain_per_step * self.probe_frac)
+                            .max(self.cfg.min_gain_floor)
+                            + se
+                    }
                     // A smaller limit is kept only when the rate is above the
                     // tolerance by a standard error of the mean: with few
                     // completions per epoch (long round trips) a single
@@ -605,13 +645,14 @@ impl LimitCtl {
                     // noise walks the limit below the demand, where the
                     // load only queues. Keeping an excess limit costs far
                     // less, and the next probe tries again.
-                    Dir::Down => self.cfg.down_keep + (self.base_var / f64::from(n.max(1))).sqrt(),
+                    Dir::Down => self.cfg.down_keep + se,
                 };
                 if let Some(g) = gain
                     && g >= need
                 {
                     // Kept: probe further the same way, and faster.
                     self.base_rate = mean;
+                    self.base_n = n;
                     if dir == Dir::Up {
                         // A new regime: the old anchor is out of date.
                         self.down_ref = None;
