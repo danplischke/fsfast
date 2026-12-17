@@ -118,8 +118,11 @@ fn kill_switch_world_has_no_tuner() {
 const COVERAGE_SEEDS: &[(&str, u64)] = &[
     ("tune:throttle-cut", 0x7e_0001),
     ("tune:probe-up", 0x7e_0035),
-    ("tune:probe-down", 0x7e_0035),
-    ("tune:probe-revert", 0x7e_0035),
+    // The hill climb (2026-12-16) probes down only when a third of the
+    // limit is free and rejects losing probes early, so downward probes are
+    // rarer; 0x7e_0035 no longer draws one.
+    ("tune:probe-down", 0x7e_0007),
+    ("tune:probe-revert", 0x7e_0007),
     ("tune:control-round", 0x7e_0035),
     ("tune:regret-revert", 0x7e_0012),
     ("tune:app-limited-epoch", 0x7e_0035),

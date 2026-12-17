@@ -49,6 +49,37 @@ by a probe step; small real gains (under about 2%) are not detected, so a
 slowly rising plateau is climbed only by chance; probes dip the limit for
 about six epochs.
 
+### Follow-up (2026-12-17)
+
+Changes, each with a test that failed first (`crates/fsfast-tune/src/limit.rs`
+unless noted; the controller moved to the `fsfast-tune` crate the same day):
+
+- The rate the controller steers by is completed useful units per wall
+  second over the epoch (`EpochSummary.completed_units`, app-limited
+  requests included), not the backlogged-only rate. The backlogged rate hid
+  the gain of relieving the queue, which kept the `BadStart` seed
+  `0x7e0000` stuck at a limit of 4 to 6 (1.20x the defaults' cost).
+- STARTUP drains back to the last growing limit only if the flat epochs'
+  mean is below 1.05x the last rate.
+- The baseline is a running mean over up to 64 epochs with an EWMA of its
+  relative variance; a probe's measure lasts `ceil(var / 0.025^2)` epochs
+  (4 to 40) and the upward bar adds one standard error.
+- Sequential early rejection: from the fourth measured epoch a probe whose
+  gain is two standard errors below the bar reverts
+  (`a_clearly_losing_probe_ends_before_its_full_measure`).
+- No downward probe takes more than a third of the limit, so a limit of 2 is
+  never probed down (`a_limit_of_two_is_never_probed_down`; seed
+  `0xa3000645401bf9c0`, lumpy 1 MiB reads, lost 2 -> 1 for a 40-epoch measure).
+
+Results: four 400-seed sweeps of the `tune` world (`--seed-base a1a-newctl`,
+`startup-fix-fresh`, `rate-fix-fresh2`, `final-fresh3`), 0 failing in each
+(1600 world-seeds); the F-a1a-1 demotion is counted on 44 to 48 seeds per
+sweep, F-a1a-4 on 0 or 1. The two `[tune-regret]` seeds of the first sweep
+above pass. Downward probes are rarer, so the coverage counters
+`tune:probe-down` and `tune:probe-revert` moved to seed `0x7e0007`
+(`tests/tune_world.rs`). The mutant `tune-limit-never-grows` was regenerated
+against the new source. Python suite: 946 passed, 51 skipped.
+
 ## Final gate (2026-12-16)
 
 Independent re-run of every check on the tree at `ec5b502` (the fix round

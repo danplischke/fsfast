@@ -4,9 +4,9 @@ Source: A1a-6, reviewer finding (a broken controller passed the world)
 What: the limit controller never grows the limit (STARTUP's doubling and the hill climb's upward probes are off) while the tuner owns growth: any limit the limiter cut or the start left low stays there, and the tuned run falls behind the defaults
 Check: test fsfast-tune --lib limit::tests::climbs_to_the_knee_and_holds
 
---- a/crates/fsfast-tune/src/limit.rs	2026-12-16 15:54:45.133797379 +0000
-+++ b/crates/fsfast-tune/src/limit.rs	2026-12-16 15:54:45.133917711 +0000
-@@ -366,7 +366,7 @@
+--- a/crates/fsfast-tune/src/limit.rs
++++ b/crates/fsfast-tune/src/limit.rs
+@@ -392,7 +392,7 @@
              self.restart();
              return LimitDecision::Hold(Reason::Throttle);
          }
@@ -15,7 +15,7 @@ Check: test fsfast-tune --lib limit::tests::climbs_to_the_knee_and_holds
              // A zero rate (a stalled or all-failing endpoint) is no growth.
              && e.delivery_rate
                  .is_some_and(|r| r.is_finite() && r > 0.0 && last_rate.is_none_or(|l| r >= 1.25 * l));
-@@ -466,7 +466,7 @@
+@@ -525,7 +525,7 @@
                  let step = (f64::from(lim) * frac).round().max(1.0) as u64;
                  self.probe_frac = step as f64 / f64::from(lim.max(1));
                  let new = match dir {
@@ -23,4 +23,4 @@ Check: test fsfast-tune --lib limit::tests::climbs_to_the_knee_and_holds
 +                    Dir::Up => lim, // MUTANT: an upward probe never goes up
                      Dir::Down => {
                          let floor = self.clamp(u64::from(self.best / 2).max(1));
-                         self.clamp(u64::from(lim).saturating_sub(step)).max(floor)
+                         let down = self.clamp(u64::from(lim).saturating_sub(step)).max(floor);
