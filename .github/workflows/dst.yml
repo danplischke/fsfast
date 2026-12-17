@@ -35,7 +35,9 @@ jobs:
   dst:
     name: dst (warn-only)
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Build ~1 min, the self-check 8 to 13 min (its tune world runs 20
+    # uncapped seeds), then six worlds at up to 280 s each: ~42 min at worst.
+    timeout-minutes: 50
     continue-on-error: true
     env:
       # Seeded tokio scheduler and task hooks need tokio's unstable API.
@@ -71,8 +73,8 @@ jobs:
         run: |
           budget="${{ github.event.inputs.time_budget }}"
           [ -n "$budget" ] || budget="$PR_TIME_BUDGET"
-          # Six worlds run in sequence inside the job's 40-minute limit
-          # (the build and canaries take ~5 minutes), so cap the per-world
+          # Six worlds run in sequence inside the job's 50-minute limit
+          # (the build, canaries and self-check take up to ~15 minutes), so cap the per-world
           # budget; a larger input would only get the job cancelled.
           if [ "$budget" -gt 280 ]; then
             echo "::warning title=DST::time_budget $budget s capped at 280 s per world"
