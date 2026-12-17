@@ -669,15 +669,17 @@ The loops:
    step (never less than 2%) plus one standard error; otherwise the limit
    returns to the one that was in place and the wait doubles (10 epochs, up
    to 600). After a rejected upward probe it tries a smaller limit (never
-   below half the best limit seen, and compared with the rate at the start
-   of the chain so that small losses cannot add up) and keeps it when the
-   rate stays within 2% plus one standard error. It never lowers the limit
-   by itself: cuts come from AIMD on throttles and timeouts, and the
-   controller continues from the real limit. Probes start only on
-   backlogged epochs; an app-limited epoch ends a probe at its old limit,
-   except an upward probe whose larger limit is still in use (relieving the
-   queue is what turns its epochs app-limited). No first-byte samples are
-   needed. The same utilization gate applies as before
+   more than a third below the current one, so a limit of 2 is never
+   probed down; never below half the best limit seen; and compared with
+   the rate at the start of the chain so that small losses cannot add up)
+   and keeps it when the rate stays within 2% plus one standard error. It
+   never lowers the limit by itself: cuts come from AIMD on throttles and
+   timeouts, and the controller continues from the real limit. Probes
+   start only on backlogged epochs; an app-limited epoch ends a probe at
+   its old limit, except an upward probe whose larger limit is still in use
+   (relieving the queue is what turns its epochs app-limited). No
+   first-byte samples are needed. The same utilization gate applies as
+   before
    (`in_flight × 2 ≥ limit`). TTFB is no longer a control signal; it still
    feeds the RTT floor (which moves passively to the lowest recent sample
    after 10 s, on a rise of at least 1.5×), the epoch length and loop 7.
