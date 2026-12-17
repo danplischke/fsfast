@@ -1,0 +1,10 @@
+https://kernel.dk/io_uring.pdf	io_uring.pdf	pdf
+https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/man/man2/clonefile.2	macos/src/clonefile.2	raw
+https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/man/man2/getattrlistbulk.2	macos/src/getattrlistbulk.2	raw
+https://raw.githubusercontent.com/apple-oss-distributions/copyfile/main/copyfile.3	macos/src/copyfile.3	raw
+https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html	posix/open.md	html
+https://pubs.opengroup.org/onlinepubs/9799919799/functions/pread.html	posix/pread.md	html
+https://pubs.opengroup.org/onlinepubs/9799919799/functions/rename.html	posix/rename.md	html
+https://pubs.opengroup.org/onlinepubs/9799919799/functions/fsync.html	posix/fsync.md	html
+https://pubs.opengroup.org/onlinepubs/9799919799/functions/posix_fadvise.html	posix/posix_fadvise.md	html
+https://pubs.opengroup.org/onlinepubs/9799919799/functions/mkdir.html	posix/mkdir.md	html

@@ -1,8 +1,9 @@
-# Specifications for planned filesystems
+# Specifications
 
-Protocol and API specifications for the filesystems that `docs/PLAN.md`
-schedules but fsfast does not implement yet (§5 tiers 2 and 3, §6.7, and the
-archive/compression layer of issue #11). Retrieved 2026-12-17. Each
+The protocol, API, format and platform specifications fsfast is built
+against: the backends it implements, the filesystems `docs/PLAN.md`
+schedules (§5 tiers 2 and 3, §6.7), and the interfaces the PLAN and the
+open GitHub issues depend on. Retrieved 2026-12-17. Each
 directory has a `README.md` that lists every document, its source URL and
 its license, plus notes for implementers (the sections that matter for
 ranged reads, listing, metadata, auth and uploads, and the reference fsspec
@@ -21,6 +22,27 @@ scripts/fetch-specs.sh
 
 `scripts/fetch-specs.sh oss cos` fetches only those directories; files
 already present are kept.
+
+## Implemented backends
+
+For conformance work (PLAN §6.8 traceability matrices, §7). Each README also
+maps the spec to the crate files that implement it and lists spec
+requirements worth checking against the code (marked "check", not
+confirmed bugs).
+
+| Directory | Backend | Committed | Fetched to `.cache` |
+|---|---|---|---|
+| [`s3/`](s3/) | `fsfast-s3` | botocore S3 model (service, endpoint rules, paginators, waiters), SigV4 test suite (aws-c-auth) | AWS S3 API reference, SigV4 (incl. chunked and trailing checksums), checksums, conditional writes, directory buckets, consistency |
+| [`gcs/`](gcs/) | `fsfast-gcs` | JSON API v1 discovery document; JSON and XML API, resumable/multipart upload, preconditions, retry, signed URL, HMAC and transcoding docs (CC BY 4.0); RFC 6749, 6750, 7519, 7523 | — |
+| [`azure/`](azure/) | `fsfast-azure` | Blob (2025-01-05, 2027-03-07) and Data Lake (2026-06-06) OpenAPI specs (MIT) | Storage REST docs: Shared Key, SAS, blob and DFS operations, error codes; Entra ID token flows |
+| [`http/`](http/) | `fsfast-http`, `fsfast-http-transport` | RFC 9110–9114, 9931, 3986, 6266, 8187, 9530, 9651, 9846 (TLS 1.3) | — |
+| [`smb/`](smb/) | `fsfast-smb`, `fsfast-smb-proto` | SPNEGO, GSS-API, Kerberos and channel-binding RFCs | MS-SMB2, MS-FSCC, MS-DTYP, MS-ERREF, MS-SPNG, MS-NLMP, MS-KILE, MS-DFSC, MS-XCA |
+| [`sftp/`](sftp/) | `fsfast-sftp` | SFTP drafts -02 (v3) and -13, OpenSSH `PROTOCOL` files, SSH RFCs 4250–4256 and extensions, current SSH drafts | — |
+
+Local and memory have no protocol of their own; the OS interfaces behind
+the local backend are in [`os-io/`](os-io/).
+
+## Planned filesystems
 
 | Directory | Filesystem (PLAN) | Committed | Fetched to `.cache` |
 |---|---|---|---|
@@ -42,6 +64,20 @@ already present are kept.
 | [`gdrive/`](gdrive/) | Google Drive (Tier 3) | Drive v3 discovery document; download, upload, search, shared-drive, error and limit guides (CC BY 4.0) | — |
 | [`onedrive/`](onedrive/) | OneDrive/SharePoint via Graph (Tier 3) | — | driveItem, upload session, delta, copy/move, errors, throttling pages |
 
+## Interfaces, formats and platforms
+
+| Directory | Used by | Committed | Fetched to `.cache` |
+|---|---|---|---|
+| [`fsspec/`](fsspec/) | Every Python class (the drop-in contract) | fsspec 2026.9.0 docs: API, features and caching, async, copying semantics | — |
+| [`upath/`](upath/) | Issue #1 | universal_pathlib 0.3.11 docs and source of its registry/subclass API; PEP 428 | — |
+| [`engines/`](engines/) | Issue #1 | Arrow filesystem docs and `filesystem.h`; DuckDB fsspec and httpfs docs; GDAL virtual file systems and `cpl_vsi.h`; rasterio opener | — |
+| [`object-store/`](object-store/) | Issue #6 | `object_store` 0.14.3 trait and conditional semantics; OpenDAL and obstore context | — |
+| [`packaging/`](packaging/) | Issue #8, PLAN §13 decision 2 | PEPs 384, 427, 517, 518, 621, 639, 652, 656, 703, 740, 779, 803; PyPA specs; CPython free-threading docs; PyO3 0.30.1 and maturin guides | PEP 600 |
+| [`observability/`](observability/) | Issue #9 | OpenTelemetry spec 1.63.0, OTLP and protos, semantic conventions 1.46.0 (HTTP, RPC, object stores); W3C Trace Context and Baggage | — |
+| [`gpu/`](gpu/) | Issue #12 | DLPack, CUDA Array Interface, array API interchange, KvikIO docs | GPUDirect Storage / cuFile, nvCOMP |
+| [`encryption/`](encryption/) | Issue #17 | age v1, Tink streaming AEAD and wire format, AWS S3 Encryption Client v3 and Encryption SDK message format, RFC 5116/8439/5869/8452, NIST SP 800-38D | AWS S3EC guide pages, Azure client-side encryption |
+| [`os-io/`](os-io/) | `fsfast-local`, issues #16, #20, #21 | Linux man-pages (copy_file_range, FICLONE, O_DIRECT, statx, memfd, unix(7), ...), liburing pages, macOS and Windows file APIs | io_uring paper, macOS clonefile/copyfile, POSIX pages |
+
 ## License judgement calls
 
 Recorded here so they can be revisited; each directory's README has the
@@ -54,13 +90,14 @@ detail.
   WebDataset format doc (no license), and the Microsoft Graph docs (the
   repository carries both a CC BY 4.0 `LICENSE` and a CC BY-NC-ND 3.0
   `LICENSE.md`).
-- **Committed on a judgement:** the Google Drive discovery document (no
-  footer of its own; Google ships these documents in Apache-2.0 client
-  libraries).
-
-## Not covered here
-
-The filesystems fsfast already implements (local, memory, HTTP, S3, SMB,
-SFTP, GCS, Azure) were built against their reference implementations and
-public documentation; their specifications are not collected in this
-directory.
+  Also the Microsoft Open Specifications (copies are granted "to develop
+  implementations", not for public redistribution), the AWS documentation
+  site (AWS Site Terms), the Azure Storage REST pages (their source
+  repository is private), and pages whose repositories state conflicting
+  licenses (Entra/Azure docs).
+- **Committed on a judgement:** the Google Drive and Cloud Storage discovery
+  documents (no license of their own; Google ships them in Apache-2.0 and
+  BSD client libraries).
+- **Edited copies:** example credentials that GitHub push protection rejects
+  are replaced by placeholders (Dropbox `auth.stone`, GCS `ya29.` tokens and
+  HMAC keys, the age example identity); each README says where.

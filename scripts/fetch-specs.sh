@@ -7,7 +7,8 @@
 # fetch.tsv: <url> TAB <path under .cache/<fs>/> TAB <html|pdf|raw>
 #   html  converted to Markdown with pandoc: <name>.md (path ending in .md
 #         or .html); the HTML itself is not kept
-#   pdf   saved as-is plus a pdftotext -layout copy (<name>.txt)
+#   pdf   saved as-is plus a pdftotext -layout copy (<name>.txt); the text
+#         copy marks it fetched, so the PDF itself may be deleted
 #   raw   saved as-is
 #   byteplus  a BytePlus/Volcengine docs page (a JavaScript app): the
 #         page's embedded Markdown (window._ROUTER_DATA -> curDoc) is
@@ -66,7 +67,10 @@ for list in "${lists[@]}"; do
     out="$cache/$fs/$path"
     # The file that marks the entry as fetched: the Markdown for pages.
     done_file="$out"
-    case "$kind" in html|byteplus) done_file="${out%.html}"; done_file="${done_file%.md}.md" ;; esac
+    case "$kind" in
+      html|byteplus) done_file="${out%.html}"; done_file="${done_file%.md}.md" ;;
+      pdf) done_file="${out%.pdf}.txt" ;;
+    esac
     if [ -s "$done_file" ]; then echo "have  $fs/$path"; continue; fi
     mkdir -p "$(dirname "$out")"
     if [ "$kind" = byteplus ]; then
