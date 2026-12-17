@@ -78,7 +78,8 @@ sweep, F-a1a-4 on 0 or 1. The two `[tune-regret]` seeds of the first sweep
 above pass. Downward probes are rarer, so the coverage counters
 `tune:probe-down` and `tune:probe-revert` moved to seed `0x7e0007`
 (`tests/tune_world.rs`). The mutant `tune-limit-never-grows` was regenerated
-against the new source. Python suite: 946 passed, 51 skipped.
+against the new source; `scripts/dst/mutants.py verify`: 31 patches, 0
+stale; `run --no-models` over the six `tune-*` mutants: 6 of 6 caught. Python suite: 946 passed, 51 skipped.
 
 ## Final gate (2026-12-16)
 
