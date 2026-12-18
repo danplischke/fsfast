@@ -32,6 +32,9 @@ use fsfast_core::{
 };
 use fsfast_engine::budget::MemoryBudget;
 use fsfast_engine::parallel::{read_parallel, read_parallel_into};
+use fsfast_engine::ranged::{
+    Assembly, RangeSource, first_window, read_at_into_retrying, read_into_split,
+};
 use fsfast_engine::tune::hints::{HintOverrides, HintsView};
 use fsfast_http_transport::{Method, RangeBody, RangeFill, Response};
 use futures::{StreamExt, stream};
@@ -204,6 +207,37 @@ pub(crate) struct RangeReader {
     pub hints: HintsView,
 }
 
+impl RangeSource for RangeReader {
+    fn size(&self) -> u64 {
+        self.info.size
+    }
+
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn noun(&self) -> &'static str {
+        "object"
+    }
+
+    /// Body frames are copied to their place in `dst` as they arrive
+    /// (`Response::range_into`): no buffer of the whole request.
+    async fn get_range_into(&self, range: ByteRange, dst: &mut [u8]) -> Result<usize> {
+        let fill = get_range_into(
+            &self.fs.inner.client,
+            &self.bucket,
+            &self.key,
+            range,
+            self.generation.as_deref(),
+            self.pin,
+            &self.path,
+            dst,
+        )
+        .await?;
+        Ok(fill.len)
+    }
+}
+
 #[async_trait]
 impl ReadHandle for RangeReader {
     fn info(&self) -> &FileInfo {
@@ -261,45 +295,8 @@ impl ReadHandle for RangeReader {
         true
     }
 
-    /// Body frames are copied to their place in `dst` as they arrive
-    /// (`Response::range_into`): no buffer of the whole request.
     async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
-        let size = self.info.size;
-        let end = offset.saturating_add(dst.len() as u64).min(size);
-        if offset >= end {
-            return Ok(0);
-        }
-        let want = (end - offset) as usize;
-        let mut done = 0usize;
-        // As in `read_at`: ask again when a server answers short (bounded).
-        for _ in 0..8 {
-            let pos = offset + done as u64;
-            let fill = get_range_into(
-                &self.fs.inner.client,
-                &self.bucket,
-                &self.key,
-                ByteRange::Bounded { start: pos, end },
-                self.generation.as_deref(),
-                self.pin,
-                &self.path,
-                &mut dst[done..want],
-            )
-            .await?;
-            if fill.len == 0 {
-                return Err(Error::new(
-                    ErrorKind::Protocol,
-                    format!(
-                        "object ended at {pos} bytes, but it had {size} bytes when it was opened"
-                    ),
-                )
-                .with_path(&self.path));
-            }
-            done += fill.len;
-            if done >= want {
-                return Ok(want);
-            }
-        }
-        Err(Error::protocol("server keeps returning short ranges").with_path(&self.path))
+        read_at_into_retrying(self, offset, dst).await
     }
 }
 
@@ -374,22 +371,12 @@ impl ReadHandle for GcsReadHandle {
 
     async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
         let hints = self.inner.hints.snapshot();
-        let part = hints.request_size.max(1);
-        let size = self.inner.info.size;
-        let end = offset.saturating_add(dst.len() as u64).min(size);
-        if offset >= end {
-            return Ok(0);
-        }
-        let n = (end - offset) as usize;
-        if n <= part.saturating_mul(2) {
-            return self.inner.read_at_into(offset, &mut dst[..n]).await;
-        }
         let dyn_inner: Arc<dyn ReadHandle> = self.inner.clone();
-        read_parallel_into(
+        read_into_split(
             &dyn_inner,
             offset,
-            &mut dst[..n],
-            part,
+            dst,
+            hints.request_size,
             hints.max_concurrency,
             Some(&self.budget),
         )
@@ -497,22 +484,8 @@ impl GCSFileSystem {
         opts: &ReadOptions,
     ) -> Result<RangeRead> {
         let sp = split_path(path, self.inner.opts.version_aware);
-        let part = self.inner.hints.snapshot().request_size.max(1) as u64;
-        let single = part.saturating_mul(2);
-        let first = match range {
-            ByteRange::Bounded { start, end } if end <= start => None,
-            ByteRange::Bounded { start, end } if end - start <= single => Some(range),
-            ByteRange::Bounded { start, .. } | ByteRange::From(start) => Some(ByteRange::Bounded {
-                start,
-                end: start.saturating_add(part),
-            }),
-            ByteRange::Full => Some(ByteRange::Bounded {
-                start: 0,
-                end: part,
-            }),
-            ByteRange::Suffix(n) if n > 0 && n <= single => Some(range),
-            ByteRange::Suffix(_) => None,
-        };
+        let part = self.inner.hints.snapshot().request_size as u64;
+        let first = first_window(range, part, true);
         // Path errors, explicit generations, options and metadata the
         // caller already has are `open_read`'s business.
         let (Some(first), false, true, true, None, None) = (
@@ -579,17 +552,10 @@ impl GCSFileSystem {
                 .with_known(info.clone()),
             )
             .await?;
-        let first_len = f.body.data.len();
-        let len = first_len + (want.end - have.end) as usize;
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(len).map_err(|_| {
-            Error::new(ErrorKind::Io, format!("cannot allocate {len} bytes")).with_path(&name)
-        })?;
-        buf.extend_from_slice(&f.body.data);
-        buf.resize(len, 0);
-        let got = h.read_at_into(have.end, &mut buf[first_len..]).await?;
-        buf.truncate(first_len + got);
-        let data = Bytes::from(buf);
+        let rest = (want.end - have.end) as usize;
+        let mut out = Assembly::new(&f.body.data, rest, &name)?;
+        let got = h.read_at_into(have.end, out.rest()).await?;
+        let data = out.finish(got);
         Ok(RangeRead {
             range: want.start..want.start + data.len() as u64,
             data,

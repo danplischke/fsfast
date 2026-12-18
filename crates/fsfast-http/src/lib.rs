@@ -50,6 +50,7 @@ use fsfast_core::{
     OptionReader, OptionSources, Options, RangeRead, ReadHandle, ReadOptions, Result, WriteHandle,
     WriteOptions, async_trait, read_range_via_handle, split_range,
 };
+use fsfast_engine::ranged::{Assembly, first_window, read_into_split};
 use fsfast_engine::reader::CacheMode;
 use fsfast_engine::stats::OpKind;
 use fsfast_engine::tune::hints::{HintOverrides, HintsView, TunedHints};
@@ -463,18 +464,17 @@ impl HttpFileSystem {
             .filter(|b| *b > 0)
             .unwrap_or(self.inner.hints.snapshot().request_size)
             .max(1) as u64;
-        let first = match range {
-            ByteRange::Bounded { start, end } if end <= start => None,
-            ByteRange::Bounded { start, end } if end - start <= part.saturating_mul(2) => {
-                Some((start, end))
-            }
-            ByteRange::Bounded { start, .. } | ByteRange::From(start) => {
-                Some((start, start.saturating_add(part)))
-            }
-            ByteRange::Full => Some((0, part)),
-            ByteRange::Suffix(_) => None,
-        };
-        let (Some((start, first_end)), None, None) = (first, &opts.version, &opts.known) else {
+        // No suffix first request: servers differ in how they answer one.
+        let first = first_window(range, part, false);
+        let (
+            Some(ByteRange::Bounded {
+                start,
+                end: first_end,
+            }),
+            None,
+            None,
+        ) = (first, &opts.version, &opts.known)
+        else {
             return read_range_via_handle(self, url, range, opts).await;
         };
         // Page-aligned on the wire, see `handle::wire_start`.
@@ -526,30 +526,19 @@ impl HttpFileSystem {
                 .with_known(info.clone()),
             )
             .await?;
-        let len = (want.end - want.start) as usize;
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(len).map_err(|_| {
-            Error::new(ErrorKind::Io, format!("cannot allocate {len} bytes")).with_path(url)
-        })?;
-        buf.extend_from_slice(&data);
-        buf.resize(len, 0);
-        let rest = &mut buf[data.len()..];
+        let rest = (want.end - have_end) as usize;
+        let mut out = Assembly::new(&data, rest, url)?;
         let hints = h.io_hints();
-        let got = if rest.len() <= hints.request_size.saturating_mul(2) {
-            h.read_at_into(have_end, rest).await?
-        } else {
-            fsfast_engine::parallel::read_parallel_into(
-                &h,
-                have_end,
-                rest,
-                hints.request_size.max(1),
-                hints.max_concurrency,
-                None,
-            )
-            .await?
-        };
-        buf.truncate(data.len() + got);
-        let data = Bytes::from(buf);
+        let got = read_into_split(
+            &h,
+            have_end,
+            out.rest(),
+            hints.request_size,
+            hints.max_concurrency,
+            None,
+        )
+        .await?;
+        let data = out.finish(got);
         Ok(RangeRead {
             range: want.start..want.start + data.len() as u64,
             data,

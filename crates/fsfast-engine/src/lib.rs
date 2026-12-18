@@ -72,6 +72,7 @@ pub mod budget;
 pub mod concurrency;
 mod elastic;
 pub mod parallel;
+pub mod ranged;
 pub mod reader;
 pub mod retry;
 mod sm;
