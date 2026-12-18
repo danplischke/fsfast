@@ -36,6 +36,7 @@ use fsfast_engine::ranged::{
     Assembly, RangeSource, first_window, read_at_into_retrying, read_into_split,
 };
 use fsfast_engine::tune::hints::{HintOverrides, HintsView};
+use fsfast_http_transport::header::{ACCEPT_ENCODING, HeaderValue};
 use fsfast_http_transport::{Method, RangeBody, RangeFill, Response};
 use futures::{StreamExt, stream};
 
@@ -78,14 +79,27 @@ pub fn crc32c_b64(crc: u32) -> String {
     base64::engine::general_purpose::STANDARD.encode(crc.to_be_bytes())
 }
 
+/// Whether the body is the stored bytes, so the object's hash, size and
+/// byte ranges apply to it: the encoding it is sent in is the encoding it
+/// is stored in.
+///
+/// Every media GET asks with `Accept-Encoding: gzip`. Without it Cloud
+/// Storage decompresses an object stored with `Content-Encoding: gzip`
+/// ("decompressive transcoding") and silently ignores `Range`, answering
+/// every ranged read with the whole decompressed object, which the size
+/// from the metadata (the stored size) then truncated. With it the object
+/// is served as stored and ranges work, so reads return the stored
+/// (compressed) bytes, as Cloud Storage FUSE does. The transport never
+/// decodes a content coding.
 fn is_hashable(resp: &Response) -> bool {
-    let stored_identity = resp
-        .header_str("x-goog-stored-content-encoding")
-        .is_none_or(|e| e.eq_ignore_ascii_case("identity"));
-    let no_coding = resp
-        .header_str("content-encoding")
-        .is_none_or(|e| e.eq_ignore_ascii_case("identity"));
-    stored_identity && no_coding
+    let coding = |name: &str| {
+        resp.header_str(name)
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .unwrap_or("identity")
+            .to_ascii_lowercase()
+    };
+    coding("x-goog-stored-content-encoding") == coding("content-encoding")
 }
 
 /// How a 404 on a generation-pinned GET is reported.
@@ -115,6 +129,7 @@ pub(crate) async fn get_range(
         .with_opt("generation", generation);
     let req = client
         .request(Method::GET, &client.download_url(bucket, key), &q)?
+        .header(ACCEPT_ENCODING, HeaderValue::from_static("gzip"))
         .range(range)
         .path(path.to_owned());
     let res = client
@@ -152,6 +167,7 @@ async fn get_range_into(
         .with_opt("generation", generation);
     let req = client
         .request(Method::GET, &client.download_url(bucket, key), &q)?
+        .header(ACCEPT_ENCODING, HeaderValue::from_static("gzip"))
         .range(range)
         .path(path.to_owned());
     // `execute` may run the response closure once per attempt (it is `Fn`),

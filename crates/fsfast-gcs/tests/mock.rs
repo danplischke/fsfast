@@ -1804,3 +1804,111 @@ async fn a_fresh_instance_starts_with_64_requests_per_host() {
         8
     );
 }
+
+/// `one_object`, stored with `Content-Encoding: gzip`, served as Cloud
+/// Storage serves such objects: as stored (ranges honoured, the encoding
+/// named) to a request that accepts gzip; otherwise decompressed, whole,
+/// whatever `Range` says.
+async fn gzip_object(stored: Vec<u8>, plain: Vec<u8>) -> Mock {
+    Mock::start(move |s| {
+        let len = stored.len();
+        if s.path == "/storage/v1/b/bkt/o/obj" {
+            return Reply::json(200, object("bkt", "obj", len, 7));
+        }
+        if s.path != "/download/storage/v1/b/bkt/o/obj" {
+            return Reply::gcs_error(404, "notFound", "No such object");
+        }
+        let accepts = s
+            .header("accept-encoding")
+            .is_some_and(|v| v.split(',').any(|e| e.trim() == "gzip"));
+        if !accepts {
+            return Reply::new(200)
+                .header("x-goog-generation", "7")
+                .header("x-goog-stored-content-encoding", "gzip")
+                .body(plain.clone());
+        }
+        let as_stored = |r: Reply| {
+            r.header("x-goog-generation", "7")
+                .header("content-encoding", "gzip")
+                .header("x-goog-stored-content-encoding", "gzip")
+        };
+        let Some(range) = s.header("range").and_then(|r| r.strip_prefix("bytes=")) else {
+            return as_stored(Reply::new(200)).body(stored.clone());
+        };
+        let (a, b) = range.split_once('-').unwrap();
+        let (a, b) = match (a.parse::<usize>(), b.parse::<usize>()) {
+            (Ok(a), Ok(b)) => (a, b.min(len - 1)),
+            (Ok(a), Err(_)) => (a, len - 1),
+            (Err(_), Ok(n)) => (len.saturating_sub(n), len - 1),
+            _ => return Reply::new(400),
+        };
+        if a >= len {
+            return Reply::new(416).header("content-range", &format!("bytes */{len}"));
+        }
+        as_stored(Reply::new(206))
+            .header("content-range", &format!("bytes {a}-{b}/{len}"))
+            .body(stored[a..=b].to_vec())
+    })
+    .await
+}
+
+// spec: none
+// Cloud Storage "Transcoding of gzip-compressed files": a request without
+// `Accept-Encoding: gzip` for an object stored with `Content-Encoding:
+// gzip` is answered decompressed and its `Range` header is "silently
+// ignored"; with the header the object is "served as-is". The object's
+// size, generation and CRC32C describe the stored bytes, so those are what
+// every read returns (as Cloud Storage FUSE does); reading the decompressed
+// form by range is not possible.
+#[tokio::test]
+async fn gzip_stored_objects_read_as_stored_with_working_ranges() {
+    let stored: Vec<u8> = (0..(3u32 << 20) + 5).map(|i| (i * 7) as u8).collect();
+    let plain: Vec<u8> = (0..(9u32 << 20)).map(|i| (i * 11) as u8).collect();
+    let n = stored.len();
+    let mock = gzip_object(stored.clone(), plain).await;
+    let fs = fs_with(
+        &mock.url(),
+        &[
+            ("token", Value::from("anon")),
+            ("request_size", Value::Int(1 << 20)),
+        ],
+        no_gce(),
+    );
+
+    assert!(fs.cat_file("bkt/obj", ByteRange::Full).await.unwrap()[..] == stored[..]);
+    let part = fs
+        .cat_file(
+            "bkt/obj",
+            ByteRange::Bounded {
+                start: 100,
+                end: 150,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(part[..] == stored[100..150]);
+    let tail = fs.cat_file("bkt/obj", ByteRange::Suffix(9)).await.unwrap();
+    assert!(tail[..] == stored[n - 9..]);
+
+    let h = fs
+        .open_read("bkt/obj", &ReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(h.info().size, n as u64);
+    assert!(h.read_at(5, 1000).await.unwrap()[..] == stored[5..1005]);
+    assert!(h.read_at(0, n).await.unwrap()[..] == stored[..]);
+    let mut dst = vec![0u8; n - 7];
+    assert_eq!(h.read_at_into(7, &mut dst).await.unwrap(), n - 7);
+    assert!(dst[..] == stored[7..]);
+
+    let r = fs
+        .read_range("bkt/obj", ByteRange::From(1 << 20), &ReadOptions::default())
+        .await
+        .unwrap();
+    assert!(r.data[..] == stored[1 << 20..]);
+    assert_eq!(r.info.size, n as u64);
+
+    for s in mock.seen().iter().filter(|s| is_media(s)) {
+        assert_eq!(s.header("accept-encoding"), Some("gzip"), "{}", s.path);
+    }
+}
