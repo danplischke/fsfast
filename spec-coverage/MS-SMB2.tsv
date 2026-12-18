@@ -1,0 +1,7 @@
+# id	quote	status	note
+MS-SMB2:3.2.4.1.1:1	If the client signs the request, it MUST set the SMB2_FLAGS_SIGNED bit in the Flags field of the SMB2 header.	tested	
+MS-SMB2:3.2.5.1.3:1	If signature verification fails, the client MUST discard the received message.	tested	
+MS-SMB2:3.2.5.1.3:2	The client MAY also choose to disconnect the connection.	tested	We do: the connection is dead after a bad or missing signature.
+MS-SMB2:3.2.5.5:1	RequireSecureNegotiate is TRUE, the client MUST validate the SMB2 NEGOTIATE messages originally sent on this connection by sending a signed VALIDATE_NEGOTIATE_INFO request	tested	Also on a connection negotiated down to 2.0.2 or 2.1. Needs a signing key: guest and anonymous sessions cannot validate.
+MS-SMB2:3.2.5.14.12:1	If the response is neither signed nor encrypted, the client MUST terminate the Connection.	tested	
+MS-SMB2:3.2.5.14.12:2	Dialect MUST be equal to Connection.Dialect.	tested	

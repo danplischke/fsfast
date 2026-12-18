@@ -106,6 +106,24 @@ async fn pair(
     request_timeout: Option<Duration>,
     keepalive: Option<Duration>,
 ) -> (Connection, Server) {
+    pair_as(
+        keys,
+        request_timeout,
+        keepalive,
+        Dialect::SMB_3_1_1,
+        &[Dialect::SMB_3_1_1],
+    )
+    .await
+}
+
+/// [`pair`] on which `dialect` was negotiated out of `offered`.
+async fn pair_as(
+    keys: Option<&SessionKeys>,
+    request_timeout: Option<Duration>,
+    keepalive: Option<Duration>,
+    dialect: Dialect,
+    offered: &[Dialect],
+) -> (Connection, Server) {
     tla_trace::install_from_env();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -159,7 +177,7 @@ async fn pair(
     let stream = TcpStream::connect(addr).await.unwrap();
     let conn = Connection::start(stream, addr.to_string(), 512, request_timeout, keepalive);
     conn.set_negotiated(Negotiated {
-        dialect: Dialect::SMB_3_1_1,
+        dialect,
         max_read_size: 8 << 20,
         max_write_size: 8 << 20,
         max_transact_size: 8 << 20,
@@ -169,7 +187,7 @@ async fn pair(
         client_guid: Guid::default(),
         client_security_mode: SecurityMode::SIGNING_ENABLED,
         client_capabilities: fsfast_smb_proto::Capabilities::LARGE_MTU,
-        offered_dialects: vec![Dialect::SMB_3_1_1],
+        offered_dialects: offered.to_vec(),
         cipher: Some(Cipher::Aes128Gcm),
         signing_algorithm: None,
         security_buffer: Bytes::new(),
@@ -495,6 +513,10 @@ async fn connection_loss_fails_everything_in_flight() {
     );
 }
 
+// spec: MS-SMB2:3.2.4.1.1:1, MS-SMB2:3.2.5.1.3:1, MS-SMB2:3.2.5.1.3:2
+// [MS-SMB2] 3.2.4.1.1 "Signing the Message": a signed request has
+// SMB2_FLAGS_SIGNED; 3.2.5.1.3 "Verifying the Signature": a response that
+// fails verification is discarded, and we disconnect.
 #[tokio::test]
 async fn signed_requests_and_verified_responses() {
     let k = keys();
@@ -546,6 +568,8 @@ async fn signed_requests_and_verified_responses() {
     assert!(conn.is_dead());
 }
 
+// spec: MS-SMB2:3.2.5.1.3:1
+// [MS-SMB2] 3.2.5.1.3 "Verifying the Signature".
 #[tokio::test]
 async fn tampered_signature_is_detected() {
     let k = keys();
@@ -1766,4 +1790,162 @@ async fn concurrent_read_at_calls_share_the_max_inflight_budget() {
         "{peak} READs were outstanding at once, max_inflight is {INFLIGHT}"
     );
     assert!(peak >= 2, "the reads were not pipelined at all: {peak}");
+}
+
+/// A connection to the fake server on which `negotiated` was selected out
+/// of `offered`, with a signing session, and the configuration to connect
+/// trees on it.
+async fn negotiated_live(
+    negotiated: Dialect,
+    offered: &[Dialect],
+) -> (Arc<crate::client::Live>, Server, crate::config::SmbConfig) {
+    let k = keys();
+    let (conn, mut server) = pair_as(Some(&k), None, None, negotiated, offered).await;
+    handshake(&conn, &mut server, 8).await;
+    let c = crypto(&k, false, false);
+    conn.set_crypto(Some(c.clone()));
+    let live = Arc::new(crate::client::Live::for_test(conn, c));
+    let mut opts = fsfast_core::Options::new();
+    opts.insert("host".into(), fsfast_core::Value::Str("127.0.0.1".into()));
+    let cfg = crate::config::SmbConfig::from_options(opts).unwrap();
+    (live, server, cfg)
+}
+
+const ALL_DIALECTS: [Dialect; 5] = [
+    Dialect::SMB_2_0_2,
+    Dialect::SMB_2_1,
+    Dialect::SMB_3_0,
+    Dialect::SMB_3_0_2,
+    Dialect::SMB_3_1_1,
+];
+
+/// The signed VALIDATE_NEGOTIATE_INFO request that must follow the tree
+/// connect.
+async fn expect_validate_negotiate(server: &mut Server) -> Incoming {
+    let inc = next_within(server, 2_000)
+        .await
+        .expect("the client must validate the negotiation");
+    let h = inc.msgs[0].header();
+    assert_eq!(h.command, Command::IOCTL);
+    assert!(h.is_signed(), "the validation request is signed");
+    server
+        .signer
+        .as_ref()
+        .unwrap()
+        .verify(inc.msgs[0].bytes())
+        .expect("client signature");
+    inc
+}
+
+// spec: MS-SMB2:3.2.5.5:1, MS-SMB2:3.2.5.14.12:2
+// [MS-SMB2] 3.2.5.5 "Receiving an SMB2 TREE_CONNECT Response": a client
+// whose highest dialect is 3.x validates the negotiation whenever the
+// connection's dialect is not 3.1.1, so also when it was negotiated down to
+// 2.x, which is what a man in the middle that strips the 3.x dialects
+// produces. 3.2.5.14.12 "Handling a Validate Negotiate Info Response": the
+// server's Dialect must be the connection's; otherwise the connection is
+// terminated.
+#[tokio::test]
+async fn a_downgrade_to_smb2_is_detected() {
+    use fsfast_smb_proto::msg::FsctlData as _;
+    for negotiated in [Dialect::SMB_2_0_2, Dialect::SMB_2_1] {
+        let (live, mut server, cfg) = negotiated_live(negotiated, &ALL_DIALECTS).await;
+        let l = live.clone();
+        let op = tokio::spawn(async move { l.tree(&cfg, "data").await });
+        let inc = server.next().await;
+        tree_connect_ok(&server, &inc, 7);
+        let inc = expect_validate_negotiate(&mut server).await;
+        // The real server supports 3.1.1 and says so.
+        let body = fsfast_smb_proto::msg::IoctlResponse {
+            ctl_code: fsfast_smb_proto::msg::fsctl::VALIDATE_NEGOTIATE_INFO,
+            file_id: FileId::RELATED,
+            input: Bytes::new(),
+            output: fsfast_smb_proto::msg::ValidateNegotiateInfoResponse {
+                capabilities: fsfast_smb_proto::Capabilities::LARGE_MTU,
+                guid: Guid::default(),
+                security_mode: SecurityMode::SIGNING_ENABLED,
+                dialect: Dialect::SMB_3_1_1,
+            }
+            .to_bytes()
+            .unwrap(),
+            flags: 0,
+        };
+        let mut rh = resp(inc.msgs[0].header(), NtStatus::SUCCESS, 1);
+        rh.set_tree_id(7);
+        server.send(vec![encode_message(&rh, &body).unwrap()], true, false);
+        let e = op.await.unwrap().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Protocol, "{negotiated}: {e}");
+        assert!(!e.is_retryable(), "{negotiated}: {e}");
+        assert!(
+            live.conn.is_dead(),
+            "{negotiated}: the connection is terminated"
+        );
+    }
+}
+
+// spec: MS-SMB2:3.2.5.14.12:1
+// [MS-SMB2] 3.2.5.14.12: a validation response that is neither signed nor
+// encrypted terminates the connection (anyone could have written it).
+#[tokio::test]
+async fn an_unsigned_validation_response_terminates_the_connection() {
+    let (live, mut server, cfg) = negotiated_live(Dialect::SMB_2_1, &ALL_DIALECTS).await;
+    let l = live.clone();
+    let op = tokio::spawn(async move { l.tree(&cfg, "data").await });
+    let inc = server.next().await;
+    tree_connect_ok(&server, &inc, 7);
+    let inc = expect_validate_negotiate(&mut server).await;
+    let mut rh = resp(inc.msgs[0].header(), NtStatus::NOT_SUPPORTED, 1);
+    rh.set_tree_id(7);
+    server.send(
+        vec![encode_error_message(&rh, &ErrorResponse::default()).unwrap()],
+        false,
+        false,
+    );
+    let e = op.await.unwrap().unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Protocol, "{e}");
+    assert!(live.conn.is_dead());
+}
+
+// spec: none
+// What servers that predate the FSCTL do (they answer the signed request
+// with a signed NOT_SUPPORTED), and what a client without 3.x does: neither
+// may cost a working connection.
+#[tokio::test]
+async fn honest_smb2_servers_and_smb2_only_clients_keep_working() {
+    // An SMB 2.1 server that does not know the FSCTL.
+    let (live, mut server, cfg) = negotiated_live(Dialect::SMB_2_1, &ALL_DIALECTS).await;
+    let l = live.clone();
+    let op = tokio::spawn(async move { l.tree(&cfg, "data").await });
+    let inc = server.next().await;
+    tree_connect_ok(&server, &inc, 7);
+    let inc = expect_validate_negotiate(&mut server).await;
+    let mut rh = resp(inc.msgs[0].header(), NtStatus::NOT_SUPPORTED, 1);
+    rh.set_tree_id(7);
+    server.send(
+        vec![encode_error_message(&rh, &ErrorResponse::default()).unwrap()],
+        true,
+        false,
+    );
+    assert_eq!(op.await.unwrap().unwrap().tree_id, 7);
+    assert!(!live.conn.is_dead());
+
+    // A client that offers no 3.x dialect has nothing to be downgraded
+    // from: no validation request.
+    let (live, mut server, cfg) =
+        negotiated_live(Dialect::SMB_2_1, &[Dialect::SMB_2_0_2, Dialect::SMB_2_1]).await;
+    let l = live.clone();
+    let op = tokio::spawn(async move { l.tree(&cfg, "data").await });
+    let inc = server.next().await;
+    tree_connect_ok(&server, &inc, 7);
+    assert_eq!(op.await.unwrap().unwrap().tree_id, 7);
+    assert!(next_within(&mut server, 200).await.is_none());
+
+    // SMB 3.1.1 is protected by the preauth integrity hash instead.
+    let (live, mut server, cfg) = negotiated_live(Dialect::SMB_3_1_1, &ALL_DIALECTS).await;
+    let l = live.clone();
+    let op = tokio::spawn(async move { l.tree(&cfg, "data").await });
+    let inc = server.next().await;
+    tree_connect_ok(&server, &inc, 7);
+    assert_eq!(op.await.unwrap().unwrap().tree_id, 7);
+    assert!(next_within(&mut server, 200).await.is_none());
 }

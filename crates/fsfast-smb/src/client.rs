@@ -102,9 +102,18 @@ impl Live {
             })
             .await?
             .clone();
-        // FSCTL_VALIDATE_NEGOTIATE_INFO once per connection on 3.0/3.0.2.
-        let d = self.conn.neg().dialect;
-        if (d == Dialect::SMB_3_0 || d == Dialect::SMB_3_0_2) && self.crypto.signer.is_some() {
+        // FSCTL_VALIDATE_NEGOTIATE_INFO once per connection. [MS-SMB2]
+        // 3.2.5.5: required when the connection's dialect is not 3.1.1
+        // (which has the preauth integrity hash instead) and the client's
+        // highest dialect is a 3.x one. That includes a connection
+        // negotiated down to 2.0.2 or 2.1: stripping the 3.x dialects from
+        // the NEGOTIATE is exactly the attack this detects, so the check
+        // must not depend on the dialect the (possibly forged) NEGOTIATE
+        // response selected. It needs a signing key: without one (guest,
+        // anonymous) nothing could authenticate the answer.
+        let n = self.conn.neg();
+        let offers_smb3 = n.offered_dialects.iter().any(|d| *d >= Dialect::SMB_3_0);
+        if n.dialect != Dialect::SMB_3_1_1 && offers_smb3 && self.crypto.signer.is_some() {
             self.vni
                 .get_or_try_init(|| session::validate_negotiate(&self.conn, &self.crypto, &tree))
                 .await?;
