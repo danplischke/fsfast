@@ -1061,6 +1061,7 @@ fn cancelled_write_poisons_the_handle() {
 }
 
 /// `ENAMETOOLONG` of this system (36 on Linux, 63 on macOS).
+#[cfg(unix)]
 const ENAMETOOLONG: i32 = rustix::io::Errno::NAMETOOLONG.raw_os_error();
 
 /// Regression: errnos for which Python raises a plain `OSError` (here
@@ -1068,6 +1069,9 @@ const ENAMETOOLONG: i32 = rustix::io::Errno::NAMETOOLONG.raw_os_error();
 /// bindings turn into `ValueError`, so `except OSError` stopped catching
 /// them. fsspec's `shutil.move` also reports moving a directory into itself
 /// as `shutil.Error`, an `OSError`.
+// Unix only: the test is about errno values, and Windows reports a too
+// long name with its own error codes, not `ENAMETOOLONG`.
+#[cfg(unix)]
 #[tokio::test]
 async fn os_errors_without_a_python_subclass_are_io() {
     let (_d, root) = tmp();
