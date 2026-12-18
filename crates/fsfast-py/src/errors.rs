@@ -334,6 +334,19 @@ mod tests {
                 }
                 exc
             };
+            // Values that differ between systems. On Unix they come from
+            // libc, independently of the table under test; Windows has no
+            // libc crate here, so there they are read from Python's `errno`
+            // module (41, 10060 and 10054).
+            #[cfg(unix)]
+            let (enotempty, etimedout, econnreset) =
+                (libc::ENOTEMPTY, libc::ETIMEDOUT, libc::ECONNRESET);
+            #[cfg(not(unix))]
+            let (enotempty, etimedout, econnreset) = {
+                let m = py.import("errno").unwrap();
+                let get = |n: &str| -> i32 { m.getattr(n).unwrap().extract().unwrap() };
+                (get("ENOTEMPTY"), get("ETIMEDOUT"), get("ECONNRESET"))
+            };
             let exc = check(Error::not_found("/a/b"), "FileNotFoundError", Some(2));
             let f: String = exc.getattr("filename").unwrap().extract().unwrap();
             assert_eq!(f, "/a/b");
@@ -348,19 +361,15 @@ mod tests {
             check(
                 Error::new(ErrorKind::DirectoryNotEmpty, "not empty"),
                 "OSError",
-                Some(libc::ENOTEMPTY),
+                Some(enotempty),
             );
             check(Error::invalid_input("bad"), "ValueError", None);
             check(Error::unsupported("sign"), "NotImplementedError", None);
-            check(
-                Error::timeout("slow"),
-                "TimeoutError",
-                Some(libc::ETIMEDOUT),
-            );
+            check(Error::timeout("slow"), "TimeoutError", Some(etimedout));
             check(
                 Error::connection("down"),
                 "ConnectionError",
-                Some(libc::ECONNRESET),
+                Some(econnreset),
             );
             check(
                 Error::new(ErrorKind::Throttled, "slow down"),
@@ -376,16 +385,20 @@ mod tests {
             let http: u16 = exc.getattr("http_status").unwrap().extract().unwrap();
             assert_eq!(http, 412);
             assert!(exc.getattr("ntstatus").unwrap().is_none());
+            // Unix only: the number and the message are the system's.
             // A native errno picks the OSError subclass and the errno.
             // (Errno numbers differ between systems: 36 on Linux, 63 on
             // macOS, where 36 is EINPROGRESS.)
-            let io = std::io::Error::from_raw_os_error(libc::ENAMETOOLONG);
-            let e = Error::from(io).with_kind(ErrorKind::Io).with_path("/long");
-            let exc = check(e, "OSError", Some(libc::ENAMETOOLONG));
-            assert_eq!(
-                exc.str().unwrap().to_string(),
-                format!("[Errno {}] File name too long: '/long'", libc::ENAMETOOLONG)
-            );
+            #[cfg(unix)]
+            {
+                let io = std::io::Error::from_raw_os_error(libc::ENAMETOOLONG);
+                let e = Error::from(io).with_kind(ErrorKind::Io).with_path("/long");
+                let exc = check(e, "OSError", Some(libc::ENAMETOOLONG));
+                assert_eq!(
+                    exc.str().unwrap().to_string(),
+                    format!("[Errno {}] File name too long: '/long'", libc::ENAMETOOLONG)
+                );
+            }
             let e =
                 Error::new(ErrorKind::NotFound, "gone").with_detail(Detail::NtStatus(0xC000_0034));
             let exc = check(e, "FileNotFoundError", Some(2));
