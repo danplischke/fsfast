@@ -461,7 +461,7 @@ async fn compare(python: &str, name: &str, ops: &[String]) {
     std::fs::write(&ops_file, ops.join("\n") + "\n").unwrap();
     let out = Command::new(python)
         // Names outside ASCII: Windows' default encoding is not UTF-8.
-        .env("PYTHONUTF8", "1")
+        .args(["-X", "utf8"])
         .arg("-I")
         .arg(&script)
         .arg(&ops_file)

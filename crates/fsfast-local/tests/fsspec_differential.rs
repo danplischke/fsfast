@@ -510,7 +510,7 @@ fn run_python(python: &str, root: &Path, ops: &[String], exact: bool) -> Vec<Str
     std::fs::write(&ops_file, ops.join("\n") + "\n").unwrap();
     let out = Command::new(python)
         // Names outside ASCII: Windows' default encoding is not UTF-8.
-        .env("PYTHONUTF8", "1")
+        .args(["-X", "utf8"])
         .arg("-I")
         .arg(&script)
         .arg(root.to_str().unwrap())
@@ -546,7 +546,7 @@ fn report(name: &str, ops: &[String], expected: &[String], got: &[String]) {
     for ((op, want), have) in ops.iter().zip(expected).zip(got) {
         if want != have {
             count += 1;
-            if count <= 10 {
+            if count <= 40 {
                 let _ = writeln!(msg, "  op:     {op:?}\n  fsspec: {want}\n  fsfast: {have}");
             }
         }
