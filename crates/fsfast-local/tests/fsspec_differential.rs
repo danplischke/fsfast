@@ -405,6 +405,23 @@ fn build_tree(root: &Path) {
         symlink("a/b", root.join("dlink")).unwrap();
         symlink(root.join("gone"), root.join("broken")).unwrap();
     }
+    // NTFS updates a directory's times in the listing of its parent lazily,
+    // when a handle to the directory is closed. Setting them through a handle
+    // gets that done now, not between the listings that are compared.
+    #[cfg(windows)]
+    for dir in ["a/b/c", "a/b", "a", "empty"] {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(root.join(dir))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+    }
 }
 
 const NAMES: &[&str] = &[
