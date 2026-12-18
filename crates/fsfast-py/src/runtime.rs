@@ -1699,6 +1699,11 @@ asyncio.run(main())
         );
     }
 
+    // Unix only: the busy-wait belongs to the completion queue, which Windows'
+    // default event loop cannot have (`register_completer`). Calls go through
+    // `spawn_async_fallback` there, which never waits; the other tests of this
+    // module cover it.
+    #[cfg(unix)]
     #[test]
     fn async_busy_waits_for_short_blocking_steps_only_when_the_loop_is_idle() {
         assert_eq!(async_spin(), Duration::from_micros(DEFAULT_ASYNC_SPIN_US));
@@ -1710,19 +1715,14 @@ async def main():
     # Idle loop: the step is usually waited for on this thread and the
     # future comes back resolved (timing-dependent, so not every time).
     done_at_once = 0
-    took = []
     for i in range(3000):
-        t = time.perf_counter()
         f = op('blocking', i)
         done_at_once += f.done()
-        took.append(time.perf_counter() - t)
         assert await f == 'blocking%d' % (3 * i)
         del f  # a held result would stop the next call from spinning
         if done_at_once >= 10:
             break
-    took = [round(sorted(took)[len(took) * p // 100] * 1e6) for p in (1, 10, 50, 90)]
-    assert done_at_once >= 10, (
-        f'only {done_at_once} resolved by the busy-wait; calls took {took} us (p1, p10, p50, p90)')
+    assert done_at_once >= 10, 'rarely resolved by the busy-wait'
     # Other callbacks ready (e.g. gather's tasks): no busy-wait, the
     # results come through the completion queue. (Whether a given call
     # completes at once is timing-dependent: under load a busy pool thread
