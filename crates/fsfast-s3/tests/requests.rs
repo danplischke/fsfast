@@ -1500,25 +1500,63 @@ async fn lost_put_object_response_is_retried_without_side_effects() {
     }
 }
 
-/// A create-only `PutObject` whose response was lost is retried; the retry
-/// meets the object the first attempt created and is refused with 412. The
-/// caller may see `AlreadyExists` for its own write (documented ambiguity,
-/// DST_PLAN section 14 decision 3), but the object must hold exactly the
-/// caller's bytes either way.
+// spec: none
+// fsfast's own rule (docs/DST_PLAN.md section 14, decision 3): a create-only
+// write is retried only when the service refused it. After a lost response
+// nobody knows whether the object was created, and a retry would meet it
+// and report the caller's own write as `AlreadyExists`: to a caller using
+// the write as a lock, that is losing a lock it holds. So the write is sent
+// once and the error says the outcome is unknown.
 #[tokio::test]
-async fn lost_create_only_put_is_ambiguous_but_applied_once() {
+async fn lost_create_only_put_is_not_retried_and_never_already_exists() {
     for how in LOST {
         let f = fake().await;
         let fs = s3(&f, &[("probe_conditional_writes", false.into())]);
         let cn = WriteOptions::default().with_mode(WriteMode::CreateNew);
         f.lost.lock().push(("PutObject", 1, how));
-        let r = fs.pipe_file("b/c", Bytes::from_static(b"mine"), &cn).await;
-        eprintln!("create-only PutObject, {how:?}: {r:?}");
-        if let Err(e) = r {
-            assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{how:?}: {e}");
-        }
+        let e = fs
+            .pipe_file("b/c", Bytes::from_static(b"mine"), &cn)
+            .await
+            .expect_err("the response was lost");
+        assert_ne!(e.kind(), ErrorKind::AlreadyExists, "{how:?}: {e}");
+        assert!(!e.is_retryable(), "{how:?}: {e}");
+        assert!(e.to_string().contains("unknown"), "{how:?}: {e}");
+        assert_eq!(f.requests("PutObject").len(), 1, "{how:?}");
         assert_eq!(f.store.lock().objects["b/c"].0, b"mine", "{how:?}");
+
+        // The same through a write handle.
+        let f = fake().await;
+        let fs = s3(&f, &[("probe_conditional_writes", false.into())]);
+        f.lost.lock().push(("PutObject", 1, how));
+        let mut w = fs.open_write("b/c", &cn).await.unwrap();
+        w.write(Bytes::from_static(b"mine")).await.unwrap();
+        let e = w.close().await.expect_err("the response was lost");
+        assert_ne!(e.kind(), ErrorKind::AlreadyExists, "{how:?}: {e}");
+        assert_eq!(f.requests("PutObject").len(), 1, "{how:?}");
     }
+}
+
+// spec: none
+// The other half of the rule: a throttle is the service refusing the
+// request (429, or S3's 503 `SlowDown`), so nothing was created and the
+// write is retried like any other. A real conflict is still reported.
+#[tokio::test]
+async fn throttled_create_only_put_is_retried() {
+    let f = fake().await;
+    let fs = s3(&f, &[("probe_conditional_writes", false.into())]);
+    let cn = WriteOptions::default().with_mode(WriteMode::CreateNew);
+    f.faults.lock().push(("PutObject", 1, 503, "SlowDown"));
+    fs.pipe_file("b/c", Bytes::from_static(b"mine"), &cn)
+        .await
+        .unwrap();
+    assert_eq!(f.requests("PutObject").len(), 2);
+    assert_eq!(f.store.lock().objects["b/c"].0, b"mine");
+    let e = fs
+        .pipe_file("b/c", Bytes::from_static(b"other"), &cn)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{e}");
+    assert_eq!(f.store.lock().objects["b/c"].0, b"mine");
 }
 
 #[tokio::test]

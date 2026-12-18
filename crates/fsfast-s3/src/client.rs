@@ -79,6 +79,8 @@ pub(crate) struct Call<'a> {
     pub allow: Vec<u16>,
     /// Override the transport's idempotency-based retry decision.
     pub retry_safe: Option<bool>,
+    /// Retry only when S3 refused the request (see [`Call::create_only`]).
+    pub refused_only: bool,
     /// Send `Content-MD5` of the body (required by `DeleteObjects`).
     pub content_md5: bool,
 }
@@ -97,6 +99,7 @@ impl<'a> Call<'a> {
             extra: None,
             allow: Vec::new(),
             retry_safe: None,
+            refused_only: false,
             content_md5: false,
         }
     }
@@ -142,6 +145,16 @@ impl<'a> Call<'a> {
     pub fn retry_safe(mut self, safe: bool) -> Self {
         self.retry_safe = Some(safe);
         self
+    }
+
+    /// A create-only write (`If-None-Match: *`). It is retried only when
+    /// S3 refused it (429, 503 `SlowDown`, 409
+    /// `ConditionalRequestConflict`): after any other failure the
+    /// object may exist, and a retry would then report the caller's own
+    /// write as `AlreadyExists` (docs/DST_PLAN.md section 14, decision 3).
+    pub fn create_only(mut self) -> Result<Self> {
+        self.refused_only = true;
+        self.header("if-none-match", "*")
     }
 
     pub fn content_md5(mut self) -> Self {
@@ -380,6 +393,7 @@ impl Client {
             extra,
             allow,
             retry_safe,
+            refused_only,
             content_md5,
         } = call;
         // Precedence as in s3fs (`kw = s3_additional_kwargs.copy();
@@ -468,6 +482,11 @@ impl Client {
             }
             if let Some(r) = retry_safe {
                 req = req.retry_safe(r);
+            }
+            if refused_only {
+                // `ConditionalRequestConflict` (409): another conditional
+                // write to the key was in progress; S3 did not do this one.
+                req = req.retry_refused_only(&["SlowDown", "ConditionalRequestConflict"]);
             }
             let hint: Mutex<Option<Option<String>>> = Mutex::new(None);
             let (allow, hint_ref, f) = (&allow, &hint, &f);

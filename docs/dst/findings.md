@@ -98,6 +98,11 @@ Entries are verified and fixed in a later stage.
   create-only uploads (`crates/fsfast-http/src/write.rs:72-80`), at the price of reporting
   a transport error for a stored file.
 - **Severity guess:** low to medium, pending decision 3.
+- **Update 2026-12-18:** decision 3 is made for create-only writes (DST_PLAN section
+  14): they are retried only when the service refused them, so the false `AlreadyExists`
+  is gone for S3 `PutObject` and `CompleteMultipartUpload`, the GCS media upload and
+  Azure Put Blob; a lost response is now an error that says the outcome is unknown. The
+  false `NotFound` after a lost delete response is unchanged and still open.
 
 **Status: not fixed, judged not a bug by the independent verifier.** I reproduced the behaviour exactly as reported, but it is not a defect under the reference implementations or fsfast's documented contract. What the three reproducers showed (all tests pass): - S3 create-only PutObject: AlreadyExists (HTTP 412 PreconditionFailed) in all three fault modes (BeforeResponse, MidBody, ServerError). - GCS: create-only upload gives AlreadyExists (412) in all modes. Delete gives NotFound (404) for BeforeResponse and ServerError, and Ok for MidBody. Move without token support gives NotFound in all modes. Move with the idempotency token succeeds. - Azure: create-only Put Blob gives AlreadyExists (409 BlobAlreadyExists) and Delete Blob gives NotFound (404), both in all modes. In every case the stored state was correct: the operation was applied exactly once. Why I judge it not a bug: 1. Reference parity. The fsspec reference implementations behave the same way. - s3fs: put_object with IfNoneMatch='*' goes through botocore, whose default retries cover connection errors and 5xx. A retried 412 PreconditionFailed is mapped to FileExistsError (s3fs/errors.py:146-149). - gcsfs: retry_request retries transient errors and 5xx (gcsfs/retry.py:148-185).
 

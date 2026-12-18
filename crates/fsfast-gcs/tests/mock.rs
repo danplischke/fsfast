@@ -1912,3 +1912,60 @@ async fn gzip_stored_objects_read_as_stored_with_working_ranges() {
         assert_eq!(s.header("accept-encoding"), Some("gzip"), "{}", s.path);
     }
 }
+
+// spec: none
+// fsfast's own rule (docs/DST_PLAN.md section 14, decision 3): a create-only
+// upload (`ifGenerationMatch=0`) is retried only when Cloud Storage refused
+// it (429). After a failure that leaves it open whether the object was
+// created (here: created, then answered 500), a retry would get 412 and
+// report the caller's own object as `AlreadyExists`.
+#[tokio::test]
+async fn create_only_uploads_are_retried_only_when_refused() {
+    // (objects created, upload requests seen, status of the first answer)
+    let state = Arc::new(Mutex::new((0u32, 0u32)));
+    for first in [500u16, 503, 429] {
+        *state.lock() = (0, 0);
+        let st = state.clone();
+        let mock = Mock::start(move |s| {
+            if s.method != "POST" || s.path != "/upload/storage/v1/b/bkt/o" {
+                return Reply::new(404);
+            }
+            let mut g = st.lock();
+            g.1 += 1;
+            if g.1 == 1 && first == 429 {
+                // Refused: nothing is created.
+                return Reply::gcs_error(429, "rateLimitExceeded", "slow down");
+            }
+            if g.0 > 0 {
+                return Reply::gcs_error(412, "conditionNotMet", "Precondition failed");
+            }
+            g.0 += 1;
+            if g.1 == 1 {
+                // Created, but the caller is told it failed.
+                return Reply::gcs_error(first, "backendError", "try again");
+            }
+            Reply::json(
+                200,
+                json!({"name": s.param("name").unwrap_or_default(), "size": s.body.len().to_string()}),
+            )
+        })
+        .await;
+        let fs = fs_with(&mock.url(), &[("token", Value::from("anon"))], no_gce());
+        let opts = WriteOptions::default().with_mode(WriteMode::CreateNew);
+        let r = fs
+            .pipe_file("bkt/lock", Bytes::from_static(b"z"), &opts)
+            .await;
+        let (created, requests) = *state.lock();
+        assert_eq!(created, 1, "{first}");
+        if first == 429 {
+            r.unwrap_or_else(|e| panic!("{first}: {e}"));
+            assert_eq!(requests, 2, "{first}");
+        } else {
+            let e = r.expect_err("the outcome is unknown");
+            assert_ne!(e.kind(), ErrorKind::AlreadyExists, "{first}: {e}");
+            assert!(!e.is_retryable(), "{first}: {e}");
+            assert!(e.to_string().contains("unknown"), "{first}: {e}");
+            assert_eq!(requests, 1, "{first}");
+        }
+    }
+}

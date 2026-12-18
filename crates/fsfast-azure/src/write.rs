@@ -312,6 +312,14 @@ impl Target {
             HeaderValue::from_static("BlockBlob"),
         );
         cond.apply(h)?;
+        if cond.create_new {
+            // Applied before its response was lost, a retry would get 409
+            // and report the caller's own blob as `AlreadyExists`: retried
+            // only when the service refused it (429, 503 `ServerBusy`;
+            // docs/DST_PLAN.md section 14, decision 3). Put Block List has
+            // its own check instead (the committed block IDs).
+            req = req.retry_refused_only(&["ServerBusy"]);
+        }
         self.sh
             .client
             .send_headers(req)

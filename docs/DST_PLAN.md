@@ -2108,6 +2108,32 @@ not included.
    idempotency tokens where the service has them), or (b) keep today's false
    `AlreadyExists`/`NotFound` and document it? This decides whether the
    known-open issues are bugs or expected failures.
+
+   **Decided by the owner on 2026-12-18, for create-only writes: neither.**
+   A create-only write is retried only when the service refused it: a 429,
+   S3's 503 `SlowDown` and 409 `ConditionalRequestConflict`, Azure's 503
+   `ServerBusy`. After any other failure that would have been retried (a
+   lost connection, a timeout, another 5xx) the write is not sent again and
+   the error says that the outcome is unknown. Reasons: create-only writes
+   are used as locks, so telling the writer that created the object that it
+   already exists is the one answer that must never be wrong; comparing the
+   content afterwards cannot tell two writers of the same lock file apart;
+   a metadata token could, but would leave a key on the user's objects that
+   the reference implementations never write. Cost: a create-only write
+   whose response is lost now fails with an error although the object may
+   exist. The services' documentation does not state that a throttle
+   response means "not applied" (Azure: "The server is currently unable to
+   receive requests"; the S3 page could not be read when this was decided),
+   so the list is kept to throttles and S3's explicit conflict; a GCS 503
+   counts as unknown. Azure's Put Block List keeps its retries: it
+   recognises its own commit by the block IDs. Implemented as
+   `Request::retry_refused_only` in `fsfast-http-transport`; tests
+   `lost_create_only_put_is_not_retried_and_never_already_exists` and
+   `throttled_create_only_put_is_retried` (S3),
+   `create_only_uploads_are_retried_only_when_refused` (GCS),
+   `create_only_put_blob_is_retried_only_when_refused` (Azure). The delete
+   half of this decision (a false `NotFound` after a lost response) is still
+   open.
 4. **Contracts the oracle must encode**: what dropping a `WriteHandle`
    without close or abort means (memory publishes, object stores abort);
    what may be left behind when the runtime shuts down before detached

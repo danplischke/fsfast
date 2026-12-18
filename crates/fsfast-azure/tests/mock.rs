@@ -594,3 +594,63 @@ async fn a_fresh_instance_starts_with_64_requests_per_host() {
         8
     );
 }
+
+// spec: none
+// fsfast's own rule (docs/DST_PLAN.md section 14, decision 3): a create-only
+// Put Blob (`If-None-Match: *`) is retried only when the service refused it
+// (429, or 503 `ServerBusy`: "The server is currently unable to receive
+// requests"). After a failure that leaves it open whether the blob was
+// created (here: created, then answered 500), a retry would get 409 and
+// report the caller's own blob as `AlreadyExists`.
+#[tokio::test]
+async fn create_only_put_blob_is_retried_only_when_refused() {
+    use fsfast_core::{WriteMode, WriteOptions};
+    use parking_lot::Mutex;
+    for (status, code, refused) in [
+        (500u16, "InternalError", false),
+        (500, "OperationTimedOut", false),
+        (503, "ServerBusy", true),
+    ] {
+        // (blobs created, Put Blob requests seen)
+        let state = Arc::new(Mutex::new((0u32, 0u32)));
+        let st = state.clone();
+        let mock = Mock::start(move |s| {
+            if s.method != "PUT" || s.path != "/acct/c/lock" {
+                return Reply::azure_error(404, "BlobNotFound");
+            }
+            assert_eq!(s.header("if-none-match"), Some("*"));
+            let mut g = st.lock();
+            g.1 += 1;
+            if g.1 == 1 && refused {
+                return Reply::azure_error(status, code).header("retry-after", "0");
+            }
+            if g.0 > 0 {
+                return Reply::azure_error(409, "BlobAlreadyExists");
+            }
+            g.0 += 1;
+            if g.1 == 1 {
+                // Created, but the caller is told it failed.
+                return Reply::azure_error(status, code);
+            }
+            Reply::new(201).header("etag", "\"0x1\"")
+        })
+        .await;
+        let fs = fs(&mock, &[]);
+        let opts = WriteOptions::default().with_mode(WriteMode::CreateNew);
+        let r = fs
+            .pipe_file("c/lock", bytes::Bytes::from_static(b"z"), &opts)
+            .await;
+        let (created, requests) = *state.lock();
+        assert_eq!(created, 1, "{code}");
+        if refused {
+            r.unwrap_or_else(|e| panic!("{code}: {e}"));
+            assert_eq!(requests, 2, "{code}");
+        } else {
+            let e = r.expect_err("the outcome is unknown");
+            assert_ne!(e.kind(), ErrorKind::AlreadyExists, "{code}: {e}");
+            assert!(!e.is_retryable(), "{code}: {e}");
+            assert!(e.to_string().contains("unknown"), "{code}: {e}");
+            assert_eq!(requests, 1, "{code}");
+        }
+    }
+}

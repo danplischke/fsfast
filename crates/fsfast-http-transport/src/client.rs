@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fsfast_core::{Error, ErrorKind, OptionSource, Result};
+use fsfast_core::{Detail, Error, ErrorKind, OptionSource, Result};
 use fsfast_engine::aimd::{AimdConfig, AimdLimiter};
 use fsfast_engine::retry::{RetryPolicy, retry_after_hint, retry_with_stats};
 use fsfast_engine::stats::{HttpVersion, OpKind, RequestRecord, Stats};
@@ -323,8 +323,15 @@ impl HttpClient {
         let req = &req;
         let f = &f;
         retry_with_stats(policy, &self.inner.stats, || async move {
-            let resp = self.attempt(req).await?;
-            f(resp).await
+            let res = async {
+                let resp = self.attempt(req).await?;
+                f(resp).await
+            }
+            .await;
+            match (res, req.refusals) {
+                (Err(e), Some(codes)) => Err(refused_or_unknown(e, codes)),
+                (res, _) => res,
+            }
         })
         .await
     }
@@ -596,6 +603,37 @@ async fn read_error_body(mut resp: reqwest::Response, read_timeout: Option<Durat
         }
     }
     out
+}
+
+/// The error of a request sent with [`Request::retry_refused_only`]: left
+/// retryable when the service refused the request, otherwise (if it would
+/// have been retried) final, saying that the outcome is unknown.
+fn refused_or_unknown(e: Error, codes: &[&str]) -> Error {
+    if !e.is_retryable() {
+        return e;
+    }
+    let refused = e.http_status() == Some(429)
+        || e.details()
+            .iter()
+            .any(|d| matches!(d, Detail::Code(c) if codes.contains(&c.as_str())));
+    if refused {
+        return e;
+    }
+    let mut out = Error::new(
+        e.kind(),
+        format!(
+            "{}; whether the request was applied is unknown, so it was not sent again",
+            e.message()
+        ),
+    )
+    .with_retryable(false);
+    if let Some(p) = e.path() {
+        out = out.with_path(p);
+    }
+    for d in e.details() {
+        out = out.with_detail(d.clone());
+    }
+    out.with_source(e)
 }
 
 #[cfg(test)]
