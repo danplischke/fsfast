@@ -12,8 +12,11 @@ use common::mock::{Mock, Reply, Seen};
 use fsfast_azure::AzureBlobFileSystem;
 use fsfast_azure::auth::SharedKey;
 use fsfast_azure::connstr::DEVSTORE_ACCOUNT_KEY;
-use fsfast_core::{Detail, ErrorKind, FileSystem, Options, Value};
+use fsfast_core::{
+    ByteRange, Detail, ErrorKind, FileInfo, FileSystem, Options, ReadOptions, Value,
+};
 use fsfast_http_transport::{Method, Request};
+use fsfast_testkit::ledger;
 
 fn fs(mock: &Mock, extra: &[(&str, Value)]) -> AzureBlobFileSystem {
     let mut o: Options = extra
@@ -271,6 +274,272 @@ async fn live_hints_equal_the_copied_values() {
                 "block_size {bs:?}"
             );
         }
+    }
+}
+
+/// A mock container `c` holding one block blob `b` of `data` with ETag
+/// `"0x1"`: `Get Blob Properties`, ranged `Get Blob` (412 for another
+/// `If-Match`, 416 past the end).
+async fn one_blob(data: Vec<u8>) -> Mock {
+    Mock::start(move |s: &Seen| {
+        let len = data.len();
+        if s.path != "/acct/c/b" {
+            return Reply::azure_error(404, "BlobNotFound");
+        }
+        let common = |r: Reply| {
+            r.header("etag", "\"0x1\"")
+                .header("last-modified", "Tue, 24 Nov 2026 17:27:28 GMT")
+                .header("x-ms-creation-time", "Tue, 24 Nov 2026 17:27:28 GMT")
+                .header("x-ms-blob-type", "BlockBlob")
+                .header("content-type", "application/octet-stream")
+        };
+        if s.method == "HEAD" {
+            return common(Reply::new(200)).header("content-length", &len.to_string());
+        }
+        if s.header("if-match").is_some_and(|m| m != "\"0x1\"") {
+            return Reply::azure_error(412, "ConditionNotMet");
+        }
+        let Some(range) = s
+            .header("x-ms-range")
+            .and_then(|r| r.strip_prefix("bytes="))
+        else {
+            return common(Reply::new(200)).body(data.clone());
+        };
+        let (a, b) = range.split_once('-').unwrap();
+        let a: usize = a.parse().unwrap();
+        let b = b.parse::<usize>().map_or(len - 1, |b| b.min(len - 1));
+        if a >= len {
+            return Reply::azure_error(416, "InvalidRange")
+                .header("content-range", &format!("bytes */{len}"));
+        }
+        common(Reply::new(206))
+            .header("content-range", &format!("bytes {a}-{b}/{len}"))
+            .body(data[a..=b].to_vec())
+    })
+    .await
+}
+
+/// `read_range` is one `Get Blob` whose headers are the blob's properties;
+/// that info, passed back as `ReadOptions::known`, opens a handle without
+/// `Get Blob Properties`, pinned to the ETag.
+// spec: none
+// The read contract of fsfast-core (`FileSystem::read_range`,
+// `ReadOptions::known`); request shapes as adlfs/azure-storage-blob send them.
+#[tokio::test]
+async fn read_range_is_one_get_and_its_info_opens_without_a_head() {
+    let data: Vec<u8> = (0..(5u32 << 20) + 7).map(|i| (i * 5) as u8).collect();
+    let n = data.len() as u64;
+    let mock = one_blob(data.clone()).await;
+    let fs = fs(&mock, &[("request_size", Value::Int(1 << 20))]);
+    let head_info = fs.info("c/b").await.unwrap();
+    let before = mock.seen().len();
+
+    let r = fs
+        .read_range(
+            "c/b",
+            ByteRange::Bounded {
+                start: 10,
+                end: 1000,
+            },
+            &ReadOptions::default(),
+        )
+        .await
+        .unwrap();
+    let seen: Vec<Seen> = mock.seen().into_iter().skip(before).collect();
+    assert_eq!(seen.len(), 1);
+    ledger::gate("azure.read_range.small.requests", seen.len() as u64);
+    assert_eq!(seen[0].method, "GET");
+    assert_eq!(r.range, 10..1000);
+    assert_eq!(&r.data[..], &data[10..1000]);
+    assert_eq!(r.info, head_info, "the info of a GET is the info of a HEAD");
+    assert_eq!(r.info.version.as_deref(), Some("\"0x1\""));
+
+    // Open from that info: no request, and every read carries If-Match.
+    let before = mock.seen().len();
+    let h = fs
+        .open_read("c/b", &ReadOptions::default().with_known(r.info.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        mock.seen().len(),
+        before,
+        "known info must replace the HEAD"
+    );
+    ledger::gate(
+        "azure.open_read.known.requests",
+        (mock.seen().len() - before) as u64,
+    );
+    assert_eq!(h.size(), n);
+    assert_eq!(
+        &h.read_at(1000, data.len() - 1000).await.unwrap()[..],
+        &data[1000..]
+    );
+    let after: Vec<Seen> = mock.seen().into_iter().skip(before).collect();
+    assert!(!after.is_empty());
+    assert!(
+        after
+            .iter()
+            .all(|s| s.method == "GET" && s.header("if-match") == Some("\"0x1\""))
+    );
+
+    // The whole blob: first part, then the rest pinned to its ETag, no
+    // properties request and no byte asked for twice.
+    let before = mock.seen().len();
+    let r = fs
+        .read_range("c/b", ByteRange::Full, &ReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(r.range, 0..n);
+    assert_eq!(&r.data[..], &data[..]);
+    let gets: Vec<Seen> = mock.seen().into_iter().skip(before).collect();
+    ledger::gate(
+        "azure.read_range.5mib_in_1mib_parts.requests",
+        gets.len() as u64,
+    );
+    assert!(gets.iter().all(|s| s.method == "GET"));
+    assert!(gets[0].header("if-match").is_none());
+    assert!(
+        gets[1..]
+            .iter()
+            .all(|s| s.header("if-match") == Some("\"0x1\""))
+    );
+    let mut asked: Vec<(u64, u64)> = gets
+        .iter()
+        .map(|g| {
+            let r = g.header("x-ms-range").unwrap().trim_start_matches("bytes=");
+            let (a, b) = r.split_once('-').unwrap();
+            (a.parse().unwrap(), b.parse::<u64>().unwrap() + 1)
+        })
+        .collect();
+    asked.sort();
+    assert_eq!(asked[0].0, 0);
+    assert!(asked.windows(2).all(|w| w[0].1 == w[1].0), "{asked:?}");
+
+    // Ranges a single GET cannot describe take the generic path.
+    for range in [
+        ByteRange::Suffix(9),
+        ByteRange::From(n - 5),
+        ByteRange::Bounded {
+            start: n + 5,
+            end: n + 9,
+        },
+        ByteRange::Bounded { start: 7, end: 7 },
+    ] {
+        let r = fs
+            .read_range("c/b", range, &ReadOptions::default())
+            .await
+            .unwrap();
+        let w = range.resolve(n);
+        assert_eq!(r.range, w, "{range:?}");
+        assert_eq!(
+            &r.data[..],
+            &data[w.start as usize..w.end as usize],
+            "{range:?}"
+        );
+        assert_eq!(r.info.size, n, "{range:?}");
+    }
+}
+
+/// Known metadata that is stale fails the first read with
+/// `PreconditionFailed`; metadata that cannot pin is ignored and the
+/// properties are fetched.
+// spec: none
+// The read contract of fsfast-core (`ReadOptions::known`).
+#[tokio::test]
+async fn stale_or_unpinnable_known_info_is_never_trusted() {
+    let mock = one_blob(vec![9u8; 100]).await;
+    let fs = fs(&mock, &[]);
+    let fresh = fs.info("c/b").await.unwrap();
+    let mut stale = fresh.clone();
+    stale.set("etag", "\"0x0\"");
+
+    let before = mock.seen().len();
+    let h = fs
+        .open_read("c/b", &ReadOptions::default().with_known(stale.clone()))
+        .await
+        .unwrap();
+    assert_eq!(mock.seen().len(), before);
+    let e = h.read_at(0, 10).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::PreconditionFailed, "{e}");
+    let mut dst = [0u8; 10];
+    let e = h.read_at_into(0, &mut dst).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::PreconditionFailed, "{e}");
+
+    let mut no_etag = fresh.clone();
+    no_etag.extra.remove("etag");
+    let ignored = [
+        ("no etag", ReadOptions::default().with_known(no_etag)),
+        (
+            "unpinned",
+            ReadOptions {
+                pin_version: false,
+                ..ReadOptions::default()
+            }
+            .with_known(stale.clone()),
+        ),
+        (
+            "other path",
+            ReadOptions::default().with_known(FileInfo {
+                name: "c/other".into(),
+                ..stale.clone()
+            }),
+        ),
+        (
+            "directory",
+            ReadOptions::default().with_known(FileInfo::directory("c/b")),
+        ),
+    ];
+    for (what, opts) in ignored {
+        let before = mock.seen().len();
+        let h = fs.open_read("c/b", &opts).await.unwrap();
+        let seen: Vec<Seen> = mock.seen().into_iter().skip(before).collect();
+        assert_eq!(seen.len(), 1, "{what}");
+        assert_eq!(seen[0].method, "HEAD", "{what}");
+        assert_eq!(h.read_at(0, 10).await.unwrap().len(), 10, "{what}");
+    }
+}
+
+/// `read_at_into` returns the bytes `read_at` returns with the same number
+/// of pinned GETs, for single-request and parallel reads and at EOF.
+// spec: none
+// The read contract of fsfast-core (`ReadHandle::read_at_into`).
+#[tokio::test]
+async fn read_at_into_fills_the_destination_like_read_at() {
+    let data: Vec<u8> = (0..(5u32 << 20) + 7).map(|i| (i * 7) as u8).collect();
+    let mock = one_blob(data.clone()).await;
+    let fs = fs(&mock, &[("request_size", Value::Int(1 << 20))]);
+    let h = fs.open_read("c/b", &ReadOptions::default()).await.unwrap();
+    assert!(h.fills_caller_buffers());
+    let n = data.len();
+    let cases = [
+        (0usize, 10usize),
+        (5, 1 << 20),
+        (100, (2 << 20) + 1),
+        (0, n),
+        (n - 3, 100),
+        (n, 10),
+        (n + 5, 10),
+        (7, 0),
+    ];
+    for (off, len) in cases {
+        let before = mock.seen().len();
+        let want = h.read_at(off as u64, len).await.unwrap();
+        let plain = mock.seen().len() - before;
+        let before = mock.seen().len();
+        let mut dst = vec![0xEEu8; len];
+        let got = h.read_at_into(off as u64, &mut dst).await.unwrap();
+        assert_eq!(got, want.len(), "offset {off} len {len}");
+        assert_eq!(&dst[..got], &want[..], "offset {off} len {len}");
+        assert!(
+            dst[got..].iter().all(|b| *b == 0xEE),
+            "offset {off} len {len}"
+        );
+        let seen: Vec<Seen> = mock.seen().into_iter().skip(before).collect();
+        assert_eq!(seen.len(), plain, "offset {off} len {len}");
+        assert!(
+            seen.iter().all(|s| s.header("if-match") == Some("\"0x1\"")),
+            "offset {off} len {len}"
+        );
     }
 }
 

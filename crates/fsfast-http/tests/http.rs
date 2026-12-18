@@ -13,6 +13,7 @@ use fsfast_core::{
     WriteMode, WriteOptions,
 };
 use fsfast_http::{HttpFileSystem, known_size};
+use fsfast_testkit::ledger;
 use futures::StreamExt;
 
 fn fs_with(pairs: &[(&str, Value)]) -> HttpFileSystem {
@@ -366,6 +367,10 @@ fn ranges() -> Vec<ByteRange> {
     ]
 }
 
+// spec: RFC9110:14.1.2:1, RFC9110:14.2:1
+// RFC 9110, 14.1.2 "Byte Ranges": a suffix longer than the representation
+// selects all of it (`Suffix(2 * n)`); 14.2 "Range": a server may ignore
+// the header (the `norange` routes).
 #[tokio::test]
 async fn cat_file_returns_exact_bytes_from_every_kind_of_server() {
     let s = start().await;
@@ -447,6 +452,9 @@ async fn large_reads_use_parallel_pinned_parts() {
     assert_eq!(gets(&s, "/data/plain").len(), 1);
 }
 
+// spec: RFC9110:15.3.7:1
+// RFC 9110, 15.3.7 "206 Partial Content": a response may satisfy only a
+// part of the range (the `capped` route); the read asks for the rest.
 #[tokio::test]
 async fn open_read_ranged_pinned_and_fallbacks() {
     let s = start().await;
@@ -544,6 +552,209 @@ async fn open_read_ranged_pinned_and_fallbacks() {
     assert_eq!(e.kind(), ErrorKind::Unsupported);
 }
 
+/// `read_at_into` returns the bytes `read_at` returns with the same number
+/// of GETs, against every kind of server: ranged (page-aligned and exact
+/// requests), capped part sizes, `Range` ignored, `Accept-Ranges: none`.
+#[tokio::test]
+async fn read_at_into_fills_the_destination_like_read_at() {
+    let s = start().await;
+    let fs = small_blocks();
+    let n = BLOB_LEN;
+    let cases = [
+        (0usize, 10usize),
+        (5, 100),
+        // Page-aligned on the wire: the lead is skipped, not delivered.
+        (4097, 70_000),
+        (123_457, 16 << 10),
+        (1, 300_000),
+        (n - 3, 100),
+        (n, 10),
+        (n + 5, 10),
+        (7, 0),
+    ];
+    for route in [
+        "/files/blob.bin",
+        "/data/etag/b",
+        "/data/capped/b",
+        "/data/norange/b",
+        "/data/acceptnone/b",
+    ] {
+        let data = if route == "/data/etag/b" {
+            pattern(100, BLOB_LEN)
+        } else {
+            blob()
+        };
+        let h = fs
+            .open_read(&s.url(route), &ReadOptions::default())
+            .await
+            .unwrap();
+        assert!(h.fills_caller_buffers());
+        for (off, len) in cases {
+            s.state.clear_log();
+            let want = h.read_at(off as u64, len).await.unwrap();
+            let plain = s.state.requests(route).len();
+            let end = (off + len).min(n).max(off.min(n));
+            assert_eq!(&want[..], &data[off.min(n)..end], "{route} {off}+{len}");
+            s.state.clear_log();
+            let mut dst = vec![0xEEu8; len];
+            let got = h.read_at_into(off as u64, &mut dst).await.unwrap();
+            assert_eq!(got, want.len(), "{route} {off}+{len}");
+            assert_eq!(&dst[..got], &want[..], "{route} {off}+{len}");
+            assert!(dst[got..].iter().all(|b| *b == 0xEE), "{route} {off}+{len}");
+            // Never more requests than `read_at` (fewer once a server
+            // without ranges has been downloaded whole).
+            assert!(
+                s.state.requests(route).len() <= plain,
+                "{route} {off}+{len}"
+            );
+        }
+    }
+}
+
+/// `read_range` is one GET returning the bytes and the same info a HEAD
+/// gives; with a strong ETag that info opens a pinned handle without a
+/// request. Info that cannot pin is probed again.
+#[tokio::test]
+async fn read_range_is_one_get_and_its_info_opens_without_a_head() {
+    let s = start().await;
+    let fs = small_blocks();
+    let url = s.url("/data/etag/b");
+    let data = pattern(100, BLOB_LEN);
+    let head_info = fs.info(&url).await.unwrap();
+
+    s.state.clear_log();
+    let r = fs
+        .read_range(
+            &url,
+            ByteRange::Bounded {
+                start: 10,
+                end: 1000,
+            },
+            &ReadOptions::default(),
+        )
+        .await
+        .unwrap();
+    let log = s.state.requests("/data/etag");
+    assert_eq!(log.len(), 1);
+    ledger::gate("http.read_range.small.requests", log.len() as u64);
+    assert_eq!(log[0].method, "GET");
+    assert_eq!(r.range, 10..1000);
+    assert_eq!(&r.data[..], &data[10..1000]);
+    assert_eq!(r.info, head_info);
+
+    // Open from that info: no request; reads carry If-Match.
+    s.state.clear_log();
+    let h = fs
+        .open_read(&url, &ReadOptions::default().with_known(r.info.clone()))
+        .await
+        .unwrap();
+    assert!(s.state.requests("/data/etag").is_empty());
+    ledger::gate(
+        "http.open_read.known.requests",
+        s.state.requests("/data/etag").len() as u64,
+    );
+    assert_eq!(h.size(), BLOB_LEN as u64);
+    assert_eq!(&h.read_at(1000, 5000).await.unwrap()[..], &data[1000..6000]);
+    assert_eq!(gets(&s, "/data/etag")[0].headers["if-match"], "\"v0\"");
+
+    // The whole file: GETs only, the later ones pinned, no byte twice.
+    s.state.clear_log();
+    let r = fs
+        .read_range(&url, ByteRange::Full, &ReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(r.range, 0..BLOB_LEN as u64);
+    assert_eq!(&r.data[..], &data[..]);
+    let log = s.state.requests("/data/etag");
+    assert!(log.iter().all(|r| r.method == "GET"));
+    assert!(log[0].headers.get("if-match").is_none());
+    assert!(log[1..].iter().all(|r| r.headers["if-match"] == "\"v0\""));
+    let asked: u64 = log
+        .iter()
+        .map(|r| {
+            let h = range_header(r).unwrap();
+            let (a, b) = h.trim_start_matches("bytes=").split_once('-').unwrap();
+            b.parse::<u64>().unwrap() + 1 - a.parse::<u64>().unwrap()
+        })
+        .sum();
+    assert_eq!(asked, BLOB_LEN as u64);
+    // Bytes asked for on the wire per byte delivered, in thousandths.
+    ledger::gate(
+        "http.read_range.full.wire_bytes_per_1000",
+        asked * 1000 / BLOB_LEN as u64,
+    );
+
+    // Stale info: the first read fails instead of mixing versions.
+    s.state.version.store(1, Ordering::SeqCst);
+    let h = fs
+        .open_read(&url, &ReadOptions::default().with_known(r.info.clone()))
+        .await
+        .unwrap();
+    let e = h.read_at(0, 10).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::PreconditionFailed, "{e}");
+    let mut dst = [0u8; 10];
+    let e = h.read_at_into(0, &mut dst).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::PreconditionFailed, "{e}");
+    s.state.version.store(0, Ordering::SeqCst);
+
+    // Info that cannot pin (weak ETag, unpinned open, another URL) is not
+    // trusted: the server is probed.
+    let weak = s.url("/data/weak/b");
+    let weak_info = fs.info(&weak).await.unwrap();
+    let unpinned = ReadOptions {
+        pin_version: false,
+        ..ReadOptions::default()
+    };
+    for (what, target, opts) in [
+        ("weak", &weak, ReadOptions::default().with_known(weak_info)),
+        ("unpinned", &url, unpinned.with_known(r.info.clone())),
+        (
+            "other url",
+            &url,
+            ReadOptions::default().with_known(FileInfo {
+                name: s.url("/data/etag/c"),
+                ..r.info.clone()
+            }),
+        ),
+    ] {
+        s.state.clear_log();
+        fs.open_read(target, &opts).await.unwrap();
+        let log = s.state.requests("/data/");
+        assert_eq!(log.len(), 1, "{what}");
+        assert_eq!(log[0].method, "HEAD", "{what}");
+    }
+
+    // Servers a single GET cannot describe still answer correctly.
+    let all = blob();
+    for route in ["/data/norange/b", "/data/acceptnone/b", "/files/blob.bin"] {
+        for range in [
+            ByteRange::Bounded { start: 7, end: 99 },
+            ByteRange::Suffix(11),
+            ByteRange::From(BLOB_LEN as u64 - 5),
+            ByteRange::Bounded {
+                start: BLOB_LEN as u64 + 1,
+                end: BLOB_LEN as u64 + 9,
+            },
+        ] {
+            let r = fs
+                .read_range(&s.url(route), range, &ReadOptions::default())
+                .await
+                .unwrap();
+            let w = range.resolve(BLOB_LEN as u64);
+            assert_eq!(r.range, w, "{route} {range:?}");
+            assert_eq!(
+                &r.data[..],
+                &all[w.start as usize..w.end as usize],
+                "{route} {range:?}"
+            );
+            assert_eq!(r.info.size, BLOB_LEN as u64, "{route} {range:?}");
+        }
+    }
+}
+
+// spec: RFC9110:13.1.1:1, RFC9110:13.1.1:2
+// RFC 9110, 13.1.1 "If-Match": strong comparison only, so weak ETags are
+// never sent; a failed condition is answered with 412.
 #[tokio::test]
 async fn pinned_reads_detect_changes() {
     let s = start().await;
@@ -773,6 +984,22 @@ async fn open_write_buffers_or_streams() {
     assert!(w.close().await.is_err());
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!s.state.uploads.lock().contains_key("/upload/aborted"));
+
+    // Dropped mid-stream: likewise never a complete (truncated) upload.
+    for i in 0..20 {
+        let url = s.url(&format!("/upload/midstream-{i}"));
+        let mut w = fs.open_write(&url, &opts).await.unwrap();
+        for c in data.chunks(999).take(20) {
+            w.write(Bytes::copy_from_slice(c)).await.unwrap();
+        }
+        drop(w);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let stored: Vec<String> = s.state.uploads.lock().keys().cloned().collect();
+    assert!(
+        !stored.iter().any(|k| k.contains("midstream")),
+        "{stored:?}"
+    );
 
     // Dropping without close sends nothing.
     let mut w = fs

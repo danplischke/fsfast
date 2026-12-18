@@ -47,8 +47,8 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use fsfast_core::{
     ByteRange, Capabilities, Error, ErrorKind, FileInfo, FileSystem, FindOptions, IoHints,
-    OptionReader, OptionSources, Options, ReadHandle, ReadOptions, Result, WriteHandle,
-    WriteOptions, async_trait, split_range,
+    OptionReader, OptionSources, Options, RangeRead, ReadHandle, ReadOptions, Result, WriteHandle,
+    WriteOptions, async_trait, read_range_via_handle, split_range,
 };
 use fsfast_engine::reader::CacheMode;
 use fsfast_engine::stats::OpKind;
@@ -440,6 +440,121 @@ impl HttpFileSystem {
             return self.scrape(url.trim_end_matches('/')).await;
         }
         Ok(out)
+    }
+
+    /// `read_range`: one ranged GET, whose headers describe the file the
+    /// way a HEAD does (the size is the `Content-Range` total). A request
+    /// larger than two parts starts with a GET of one part and reads the
+    /// rest through a handle opened from that metadata, which is pinned to
+    /// the first response's ETag when it is a strong one (and probes the
+    /// server again when it is not).
+    ///
+    /// Falls back to the generic open-read-close whenever the GET is not a
+    /// plain 206 with a known total: suffix and empty ranges, servers that
+    /// ignore `Range`, content codings, a start past the end.
+    async fn read_range_impl(
+        &self,
+        url: &str,
+        range: ByteRange,
+        opts: &ReadOptions,
+    ) -> Result<RangeRead> {
+        let part = opts
+            .block_size
+            .filter(|b| *b > 0)
+            .unwrap_or(self.inner.hints.snapshot().request_size)
+            .max(1) as u64;
+        let first = match range {
+            ByteRange::Bounded { start, end } if end <= start => None,
+            ByteRange::Bounded { start, end } if end - start <= part.saturating_mul(2) => {
+                Some((start, end))
+            }
+            ByteRange::Bounded { start, .. } | ByteRange::From(start) => {
+                Some((start, start.saturating_add(part)))
+            }
+            ByteRange::Full => Some((0, part)),
+            ByteRange::Suffix(_) => None,
+        };
+        let (Some((start, first_end)), None, None) = (first, &opts.version, &opts.known) else {
+            return read_range_via_handle(self, url, range, opts).await;
+        };
+        // Page-aligned on the wire, see `handle::wire_start`.
+        let wire = handle::wire_start(start, first_end);
+        let asked = ByteRange::Bounded {
+            start: wire,
+            end: first_end,
+        };
+        let got = self
+            .client()
+            .send_with(self.get(url)?.range(asked), |resp| async move {
+                if resp.status().as_u16() != 206 {
+                    // Dropping the response abandons its body.
+                    return Ok(None);
+                }
+                let probe = info::probe_response(&resp, url);
+                let body = resp.range_bytes(asked).await?;
+                Ok(Some((probe, body)))
+            })
+            .await?;
+        let Some((probe, body)) = got else {
+            return read_range_via_handle(self, url, range, opts).await;
+        };
+        let (Some(total), Some(data)) = (probe.size, handle::trim_lead(body.data, wire, start))
+        else {
+            return read_range_via_handle(self, url, range, opts).await;
+        };
+        if body.offset != wire || body.total != Some(total) {
+            return read_range_via_handle(self, url, range, opts).await;
+        }
+        let info = info::build_info(url, &probe);
+        let want = range.resolve(total);
+        let have_end = start + data.len() as u64;
+        if have_end >= want.end {
+            return Ok(RangeRead {
+                data: data.slice(..(want.end - want.start) as usize),
+                range: want,
+                info,
+            });
+        }
+        let h = self
+            .open_read(
+                url,
+                &ReadOptions {
+                    block_size: opts.block_size,
+                    pin_version: opts.pin_version,
+                    ..ReadOptions::default()
+                }
+                .with_known(info.clone()),
+            )
+            .await?;
+        let len = (want.end - want.start) as usize;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).map_err(|_| {
+            Error::new(ErrorKind::Io, format!("cannot allocate {len} bytes")).with_path(url)
+        })?;
+        buf.extend_from_slice(&data);
+        buf.resize(len, 0);
+        let rest = &mut buf[data.len()..];
+        let hints = h.io_hints();
+        let got = if rest.len() <= hints.request_size.saturating_mul(2) {
+            h.read_at_into(have_end, rest).await?
+        } else {
+            fsfast_engine::parallel::read_parallel_into(
+                &h,
+                have_end,
+                rest,
+                hints.request_size.max(1),
+                hints.max_concurrency,
+                None,
+            )
+            .await?
+        };
+        buf.truncate(data.len() + got);
+        let data = Bytes::from(buf);
+        Ok(RangeRead {
+            range: want.start..want.start + data.len() as u64,
+            data,
+            info,
+        })
     }
 
     /// Read `range` with as few round trips as possible, then in parallel.
@@ -875,8 +990,33 @@ impl FileSystem for HttpFileSystem {
                 ..HintOverrides::default()
             },
         );
-        let mut info = self.info_impl(path).await?;
         let url: Arc<str> = Arc::from(path);
+        // Caller-supplied metadata (`ReadOptions::known`) replaces the HEAD
+        // when the reads can be pinned to it: it must state a size and a
+        // strong ETag (the only validator `If-Match` accepts), and the
+        // server must not have refused ranges. A stale entry then fails
+        // with `PreconditionFailed` on the first GET. Anything else is
+        // probed as usual.
+        let known = opts.known.as_ref().filter(|k| {
+            opts.pin_version
+                && k.is_file()
+                && k.name == path
+                && known_size(k).is_some()
+                && k.version.as_deref().is_some_and(info::is_strong_etag)
+                && k.extra.get("partial") != Some(&fsfast_core::Value::Bool(false))
+        });
+        if let Some(k) = known {
+            return Ok(Arc::new(HttpReadHandle::new(
+                self.client().clone(),
+                url,
+                k.clone(),
+                k.version.as_deref(),
+                true,
+                true,
+                hints,
+            )));
+        }
+        let mut info = self.info_impl(path).await?;
         match known_size(&info) {
             Some(_) => {
                 let ranged = info.extra.get("partial") != Some(&fsfast_core::Value::Bool(false));
@@ -924,6 +1064,15 @@ impl FileSystem for HttpFileSystem {
 
     async fn cat_file(&self, path: &str, range: ByteRange) -> Result<Bytes> {
         self.fetch(path, range).await
+    }
+
+    async fn read_range(
+        &self,
+        path: &str,
+        range: ByteRange,
+        opts: &ReadOptions,
+    ) -> Result<RangeRead> {
+        self.read_range_impl(path, range, opts).await
     }
 
     /// fsspec http `pipe_file`: one PUT with `Content-Length`.

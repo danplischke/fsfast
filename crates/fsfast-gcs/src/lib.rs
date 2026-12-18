@@ -410,6 +410,15 @@ impl FileSystem for GCSFileSystem {
         self.cat_file_impl(path, range).await
     }
 
+    async fn read_range(
+        &self,
+        path: &str,
+        range: ByteRange,
+        opts: &ReadOptions,
+    ) -> Result<fsfast_core::RangeRead> {
+        self.read_range_impl(path, range, opts).await
+    }
+
     async fn cat_ranges(&self, path: &str, ranges: &[std::ops::Range<u64>]) -> Result<Vec<Bytes>> {
         self.cat_ranges_impl(path, ranges).await
     }

@@ -462,6 +462,15 @@ impl FileSystem for AzureBlobFileSystem {
         self.cat_file_impl(path, range).await
     }
 
+    async fn read_range(
+        &self,
+        path: &str,
+        range: ByteRange,
+        opts: &ReadOptions,
+    ) -> Result<fsfast_core::RangeRead> {
+        self.read_range_impl(path, range, opts).await
+    }
+
     async fn pipe_file(&self, path: &str, data: Bytes, opts: &WriteOptions) -> Result<()> {
         if opts.mode == fsfast_core::WriteMode::Append {
             let mut w = self.open_write_impl(path, opts).await?;

@@ -33,6 +33,15 @@ enum Got {
     Retry,
 }
 
+/// What one ranged attempt of a read into caller memory produced.
+enum Filled {
+    /// This many bytes were written at the current position.
+    Part(usize),
+    Whole(Bytes),
+    /// See [`Got::Retry`].
+    Retry,
+}
+
 /// Smallest ranged read whose start is moved down to a page boundary, see
 /// [`wire_start`].
 const ALIGN_MIN_LEN: u64 = 16 << 10;
@@ -297,6 +306,84 @@ impl HttpReadHandle {
     }
 }
 
+impl HttpReadHandle {
+    /// [`HttpReadHandle::read_range`] into `dst` (`end - start` bytes):
+    /// body frames go straight to their place, and the bytes a page-aligned
+    /// request fetches before `start` are skipped as they arrive instead of
+    /// being buffered and sliced off.
+    async fn read_range_into(&self, start: u64, end: u64, dst: &mut [u8]) -> Result<usize> {
+        let mut pos = start;
+        let mut align = true;
+        while pos < end {
+            let wire = if align && pos == start {
+                wire_start(pos, end)
+            } else {
+                pos
+            };
+            let on_wire = ByteRange::Bounded { start: wire, end };
+            let wanted = ByteRange::Bounded { start: pos, end };
+            let req = self.request()?.range(on_wire);
+            // `send_with` may run the response closure once per attempt,
+            // each filling the destination from `pos` again; attempts are
+            // sequential, so the lock only lends the exclusive borrow.
+            let out = tokio::sync::Mutex::new(&mut dst[(pos - start) as usize..]);
+            let out = &out;
+            let got = self
+                .client
+                .send_with(req, |resp| async move {
+                    match resp.status().as_u16() {
+                        416 => {
+                            Err(self
+                                .changed(format_args!("it is now shorter than {} bytes", pos + 1)))
+                        }
+                        206 => {
+                            let mut out = out.lock().await;
+                            let fill = match resp.range_into(wanted, &mut out).await {
+                                Ok(f) => f,
+                                // The answer to a page-aligned request ended
+                                // before `pos`: ask for exactly the wanted
+                                // range, as `read_range` does.
+                                Err(e) if wire < pos && e.kind() == ErrorKind::Protocol => {
+                                    return Ok(Filled::Retry);
+                                }
+                                Err(e) => return Err(e),
+                            };
+                            if self.check_total
+                                && let Some(t) = fill.total
+                                && t != self.info.size
+                            {
+                                return Err(self
+                                    .changed(format_args!("size {} is now {t}", self.info.size)));
+                            }
+                            match fill.len {
+                                0 if wire < pos => Ok(Filled::Retry),
+                                n => Ok(Filled::Part(n)),
+                            }
+                        }
+                        _ => Ok(Filled::Whole(self.adopt_whole(resp).await?)),
+                    }
+                })
+                .await?;
+            match got {
+                Filled::Whole(all) => {
+                    dst.copy_from_slice(&all[start as usize..end as usize]);
+                    return Ok(dst.len());
+                }
+                Filled::Retry => align = false,
+                Filled::Part(0) => {
+                    return Err(Error::protocol(format!(
+                        "server returned no data for bytes {pos}-{}",
+                        end - 1
+                    ))
+                    .with_path(&*self.url));
+                }
+                Filled::Part(n) => pos += n as u64,
+            }
+        }
+        Ok(dst.len())
+    }
+}
+
 #[async_trait]
 impl ReadHandle for HttpReadHandle {
     fn info(&self) -> &FileInfo {
@@ -321,5 +408,29 @@ impl ReadHandle for HttpReadHandle {
             return Ok(slice(&self.whole().await?));
         }
         self.read_range(offset, end).await
+    }
+
+    fn fills_caller_buffers(&self) -> bool {
+        true
+    }
+
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        let size = self.info.size;
+        if dst.is_empty() || offset >= size {
+            return Ok(0);
+        }
+        let end = offset.saturating_add(dst.len() as u64).min(size);
+        let n = (end - offset) as usize;
+        let dst = &mut dst[..n];
+        if let Some(all) = self.whole.get() {
+            dst.copy_from_slice(&all[offset as usize..end as usize]);
+            return Ok(n);
+        }
+        if !self.ranged.load(Ordering::Acquire) {
+            let all = self.whole().await?;
+            dst.copy_from_slice(&all[offset as usize..end as usize]);
+            return Ok(n);
+        }
+        self.read_range_into(offset, end, dst).await
     }
 }
