@@ -8,6 +8,7 @@ implementation reaches one local test service.
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import asdict, dataclass, replace
 from typing import Any
@@ -146,6 +147,70 @@ WORKLOADS: list[tuple[str, str, str]] = [
 #: Every named target (``bench/run.py --targets``).
 TARGETS = ["local", "memory", "s3", "gcs", "azure", "smb", "smb-enc", "sftp", "http"]
 
+#: Public data sets on the real services, read without an account
+#: (``--targets s3-public gcs-public``): (bucket, prefix with large objects,
+#: prefix with small ones, storage options). Reads only.
+PUBLIC: dict[str, tuple[str, str, str, dict[str, Any]]] = {
+    "s3-public": (
+        "noaa-goes16",
+        "ABI-L1b-RadF/2024/001/00",
+        "ABI-L2-ADPM/2024/001",
+        {"anon": True, "client_kwargs": {"region_name": "us-east-1"}},
+    ),
+    "gcs-public": (
+        "gcp-public-data-landsat",
+        "LC08/01/044/034",
+        "LC08/01/044/034",
+        {"token": "anon"},
+    ),
+}
+#: Largest "small" object of a public data set.
+PUBLIC_SMALL = 1 * MiB
+#: What can be measured by reading.
+PUBLIC_WORKLOADS = ["W1", "W3", "W5", "W6"]
+
+
+def mount_var(target: str) -> str:
+    """The variable that holds the mount point of an SMB target's share."""
+    return f"FSFAST_BENCH_{target.upper().replace('-', '_')}_MOUNT"
+
+
+def pick_large(sizes: dict[str, int], limit: int) -> str:
+    """The large object of a public data set: the largest one up to
+    ``limit`` bytes (the first by name among equals), so that every
+    implementation reads the same one."""
+    fit = {k: v for k, v in sizes.items() if v <= limit}
+    if not fit:
+        return min(sizes, key=lambda k: (sizes[k], k))
+    return min(fit, key=lambda k: (-fit[k], k))
+
+
+def real_root(target: str) -> str | None:
+    """``bucket`` or ``bucket/prefix`` of a real service for ``s3``, ``gcs``
+    or ``azure`` (``FSFAST_BENCH_S3_ROOT`` and so on), or None for the local
+    test service. The bucket has to exist; the benchmark works below a
+    unique prefix and removes only that."""
+    if target not in ("s3", "gcs", "azure"):
+        return None
+    root = os.environ.get(f"FSFAST_BENCH_{target.upper()}_ROOT", "").strip("/")
+    return root or None
+
+
+def real_options(target: str) -> dict[str, Any]:
+    """Storage options for the real service (``FSFAST_BENCH_S3_OPTIONS``, a
+    JSON object: region, account name). Credentials do not belong there:
+    every implementation finds them itself, from the usual environment
+    variables, profiles or instance roles."""
+    opts = json.loads(os.environ.get(f"FSFAST_BENCH_{target.upper()}_OPTIONS") or "{}")
+    secret = {"key", "secret", "token", "account_key", "connection_string", "sas_token"}
+    if bad := sorted(secret & opts.keys()):
+        raise SystemExit(
+            f"FSFAST_BENCH_{target.upper()}_OPTIONS holds {bad}: leave credentials to "
+            "the service's own environment variables or profile"
+        )
+    return opts
+
+
 #: Environment variables a target needs (from ``scripts/test-services.sh env``).
 TARGET_ENV: dict[str, list[str]] = {
     "local": [],
@@ -182,20 +247,32 @@ PY_IMPLS: dict[str, dict[str, str]] = {
     "http": {
         "fsfast": "fsfast.HTTPFileSystem",
         "reference": "fsspec HTTPFileSystem (aiohttp)",
+        "obstore": "obstore (Rust object_store)",
     },
-    "s3": {"fsfast": "fsfast.S3FileSystem", "reference": "s3fs.S3FileSystem"},
-    "gcs": {"fsfast": "fsfast.GCSFileSystem", "reference": "gcsfs.GCSFileSystem"},
+    "s3": {
+        "fsfast": "fsfast.S3FileSystem",
+        "reference": "s3fs.S3FileSystem",
+        "obstore": "obstore (Rust object_store)",
+    },
+    "gcs": {
+        "fsfast": "fsfast.GCSFileSystem",
+        "reference": "gcsfs.GCSFileSystem",
+        "obstore": "obstore (Rust object_store)",
+    },
     "azure": {
         "fsfast": "fsfast.AzureBlobFileSystem",
         "reference": "adlfs.AzureBlobFileSystem",
+        "obstore": "obstore (Rust object_store)",
     },
     "smb": {
         "fsfast": "fsfast.SMBFileSystem",
         "reference": "fsspec SMBFileSystem (smbprotocol)",
+        "mount": "Linux kernel CIFS mount",
     },
     "smb-enc": {
         "fsfast": "fsfast.SMBFileSystem",
         "reference": "fsspec SMBFileSystem (smbprotocol)",
+        "mount": "Linux kernel CIFS mount",
     },
     "sftp": {
         "fsfast": "fsfast.SFTPFileSystem",
@@ -203,6 +280,8 @@ PY_IMPLS: dict[str, dict[str, str]] = {
         "sshfs": "sshfs.SSHFileSystem (asyncssh)",
     },
 }
+for _name in PUBLIC:
+    PY_IMPLS[_name] = PY_IMPLS[_name.removesuffix("-public")]
 
 
 def smb_share(target: str) -> str:
@@ -215,6 +294,10 @@ def storage_options(target: str) -> dict[str, Any]:
     """``storage_options`` for the target, identical for fsfast and the
     reference (option names match the reference implementations)."""
     e = os.environ
+    if target in PUBLIC:
+        return dict(PUBLIC[target][3])
+    if real_root(target):
+        return real_options(target)
     if target == "s3":
         return {
             "key": e["FSFAST_TEST_S3_KEY"],

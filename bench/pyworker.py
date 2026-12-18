@@ -25,6 +25,7 @@ import json
 import os
 import random
 import resource
+import shlex
 import shutil
 import statistics
 import sys
@@ -32,11 +33,22 @@ import tempfile
 import time
 import traceback
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from benchcfg import WORKLOADS, Params, smb_share, storage_options
+from benchcfg import (
+    PUBLIC,
+    PUBLIC_SMALL,
+    WORKLOADS,
+    Params,
+    mount_var,
+    pick_large,
+    real_root,
+    smb_share,
+    storage_options,
+)
 
 #: Targets with real directories (parents must exist before writing).
 HIERARCHICAL = {"local", "memory", "smb", "smb-enc", "sftp"}
@@ -54,12 +66,41 @@ def log(msg: str) -> None:
     print(f"[pyworker] {msg}", file=sys.stderr, flush=True)
 
 
+def make_competitor(target: str, impl: str, root: str) -> Any:
+    """The fast competitors (``competitors.py``), which are made for one
+    root: obstore for its bucket, a mount for its directory."""
+    from competitors import MountFS, ObstoreFS
+
+    if impl == "mount":
+        drop = os.environ.get(
+            "FSFAST_BENCH_DROP_CACHES",
+            "sudo -n sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'",
+        )
+        return MountFS(os.environ[mount_var(target)], shlex.split(drop))
+    base = target.removesuffix("-public")
+    buckets: dict[str, Any] = {}
+    if target in ("s3", "gcs", "azure") and not real_root(target):
+        ref = make_fs(target, "reference")
+        buckets = {
+            "make_bucket": ref.mkdir,
+            "remove_bucket": lambda b: ref.rm(b, recursive=True),
+        }
+    return ObstoreFS(
+        base,
+        root,
+        storage_options(target),
+        target in PUBLIC or bool(real_root(target)),
+        **buckets,
+    )
+
+
 def make_fs(target: str, impl: str, extra: dict[str, Any] | None = None) -> Any:
     """The filesystem instance for ``impl`` (fsfast / reference / sshfs).
 
     ``extra`` storage options are added to the target's (``bench/sweep.py``
     sweeps knobs this way)."""
     opts = {**storage_options(target), **(extra or {})}
+    target = target.removesuffix("-public")
     if impl == "fsfast":
         import fsfast
 
@@ -165,7 +206,11 @@ class Worker:
         #: http: the server's document directory for ``root`` (setup writes
         #: go straight to disk, the server has no fast bulk upload).
         self.disk_root = Path(disk_root) if disk_root else None
-        self.fs = make_fs(target, impl)
+        self.fs = (
+            make_competitor(target, impl, root)
+            if impl in ("obstore", "mount")
+            else make_fs(target, impl)
+        )
         self.results: list[dict[str, Any]] = []
         self.chunk = random.Random(p.seed).randbytes(p.chunk)
         self.small = (
@@ -194,7 +239,8 @@ class Worker:
 
     def create_root(self) -> None:
         if self.target in BUCKETS:
-            self.fs.mkdir(self.root)
+            if not real_root(self.target):
+                self.fs.mkdir(self.root)
         elif self.target in HIERARCHICAL:
             self.fs.makedirs(self.root, exist_ok=True)
         elif self.disk_root is not None:
@@ -268,7 +314,9 @@ class Worker:
     def invalidate(self) -> None:
         try:
             self.fs.invalidate_cache()
-        except Exception as e:  # noqa: BLE001 - not every implementation has one
+        except Exception as e:
+            if self.impl == "mount":
+                raise  # with a warm page cache its reads would measure memory
             log(f"invalidate_cache: {type(e).__name__}: {e}")
 
     def measure(
@@ -359,6 +407,8 @@ class Worker:
             verify=check,
             params={"size": size},
         )
+        if method := getattr(self.fs, "large_read_method", None):
+            self.results[-1]["method"] = method
 
         def via_open(_: Any) -> int:
             total = 0
@@ -704,6 +754,81 @@ class Worker:
         )
 
 
+class PublicWorker(Worker):
+    """The read workloads on a public data set of a real service."""
+
+    def __init__(self, target: str, impl: str, p: Params) -> None:
+        bucket, large, small, _ = PUBLIC[target]
+        super().__init__(target, impl, bucket, p, None)
+        self.small_dir = f"{bucket}/{small}"
+        # Setup, untimed: every implementation picks the same objects.
+        self.large_sizes = self.sizes(f"{bucket}/{large}")
+        self.small_sizes = {
+            k: v for k, v in self.sizes(self.small_dir).items() if v <= PUBLIC_SMALL
+        }
+        self._large = pick_large(self.large_sizes, p.size)
+        self.p = replace(p, size=self.large_sizes[self._large])
+        self._small = sorted(self.small_sizes)[: p.small_count]
+
+    def sizes(self, d: str) -> dict[str, int]:
+        found = self.fs.find(d, detail=True)
+        return {k: v["size"] for k, v in sorted(found.items()) if v["type"] == "file"}
+
+    def create_root(self) -> None:
+        """Nothing is written."""
+
+    def cleanup(self) -> None:
+        self.tmpdir.rmdir()
+
+    def drop(self, rel: str, files: list[str]) -> None:
+        self.invalidate()
+
+    def w3(self) -> None:
+        assert self._small is not None
+        paths = self._small
+        total = sum(self.small_sizes[k] for k in paths)
+
+        def verify(_ctx: Any, out: dict[str, bytes]) -> None:
+            expect(len(out), len(paths), "files")
+            expect(sum(len(v) for v in out.values()), total, "bytes")
+
+        self.measure(
+            "W3",
+            "small-read",
+            lambda _: self.fs.cat(paths),
+            nbytes=total,
+            ops=len(paths),
+            verify=verify,
+            params={"count": len(paths), "bytes": total},
+        )
+
+    def w5(self) -> None:
+        assert self._small is not None
+        paths = self._small[: self.p.info_count]
+        self.measure(
+            "W5",
+            "metadata-info",
+            lambda _: [self.fs.info(q)["size"] for q in paths],
+            nbytes=0,
+            ops=len(paths),
+            verify=lambda _c, out: expect(
+                sum(out), sum(self.small_sizes[q] for q in paths), "bytes"
+            ),
+            params={"count": len(paths)},
+        )
+        n = len(self.fs.find(self.small_dir))
+        self.measure(
+            "W5",
+            "metadata-find",
+            lambda _: self.fs.find(self.small_dir),
+            nbytes=0,
+            ops=1,
+            items=n,
+            verify=lambda _c, out: expect(len(out), n, "entries"),
+            params={"entries": n},
+        )
+
+
 def expect(got: int, want: int, what: str) -> None:
     if got != want:
         raise AssertionError(f"expected {want} {what}, got {got}")
@@ -726,7 +851,11 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("--target", required=True)
-    ap.add_argument("--impl", required=True, choices=["fsfast", "reference", "sshfs"])
+    ap.add_argument(
+        "--impl",
+        required=True,
+        choices=["fsfast", "reference", "sshfs", "obstore", "mount"],
+    )
     ap.add_argument("--root", required=True, help="scratch root (created and removed)")
     ap.add_argument("--disk-root", help="http: server directory that serves --root")
     ap.add_argument("--params", required=True, help="JSON Params")
@@ -745,7 +874,11 @@ def main(argv: list[str] | None = None) -> int:
     if a.target in ("smb", "smb-enc"):
         doc["share"] = smb_share(a.target)
     try:
-        w = Worker(a.target, a.impl, a.root, p, a.disk_root)
+        w = (
+            PublicWorker(a.target, a.impl, p)
+            if a.target in PUBLIC
+            else Worker(a.target, a.impl, a.root, p, a.disk_root)
+        )
     except Exception as e:  # noqa: BLE001
         doc["error"] = f"cannot create the filesystem: {type(e).__name__}: {e}"
         print(json.dumps(doc))

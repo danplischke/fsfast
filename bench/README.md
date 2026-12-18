@@ -24,10 +24,9 @@ Markdown summary. Method, environment, results and caveats are in
 "Fastest" is a claim about the fastest alternative, not about the reference
 fsspec implementation (CLAUDE.md, "Benchmarks"). A workload added here, or a
 number quoted in docs/BENCHMARKS.md, runs the strongest real competitor for
-that backend on the same input and machine. None is wired in yet: the
-implementations below are fsfast, the references and native tools. Until a
-competitor is added for a backend, its tables say "vs the reference", never
-"fastest".
+that backend on the same input and machine. Every report ends with a table
+"Against the fastest competitor", which compares fsfast with the best of all
+others per workload and marks the cells where it is slower.
 
 ## Implementations (`--impls`)
 
@@ -38,6 +37,48 @@ competitor is added for a backend, its tables say "vs the reference", never
 | `sshfs` | sshfs (asyncssh), a second SFTP reference |
 | `fsf` | `fsf bench --json` (crates/fsfast-cli), the Rust engine without Python |
 | `native` | coreutils (local), `smbclient`, OpenSSH `sftp`, `curl` (http) |
+| `obstore` | obstore (the Rust `object_store` crate) for s3, gcs, azure and http reads, through its async API; large reads use the faster of one streamed GET and parallel ranged GETs |
+| `mount` | the Linux kernel's CIFS client for smb, through a thread pool. `FSFAST_BENCH_SMB_MOUNT` and `FSFAST_BENCH_SMB_ENC_MOUNT` name the mount points of the two shares; the page cache is dropped before every iteration (`FSFAST_BENCH_DROP_CACHES`, default: `sudo -n` with `drop_caches`) |
+| `s5cmd` | s5cmd, for s3 |
+| `awscrt` | the AWS CLI with Amazon's CRT client, for s3 (W1 and W2 only) |
+
+`competitors.py` holds `obstore` and `mount`. An implementation that is not
+installed is skipped with a message. `--rounds N` lets the implementations
+take turns, so that noise hits all of them alike; use it for every number
+that is quoted. `.github/workflows/bench-competitors.yml` runs the
+comparison on Linux runners.
+
+## Real services
+
+**Public data, no account.** `--targets s3-public gcs-public` reads public
+data sets from the real S3 and GCS (W1, W3, W5, W6):
+
+```sh
+python bench/run.py --targets s3-public gcs-public --profile default --rounds 3 --location "laptop, Berlin"
+```
+
+**Your own bucket.** Set the bucket and the same targets use the real
+service instead of the emulator. Nothing else changes:
+
+```sh
+export FSFAST_BENCH_S3_ROOT=my-bucket/bench      # an existing bucket, optional prefix
+export FSFAST_BENCH_S3_OPTIONS='{"client_kwargs": {"region_name": "eu-central-1"}}'
+export FSFAST_BENCH_GCS_ROOT=my-bucket
+export FSFAST_BENCH_AZURE_ROOT=my-container
+export FSFAST_BENCH_AZURE_OPTIONS='{"account_name": "myaccount"}'
+python bench/run.py --targets s3 --profile default --rounds 3 --location "eu-central-1, c7gn.4xlarge"
+```
+
+* Credentials come from the usual places (environment variables, profiles,
+  instance roles). Options that hold a credential are refused.
+* The benchmark works below a unique prefix and removes only that. After a
+  run that was killed, look for prefixes starting with `fsbench-`.
+* Before it starts, the run prints an upper estimate of the traffic and
+  stops above `--max-gb` (default 20). Requests and stored data cost money
+  too and are not part of that estimate.
+* Use a machine in the bucket's region. From anywhere else the internet
+  connection is the limit, and every implementation looks the same.
+* Bucket names are replaced in the written documents.
 
 ## Workloads (`-w`)
 

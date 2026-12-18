@@ -50,6 +50,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -59,29 +60,108 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 from benchcfg import (
     PROFILES,
+    PUBLIC,
+    PUBLIC_SMALL,
+    PUBLIC_WORKLOADS,
     PY_IMPLS,
     TARGET_ENV,
     TARGETS,
     Params,
+    mount_var,
+    pick_large,
     profile,
+    real_options,
+    real_root,
     smb_share,
 )
 
-IMPLS = ["fsfast", "reference", "sshfs", "fsf", "native"]
+IMPLS = [
+    "fsfast",
+    "reference",
+    "sshfs",
+    "obstore",
+    "mount",
+    "fsf",
+    "native",
+    "s5cmd",
+    "awscrt",
+]
+#: Command-line tools for S3 and the program each one needs.
+S3_TOOLS = {"s5cmd": "s5cmd", "awscrt": "aws"}
 
 #: Python package each Python implementation needs, per target.
 NEEDS: dict[str, dict[str, str]] = {
     "local": {"reference": "fsspec"},
     "memory": {"reference": "fsspec"},
-    "http": {"reference": "aiohttp"},
-    "s3": {"reference": "s3fs"},
-    "gcs": {"reference": "gcsfs"},
-    "azure": {"reference": "adlfs"},
+    "http": {"reference": "aiohttp", "obstore": "obstore"},
+    "s3": {"reference": "s3fs", "obstore": "obstore"},
+    "gcs": {"reference": "gcsfs", "obstore": "obstore"},
+    "azure": {"reference": "adlfs", "obstore": "obstore"},
+    "s3-public": {"reference": "s3fs", "obstore": "obstore"},
+    "gcs-public": {"reference": "gcsfs", "obstore": "obstore"},
     "smb": {"reference": "smbprotocol"},
     "smb-enc": {"reference": "smbprotocol"},
     "sftp": {"reference": "paramiko", "sshfs": "sshfs"},
 }
 ALL_WORKLOADS = ["W1", "W2", "W3", "W4", "W5", "W6", "W7", "W8"]
+
+
+def workloads_for(target: str, impl: str, wanted: list[str]) -> list[str]:
+    """The wanted workloads that make sense for the pair."""
+    if target in PUBLIC:
+        can = ["W1"] if impl in S3_TOOLS else PUBLIC_WORKLOADS
+        return [w for w in wanted if w in can]
+    if (target, impl) == ("http", "obstore"):
+        # Its listing speaks WebDAV, and it has no upload from a file.
+        return [w for w in wanted if w in ("W1", "W3", "W6")]
+    return wanted
+
+
+def missing_for(target: str, impl: str, pkgs: dict[str, str | None]) -> str | None:
+    """None if the implementation can run against the target, "" if the pair
+    does not exist, else what is missing."""
+    if impl in S3_TOOLS:
+        if target not in ("s3", "s3-public"):
+            return ""
+        tool = S3_TOOLS[impl]
+        return None if shutil.which(tool) else f"{tool} is not installed"
+    if impl in ("fsf", "native"):
+        return "" if target in PUBLIC else None
+    if impl not in PY_IMPLS[target]:
+        return ""
+    if impl == "mount":
+        var = mount_var(target)
+        return (
+            None if os.environ.get(var) else f"{var} is not set (see bench/README.md)"
+        )
+    pkg = "fsfast" if impl == "fsfast" else NEEDS[target][impl]
+    return None if pkgs.get(pkg) else f"{pkg} is not installed"
+
+
+def transfer_bytes(p: Params, workloads: list[str], rounds: int) -> tuple[int, int]:
+    """(uploaded, downloaded) bytes of one implementation, setup included:
+    an upper estimate, to see before a paid service is used."""
+    n = (p.repeat + p.warmup) * rounds
+    up = down = 0
+    if {"W1", "W6"} & set(workloads):
+        up += p.size * rounds
+    if "W1" in workloads:  # two ways to read; obstore tries two in warm-up
+        down += 2 * p.size * n + p.size * rounds
+    if "W2" in workloads:
+        up += p.size * n
+    if "W3" in workloads:
+        up += p.small_count * p.small_size * rounds
+        down += p.small_count * p.small_size * n
+    if "W4" in workloads:
+        up += p.small_count * p.small_size * n
+    if "W6" in workloads:
+        # Ranges are merged over gaps, so at most the whole object.
+        down += min(p.size, p.ranges * (p.range_size + (1 << 20))) * n
+    if "W7" in workloads:
+        up += p.copy_count * p.copy_size * rounds
+    if "W8" in workloads:
+        up += p.delete_count * p.small_size * n
+    return up, down
 
 
 def log(msg: str) -> None:
@@ -161,7 +241,7 @@ def py_versions(python: str) -> dict[str, str | None]:
         "import importlib.metadata as m, json\n"
         "out = {}\n"
         "for p in ['fsfast', 'fsspec', 's3fs', 'gcsfs', 'adlfs', 'smbprotocol', 'paramiko', 'sshfs',\n"
-        "          'asyncssh', 'aiohttp', 'aiobotocore', 'botocore', 'azure-storage-blob', 'cryptography']:\n"
+        "          'obstore', 'asyncssh', 'aiohttp', 'aiobotocore', 'botocore', 'azure-storage-blob', 'cryptography']:\n"
         "    try: out[p] = m.version(p)\n"
         "    except Exception: out[p] = None\n"
         "print(json.dumps(out))\n"
@@ -336,6 +416,12 @@ class Target:
         """(root path for the Python implementation, http disk root)."""
         u = f"{self.unique}-{impl}"
         n = self.name
+        if n in PUBLIC:
+            return PUBLIC[n][0], None
+        if root := real_root(n):
+            return f"{root}/{u}", None
+        if impl == "mount":
+            return f"/{u}", None
         if n == "local":
             return str(self.local_dir / u), None
         if n == "memory":
@@ -365,6 +451,8 @@ class Target:
             return f"{self.nginx.base}/{u}", []
         scheme = {"s3": "s3://", "gcs": "gs://", "azure": "abfs://"}
         if n in scheme:
+            if root := real_root(n):
+                return f"{scheme[n]}{root}/{u}", ["--create"]
             return f"{scheme[n]}{u}", ["--test-services", "--create"]
         if n in ("smb", "smb-enc"):
             return f"smb://{e['FSFAST_TEST_SMB_HOST']}/{smb_share(n)}/{u}", [
@@ -381,6 +469,8 @@ class Target:
 
 def available(name: str) -> str | None:
     """None if the target can run, else why not."""
+    if name in PUBLIC or real_root(name):
+        return None
     missing = [v for v in TARGET_ENV[name] if not os.environ.get(v)]
     if missing:
         return f'{", ".join(missing)} not set (eval "$(scripts/test-services.sh env)")'
@@ -740,6 +830,8 @@ class Native:
     """Native-tool runs: ``(workload, name, tool, setup, body, teardown,
     bytes, ops, items)`` per workload, all timed like the Python ones."""
 
+    impl = "native"
+
     def __init__(
         self, target: Target, p: Params, scratch: Path, fsf: str | None
     ) -> None:
@@ -769,7 +861,7 @@ class Native:
         res: dict[str, Any] = {
             "workload": wid,
             "name": name,
-            "impl": "native",
+            "impl": self.impl,
             "tool": tool,
             "warmup": self.p.warmup,
         }
@@ -784,10 +876,10 @@ class Native:
                 if it >= self.p.warmup and t is not None:
                     times.append(t)
             res.update(summarize(times, nbytes, ops, items))
-            log(f"native {wid} {name} ({tool}): best {min(times):.4f}s")
+            log(f"{self.impl} {wid} {name} ({tool}): best {min(times):.4f}s")
         except Exception as e:  # noqa: BLE001
             res["error"] = f"{type(e).__name__}: {e}"[:2000]
-            log(f"native {wid} {name}: ERROR {res['error']}")
+            log(f"{self.impl} {wid} {name}: ERROR {res['error']}")
         self.results.append(res)
 
     # -- per target ----------------------------------------------------------
@@ -1131,6 +1223,234 @@ class Native:
             shutil.rmtree(disk, ignore_errors=True)
 
 
+class S3Tool(Native):
+    """s5cmd, or the AWS CLI with its CRT client (Amazon's fastest one).
+
+    Both include the process start, as every command-line tool does; the
+    note says how long that takes. Reads end in the scratch directory, which
+    is in memory where the system has ``/dev/shm``."""
+
+    def __init__(self, impl: str, target: Target, p: Params, scratch: Path) -> None:
+        super().__init__(target, p, scratch, None)
+        self.impl = impl
+        self.env = dict(os.environ)
+        self.flags: list[str] = []
+        self.real = target.name in PUBLIC or bool(real_root("s3"))
+        if target.name in PUBLIC:
+            self.flags = ["--no-sign-request"]
+            self.env["AWS_REGION"] = "us-east-1"
+        elif self.real:
+            region = (real_options("s3").get("client_kwargs") or {}).get("region_name")
+            if region:
+                self.env["AWS_REGION"] = region
+        else:
+            e = os.environ
+            self.flags = ["--endpoint-url", e["FSFAST_TEST_S3_ENDPOINT"]]
+            self.env.update(
+                AWS_ACCESS_KEY_ID=e["FSFAST_TEST_S3_KEY"],
+                AWS_SECRET_ACCESS_KEY=e["FSFAST_TEST_S3_SECRET"],
+                AWS_REGION="us-east-1",
+            )
+        if impl == "awscrt":
+            # A private configuration that only selects the CRT client; with
+            # a real service the user's own profile has to stay in reach.
+            self.flags = ["--no-cli-pager", *self.flags]
+            cfg = scratch / "aws-config"
+            own = Path(os.environ.get("AWS_CONFIG_FILE") or Path.home() / ".aws/config")
+            text = own.read_text() if self.real and own.is_file() else "[default]\n"
+            cfg.write_text(with_crt(text, os.environ.get("AWS_PROFILE") or "default"))
+            cfg.chmod(0o600)
+            self.env["AWS_CONFIG_FILE"] = str(cfg)
+
+    def cmd(self, *args: str) -> list[str]:
+        if self.impl == "s5cmd":
+            return ["s5cmd", *self.flags, *args]
+        return ["aws", *self.flags, "s3", *args]
+
+    def call(self, *args: str) -> float:
+        return timed(self.cmd(*args), env=self.env)
+
+    def run(self, workloads: list[str]) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "impl": self.impl,
+            "target": self.t.name,
+            "results": self.results,
+        }
+        t0 = time.monotonic()
+        try:
+            if self.t.name in PUBLIC:
+                self.public(workloads)
+            else:
+                self.private(workloads)
+        except Exception as e:  # noqa: BLE001
+            doc["error"] = f"{type(e).__name__}: {e}"
+            log(f"{self.impl} {self.t.name}: ERROR {doc['error']}")
+        doc["wall_s"] = round(time.monotonic() - t0, 3)
+        return doc
+
+    def start_note(self) -> str:
+        arg = ["version"] if self.impl == "s5cmd" else ["--version"]
+        tool = S3_TOOLS[self.impl]
+        t = statistics.median(timed([tool, *arg], env=self.env) for _ in range(3))
+        return f"includes the process start (~{t * 1000:.0f} ms alone)"
+
+    def read(self, url: str, size: int, note: str) -> None:
+        def body(_it: int) -> float:
+            t = self.call("cp", url, str(self.dst))
+            if self.dst.stat().st_size != size:
+                raise RuntimeError(f"read {self.dst.stat().st_size} of {size} bytes")
+            self.dst.unlink()
+            return t
+
+        self.measure("W1", "seq-read", self.impl, body, size, 1, note=note)
+
+    def public(self, workloads: list[str]) -> None:
+        if "W1" not in workloads:
+            return
+        bucket, large, _, _ = PUBLIC[self.t.name]
+        p = subprocess.run(
+            self.cmd("ls", f"s3://{bucket}/{large}/"),
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=True,
+        )
+        # "<date> <time> [<class>] <size> <name>", the name last in both.
+        rows = [line.split() for line in p.stdout.splitlines()]
+        sizes = {r[-1]: int(r[-2]) for r in rows if len(r) >= 4 and r[-2].isdigit()}
+        key = pick_large(sizes, self.p.size)
+        self.read(f"s3://{bucket}/{large}/{key}", sizes[key], self.start_note())
+
+    def private(self, workloads: list[str]) -> None:
+        p, note = self.p, self.start_note()
+        root = real_root("s3")
+        base = f"s3://{root}/" if root else "s3://"
+        base += f"{self.t.unique}-{self.impl}"
+        if not root:
+            self.call("mb", base)
+        try:
+            if "W1" in workloads and "W2" not in workloads:
+                self.call("cp", str(self.src), f"{base}/large.bin")
+            if "W2" in workloads:
+                self.measure(
+                    "W2",
+                    "seq-write",
+                    self.impl,
+                    lambda it: self.call("cp", str(self.src), f"{base}/large.bin"),
+                    p.size,
+                    1,
+                    note=note,
+                )
+            if "W1" in workloads:
+                self.read(f"{base}/large.bin", p.size, note)
+            if self.impl == "s5cmd":  # the AWS CLI is far slower on many files
+                self.many(base, workloads, note)
+        finally:
+            s5 = self.impl == "s5cmd"
+            rm = ["rm", f"{base}/*"] if s5 else ["rm", "--recursive", base]
+            subprocess.run(
+                self.cmd(*rm),
+                env=self.env,
+                capture_output=True,
+                timeout=1800,
+                check=False,
+            )
+            if not root:
+                subprocess.run(
+                    self.cmd("rb", base),
+                    env=self.env,
+                    capture_output=True,
+                    timeout=60,
+                    check=False,
+                )
+
+    def files(self, name: str, n: int, size: int) -> str:
+        """A local directory of ``n`` files (setup), with a slash at the end."""
+        d = self.scratch / f"s3-{name}"
+        if not d.exists():
+            d.mkdir()
+            data = os.urandom(size)
+            for i in range(n):
+                (d / f"f{i:06d}").write_bytes(data)
+        return f"{d}/"
+
+    def many(self, base: str, workloads: list[str], note: str) -> None:
+        p = self.p
+        small = self.files("small", p.small_count, p.small_size)
+        nbytes = p.small_count * p.small_size
+        if "W3" in workloads:
+            self.call("cp", small, f"{base}/small/")
+            out = self.scratch / "s3-out"
+
+            def read(_it: int) -> float:
+                t = self.call("cp", f"{base}/small/*", f"{out}/")
+                if len(list(out.iterdir())) != p.small_count:
+                    raise RuntimeError("files are missing")
+                shutil.rmtree(out)
+                return t
+
+            self.measure(
+                "W3", "small-read", self.impl, read, nbytes, p.small_count, note=note
+            )
+        if "W4" in workloads:
+            self.measure(
+                "W4",
+                "small-write",
+                self.impl,
+                lambda it: self.call("cp", small, f"{base}/w4/{it}/"),
+                nbytes,
+                p.small_count,
+                note=note,
+            )
+        if "W5" in workloads:
+            self.call("cp", self.files("meta", p.ls_entries, 100), f"{base}/meta/")
+            for name, what in (("metadata-ls", "meta/"), ("metadata-find", "meta/*")):
+                self.measure(
+                    "W5",
+                    name,
+                    self.impl,
+                    lambda it, what=what: self.call("ls", f"{base}/{what}"),
+                    0,
+                    1,
+                    p.ls_entries,
+                    note=note,
+                )
+        if "W8" in workloads:
+            many = self.files("delete", p.delete_count, p.small_size)
+            self.measure(
+                "W8",
+                "delete",
+                self.impl,
+                lambda it: self.call("rm", f"{base}/w8/{it}/*"),
+                0,
+                p.delete_count,
+                prepare=lambda it: self.call("cp", many, f"{base}/w8/{it}/"),
+                note=note,
+            )
+
+
+def with_crt(config: str, profile_name: str) -> str:
+    """An AWS configuration with the CRT client switched on for a profile."""
+    head = "[default]" if profile_name == "default" else f"[profile {profile_name}]"
+    crt = "s3 =\n  preferred_transfer_client = crt\n"
+    lines = config.splitlines()
+    if head not in lines:
+        return f"{config.rstrip()}\n\n{head}\n{crt}"
+    i = lines.index(head)
+    end = next(
+        (j for j in range(i + 1, len(lines)) if lines[j].startswith("[")), len(lines)
+    )
+    # The profile's own s3 section goes: a key may occur only once.
+    body, skip = [], False
+    for line in lines[i + 1 : end]:
+        if not line[:1].isspace():
+            skip = line.partition("=")[0].strip() == "s3"
+        if not skip:
+            body.append(line)
+    return "\n".join([*lines[: i + 1], crt.rstrip(), *body, *lines[end:]]) + "\n"
+
+
 # ---------------------------------------------------------------------------
 # service health
 
@@ -1140,6 +1460,8 @@ CONTAINERS = {"s3": "fsfast-s3", "gcs": "fsfast-gcs", "azure": "fsfast-azure"}
 
 def service_addr(name: str) -> tuple[str, int] | None:
     """(host, port) of a target's service, None for local/memory/http."""
+    if real_root(name):
+        return None
     e = os.environ
     url = {
         "s3": e.get("FSFAST_TEST_S3_ENDPOINT"),
@@ -1195,10 +1517,10 @@ def service_problem(name: str, timeout: float = 5.0) -> str | None:
 def sweep(fsf: str | None, target: Target, impls: list[str]) -> list[str]:
     """Remove scratch roots a crashed worker left behind (fsf rm -r)."""
     left = []
-    if not fsf or target.name in ("memory", "http"):
+    if not fsf or target.name in ("memory", "http", *PUBLIC):
         return left
     for impl in impls:
-        if impl not in ("fsfast", "reference", "sshfs"):
+        if impl not in ("fsfast", "reference", "sshfs", "obstore"):
             continue
         root, _ = target.py_root(impl)
         url = {
@@ -1210,7 +1532,8 @@ def sweep(fsf: str | None, target: Target, impls: list[str]) -> list[str]:
             "smb-enc": f"smb://{os.environ.get('FSFAST_TEST_SMB_HOST')}{root}",
             "sftp": f"sftp://{os.environ.get('FSFAST_TEST_SFTP_HOST')}{root}",
         }[target.name]
-        args = [fsf] + ([] if target.name == "local" else ["--test-services"])
+        plain = target.name == "local" or real_root(target.name)
+        args = [fsf] + ([] if plain else ["--test-services"])
         info = subprocess.run(
             [*args, "info", url], capture_output=True, timeout=120, check=False
         )
@@ -1302,6 +1625,86 @@ def speedups(doc: dict[str, Any], other: str = "reference") -> str:
     return "\n".join(lines) + "\n"
 
 
+def fastest(doc: dict[str, Any]) -> str:
+    """Markdown table: fsfast's median against the fastest of everything
+    else that ran the workload, with its name. ``fsf`` is left out (it is
+    fsfast without Python). A competitor that failed is named: a win against
+    it proves nothing."""
+    med: dict[str, dict[tuple[str, str], dict[str, float]]] = {}
+    failed: dict[str, set[str]] = {}
+    for run in doc.get("runs", []):
+        t, impl = run.get("target", "?"), run.get("impl", "fsf")
+        if impl == "fsf":
+            continue
+        if run.get("error"):
+            failed.setdefault(t, set()).add(impl)
+        for r in run.get("results", []):
+            if r.get("error"):
+                failed.setdefault(t, set()).add(impl)
+            elif m := metric(r):
+                key = (r["workload"], r["name"])
+                med.setdefault(t, {}).setdefault(key, {})[impl] = m[1]["median"]
+    lines = [
+        "| target | workload | fastest competitor | fsfast / competitor |",
+        "|---|---|---|---|",
+    ]
+    for t, cells in med.items():
+        for key in ROWS:
+            got = dict(cells.get(key, {}))
+            mine = got.pop("fsfast", None)
+            if not mine or not got:
+                continue
+            best = max(got, key=lambda i: got[i])
+            ratio = mine / got[best]
+            mark = "" if ratio >= 1 else " (slower)"
+            lines.append(f"| {t} | {key[0]} {key[1]} | {best} | {ratio:.2f}x{mark} |")
+    if len(lines) == 2:
+        return ""
+    for t, names in failed.items():
+        lines.append(f"\nNote: on {t}, {', '.join(sorted(names))} had errors.")
+    return "\n".join(lines) + "\n"
+
+
+def merge_rounds(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One run per (target, impl) from the runs of several rounds: the times
+    are pooled, so the median is over all rounds."""
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for run in runs:
+        key = (run.get("target", "?"), run.get("impl", ""))
+        first = out.setdefault(key, run)
+        if first is run:
+            continue
+        first["wall_s"] = round(first.get("wall_s", 0) + run.get("wall_s", 0), 3)
+        for k in ("error", "errors"):
+            if run.get(k):
+                first.setdefault(k, run[k])
+        have = {(r["workload"], r["name"]): r for r in first.get("results", [])}
+        for r in run.get("results", []):
+            mine = have.get((r["workload"], r["name"]))
+            if mine is None:
+                first.setdefault("results", []).append(r)
+            elif r.get("error"):
+                mine.setdefault("error", r["error"])
+            elif mine.get("times_s") and r.get("times_s"):
+                cpu = [x["cpu_s"] for x in (mine, r) if x.get("cpu_s")]
+                mine.update(
+                    summarize(
+                        mine["times_s"] + r["times_s"],
+                        mine["bytes_per_iter"] or 0,
+                        mine["ops_per_iter"],
+                        mine.get("items_per_iter"),
+                    )
+                )
+                if len(cpu) == 2:
+                    mine["cpu_s"] = {
+                        "best": min(c["best"] for c in cpu),
+                        "median": round(statistics.mean(c["median"] for c in cpu), 6),
+                    }
+                if r.get("method") and r["method"] not in mine.get("method", ""):
+                    mine["method"] = f"{mine.get('method', '')}; {r['method']}"
+    return list(out.values())
+
+
 def report(doc: dict[str, Any]) -> str:
     """Markdown tables: one per target, cells "median (best)", speedups on
     medians."""
@@ -1317,6 +1720,9 @@ def report(doc: dict[str, Any]) -> str:
                 f"{run.get('impl')}: run with {run['params_override']} (too slow for the profile's sizes)"
             )
     lines: list[str] = []
+    if real := doc.get("meta", {}).get("real_services"):
+        where = doc["meta"].get("location") or "an unnamed place"
+        lines.append(f"Real services ({', '.join(real)}), measured from {where}\n")
     net = doc.get("meta", {}).get("net_profile")
     if net:
         np_ = net["profile"]
@@ -1373,11 +1779,24 @@ def report(doc: dict[str, Any]) -> str:
         lines.append("")
         for n in notes.get(target, []):
             lines.append(f"Note: {n}.\n")
+    if table := fastest(doc):
+        lines.append("### Against the fastest competitor (medians)\n")
+        lines.append(table)
     return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
 # main
+
+
+def redact(text: str) -> str:
+    """Without the names of the user's own buckets: documents are committed."""
+    for t in ("s3", "gcs", "azure"):
+        if root := real_root(t):
+            text = text.replace(root, f"<{t}-root>").replace(
+                root.split("/", 1)[0], f"<{t}-bucket>"
+            )
+    return text
 
 
 def merge_docs(docs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1483,6 +1902,26 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--nginx", help="nginx binary for the http target")
     ap.add_argument(
+        "--rounds",
+        type=int,
+        default=1,
+        help="run every implementation this many times in turn, every other round in "
+        "reverse order, and pool the times: a machine or network that changes "
+        "during the run then affects all of them alike",
+    )
+    ap.add_argument(
+        "--location",
+        default=os.environ.get("FSFAST_BENCH_LOCATION", ""),
+        help="where this machine is, for results against real services "
+        '("eu-central-1, c7gn.4xlarge")',
+    )
+    ap.add_argument(
+        "--max-gb",
+        type=float,
+        default=20,
+        help="refuse to move more than this many GB to and from a real service",
+    )
+    ap.add_argument(
         "--local-dir",
         default=os.environ.get("FSFAST_BENCH_LOCAL_DIR") or tempfile.gettempdir(),
         help="directory for the local target (default: the temp directory)",
@@ -1577,6 +2016,25 @@ def main(argv: list[str] | None = None) -> int:
         targets = NET_TARGETS if net else TARGETS
     else:
         targets = a.targets
+    pkgs = py_versions(a.python)
+    real_targets = [t for t in targets if t in PUBLIC or real_root(t)]
+    if real_targets:
+        up = down = 0
+        for t in real_targets:
+            for i in impls:
+                if missing_for(t, i, pkgs) is None:
+                    # The small public objects are larger than the profile's.
+                    q = replace(p, small_size=PUBLIC_SMALL) if t in PUBLIC else p
+                    u, d = transfer_bytes(q, workloads_for(t, i, workloads), a.rounds)
+                    up += 0 if t in PUBLIC else u
+                    down += d
+        gb = (up + down) / 1e9
+        log(
+            f"real services {', '.join(real_targets)}: up to {up / 1e9:.1f} GB up "
+            f"and {down / 1e9:.1f} GB down"
+        )
+        if gb > a.max_gb:
+            sys.exit(f"{gb:.1f} GB is more than --max-gb {a.max_gb:g}")
     stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     unique = f"fsbench-{stamp.lower()}-{os.getpid()}"
     local_dir = Path(a.local_dir)
@@ -1587,7 +2045,6 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     nginx_bin = find_nginx(a.nginx)
-    pkgs = py_versions(a.python)
     nginx: Nginx | None = None
     doc: dict[str, Any] = {
         "meta": {
@@ -1604,6 +2061,12 @@ def main(argv: list[str] | None = None) -> int:
             "services": service_versions(nginx_bin),
             "fsf_extra_args": extra,
             "local_dir": str(local_dir),
+            "rounds": a.rounds,
+            **(
+                {"real_services": real_targets, "location": a.location}
+                if real_targets
+                else {}
+            ),
             **({"net_profile": net} if net else {}),
         },
         "params": p.to_json(),
@@ -1639,9 +2102,9 @@ def main(argv: list[str] | None = None) -> int:
                 doc["runs"].append(rep)
                 failed |= bool(rep.get("error"))
                 continue
-            if name not in TARGETS:
+            if name not in TARGETS and name not in PUBLIC:
                 sys.exit(
-                    f"unknown target {name!r} (known: {', '.join(TARGETS)}, or a URL)"
+                    f"unknown target {name!r} (known: {', '.join([*TARGETS, *PUBLIC])}, or a URL)"
                 )
             why = available(name)
             if name == "http" and why is None:
@@ -1664,48 +2127,55 @@ def main(argv: list[str] | None = None) -> int:
                 doc["runs"].append({"target": name, "error": problem})
                 failed = True
                 continue
-            ran: list[str] = []
+            runnable = []
             for impl in impls:
-                if impl in ("fsfast", "reference", "sshfs"):
-                    if impl not in PY_IMPLS[name]:
-                        continue
-                    pkg = "fsfast" if impl == "fsfast" else NEEDS[name][impl]
-                    if not pkgs.get(pkg):
-                        log(
-                            f"skipping {name}/{impl}: {pkg} is not installed in {a.python}"
-                        )
-                        continue
-                log(f"== {name} / {impl}")
+                why = missing_for(name, impl, pkgs)
+                if impl == "mount" and net:
+                    # A mount keeps using the network it was mounted from.
+                    why = "the mount would bypass the network profile"
+                if why:
+                    log(f"skipping {name}/{impl}: {why}")
+                elif why is None and (impl != "fsf" or fsf):
+                    runnable.append(impl)
+            order = [
+                impl
+                for r in range(a.rounds)
+                for impl in (runnable if r % 2 == 0 else runnable[::-1])
+            ]
+            runs: list[dict[str, Any]] = []
+            for n_run, impl in enumerate(order):
+                round_no = n_run // len(runnable)
+                log(f"== {name} / {impl} (round {round_no + 1} of {a.rounds})")
+                # Names are unique per round: a round that left something
+                # behind cannot disturb the next one.
+                target.unique = f"{unique}-r{round_no}"
                 load0 = list(os.getloadavg())
-                if impl in ("fsfast", "reference", "sshfs"):
+                wanted = workloads_for(name, impl, workloads)
+                if impl in PY_IMPLS[name]:
                     run = run_python(
-                        a.python, target, impl, p, workloads, a.timeout, a.full_size
+                        a.python, target, impl, p, wanted, a.timeout, a.full_size
                     )
                     failed |= impl == "fsfast" and bool(
                         run.get("error")
                         or any(r.get("error") for r in run.get("results", []))
                     )
                 elif impl == "fsf":
-                    if not fsf:
-                        continue
+                    assert fsf is not None
                     if name == "http":
                         # fsf bench needs a directory it can write to and
                         # remove; fsspec's http has neither (info() of a
                         # URL is always a file, no rm).
-                        doc["runs"].append(
-                            {
-                                "target": name,
-                                "impl": impl,
-                                "results": [],
-                                "unsupported": "fsf bench needs a writable directory target (http has no directories or rm)",
-                            }
-                        )
-                        continue
-                    run = run_fsf(fsf, target, p, workloads, extra, a.timeout)
-                    failed |= bool(run.get("errors"))
+                        run = {
+                            "results": [],
+                            "unsupported": "fsf bench needs a writable directory target (http has no directories or rm)",
+                        }
+                    else:
+                        run = run_fsf(fsf, target, p, wanted, extra, a.timeout)
+                        failed |= bool(run.get("errors"))
+                elif impl in S3_TOOLS:
+                    run = S3Tool(impl, target, p, scratch).run(wanted)
                 else:
-                    run = Native(target, p, scratch, fsf).run(workloads)
-                ran.append(impl)
+                    run = Native(target, p, scratch, fsf).run(wanted)
                 if (
                     run.get("error")
                     or run.get("errors")
@@ -1725,29 +2195,28 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 if impl in PY_IMPLS[name]:
                     run.setdefault("description", PY_IMPLS[name][impl])
-                doc["runs"].append(run)
+                runs.append(run)
+                left = [] if run.get("service_problem") else sweep(fsf, target, [impl])
+                if left:
+                    run["swept"] = left
                 # Long runs: keep what is done so far on disk.
-                partial.write_text(json.dumps(doc, indent=1) + "\n")
+                partial.write_text(
+                    redact(json.dumps({**doc, "runs": doc["runs"] + runs}, indent=1))
+                    + "\n"
+                )
                 if run.get("service_problem"):
                     # The remaining implementations of this target would
                     # only time out against the dead service.
                     break
-            if any(
-                r.get("service_problem") for r in doc["runs"] if r.get("target") == name
-            ):
-                # So would the sweep.
-                continue
-            left = sweep(fsf, target, ran)
-            if left:
-                doc["runs"][-1].setdefault("swept", left)
+            doc["runs"] += merge_rounds(runs)
     finally:
         if nginx is not None:
             nginx.stop()
             shutil.rmtree(nginx.docroot, ignore_errors=True)
         shutil.rmtree(scratch, ignore_errors=True)
         doc["meta"]["loadavg_end"] = list(os.getloadavg())
-        path.write_text(json.dumps(doc, indent=1) + "\n")
-        table = report(doc)
+        path.write_text(redact(json.dumps(doc, indent=1)) + "\n")
+        table = redact(report(doc))
         path.with_suffix(".md").write_text(table + "\n")
         partial.unlink(missing_ok=True)
         print(table)

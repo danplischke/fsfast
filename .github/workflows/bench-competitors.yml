@@ -1,0 +1,138 @@
+# fsfast against the strongest competitor of every backend (bench/README.md):
+# on loopback, at 20 ms and 1 Gbit/s, and reading public data from the
+# real S3 and GCS. Shared runners are noisy, so nothing here is a gate; the
+# implementations take turns (--rounds), which keeps the ratios usable.
+name: Benchmarks against competitors
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "bench/run.py profile"
+        type: choice
+        options: [tiny, default, large]
+        default: default
+  pull_request:
+    paths:
+      - "bench/**"
+      - ".github/workflows/bench-competitors.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-competitors-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # The pinned Rust toolchain: keep equal to rust-toolchain.toml.
+  RUST_TOOLCHAIN: "1.100.0"
+  PROFILE: ${{ inputs.profile || 'default' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bench
+      - name: Build fsf and the Python package (release)
+        run: |
+          cargo build --release --locked -p fsfast-cli
+          python -m pip install -q maturin==1.16.0
+          maturin build --release --locked -m crates/fsfast-py/Cargo.toml -i python --compatibility linux -o dist
+          cp target/release/fsf dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-build
+          path: dist/
+
+  bench:
+    needs: build
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: s3, targets: s3 }
+          - { name: gcs, targets: gcs }
+          - { name: azure, targets: azure }
+          - { name: smb, targets: smb smb-enc }
+          - { name: sftp, targets: sftp }
+          - { name: http, targets: http }
+          # Other people's data: smaller, and not more often than needed.
+          - { name: public, targets: s3-public gcs-public, set: --set size=128M --set small_count=200 }
+          - { name: s3-rtt20, targets: s3, net: rtt20-1g }
+          - { name: smb-rtt20, targets: smb, net: rtt20-1g }
+          - { name: sftp-rtt20, targets: sftp, net: rtt20-1g }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          name: bench-build
+          path: dist
+      - name: Install fsfast, the references and the competitors
+        run: |
+          chmod +x dist/fsf
+          python -m pip install -q -r .github/requirements-test.txt obstore==0.12.1 dist/*.whl
+          # Built from source: the Go checksum database verifies it.
+          go install github.com/peak/s5cmd/v2@v2.3.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends smbclient sshpass nginx-light cifs-utils iproute2 iptables
+          sudo systemctl stop nginx || true
+      - name: Start test services
+        if: matrix.name != 'public' && matrix.name != 'http'
+        run: .github/scripts/ci-services.sh
+      - name: Mount the SMB shares with the kernel's client
+        if: matrix.name == 'smb'
+        run: |
+          sudo modprobe cifs || {
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" && sudo modprobe cifs
+          } || { echo "::warning::no CIFS client in this kernel"; exit 0; }
+          opts="username=$FSFAST_TEST_SMB_USER,password=$FSFAST_TEST_SMB_PASSWORD,vers=3.1.1,uid=$(id -u)"
+          sudo mkdir -p /mnt/smb /mnt/smb-enc
+          sudo mount -t cifs "//127.0.0.1/data" /mnt/smb -o "$opts,sign"
+          echo "FSFAST_BENCH_SMB_MOUNT=/mnt/smb" >> "$GITHUB_ENV"
+          sudo mount -t cifs "//127.0.0.1/enc" /mnt/smb-enc -o "$opts,seal"
+          echo "FSFAST_BENCH_SMB_ENC_MOUNT=/mnt/smb-enc" >> "$GITHUB_ENV"
+      - name: Run the benchmarks
+        env:
+          TARGETS: ${{ matrix.targets }}
+          NET: ${{ matrix.net }}
+          SET: ${{ matrix.set }}
+        run: |
+          args=(--fsf dist/fsf --profile "$PROFILE" --rounds 3 --set repeat=2 --set delete_count=1000
+                --location "GitHub-hosted runner" --max-gb 100 --out bench-results --label "$PROFILE-${{ matrix.name }}")
+          # shellcheck disable=SC2206 # a list of arguments
+          args+=($SET)
+          if [ -n "$NET" ]; then
+            scripts/test-services.sh start proxy
+            # shellcheck disable=SC2086 # TARGETS is a space-separated list
+            sudo -E env "PATH=$PATH" "$(command -v python)" bench/run.py --targets $TARGETS --net-profile "$NET" "${args[@]}"
+          else
+            # shellcheck disable=SC2086
+            python bench/run.py --targets $TARGETS "${args[@]}"
+          fi
+      - name: Summary
+        if: always()
+        run: cat bench-results/*.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: competitors-${{ matrix.name }}
+          path: bench-results/

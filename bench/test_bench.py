@@ -22,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import benchcfg
+import competitors
 import run
 
 TINY = replace(
@@ -313,3 +314,120 @@ def test_a0b_compare_units_and_verdicts(tmp_path: Path) -> None:
     # Half the ops/s with no spread on either side is a regression.
     assert "| W4 small-write | ops/s | 4/4 | 1e+04 | 5000 | -50.0% |" in out
     assert out.splitlines()[3].endswith("| slower |")
+
+
+def test_fastest_names_the_best_competitor() -> None:
+    doc = {
+        "runs": [
+            {"target": "s3", "impl": i, "results": [result("W1", "seq-read", i, v, v)]}
+            for i, v in {
+                "fsfast": 300.0,
+                "reference": 100.0,
+                "obstore": 400.0,
+                "fsf": 900.0,  # fsfast itself, without Python
+            }.items()
+        ]
+    }
+    assert "| s3 | W1 seq-read | obstore | 0.75x (slower) |" in run.fastest(doc)
+    assert "### Against the fastest competitor" in run.report(doc)
+    # A competitor that failed is named, not silently beaten.
+    doc["runs"].append({"target": "s3", "impl": "s5cmd", "error": "x", "results": []})
+    assert "Note: on s3, s5cmd had errors." in run.fastest(doc)
+    assert run.fastest({"runs": doc["runs"][:1]}) == ""
+
+
+def test_merge_rounds_pools_the_times() -> None:
+    def one(times: list[float]) -> dict:
+        r = {"workload": "W1", "name": "seq-read", "cpu_s": {"best": 1, "median": 1}}
+        r.update(run.summarize(times, nbytes=1_000_000, ops=1))
+        return {"target": "s3", "impl": "fsfast", "results": [r], "wall_s": 1}
+
+    [m] = run.merge_rounds([one([1.0, 5.0]), one([2.0])])
+    assert m["wall_s"] == 2 and m["results"][0]["times_s"] == [1.0, 5.0, 2.0]
+    assert m["results"][0]["median_s"] == 2.0
+    bad = {
+        "target": "s3",
+        "impl": "fsfast",
+        "results": [{"workload": "W1", "name": "seq-read", "error": "boom"}],
+    }
+    [m] = run.merge_rounds([one([1.0]), bad])
+    assert m["results"][0]["error"] == "boom"
+
+
+def test_which_competitors_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    pkgs = {"fsfast": "1", "s3fs": "1", "obstore": None}
+    assert run.missing_for("s3", "fsfast", pkgs) is None
+    assert run.missing_for("s3", "obstore", pkgs) == "obstore is not installed"
+    assert run.missing_for("smb", "obstore", pkgs) == ""  # there is no such pair
+    assert run.missing_for("gcs", "s5cmd", pkgs) == ""
+    monkeypatch.delenv("FSFAST_BENCH_SMB_ENC_MOUNT", raising=False)
+    why = run.missing_for("smb-enc", "mount", pkgs)
+    assert why and "FSFAST_BENCH_SMB_ENC_MOUNT" in why
+    assert run.workloads_for("s3-public", "s5cmd", run.ALL_WORKLOADS) == ["W1"]
+    # Public data sets are only read.
+    assert run.missing_for("s3-public", "fsf", pkgs) == ""
+    assert run.workloads_for("s3-public", "fsfast", run.ALL_WORKLOADS) == [
+        "W1",
+        "W3",
+        "W5",
+        "W6",
+    ]
+
+
+def test_real_service_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert run.PY_IMPLS["s3-public"] is run.PY_IMPLS["s3"]
+    monkeypatch.setenv("FSFAST_BENCH_S3_ROOT", "my-bucket/bench/")
+    monkeypatch.setenv("FSFAST_BENCH_S3_OPTIONS", '{"client_kwargs": {}}')
+    # The emulator's address is not used, and nothing but the prefix is ours.
+    monkeypatch.setenv("FSFAST_TEST_S3_ENDPOINT", "http://127.0.0.1:1")
+    assert benchcfg.storage_options("s3") == {"client_kwargs": {}}
+    assert run.available("s3") is None and run.service_addr("s3") is None
+    t = run.Target("s3", "u", Path("/x"), None)
+    assert t.py_root("obstore") == ("my-bucket/bench/u-obstore", None)
+    assert t.fsf_url("big") == ("s3://my-bucket/bench/u-fsf-big", ["--create"])
+    assert run.redact('"my-bucket/bench/u" my-bucket') == '"<s3-root>/u" <s3-bucket>'
+    monkeypatch.setenv("FSFAST_BENCH_S3_OPTIONS", '{"secret": "x"}')
+    with pytest.raises(SystemExit, match="leave credentials"):
+        benchcfg.storage_options("s3")
+
+
+def test_transfer_estimate_and_choice_of_object() -> None:
+    p = replace(TINY, size=100, repeat=1, warmup=1)
+    assert run.transfer_bytes(p, ["W1"], 1) == (100, 500)
+    assert run.transfer_bytes(p, ["W2"], 2) == (0 + 100 * 4, 0)
+    sizes = {"a": 5, "c": 9, "b": 9, "d": 20}
+    assert benchcfg.pick_large(sizes, 10) == "b"
+    assert benchcfg.pick_large(sizes, 1) == "a"
+    assert competitors.split_ranges(10, 4) == [(0, 4), (4, 8), (8, 10)]
+
+
+def test_aws_configuration_selects_the_crt_client() -> None:
+    import configparser
+
+    text = "[default]\nregion = x\ns3 =\n  max_concurrent_requests = 2\noutput = json\n"
+    text += "[profile p]\nregion = y\n"
+    for name, head in (("default", "default"), ("p", "profile p"), ("q", "profile q")):
+        c = configparser.ConfigParser()
+        c.read_string(run.with_crt(text, name))
+        assert "preferred_transfer_client = crt" in c[head]["s3"]
+        assert c["default"]["region"] == "x" and c["default"]["output"] == "json"
+
+
+def test_worker_mount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every workload of the kernel mount, on a plain directory."""
+    monkeypatch.setenv("FSFAST_BENCH_SMB_MOUNT", str(tmp_path))
+    monkeypatch.setenv("FSFAST_BENCH_DROP_CACHES", "true")
+    doc = worker("smb", "mount", "/root")
+    assert not doc.get("error"), doc
+    assert {(r["workload"], r["name"]) for r in doc["results"]} == NAMES
+    assert all(not r.get("error") for r in doc["results"]), doc["results"]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_mount_needs_an_empty_page_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FSFAST_BENCH_SMB_MOUNT", str(tmp_path))
+    monkeypatch.setenv("FSFAST_BENCH_DROP_CACHES", "false")
+    doc = worker("smb", "mount", "/root")
+    assert doc.get("error") or all(r.get("error") for r in doc["results"]), doc
