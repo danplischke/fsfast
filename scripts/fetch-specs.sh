@@ -3,9 +3,11 @@
 # repository and convert them to the plain text `spec-coverage` checks
 # quotes against (CLAUDE.md, "Specification coverage").
 #
-# RFC texts are committed in specs/text/. Microsoft's Open Specifications may
-# be copied to develop an implementation but not redistributed whole, so
-# specs/text/MS-*.txt and specs/pdf/ are git-ignored and made here.
+# RFC texts are committed in specs/text/ (`rfc` below shows how each was
+# made, and makes it again when the file is missing). Microsoft's Open
+# Specifications may be copied to develop an implementation but not
+# redistributed whole, so specs/text/MS-*.txt and specs/pdf/ are
+# git-ignored and made here.
 #
 # The rows were written against the text PDFKit extracts (macOS, `swift`).
 # On other systems `pdftotext` (poppler) is used; quotes are compared with
@@ -36,3 +38,26 @@ fetch() { # name url
 }
 
 fetch MS-SMB2 'https://winprotocoldoc.z19.web.core.windows.net/MS-SMB2/%5bMS-SMB2%5d.pdf'
+
+# Paginated RFCs: scripts/normalise-rfc.py removes the page headers and
+# footers (a quote may cross a page break) and, for the RFCs whose
+# subsection headings are indented, moves those headings to the first
+# column, where spec-coverage looks for them. No word is added or changed.
+# RFC9110.txt has no page breaks and is the file as published.
+rfc() { # number [--indented-headings]
+  local out="specs/text/RFC$1.txt" raw
+  [ -s "$out" ] && return 0
+  raw=$(mktemp)
+  curl -fsSL --max-time 120 -o "$raw" "https://www.rfc-editor.org/rfc/rfc$1.txt"
+  python3 scripts/normalise-rfc.py ${2:-} "$raw" "$out"
+  rm -f "$raw"
+  echo "$out: $(wc -l < "$out") lines"
+}
+
+rfc 959 --indented-headings
+rfc 1123 --indented-headings
+rfc 2228 --indented-headings
+rfc 2389
+rfc 2428
+rfc 3659
+rfc 4217

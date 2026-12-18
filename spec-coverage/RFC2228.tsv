@@ -1,0 +1,78 @@
+# id	quote	status	note
+RFC2228:3:1	but may respond with a 504 reply code if it does not wish to divulge that the disallowed mechanism is supported	planned	step 7: 504 and 534 to AUTH TLS are handled alike.
+RFC2228:3:2	this reply code must begin with the same digit as the recommended reply code for the situation	planned	step 7: a security reply with an unlisted code is classified by its first digit.
+RFC2228:3:3	The argument field is a Telnet string identifying a supported mechanism.	planned	step 7: the only mechanism sent is TLS (RFC 4217).
+RFC2228:3:4	This string is case-insensitive.	planned	step 7: sent in upper case.
+RFC2228:3:5	If the server does not recognize the AUTH command, it must respond with reply code 500.	planned	step 7: 500 to AUTH: the server has no TLS; an error, never a clear-text login.
+RFC2228:3:6	If the server does recognize the AUTH command but does not implement the security extensions, it should respond with reply code 502.	planned	step 7: as 500.
+RFC2228:3:7	If the server does not understand the named security mechanism, it should respond with reply code 504.	planned	step 7: the server does not offer TLS; an error.
+RFC2228:3:8	If the server is not willing to accept the named security mechanism, it should respond with reply code 534.	planned	step 7: refused by policy; an error.
+RFC2228:3:9	If the server is not able to accept the named security mechanism, such as if a required resource is unavailable, it should respond with reply code 431.	planned	step 7: a transient error.
+RFC2228:3:10	but requires security data, it must respond with reply code 334	planned	step 7: 334 to AUTH TLS is an error: ADAT is not implemented.
+RFC2228:3:11	and does not require any security data, it must respond with reply code 234	planned	step 7: the TLS handshake starts after the 234 and not before.
+RFC2228:3:12	If the server is responding with a 334 reply code, it may include security data as described in the next section.	not-applicable	ADAT exchange; out of scope.
+RFC2228:3:13	The server must also require that the user reauthorize	not-applicable	AUTH is the first command of a connection and is never reissued.
+RFC2228:3:14	The ADAT command must be preceded by a successful AUTH command	not-applicable	ADAT is not sent: TLS carries its own handshake.
+RFC2228:3:15	If the ADAT command returns an error, the security data exchange will fail, and the client must reset its internal security state.	not-applicable	ADAT is not sent.
+RFC2228:3:16	then the client must reset the server's security state	not-applicable	ADAT is not sent; a failed TLS setup closes the connection.
+RFC2228:3:17	The argument is a decimal integer representing the maximum size, in bytes, of the encoded data blocks to be sent or received during file transfer.	planned	step 7: the argument is always 0 (RFC 4217 section 9).
+RFC2228:3:18	This number shall be no greater than can be represented in a 32-bit unsigned integer.	planned	step 7: the constant 0.
+RFC2228:3:19	the client must issue a PBSZ command before it can issue the first PROT command	planned	step 7: command order AUTH, PBSZ, PROT.
+RFC2228:3:20	The PBSZ command must be preceded by a successful security data exchange.	planned	step 7: PBSZ is sent after the TLS handshake completes.
+RFC2228:3:21	If the server cannot parse the argument, or if it will not fit in 32 bits, it should respond with a 501 reply code.	planned	step 7: any reply but 200 to PBSZ fails the connection.
+RFC2228:3:22	it should respond with a 503 reply code. Otherwise, the server must reply with a 200 reply code.	planned	step 7: PBSZ: 200 continues to PROT, 503 fails the connection. (Quoted across two sentences: the 503 sentence alone also occurs under MIC/CONF/ENC.)
+RFC2228:3:23	it must use a string of the form "PBSZ=number" in the text part of the reply to indicate a smaller buffer size	planned	step 7: a 200 with a PBSZ= text is accepted; the number is not used.
+RFC2228:3:24	The client and the server must use the smaller of the two buffer sizes if both buffer sizes are specified.	not-applicable	TLS data connections are streams; no encoded blocks.
+RFC2228:3:25	The argument is a single Telnet character code specifying the data channel protection level.	planned	step 7: PROT P.
+RFC2228:3:26	C - Clear	not-applicable	PROT C is out of scope.
+RFC2228:3:27	S - Safe E - Confidential	not-applicable	Not TLS levels (RFC 4217 uses C and P only).
+RFC2228:3:28	P - Private	planned	step 7: the only level sent.
+RFC2228:3:29	The default protection level if no other level is specified is Clear.	planned	step 7: PROT P is sent on every TLS connection before its first data connection.
+RFC2228:3:30	The PROT command must be preceded by a successful protection buffer size negotiation.	planned	step 7: PROT only after 200 to PBSZ.
+RFC2228:3:31	If the server does not understand the specified protection level, it should respond with reply code 504.	planned	step 7: PROT P refused is an error; no fall back to clear data.
+RFC2228:3:32	If the current security mechanism does not support the specified protection level, the server should respond with reply code 536.	planned	step 7: PROT P refused is an error.
+RFC2228:3:33	If the server has not completed a protection buffer size negotiation with the client, it should respond with a 503 reply code.	planned	step 7: PROT P refused is an error.
+RFC2228:3:34	The PROT command will be rejected and the server should reply 503 if no previous PBSZ command was issued.	planned	step 7: never provoked: PBSZ always precedes PROT.
+RFC2228:3:35	If the server is not willing to accept the specified protection level, it should respond with reply code 534.	planned	step 7: PROT P refused is an error.
+RFC2228:3:36	If the server is not able to accept the specified protection level, such as if a required resource is unavailable, it should respond with reply code 431.	planned	step 7: a transient error.
+RFC2228:3:37	Otherwise, the server must reply with a 200 reply code to indicate that the specified protection level is accepted.	planned	step 7: data connections are TLS from here on.
+RFC2228:3:38	The CCC command itself must be integrity protected.	not-applicable	CCC is out of scope.
+RFC2228:3:39	The argument field of MIC is a Telnet string	not-applicable	MIC is out of scope: TLS protects the control connection itself.
+RFC2228:3:40	The argument field of CONF is a Telnet string	not-applicable	CONF is out of scope.
+RFC2228:3:41	The argument field of ENC is a Telnet string	not-applicable	ENC is out of scope.
+RFC2228:3:42	it should make a 533 reply to commands other than MIC, CONF, and ENC	planned	step 7: 533 is an error naming that the server requires protection.
+RFC2228:4:1	it should respond with reply code 232	planned	step 7: 232 to USER completes the login without PASS. Not in the login test list of plan 5.2.
+RFC2228:4:2	it should respond to the USER command with reply code 336	not-applicable	Challenge/response mechanisms are out of scope. What the client does with a 336 is not decided in the plan.
+RFC2228:4:3	The client must display the challenge to the user before prompting for the password in this case.	not-applicable	No interactive user; challenge/response is out of scope.
+RFC2228:5.1:1	232 User logged in, authorized by security data exchange.	planned	step 7: login complete.
+RFC2228:5.1:2	234 Security data exchange complete.	planned	step 7: reply to AUTH TLS.
+RFC2228:5.1:3	235 [ADAT=base64data]	not-applicable	Reply to ADAT.
+RFC2228:5.1:4	334 [ADAT=base64data]	planned	step 7: an error after AUTH TLS.
+RFC2228:5.1:5	335 [ADAT=base64data]	not-applicable	Reply to ADAT.
+RFC2228:5.1:6	336 Username okay, need password.	not-applicable	Challenge/response; out of scope.
+RFC2228:5.1:7	431 Need some unavailable resource to process security.	planned	step 7: error table (plan 6.8).
+RFC2228:5.1:8	533 Command protection level denied for policy reasons.	planned	step 7: error table (plan 6.8).
+RFC2228:5.1:9	534 Request denied for policy reasons.	planned	step 7: error table (plan 6.8).
+RFC2228:5.1:10	535 Failed security check (hash, sequence, etc).	planned	step 7: error table (plan 6.8).
+RFC2228:5.1:11	536 Requested PROT level not supported by mechanism.	planned	step 7: error table (plan 6.8).
+RFC2228:5.1:12	537 Command protection level not supported by security mechanism.	planned	step 7: error table (plan 6.8).
+RFC2228:5.2:1	There are three reply codes of this type.	not-applicable	6yz protected replies belong to MIC/CONF/ENC; with TLS replies arrive in clear inside the TLS stream.
+RFC2228:8.1:1	AUTH <SP> <mechanism-name> <CRLF>	planned	step 7: command encoder.
+RFC2228:8.1:2	ADAT <SP> <base64data> <CRLF>	not-applicable	ADAT, MIC, CONF and ENC are not sent.
+RFC2228:8.1:3	PROT <SP> <prot-code> <CRLF>	planned	step 7: command encoder.
+RFC2228:8.1:4	PBSZ <SP> <decimal-integer> <CRLF>	planned	step 7: command encoder.
+RFC2228:8.1:5	<prot-code> ::= C | S | E | P	planned	step 7: only P is sent.
+RFC2228:8.1:6	<decimal-integer> ::= any decimal integer from 1 to (2^32)-1	planned	step 7: the client sends PBSZ 0 as RFC 4217 section 9 requires; 0 is outside this range. To become a deviation citing RFC 4217.
+RFC2228:8.2:1	AUTH 234 334 502, 504, 534, 431 500, 501, 421	planned	step 7: reply set of AUTH.
+RFC2228:8.2:2	ADAT 235 335 503, 501, 535 500, 501, 421	not-applicable	ADAT is not sent.
+RFC2228:8.2:3	PBSZ 200 503 500, 501, 421, 530	planned	step 7: reply set of PBSZ.
+RFC2228:8.2:4	PROT 200 504, 536, 503, 534, 431 500, 501, 421, 530	planned	step 7: reply set of PROT.
+RFC2228:8.2:5	MIC 535, 533 500, 501, 421	not-applicable	MIC, CONF and ENC are not sent.
+RFC2228:8.2:6	USER 232 336	planned	step 7: 232; 336 is out of scope (see RFC2228:4).
+RFC2228:8.2:7	STOR 534, 535	planned	step 7: a refused upload is an error with the code attached.
+RFC2228:8.2:8	RETR 534, 535	planned	step 7: a refused download is an error with the code attached.
+RFC2228:8.2:9	LIST 534, 535	planned	step 7: a refused listing is an error with the code attached.
+RFC2228:8.2:10	APPE 534, 535	planned	step 7: a refused append is an error with the code attached.
+RFC2228:8.2:11	any security command can return 500, 501, 502, 533, or 421	planned	step 7: accepted as failures of AUTH, PBSZ and PROT.
+RFC2228:8.2:12	Any ftp command can return a reply code encapsulated in a 631, 632, or 633 reply	not-applicable	Protected replies are not used with TLS.
+RFC2228:9:1	The rectangular blocks show states where the client must issue a command, and the diamond blocks show states where the server must issue a response.	planned	step 7: the path AUTH, 234, USER, PASS, ACCT of the diagram; the ADAT branch is out of scope.

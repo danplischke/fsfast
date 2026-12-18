@@ -4,3 +4,10 @@
 #   id (<name>:<section>:<n>) <TAB> verbatim quote <TAB> status <TAB> note
 RFC9110	specs/text/RFC9110.txt	https://www.rfc-editor.org/rfc/rfc9110.txt
 MS-SMB2	specs/text/MS-SMB2.txt	https://winprotocoldoc.z19.web.core.windows.net/MS-SMB2/%5bMS-SMB2%5d.pdf (v20260928)	fetched
+RFC959	specs/text/RFC959.txt	https://www.rfc-editor.org/rfc/rfc959.txt (normalised by scripts/normalise-rfc.py: page headers and footers removed; indented headings moved to column 1)
+RFC1123	specs/text/RFC1123.txt	https://www.rfc-editor.org/rfc/rfc1123.txt (normalised by scripts/normalise-rfc.py: page headers and footers removed; indented headings moved to column 1)
+RFC2228	specs/text/RFC2228.txt	https://www.rfc-editor.org/rfc/rfc2228.txt (normalised by scripts/normalise-rfc.py: page headers and footers removed; indented headings moved to column 1)
+RFC2389	specs/text/RFC2389.txt	https://www.rfc-editor.org/rfc/rfc2389.txt (normalised by scripts/normalise-rfc.py: page headers and footers removed)
+RFC2428	specs/text/RFC2428.txt	https://www.rfc-editor.org/rfc/rfc2428.txt (normalised by scripts/normalise-rfc.py: page headers and footers removed)
+RFC3659	specs/text/RFC3659.txt	https://www.rfc-editor.org/rfc/rfc3659.txt (normalised by scripts/normalise-rfc.py: page headers and footers removed)
+RFC4217	specs/text/RFC4217.txt	https://www.rfc-editor.org/rfc/rfc4217.txt (normalised by scripts/normalise-rfc.py: page headers and footers removed)
