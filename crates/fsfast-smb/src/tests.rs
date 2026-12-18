@@ -1949,3 +1949,109 @@ async fn honest_smb2_servers_and_smb2_only_clients_keep_working() {
     assert_eq!(op.await.unwrap().unwrap().tree_id, 7);
     assert!(next_within(&mut server, 200).await.is_none());
 }
+
+// spec: MS-SMB2:3.2.4.2.4:1
+// [MS-SMB2] 3.2.4.2.4 "Connecting to the Share": on 3.1.1 the TREE_CONNECT
+// of an authenticated, unencrypted session is signed even when the session
+// does not require signing (3.3.5.7: the server disconnects otherwise).
+#[tokio::test]
+async fn tree_connect_is_signed_on_smb311_without_required_signing() {
+    let (live, mut server, cfg) = negotiated_live(Dialect::SMB_3_1_1, &ALL_DIALECTS).await;
+    let l = live.clone();
+    let op = tokio::spawn(async move { l.tree(&cfg, "data").await });
+    let inc = server.next().await;
+    let h = inc.msgs[0].header();
+    assert_eq!(h.command, Command::TREE_CONNECT);
+    assert!(h.is_signed(), "the TREE_CONNECT must be signed");
+    server
+        .signer
+        .as_ref()
+        .unwrap()
+        .verify(inc.msgs[0].bytes())
+        .expect("client signature");
+    tree_connect_ok(&server, &inc, 7);
+    assert_eq!(op.await.unwrap().unwrap().tree_id, 7);
+
+    // Below 3.1.1 nothing asks for it: unsigned unless signing is required.
+    let (live, mut server, cfg) =
+        negotiated_live(Dialect::SMB_2_1, &[Dialect::SMB_2_0_2, Dialect::SMB_2_1]).await;
+    let l = live.clone();
+    let op = tokio::spawn(async move { l.tree(&cfg, "data").await });
+    let inc = server.next().await;
+    assert!(!inc.msgs[0].header().is_signed());
+    tree_connect_ok(&server, &inc, 7);
+    assert_eq!(op.await.unwrap().unwrap().tree_id, 7);
+}
+
+// spec: MS-SMB2:3.3.5.2.7.2:1
+// [MS-SMB2] 3.3.5.2.7.2 "Handling Compounded Related Requests": when an
+// operation of a related chain fails, the server fails the following ones
+// that need its FileId with the same error, the CLOSE included. The handle
+// the CREATE opened is then still open, so the client closes it with a
+// request of its own.
+#[tokio::test]
+async fn a_close_that_failed_with_its_chain_is_sent_again() {
+    let (ctx, mut server) = handle_ctx(64).await;
+    let fid = FileId::new(0xF9, 0xF9);
+    let op = {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let p = crate::config::SmbPath::parse("/data/f.txt").unwrap();
+            crate::ops::read_small(
+                &ctx,
+                &p,
+                fsfast_smb_proto::fscc::ShareAccess::empty(),
+                0,
+                10,
+            )
+            .await
+            .map(|_| ())
+        })
+    };
+    let inc = server.next().await;
+    let cmds: Vec<Command> = inc.msgs.iter().map(|m| m.header().command).collect();
+    assert_eq!(cmds, [Command::CREATE, Command::READ, Command::CLOSE]);
+    let failed = |m: &RawMessage| {
+        encode_error_message(
+            &resp(m.header(), NtStatus::ACCESS_DENIED, 1),
+            &ErrorResponse::default(),
+        )
+        .unwrap()
+    };
+    let mut b = CompoundBuilder::new();
+    b.push_encoded(create_resp(inc.msgs[0].header(), fid));
+    b.push_encoded(failed(&inc.msgs[1]));
+    b.push_encoded(failed(&inc.msgs[2]));
+    server.send(b.finish(), false, false);
+
+    let inc = next_within(&mut server, 2_000)
+        .await
+        .expect("the handle must be closed");
+    assert_close_of(&inc, fid);
+    server.send(
+        vec![
+            encode_message(
+                &resp(inc.msgs[0].header(), NtStatus::SUCCESS, 1),
+                &fsfast_smb_proto::msg::CloseResponse::default(),
+            )
+            .unwrap(),
+        ],
+        false,
+        false,
+    );
+    let e = op.await.unwrap().unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+
+    // A chain whose CLOSE succeeded sends nothing more.
+    let op = {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let p = crate::config::SmbPath::parse("/data/f.txt").unwrap();
+            crate::ops::stat(&ctx, &p).await.map(|_| ())
+        })
+    };
+    let inc = server.next().await;
+    stat_reply(&server, &inc, NtStatus::SUCCESS);
+    op.await.unwrap().unwrap();
+    assert!(next_within(&mut server, 200).await.is_none());
+}

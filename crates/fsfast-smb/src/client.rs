@@ -15,6 +15,7 @@ use std::sync::{Arc, Weak};
 use fsfast_core::{Detail, Error, ErrorKind, Result};
 use fsfast_engine::stats::Stats;
 use fsfast_smb_proto::compound::CompoundBuilder;
+use fsfast_smb_proto::header::{Command, HeaderFlags};
 use fsfast_smb_proto::msg::{EncodedMessage, Message, RawMessage};
 use fsfast_smb_proto::{Dialect, NtStatus};
 use parking_lot::{Mutex, RwLock};
@@ -216,12 +217,61 @@ impl Ctx {
     /// Send a chain and wait for every response.
     pub async fn exec(&self, chain: Chain) -> Result<Vec<RawMessage>> {
         let msgs = chain.into_messages();
+        // CREATE ... CLOSE of the handle the CREATE opens.
+        let closes_its_open = msgs.len() > 2
+            && msgs
+                .first()
+                .is_some_and(|m| m.header().command == Command::CREATE)
+            && msgs.last().is_some_and(|m| {
+                let h = m.header();
+                h.command == Command::CLOSE && h.flags.contains(HeaderFlags::RELATED_OPERATIONS)
+            });
         let r = self.live.conn.shared.send(msgs, &self.sec()).await?;
         let (msgs, ttfb) = recv_all_timed(r).await?;
         if let Some(t) = ttfb {
             crate::ttfb::note(t);
         }
+        if closes_its_open {
+            self.close_after_failed_chain(&msgs).await;
+        }
         Ok(msgs)
+    }
+
+    /// [MS-SMB2] 3.3.5.2.7.2: when an operation of a related chain fails,
+    /// the server fails the following ones that need its FileId with the
+    /// same error, the CLOSE too. The CREATE's handle is then still open
+    /// (one leaked handle per `ls` of a file, per read that failed): close
+    /// it with a request of its own. Awaited, like the chain's CLOSE, so a
+    /// later operation never races it; its outcome changes nothing for the
+    /// caller, who gets the chain's responses.
+    async fn close_after_failed_chain(&self, responses: &[RawMessage]) {
+        let (Some(create), Some(close)) = (responses.first(), responses.last()) else {
+            return;
+        };
+        if create.is_error_response() || !close.is_error_response() {
+            return;
+        }
+        let Ok(c) = create.decode::<fsfast_smb_proto::msg::CreateResponse>() else {
+            return;
+        };
+        let mut chain = self.chain();
+        let sent = async {
+            chain.push(&fsfast_smb_proto::msg::CloseRequest {
+                flags: fsfast_smb_proto::msg::CloseFlags::empty(),
+                file_id: c.file_id,
+            })?;
+            let r = self
+                .live
+                .conn
+                .shared
+                .send(chain.into_messages(), &self.sec())
+                .await?;
+            recv_all_timed(r).await
+        }
+        .await;
+        if let Err(e) = sent {
+            tracing::debug!(error = %e, "closing the handle of a failed compound");
+        }
     }
 
     /// Negotiated `MaxReadSize`.

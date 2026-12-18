@@ -5,3 +5,5 @@ MS-SMB2:3.2.5.1.3:2	The client MAY also choose to disconnect the connection.	tes
 MS-SMB2:3.2.5.5:1	RequireSecureNegotiate is TRUE, the client MUST validate the SMB2 NEGOTIATE messages originally sent on this connection by sending a signed VALIDATE_NEGOTIATE_INFO request	tested	Also on a connection negotiated down to 2.0.2 or 2.1. Needs a signing key: guest and anonymous sessions cannot validate.
 MS-SMB2:3.2.5.14.12:1	If the response is neither signed nor encrypted, the client MUST terminate the Connection.	tested	
 MS-SMB2:3.2.5.14.12:2	Dialect MUST be equal to Connection.Dialect.	tested	
+MS-SMB2:3.2.4.2.4:1	and Session.IsAnonymous is FALSE, the request MUST be signed	tested	Guest and anonymous sessions have no key and stay unsigned; an encrypted session encrypts instead.
+MS-SMB2:3.3.5.2.7.2:1	if the previous operation fails with an error, the server SHOULD<271> fail the current operation with the same error code returned by the previous operation.	tested	A server rule the client has to survive: the CLOSE of a related chain fails with it, so the client closes the handle with a request of its own.

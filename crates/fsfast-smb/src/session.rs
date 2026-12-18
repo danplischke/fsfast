@@ -403,7 +403,11 @@ pub(crate) async fn tree_connect(
     let sec = Security {
         session: Some(crypto.clone()),
         encrypt: crypto.encrypt_all,
-        force_sign: false,
+        // [MS-SMB2] 3.2.4.2.4: on 3.1.1 the TREE_CONNECT of an authenticated
+        // session is signed (unless encrypted) whether or not the session
+        // requires signing; 3.3.5.7 has the server disconnect otherwise.
+        // Guest and anonymous sessions have no key and stay unsigned.
+        force_sign: conn.neg().dialect == Dialect::SMB_3_1_1,
     };
     let raw = call(conn, &req, crypto.session_id, 0, &sec).await?;
     let share_path = format!("/{share}");
