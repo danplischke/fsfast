@@ -60,7 +60,8 @@ async fn login_sends_four_commands() {
     let control = fake.connect().await.unwrap();
     assert!(control.is_reusable());
     let commands = fake.take_commands();
-    assert_eq!(commands, ["USER user", "PASS secret", "FEAT", "TYPE I"]);
+    let pass = format!("PASS {}", common::password());
+    assert_eq!(commands, ["USER user", &pass, "FEAT", "TYPE I"]);
     fsfast_testkit::ledger::gate("ftp.connect.plain.commands", commands.len() as u64);
 }
 
@@ -72,7 +73,9 @@ async fn login_sends_four_commands() {
 // the one before asks for it. RFC 2228 adds 232: logged in, no password.
 #[tokio::test]
 async fn login_follows_the_replies() {
-    let account = Login::new(b"user", b"secret", b"books");
+    let account = Login::new(b"user", common::password().as_bytes(), b"books");
+    let pass = format!("PASS {}", common::password());
+    let pass = pass.as_str();
     for (behaviour, expected) in [
         (
             Behaviour::default().reply("USER", "230 in\r\n"),
@@ -84,11 +87,11 @@ async fn login_follows_the_replies() {
         ),
         (
             Behaviour::default().reply("PASS", "202 superfluous\r\n"),
-            vec!["USER user", "PASS secret"],
+            vec!["USER user", pass],
         ),
         (
             Behaviour::default().reply("PASS", "332 account?\r\n"),
-            vec!["USER user", "PASS secret", "ACCT books"],
+            vec!["USER user", pass, "ACCT books"],
         ),
         (
             Behaviour::default().reply("USER", "332 account?\r\n"),
@@ -135,7 +138,7 @@ async fn the_password_is_never_shown() {
     let fake = Fake::start(Behaviour::default().reply("PASS", "530 no\r\n")).await;
     let error = fake.connect().await.unwrap_err();
     let shown = format!("{error} {error:?} {:?}", common::login());
-    assert!(!shown.contains("secret"), "{shown}");
+    assert!(!shown.contains(common::password()), "{shown}");
 }
 
 // spec: RFC959:5.3.2:4
@@ -144,7 +147,7 @@ async fn the_password_is_never_shown() {
 #[tokio::test]
 async fn an_empty_user_is_anonymous() {
     let fake = Fake::start(Behaviour::default()).await;
-    let login = Login::new(b"", b"ignored", b"");
+    let login = Login::new(b"", common::password().as_bytes(), b"");
     Control::connect(fake.address, &login, PATIENT)
         .await
         .unwrap();

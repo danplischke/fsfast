@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use fsfast_ftp::control::{Control, Login};
@@ -142,8 +142,16 @@ impl Fake {
     }
 }
 
+/// The password of every test login: another one in each run, so that it
+/// cannot appear anywhere by accident.
+pub fn password() -> &'static str {
+    static PASSWORD: LazyLock<String> =
+        LazyLock::new(|| format!("pw-{:016x}", fsfast_core::entropy::u64()));
+    &PASSWORD
+}
+
 pub fn login() -> Login {
-    Login::new(b"user", b"secret", b"")
+    Login::new(b"user", password().as_bytes(), b"")
 }
 
 /// Content in which every position is recognisable.
