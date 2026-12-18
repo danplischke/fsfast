@@ -4,6 +4,7 @@ Workflows live in `.github/workflows/`:
 
 * `ci.yml`: every push to `main`, every pull request, and manual runs.
 * `bench.yml`: nightly macro benchmarks, and manual runs with a choice of profile.
+* `windows-quick.yml`: the tests of one crate on Windows, started by hand.
 
 Helper files:
 
@@ -155,6 +156,16 @@ The benchmark workflow runs nightly and on demand. It takes two inputs: a profil
 4. Uploads the JSON as an artifact.
 
 Shared runners are noisy, so the comparison step is `continue-on-error`. It reports regressions without failing the workflow. docs/PLAN.md §8.3 asks for a hard gate on dedicated runners. To get one, point `runs-on` at a self-hosted runner and drop `continue-on-error`.
+
+## windows-quick.yml
+
+Runs the tests of one crate, or those whose name contains `filter`, on a Windows runner. Use it to try a change on real Windows without waiting for all of CI:
+
+```bash
+gh workflow run windows-quick.yml --ref <branch> -f crate=fsfast-local -f filter=rename
+```
+
+It fails when no test ran. It reads the build cache of `os-tests` and does not write it. A pull request that changes the workflow file runs it for `fsfast-local`. Microsoft's Windows container images are no alternative on macOS or Linux: they need a Windows host.
 
 ## The fsf CLI in CI
 
