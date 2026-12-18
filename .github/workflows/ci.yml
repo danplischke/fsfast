@@ -155,6 +155,11 @@ jobs:
       # Production configuration: fsfast-sim is excluded because it turns on
       # fsfast-core's test-only `sim` feature for every crate in the same
       # Cargo invocation (feature unification), see the clippy job.
+      # Requirement rows quote the registered specification texts and every
+      # `tested` row has a test that cites it (CLAUDE.md, "Specification
+      # coverage").
+      - name: spec-coverage
+        run: cargo run -q -p spec-coverage --locked
       - name: cargo test (production features, without fsfast-sim)
         run: cargo test --workspace --exclude fsfast-sim --locked
       # The simulator's own tests (feature `sim` on).
@@ -165,6 +170,45 @@ jobs:
       # hook-free defaults).
       - name: cargo test (determinism seams, feature sim)
         run: cargo test -p fsfast-core -p fsfast-engine --features fsfast-core/sim,fsfast-engine/sim --locked --lib
+
+  # The same tests on the other systems fsfast ships wheels for (CLAUDE.md,
+  # "Operating systems"). Windows is non-blocking until its first green run:
+  # nothing but the wheel build has been exercised there so far.
+  os-tests:
+    name: cargo test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            experimental: false
+          - os: windows-latest
+            experimental: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Let fsfast-py's tests find libpython
+        shell: bash
+        run: |
+          echo "PYO3_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            echo "DYLD_LIBRARY_PATH=${pythonLocation}/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          fi
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: os-tests-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No services here: every service-backed test prints a skip and passes.
+      - name: cargo test (production features, without fsfast-sim)
+        run: cargo test --workspace --exclude fsfast-sim --locked --no-fail-fast
 
   services:
     name: integration tests (live services) + Python tests

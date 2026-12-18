@@ -19,6 +19,16 @@ Markdown summary. Method, environment, results and caveats are in
 | `netem/` | network emulation profiles (20/80 ms RTT, 100 Mbit/s and 1 Gbit/s caps) on a private network namespace: `netem.py` applies/removes them, `validate.py` measures them, `run.py --net-profile NAME` benchmarks under one (root; see docs/BENCHMARKS.md, "Network emulation profiles") |
 | `results/` | documents kept with the repository (the ones docs/BENCHMARKS.md quotes); `results/raw/` (git-ignored) is the default output |
 
+## Rule: the strongest competitor is in every benchmark
+
+"Fastest" is a claim about the fastest alternative, not about the reference
+fsspec implementation (CLAUDE.md, "Benchmarks"). A workload added here, or a
+number quoted in docs/BENCHMARKS.md, runs the strongest real competitor for
+that backend on the same input and machine. None is wired in yet: the
+implementations below are fsfast, the references and native tools. Until a
+competitor is added for a backend, its tables say "vs the reference", never
+"fastest".
+
 ## Implementations (`--impls`)
 
 | impl | what runs |

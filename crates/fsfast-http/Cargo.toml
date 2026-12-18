@@ -32,3 +32,7 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 proptest = "1.5"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
+
+# Not on the workspace lints yet (root Cargo.toml, [workspace.lints]): moving a
+# crate over is a change of its own that fixes what they report.
+[lints]

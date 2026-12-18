@@ -1,0 +1,6 @@
+# The specifications fsfast implements against (CLAUDE.md, "Specification
+# coverage"). name <TAB> path of the plain text <TAB> source.
+# Rows of a document live in spec-coverage/<name>.tsv:
+#   id (<name>:<section>:<n>) <TAB> verbatim quote <TAB> status <TAB> note
+RFC9110	specs/text/RFC9110.txt	https://www.rfc-editor.org/rfc/rfc9110.txt
+MS-SMB2	specs/text/MS-SMB2.txt	https://winprotocoldoc.z19.web.core.windows.net/MS-SMB2/%5bMS-SMB2%5d.pdf (v20260928)	fetched
