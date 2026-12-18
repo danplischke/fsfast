@@ -555,7 +555,7 @@ section the tag will come from.
 |---|---|---|
 | Reply parser | single line; multi-line; continuation lines starting with other digits, the same code plus hyphen, leading spaces; a reply split at every byte boundary (property test); CR LF and bare LF; code out of range is `Protocol`; 1xx then the final reply; a single line longer than 64 KiB is an error (ftplib's bound is 8192, `ftplib.py:212-214`); **a multi-line reply past 64 lines has its excess lines discarded, memory stays bounded and the final line is still parsed** (RFC 1123 4.1.2.11); a `200` before the `150` of a transfer is skipped; total on arbitrary bytes | RFC 959 4.2; RFC 1123 4.1.2.11 |
 | Login | 230; 331→230; 331→332→`ACCT`→230; **232 to `USER` is logged in without `PASS`**; 336 to `USER` is `Unsupported`; 530 is `PermissionDenied`; a 421 greeting is an ordinary 4xx (retryable; the connection is dropped because the server closes it, not because of the code); a 332 to a command after login is `PermissionDenied`; empty user is `anonymous`/`anonymous@` | RFC 959 4.1.1, 5.4, 6; anonymous strings `spec: none` (ftplib) |
-| FEAT | parsed; 500/502 means no features; names case-insensitive; `MLST` line implies MLSD; **`OPTS MLST type;size;modify;perm;unique;` is sent once per control connection exactly when the line offers `type`, `size` or `modify` without an asterisk; a line that does not offer `type` selects `LIST`**; FEAT is sent once (the texts do not say the list changes after login) | RFC 2389 3.2, 4; RFC 3659 7.8, 7.9 |
+| FEAT | parsed; 500/502 means no features; names case-insensitive; `MLST` line implies MLSD; **`OPTS MLST` with the default facts and the missing ones is sent once per control connection exactly when the line offers `type`, `size` or `modify` without an asterisk; a line that does not offer `type` selects `LIST`**; FEAT is sent once (the texts do not say the list changes after login) | RFC 2389 3.2, 4; RFC 3659 7.8, 7.9 |
 | `EPSV` | 229 with `|` and with another delimiter; text around the parentheses; 500/501/502/522 falls back to `PASV` and the pool remembers; **data connect after `EPSV` refused or timed out falls back to `PASV` once**; an IPv6 peer on a `PASV`-only server is an error that says `EPSV` is needed | RFC 2428 3, 4 |
 | `PASV` | 227 with and without parentheses; an unroutable address and `0.0.0.0` in the reply: the control peer's address is used (a `deviation` of RFC 959 4.1.2, as ftplib; evidence: servers behind NAT announce a private address); the decoder **scans for the six numbers and does not rely on brackets**, accepts 0 in any field although RFC 959 5.3.2 defines a number as 1 through 255, and rejects fewer than six numbers or a value above 255 as `Protocol`; **`PASV` or `TYPE I` refused is `Unsupported` carrying the reply code** (neither is in RFC 959 5.1's minimum implementation) | RFC 959 4.1.2, 5.1, 5.2, 5.3.2; RFC 1123 4.1.2.6 |
 | MLSD/MLST parsing | mixed-case fact names; values containing `=`; names with leading space, `;`, non-ASCII; `cdir`/`pdir` dropped; `type=OS.unix=symlink`; missing `size`; `modify` with and without fraction; a line without the space separator is `Protocol`; **several entries for one name with different types; a fully qualified path in an `MLST` reply; qualified names in `MLSD`; an entry with an empty name (skipped, counted); a line longer than the 1 MiB bound is an error naming the bound** (a `deviation` of 7.2, which asks for arbitrarily long lines) | RFC 3659 7.2, 7.3, 7.4, 7.5 |
@@ -567,7 +567,7 @@ section the tag will come from.
 | Early close | for **every** early-close personality: the read returns the right bytes and the next command on the same control connection (pool of 1) gets its own reply; the two files have different sizes so a shifted reply is a wrong answer; unexpected second reply or silence: the connection is discarded and the next operation still succeeds on a new one | RFC 1123 4.1.3.3; `spec: none` (server behaviour) |
 | Sequential through the engine | `FileReader` `read()` of a 64 MiB file, and `read(n)` in a loop with 64 KiB and 5 MiB reads: **one `RETR`, one data connection**; the same with the part tasks polled in reverse order | `spec: none` (ledger) |
 | Waiters | a read whose offset is the end of the stream's reserved chain waits and is served by the same stream; a dropped waiter in the middle is skipped by discarding; a waiter beyond the skip bound opens its own stream | `spec: none` |
-| Parked streams | continuation without a command; eviction when the pool needs the connection (`connections=1`: `info` right after a partial read succeeds with one command); idle expiry (paused time); **a handle dropped without `close()` releases its parked stream** | `spec: none` |
+| Parked streams | continuation without a command; eviction when the pool needs the connection (`connections=1`: `info` right after a partial read succeeds with `ABOR` and one command); idle expiry (paused time); **a handle dropped without `close()` releases its parked stream** | `spec: none` |
 | Concurrent random reads | 16 concurrent non-adjacent `read_at` with `connections=4`: correct bytes, never more than 4 control connections, never two transfers on one, **and 4 were in use at once** | `spec: none` |
 | Over-read | 100 random 4 KiB reads of a 64 MiB file: bytes the fake wrote to data sockets per read stay within the bound of the ledger row | `spec: none` (ledger) |
 | `read_at_into` | fills the destination in place; identical results to `read_at` for all of the above | `spec: none` |
@@ -585,7 +585,7 @@ section the tag will come from.
 | Rename | `RNFR`/`RNTO`; over an existing file on a server that replaces; on a server that refuses: `DELE` then `RNFR`/`RNTO` | RFC 959 4.1.3, 6 |
 | Directories | `mkdir` with parents present (1 command), with three missing levels, of an existing directory (`AlreadyExists`); `rmdir` of a non-empty directory (`DirectoryNotEmpty` through a listing), of a file, of a missing path | RFC 959 8 (APPENDIX II) |
 | Error mapping | each row of the table in 6.8, including the 550 probes; **codes the RFC 959 5.4 tables do not list for a command (550 to `LIST`, 450 to `RMD`, 521 to `MKD` of an existing directory, 200 to `CWD`) are classified by first digit and known code**; 451 is retried for a read and not for a write | RFC 959 4.2, 4.2.1, 4.2.2, 5.4 |
-| Paths | CR or LF in a path is `InvalidInput` before anything is sent; 0xFF in latin-1 names (**to verify**: Telnet IAC doubling, RFC 959 5.2 / RFC 1123 4.1.2.10); **a non-ASCII name is sent as the bytes of `encoding` and round-trips** (`path_bytes_above_127_round_trip`: a `deviation` of RFC 959 5.3/5.3.2, whose arguments are 7-bit ASCII; evidence: RFC 2640 practice, vsftpd and ProFTPD live); 257 unquoting | RFC 959 8 (APPENDIX II), 5.3.2 |
+| Paths | CR or LF in a path is `InvalidInput` before anything is sent; 0xFF in latin-1 names is sent once, not doubled (a `deviation` of RFC 3659 2.2, measured); **a non-ASCII name is sent as the bytes of `encoding` and round-trips** (`path_bytes_above_127_round_trip`: a `deviation` of RFC 959 5.3/5.3.2, whose arguments are 7-bit ASCII; evidence: RFC 2640 practice, vsftpd and ProFTPD live); 257 unquoting | RFC 959 8 (APPENDIX II), 5.3.2 |
 | Options | every reference name accepted; unknown name is an error; `tls` strings and `ssl_context` rejected with the stated reason | `spec: none` (`ftp.py:49-62`) |
 
 ### 5.3 Conformance, live, differential
@@ -735,24 +735,37 @@ timing rule. The control connection counts what the server owes:
 - a **2xx as the first reply** to a transfer command is discarded and the
   1xx is still expected, as ftplib does (`ftplib.py:360-368`); without
   this, servers that work with the reference would be counted wrongly;
-- to end early, close the data socket and read the owed reply or replies,
-  whatever their codes (226, 426, 451 …), including the case where the
-  1xx had not been read yet;
-- if a second command is outstanding (the `ABOR` fallback below), replies
-  are attributed by count, **in either order**;
+- to end early, send `ABOR`, close the data socket and read both replies,
+  whatever their codes (226, 426, 451 …);
+- `ABOR` owes one reply of its own; the two are attributed by count, **in
+  either order**;
 - anything else (a reply when none is owed, none within the wait) and the
   connection is discarded. **A connection returns to the pool only when
   nothing is owed.**
 
-Variants, measured against each live server in step 2, in this order:
-(1) **close the data socket and await the one final reply** (the default
-unless a server fails it); (2) send `ABOR` in-band after a short wait
-(then two replies are owed); (3) a `NOOP` marker. The first draft's claim
-that a `NOOP` marker needs no heuristic was wrong: RFC 959 4.2 promises a
-reply per command, not an order, and servers differ on whether they read
-the control connection during a transfer (ProFTPD only peeks for
-`ABOR`/`QUIT`, per the reviewer). The wait for the owed reply runs in the
-background; the caller that caused the close does not wait for it.
+**Variant, measured in step 2 (2026-12-18): `ABOR`, then close, then read
+two replies.** Always, not as a fallback:
+
+| Server | close only | `ABOR` and close | `NOOP` during the transfer |
+|---|---|---|---|
+| vsftpd 3.0.5 | 426 at once (10 of 10) | 426, 225 | answered after the 426 |
+| ProFTPD 1.3.8c | 426 at once (10 of 10) | 426, 226 | answered after the 426 |
+| the owner's LAN server | **no reply**; the connection is dropped, or still silent after 6 s | 426, 226 | not tried |
+
+None of the three reads the control connection before the data connection
+fails or closes, except the LAN server, which reacts to `ABOR` itself. The
+first choice, closing alone, would have cost a new login per early close on
+the LAN server. `ABOR` costs one command line and no round trip, has no
+timing rule, and is what the reference does. A server that sends one reply
+for both costs `timeout` in the background and its connection.
+
+**Close before waiting.** vsftpd and ProFTPD send the final reply of a
+transfer only once the client has closed its end of the data connection, or
+after about ten seconds. `Control::finish` therefore takes the data
+connection and closes it first.
+
+The wait for the owed replies runs in the background; the caller that
+caused the close does not wait for it.
 
 **Over-read.** After the client stops reading, the server keeps sending
 until the client's receive window is full. The bound:
@@ -847,7 +860,7 @@ TLS adds one resumed handshake per data connection.
 | `open().read()` of any size | `MLST`, `SIZE`, `EPSV`, `RETR` | 4 |
 | `read_range` small at offset 0 | `MLST`, `SIZE`, `EPSV`, `RETR` | 4 |
 | `read_at`, adjacent to a stream | none | 0 |
-| `read_at`, random | `EPSV`, `REST`, `RETR` | 3 (the previous stream's close costs no command) |
+| `read_at`, random | `EPSV`, `REST`, `RETR` | 3 (the previous stream's `ABOR` is sent in the background) |
 | `ls` (MLSD) | `EPSV`, `MLSD` | 2 |
 | `ls` (`LIST`) | `TYPE A`, `EPSV`, `LIST`, `TYPE I` (+1 probe when empty) | 4 |
 | `pipe_file` small | `EPSV`, `STOR` | 2 + the 226 |
@@ -877,7 +890,7 @@ parked read streams. Pre-arming is deferred (section 2).
 - **`OPTS MLST`.** Only facts marked with an asterisk in the feature line
   arrive without it (7.8). When the line offers `type`, `size` or
   `modify` but one of them lacks the asterisk, the connection sends
-  `OPTS MLST type;size;modify;perm;unique;` once, after login. When all
+  `OPTS MLST` with the default facts and the missing ones once, after login. When all
   three have it, nothing is sent and the dicts are the server's default,
   as with the reference. A refusal of `OPTS` falls back to `LIST`.
 - An MLSD line is bounded at 1 MiB (a `deviation` of 7.2, which sets no
@@ -1173,7 +1186,7 @@ are transfer-completion replies sent.
 | `ftp.info.mlst.commands` | 1 | commands |
 | `ftp.info.list_server.commands` | 4 (`TYPE EPSV LIST TYPE`) | commands |
 | `ftp.info.list_server.data_connections` | 1 | connections |
-| `ftp.info.evicts_parked_stream.commands` | 1 (`connections=1`: a partial read left a parked stream; the eviction sends nothing) | commands |
+| `ftp.info.evicts_parked_stream.commands` | 2 (`connections=1`: a partial read left a parked stream; the eviction sends `ABOR`) | commands |
 | `ftp.open_read.commands` | 2 (`MLST SIZE`) | commands |
 | `ftp.connect.plain.opts_mlst.commands` | 5 (`USER PASS FEAT TYPE OPTS`; a server whose `MLST` line lacks an asterisk on `type`) | commands |
 | `ftp.cat_file.small.commands` | 2 | commands |
@@ -1182,9 +1195,9 @@ are transfer-completion replies sent.
 | `ftp.reader.read_all_64mib.commands` | 4 (`MLST SIZE EPSV RETR`), through `FileReader` `open().read()` | commands |
 | `ftp.reader.read_all_64mib.data_connections` | 1 | connections |
 | `ftp.reader.read_64k_loop_64mib.data_connections` | 2 (the probe stream, then its replacement once the handle is sequential) | connections |
-| `ftp.read_at.first_half_then_close.commands` | 2 (`EPSV RETR`; closing a stream short of EOF sends nothing) | commands |
-| `ftp.read_at.first_half_then_close.final_replies` | 1 | replies |
-| `ftp.read_at.random.commands_per_read` | 3 (`EPSV REST RETR`) | commands |
+| `ftp.read_at.first_half_then_close.commands` | 3 (`EPSV RETR ABOR`) | commands |
+| `ftp.read_at.first_half_then_close.final_replies` | 2 | replies |
+| `ftp.read_at.random.commands_per_read` | 4 (`EPSV REST RETR ABOR`) | commands |
 | `ftp.read_at.random_4k.server_bytes_per_read` | 1 (bytes the fake wrote to the data socket for one 4 KiB read, in steps of 256 KiB rounded up, maximum of 100 reads) | 256 KiB steps |
 | `ftp.read_at.client_bytes_per_1000` | 1000 (bytes the client takes from data sockets per 1000 delivered, no gap skipping) | bytes per 1000 |
 | `ftp.read_at_into.1mib.allocations` | measured, then fixed (own test binary) | allocations |
@@ -1300,7 +1313,7 @@ per file.
   Windows round differently; the over-read row is gated in 256 KiB steps
   for this reason, and the test reads the effective value back instead of
   assuming one.
-- No urgent data: the `ABOR` fallback is sent in-band, without the Telnet IP/Synch "special action" of RFC 959 4.1.3: a `deviation` (evidence: ftplib does the same under TLS, `ftplib.py:777-784`; acceptance by vsftpd and ProFTPD is shown in step 2).
+- No urgent data: `ABOR` is sent in-band, without the Telnet IP/Synch "special action" of RFC 959 4.1.3: a `deviation` (evidence: ftplib does the same under TLS, `ftplib.py:777-784`; acceptance by vsftpd and ProFTPD is shown in step 2).
 - Closing a data socket with unread bytes resets the connection on all
   three systems, but the error the next call reports differs; tests
   assert on `ErrorKind`, never an errno literal.
@@ -1325,8 +1338,9 @@ Each step ends with `scripts/gate.sh fsfast-ftp` green.
 
 | Step | Content |
 |---|---|
-| 0 status (2026-12-18) | (a) **done**: `scripts/normalise-rfc.py`, wired into `scripts/fetch-specs.sh`; it removes page headers and footers and adds no word (checked by a word-level diff); APPENDIX II is read under section 8 (4.1). (b) **done**: 763 rows (4.2). (c) **done** (section 3, section 14). (d) **partly**: the Docker images in `scripts/ftp-services/` exist; `scripts/test-services.sh` does not know them yet. (e) **not done**: no crate yet. |
+| 0 status (2026-12-18) | (a) **done**: `scripts/normalise-rfc.py`, wired into `scripts/fetch-specs.sh`; it removes page headers and footers and adds no word (checked by a word-level diff); APPENDIX II is read under section 8 (4.1). (b) **done**: 763 rows (4.2). (c) **done** (section 3, section 14). (d) **partly**: the Docker images in `scripts/ftp-services/` exist; `scripts/test-services.sh` does not know them yet. (e) **done** with step 2. |
 | 1 status | **done**, result: go with TLS 1.2 by default (6.9, section 16 A). |
+| 2 status (2026-12-18) | **done**: `proto/`, `control.rs`, the fake server, live tests on vsftpd, ProFTPD and the LAN server; the early-close variant is `ABOR` and close (6.2). `OPTS MLST` names the facts sent by default as well as the missing ones, because the command replaces the selection (RFC 3659 7.9) and the `UNIX.*` facts would be lost otherwise. The data connect overlaps `REST`/`RETR`; when an `EPSV` port cannot be reached the control connection is lost and the retry uses `PASV`. Rows of step 2 that belong to options and `TYPE A` moved to step 3. |
 | 0 (**blocking**) | (a) Normalise the seven RFC texts and make RFC 959, 1123, 2228 sections findable (4.1), in a change of its own, with `RFC9110` and `MS-SMB2` shown unchanged. (b) Extract the rows of **all** sections listed in 4.2 into `spec-coverage/RFC*.tsv` (`planned` until their step). (c) Create `.venv` with fsspec (owner approval) and check section 3 against the installed release. (d) Test services. (e) Add the crate to the root `Cargo.toml`. **No protocol code before (a) and (b).** |
 | 1 | TLS session-reuse spike (throwaway code): rustls against vsftpd and ProFTPD, TLS 1.2 and 1.3, 20 uploads then 20 downloads on one control connection. Go/no-go per 6.9. |
 | 2 | Fake server; reply decoder and command encoder; control connection with reply accounting, login, FEAT; `EPSV`/`PASV`; the three early-close variants measured on the live servers and the default chosen. |
@@ -1418,8 +1432,8 @@ Specifications:
    `3.1.1.5.2`.
 8. Resolved: `EPSV ALL` is `not-applicable` (it would forbid the `PASV`
    fallback).
-9. Telnet IAC (0xFF) doubling for path bytes (RFC 959 5.2,
-   RFC 1123 4.1.2.10).
+9. Resolved (step 2): 0xFF is not doubled. vsftpd 3.0.5 creates a name
+   with two bytes when it is; a single one works there and on ProFTPD.
 
 Servers and libraries (steps 1 and 2):
 
@@ -1434,10 +1448,10 @@ Servers and libraries (steps 1 and 2):
     ProFTPD (reuse required by default, confirmed). FileZilla Server:
     still open, not a target of this phase.
 13. Whether servers omit `close_notify` on data connections.
-14. What each server replies when a client closes a data connection
-    early, whether it reads the control connection during a transfer,
-    and which early-close variant each needs.
-15. What the `(N bytes)` in a 150 reply means after `REST`, per server.
+14. Resolved (step 2): the table in 6.2.
+15. Resolved (step 2): vsftpd gives the size of the whole file, ProFTPD
+    what remains; the LAN server gives none in the part of the reply
+    looked at. So N proves an ignored `REST` on no server by itself.
 16. Whether MLST facts equal the MLSD facts of the same entry, per server.
 17. Whether `RNTO` replaces an existing file, per server.
 18. suppaftp's session-reuse limitation with rustls; the state of
@@ -1458,9 +1472,14 @@ Added by step 0 and step 1 (section 16):
 24. Whether any target never closes an upload's data connection after
     our `close_notify` (the drain would then cost `timeout`).
 25. The LAN server's TLS versions and session-reuse policy.
-26. Where the evidence for the `PASV` fallback comes from (a real server
-    without `EPSV`).
-27. That vsftpd and ProFTPD accept an in-band `ABOR` without urgent data.
+26. Resolved (step 2): the LAN server has `EPSV` although its FEAT does
+    not list it, so FEAT is never used to decide. The evidence for the
+    fallback is ftplib, which uses `PASV` on IPv4 throughout. vsftpd with
+    `cmds_denied=EPSV` answers 550, so any 5yz but 530 leads to `PASV`.
+27. Resolved (step 2): vsftpd, ProFTPD and the LAN server accept an
+    in-band `ABOR` without urgent data.
+28. `REST` beyond the end of the file (step 2): vsftpd sends an empty
+    transfer and 226, ProFTPD refuses the transfer with 554.
 
 Settled since the first draft: the `MLST` FEAT line covers MLSD (RFC 3659
 7.8, read); `FEAT` need not be repeated after `AUTH` (RFC 4217 6, per the
@@ -1558,7 +1577,7 @@ Rulings are the coordinator's unless marked "decided here".
 | C5 | RFC 2228 8.1 vs `PBSZ 0` | `deviation` citing RFC 4217 9. 6.9 |
 | D1 | RFC 3659 7.8: `MLST` in FEAT implies MLSD | confirmed; 6.5 |
 | D2 | RFC 3659 7.5.7: the `size` fact is approximate | **decided here:** the handle's size comes from `SIZE` in `TYPE I`, not from `MLST`; the listed size is used only in `info`/`ls` dicts; without `SIZE` the listed size is provisional and confirmed by one real read at the end. Cost: one more command per `open_read`. Changed: 6.2 "Size" (table of sources), 6.3, 5.2 (ranged read, completeness, lost reply), 7 (`ftp.open_read.commands` 1→2, `ftp.read_range.small.commands` 3→4, `ftp.reader.read_all_64mib.commands` 3→4), 8 |
-| D3 | RFC 3659 7.8: only asterisked facts arrive without `OPTS MLST` | **scope change**: `OPTS MLST type;size;modify;perm;unique;` once per control connection when needed; `LIST` when `type` is not offered. Changed: 2, 3 (difference 13), 4.2 (RFC 2389 4 and RFC 3659 7.9 become `planned`), 5.1, 5.2 "FEAT", 6.3, 6.5, 7 (new row `ftp.connect.plain.opts_mlst.commands`), 8 |
+| D3 | RFC 3659 7.8: only asterisked facts arrive without `OPTS MLST` | **scope change**: `OPTS MLST` with the default facts and the missing ones once per control connection when needed; `LIST` when `type` is not offered. Changed: 2, 3 (difference 13), 4.2 (RFC 2389 4 and RFC 3659 7.9 become `planned`), 5.1, 5.2 "FEAT", 6.3, 6.5, 7 (new row `ftp.connect.plain.opts_mlst.commands`), 8 |
 | D4 | RFC 3659 5.3: a restart point left behind | changed: 6.2 (connection discarded), 5.1, 5.2 "Ranged read"; no write path sends `REST` |
 | D5 | RFC 3659 7.2: no maximum line length | `deviation`. **Decided here:** 1 MiB per MLSD line. 6.5, 5.2 |
 | D6 | Cases to pin: RFC 2640 reference, several entries for one name, qualified paths in MLST and MLSD, an empty name | changed: 5.2 "MLSD/MLST parsing", 6.5 (RFC 2640 out of scope: none of its commands is sent) |

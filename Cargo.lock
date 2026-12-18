@@ -1122,6 +1122,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fsfast-ftp"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "fsfast-core",
+ "fsfast-testkit",
+ "proptest",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "fsfast-fuzz-targets"
 version = "0.1.0"
 dependencies = [

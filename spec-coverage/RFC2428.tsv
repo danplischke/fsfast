@@ -1,22 +1,22 @@
 # id	quote	status	note
 RFC2428:2:1	The EPRT command allows for the specification of an extended address for the data connection.	not-applicable	Active mode is out of scope (plan section 2): EPRT is never sent.
-RFC2428:2:2	The delimiter character MUST be one of the ASCII characters in range 33-126 inclusive.	planned	step 2: EPSV; the 229 decoder accepts any delimiter in 33-126 (section 3 makes the 229 text the EPRT argument format).
+RFC2428:2:2	The delimiter character MUST be one of the ASCII characters in range 33-126 inclusive.	tested	The 229 decoder accepts any delimiter in 33-126 (section 3 makes the 229 text the EPRT argument format).
 RFC2428:2:3	The response code 522 indicates that the server does not support the requested network protocol.	not-applicable	522 is defined here for EPRT, which is not sent; 522 to EPSV is row 3:11.
 RFC2428:2:4	The list of protocols inside the parenthesis MUST be a comma separated list of address family numbers.	not-applicable	The protocol list of a 522 is not read: we never ask for a protocol and fall back to PASV instead.
-RFC2428:3:1	The EPSV command takes an optional argument.	planned	step 2: EPSV; sent without argument.
-RFC2428:3:2	The response to this command includes only the TCP port number of the listening connection.	planned	step 2: EPSV; only the port is taken from the reply.
-RFC2428:3:3	The response code for entering passive mode using an extended address MUST be 229.	planned	step 2: EPSV; only 229 is success.
-RFC2428:3:4	<text indicating server is entering extended passive mode> \ (<d><d><d><tcp-port><d>)	planned	step 2: EPSV; 229 decoder, with text before the parentheses.
-RFC2428:3:5	The portion of the string enclosed in parentheses MUST be the exact string needed by the EPRT command	planned	step 2: EPSV; the delimiter is whatever the first character inside the parentheses is, not only the bar.
-RFC2428:3:6	The first two fields contained in the parenthesis MUST be blank.	planned	step 2: EPSV; 229 decoder; the two fields are never used as an address.
-RFC2428:3:7	The third field MUST be the string representation of the TCP port number on which the server is listening for a data connection.	planned	step 2: EPSV; decimal port, anything else is a Protocol error.
-RFC2428:3:8	The network protocol used by the data connection will be the same network protocol used by the control connection.	planned	step 2: EPSV; the data connection uses the control connection's address family.
-RFC2428:3:9	the network address used to establish the data connection will be the same network address used for the control connection	planned	step 2: EPSV; the data connection goes to the control connection's peer address.
-RFC2428:3:10	The standard negative error codes 500 and 501 are sufficient to handle all errors involving the EPSV command	planned	step 2: EPSV; 500/501 (and 502) fall back to PASV once and the pool remembers (plan 6.5a).
-RFC2428:3:11	If not, the server MUST return the 522 error messages as outlined in section 2.	planned	step 2: EPSV; a 522 falls back to PASV like 500/501 (plan 6.5a), though we send no protocol argument.
+RFC2428:3:1	The EPSV command takes an optional argument.	tested	Sent without argument.
+RFC2428:3:2	The response to this command includes only the TCP port number of the listening connection.	tested	Only the port is taken from the reply.
+RFC2428:3:3	The response code for entering passive mode using an extended address MUST be 229.	tested	Only 229 is success.
+RFC2428:3:4	<text indicating server is entering extended passive mode> \ (<d><d><d><tcp-port><d>)	tested	229 decoder, with text before the parentheses.
+RFC2428:3:5	The portion of the string enclosed in parentheses MUST be the exact string needed by the EPRT command	tested	The delimiter is whatever the first character inside the parentheses is, not only the bar.
+RFC2428:3:6	The first two fields contained in the parenthesis MUST be blank.	tested	229 decoder; the two fields are never used as an address.
+RFC2428:3:7	The third field MUST be the string representation of the TCP port number on which the server is listening for a data connection.	tested	Decimal port, anything else is a Protocol error.
+RFC2428:3:8	The network protocol used by the data connection will be the same network protocol used by the control connection.	tested	The data connection uses the control connection's address family.
+RFC2428:3:9	the network address used to establish the data connection will be the same network address used for the control connection	tested	The data connection goes to the control connection's peer address.
+RFC2428:3:10	The standard negative error codes 500 and 501 are sufficient to handle all errors involving the EPSV command	tested	500/501 (and 502) fall back to PASV once and the pool remembers (plan 6.5a).
+RFC2428:3:11	If not, the server MUST return the 522 error messages as outlined in section 2.	tested	A 522 falls back to PASV like 500/501 (plan 6.5a), though we send no protocol argument.
 RFC2428:3:12	the client MUST issue an ABOR (abort) command to allow the server to close down the listening connection	not-applicable	Cannot arise: EPSV is sent without argument and we connect from the control connection's host with its address family; no proxy FTP.
 RFC2428:3:13	The client can then send an EPSV command requesting the use of a specific network protocol	not-applicable	EPSV with a protocol argument is not sent: no proxy (server to server) transfers.
 RFC2428:3:14	Upon receipt of an EPSV ALL command, the server MUST reject all data connection setup commands other than EPSV	not-applicable	EPSV ALL is not sent: it would forbid the PASV fallback of plan 6.5a.
-RFC2428:4:1	being established between the same two machines, the EPSV command MUST be used	planned	step 2: EPSV first on every connection; PASV only after the server or the path refused EPSV (plan 6.5a).
+RFC2428:4:1	being established between the same two machines, the EPSV command MUST be used	deviation	EPSV is used first; PASV follows only where EPSV is refused or its port cannot be reached. Evidence: ftplib uses PASV on IPv4 throughout, so servers and middleboxes without EPSV work with it. Test: pasv_is_the_fallback_and_is_remembered.
 RFC2428:4:2	When a client only expects to do two-way FTP transfers, it SHOULD issue this command as soon as possible.	not-applicable	This command is EPSV ALL: not sent, the server would then reject the PASV fallback (plan 6.5a).
 RFC2428:4:3	a new FTP session MUST be started	not-applicable	No three-way transfers and no EPSV ALL.

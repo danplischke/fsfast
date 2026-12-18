@@ -12,6 +12,7 @@ members = [
     "crates/fsfast-smb-proto",
     "crates/fsfast-smb",
     "crates/fsfast-sftp",
+    "crates/fsfast-ftp",
     "crates/fsfast-gcs",
     "crates/fsfast-azure",
     "crates/fsfast-py",
