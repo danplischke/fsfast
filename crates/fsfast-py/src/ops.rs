@@ -692,30 +692,58 @@ pub(crate) async fn cat_file_start(
         }));
     }
     let probe_end = s.saturating_add(DIRECT_CAT_MIN as u64);
-    let head = fs
-        .stats
-        .measure(
-            OpKind::Read,
-            b.cat_file(
-                &path,
-                ByteRange::Bounded {
-                    start: s,
-                    end: probe_end,
-                },
-            ),
-        )
-        .await?;
+    let probe_range = ByteRange::Bounded {
+        start: s,
+        end: probe_end,
+    };
+    let pinned = b.capabilities().pinned_reads;
+    // Backends that pin reads to a version (object stores) are probed with
+    // `read_range`: its metadata says which version the probe's bytes belong
+    // to, and opens the handle for the rest without another metadata
+    // request where the backend supports that (`ReadOptions::known`). The
+    // others keep `cat_file`, which is their cheapest single read (a
+    // compound on SMB), and whose bytes are always reusable.
+    let (head, probed) = if pinned {
+        let r = fs
+            .stats
+            .measure(
+                OpKind::Read,
+                b.read_range(&path, probe_range, &ReadOptions::default()),
+            )
+            .await?;
+        (r.data, Some(r.info))
+    } else {
+        let d = fs
+            .stats
+            .measure(OpKind::Read, b.cat_file(&path, probe_range))
+            .await?;
+        (d, None)
+    };
     if head.len() < DIRECT_CAT_MIN || e == Some(probe_end) {
         fs.stats.add_bytes_read(head.len() as u64);
         return Ok(CatStart::Done(head));
     }
+    let ropts = match &probed {
+        Some(info) => ReadOptions::default().with_known(info.clone()),
+        None => ReadOptions::default(),
+    };
     let handle = fs
         .stats
-        .measure(OpKind::Open, b.open_read(&path, &ReadOptions::default()))
+        .measure(OpKind::Open, b.open_read(&path, &ropts))
         .await?;
     let size = handle.size();
     let want_end = e.unwrap_or(size).min(size);
-    let reuse_head = !b.capabilities().pinned_reads;
+    // The probe's bytes are part of the result when the handle reads the
+    // version they came from: always without pinning (as before), and on a
+    // pinning backend when the handle's version token is the probe's. A
+    // handle on another version (the object was replaced in between, and
+    // the backend looked again instead of using the known metadata) reads
+    // everything itself.
+    let reuse_head = !pinned
+        || probed.as_ref().is_some_and(|p| {
+            let v = handle.info().version.as_deref();
+            v.is_some_and(|v| !v.is_empty()) && v == p.version.as_deref()
+        });
     if reuse_head && want_end <= s + head.len() as u64 {
         // The file shrank between the two calls: what was read is all.
         let _ = handle.close().await;

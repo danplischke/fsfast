@@ -205,6 +205,22 @@ pub struct RangeBody {
     pub ranged: bool,
 }
 
+/// What [`Response::range_into`] wrote into the caller's buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeFill {
+    /// Bytes written to the start of the destination; fewer than its length
+    /// at the end of the representation, or when a server sent fewer bytes
+    /// than asked (callers loop if needed).
+    pub len: usize,
+    /// Absolute offset of the first byte written.
+    pub offset: u64,
+    /// Size of the whole representation, if the server stated it.
+    pub total: Option<u64>,
+    /// Whether the server honoured the range (206/416) rather than sending
+    /// the whole representation (200).
+    pub ranged: bool,
+}
+
 impl Response {
     pub(crate) fn new(
         inner: reqwest::Response,
@@ -536,6 +552,147 @@ impl Response {
                 })
             }
         }
+    }
+
+    /// [`Response::range_bytes`] into caller memory: the bytes `requested`
+    /// selects are copied from the body's frames straight to the start of
+    /// `dst` as they arrive, at most `dst.len()` of them. No buffer of the
+    /// whole body is built, so this is one copy per byte (frame to its
+    /// final place) where `range_bytes` followed by a copy into `dst` is
+    /// two. Status handling is that of `range_bytes`.
+    ///
+    /// On error `dst` may be partly overwritten.
+    pub async fn range_into(mut self, requested: ByteRange, dst: &mut [u8]) -> Result<RangeFill> {
+        let reply = range::classify_range_response(self.status(), self.headers(), requested)
+            .map_err(|e| e.with_path(&*self.path))?;
+        match reply {
+            RangeReply::NotSatisfiable { total } => {
+                let offset = range::requested_window(requested, total).map_or(0, |w| w.start);
+                Ok(RangeFill {
+                    len: 0,
+                    offset,
+                    total,
+                    ranged: true,
+                })
+            }
+            RangeReply::Partial { start, len, total } => {
+                // Without a total (`bytes a-b/*`) the window of a suffix
+                // request is unknown: what the server served is it.
+                let wanted = range::requested_window(requested, total);
+                let from = wanted.as_ref().map_or(start, |w| w.start);
+                let bad_window = from < start
+                    || len.is_some_and(|l| {
+                        let served_end = start + l;
+                        from > served_end
+                            || (from == served_end
+                                && l > 0
+                                && wanted.as_ref().is_some_and(|w| w.end > w.start))
+                    });
+                if bad_window {
+                    return Err(Error::protocol(format!(
+                        "server returned bytes from {start} ({} of them) for a request of {requested:?}",
+                        len.map_or_else(|| "?".to_owned(), |l| l.to_string()),
+                    ))
+                    .with_path(&*self.path));
+                }
+                let take = wanted.map_or(dst.len() as u64, |w| w.end - w.start);
+                let take = take.min(dst.len() as u64) as usize;
+                let (n, body, complete) = self.fill(from - start, &mut dst[..take]).await?;
+                if complete && len.is_some_and(|l| l != body) {
+                    return Err(Error::protocol(format!(
+                        "206 body has {body} bytes but Content-Range announced {}",
+                        len.unwrap_or(0)
+                    ))
+                    .with_path(&*self.path));
+                }
+                Ok(RangeFill {
+                    len: n,
+                    offset: from,
+                    total,
+                    ranged: true,
+                })
+            }
+            RangeReply::Full { total } => {
+                let (skip, take) = match requested {
+                    ByteRange::Full => (0, None),
+                    ByteRange::Bounded { start, end } => (start, Some(end.saturating_sub(start))),
+                    ByteRange::From(s) => (s, None),
+                    ByteRange::Suffix(n) => match total {
+                        Some(t) => (t.saturating_sub(n), None),
+                        None => {
+                            // Unknown size: the tail is only known at the
+                            // end of the body, so it has to be buffered.
+                            let body = self.bytes().await?;
+                            let keep = (n as usize).min(body.len());
+                            let tail = &body[body.len() - keep..];
+                            let len = tail.len().min(dst.len());
+                            dst[..len].copy_from_slice(&tail[..len]);
+                            return Ok(RangeFill {
+                                len,
+                                offset: (body.len() - keep) as u64,
+                                total: Some(body.len() as u64),
+                                ranged: false,
+                            });
+                        }
+                    },
+                };
+                let take = take.map_or(dst.len() as u64, |t| t.min(dst.len() as u64)) as usize;
+                let (n, _, _) = self.fill(skip, &mut dst[..take]).await?;
+                Ok(RangeFill {
+                    len: n,
+                    offset: skip,
+                    total,
+                    ranged: false,
+                })
+            }
+        }
+    }
+
+    /// Skip `skip` bytes of the body, then copy frames into `dst` until it
+    /// is full or the body ends. Returns the bytes written, the body bytes
+    /// received, and whether the body was read to its end (then the
+    /// connection is reusable; otherwise it is closed when `self` drops, as
+    /// in [`Response::bytes_window`]).
+    async fn fill(&mut self, skip: u64, dst: &mut [u8]) -> Result<(usize, u64, bool)> {
+        let hint = self.body_len_hint();
+        let mut to_skip = skip;
+        let mut seen = 0u64;
+        let mut n = 0usize;
+        while n < dst.len() {
+            let Some(c) = self.chunk().await? else {
+                return Ok((n, seen, true));
+            };
+            seen += c.len() as u64;
+            let mut c = &c[..];
+            if to_skip > 0 {
+                let s = to_skip.min(c.len() as u64) as usize;
+                to_skip -= s as u64;
+                c = &c[s..];
+            }
+            let m = c.len().min(dst.len() - n);
+            dst[n..n + m].copy_from_slice(&c[..m]);
+            n += m;
+            if m < c.len() {
+                // More body than the caller wants: stop reading.
+                self.finish(None);
+                return Ok((n, seen, false));
+            }
+        }
+        // `dst` is full. When that was the whole body (the usual case: the
+        // server sent exactly the range asked for), read its end so the
+        // connection goes back to the pool and the permit is released.
+        if hint == Some(seen) {
+            self.finish_drain().await?;
+            return Ok((n, seen, true));
+        }
+        if hint.is_none()
+            && !dst.is_empty()
+            && let None = self.chunk().await?
+        {
+            return Ok((n, seen, true));
+        }
+        self.finish(None);
+        Ok((n, seen, false))
     }
 
     /// Stream the body. Releases the host's concurrency permit right away.

@@ -15,8 +15,11 @@
 //! returns the backend's buffer as-is, with no copy at all.
 //!
 //! [`read_parallel_into`] writes into a caller-provided buffer (Python
-//! `readinto`); parts are copied into place by the calling task as they
-//! complete, in any order.
+//! `readinto`). When the handle fills caller memory natively
+//! ([`ReadHandle::fills_caller_buffers`]) every part is received straight
+//! into its place in that buffer; otherwise parts are fetched as owned
+//! buffers and copied into place by the calling task as they complete, in
+//! any order.
 //!
 //! The bytes of parts in flight are accounted against an optional
 //! [`MemoryBudget`]. Additional parts are only started while budget is
@@ -31,6 +34,9 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use fsfast_core::{Error, ErrorKind, ReadHandle, Result};
+use futures::StreamExt;
+use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
 use tokio::task::JoinSet;
 
 use crate::budget::{BudgetGuard, MemoryBudget};
@@ -88,9 +94,11 @@ pub(crate) async fn read_parallel_within(
             let mut piece = rest.split_to(n);
             let h = handle.clone();
             async move {
-                let data = h.read_at(off, n).await?;
-                check_len(off, n, data.len())?;
-                piece.copy_from_slice(&data);
+                // Straight into this part's view of the result buffer: no
+                // per-part buffer when the backend fills caller memory, and
+                // the same single copy as before when it does not.
+                let got = h.read_at_into(off, &mut piece).await?;
+                check_len(off, n, got)?;
                 Ok(piece)
             }
         },
@@ -151,15 +159,42 @@ pub(crate) async fn read_parallel_into_within(
     if n == 0 {
         return Ok(0);
     }
-    if n <= part_size.max(1) {
-        let data = handle.read_at(offset, n).await?;
-        check_len(offset, n, data.len())?;
-        dst[..n].copy_from_slice(&data);
+    let part_size = part_size.max(1);
+    if n <= part_size {
+        let got = handle.read_at_into(offset, &mut dst[..n]).await?;
+        check_len(offset, n, got)?;
+        return Ok(n);
+    }
+    if handle.fills_caller_buffers() {
+        // The backend receives into the memory it is given, so each part
+        // gets its final place in `dst` and nothing is buffered or copied
+        // in between. `dst` is only borrowed, which rules out spawned tasks
+        // (an aborted task may still be running when this future is
+        // dropped); the parts are instead polled concurrently on this task.
+        // That costs no parallelism that matters: the per-byte work left on
+        // this task is the backend's copy from its receive buffer, which the
+        // spawned variant below does here as well (its `place` step).
+        //
+        // No memory budget: the parts hold no memory besides `dst`, which
+        // the caller already owns.
+        let mut parts = dst[..n].chunks_mut(part_size).enumerate();
+        let mut inflight = FuturesUnordered::new();
+        let concurrency = concurrency.max(1);
+        loop {
+            while inflight.len() < concurrency {
+                let Some((i, part)) = parts.next() else { break };
+                inflight.push(fill_part(handle, offset + (i * part_size) as u64, part));
+            }
+            match inflight.next().await {
+                Some(res) => res?,
+                None => break,
+            }
+        }
         return Ok(n);
     }
     run_parts(
         offset..offset + n as u64,
-        part_size.max(1),
+        part_size,
         concurrency,
         budget,
         |off, len| {
@@ -174,6 +209,21 @@ pub(crate) async fn read_parallel_into_within(
     )
     .await?;
     Ok(n)
+}
+
+/// One part of a native [`read_parallel_into`]: fill `part` from `offset`.
+/// (A named function with explicit lifetimes, boxed: the same body as a
+/// closure in a stream adaptor does not type-check as `Send`.)
+fn fill_part<'a>(
+    handle: &'a Arc<dyn ReadHandle>,
+    offset: u64,
+    part: &'a mut [u8],
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        let len = part.len();
+        let got = handle.read_at_into(offset, part).await?;
+        check_len(offset, len, got)
+    })
 }
 
 fn clamp(range: Range<u64>, size: u64) -> Range<u64> {
@@ -413,6 +463,116 @@ mod tests {
             let b = self.0.read_at(offset, len).await?;
             Ok(b.slice(..b.len().saturating_sub(1)))
         }
+    }
+
+    /// A handle with a native `read_at_into`: counts the calls and never
+    /// goes through `read_at` for them. Completes parts out of order.
+    #[derive(Debug)]
+    struct Native {
+        inner: Arc<MemReadHandle>,
+        into_calls: std::sync::atomic::AtomicUsize,
+        max_inflight: std::sync::atomic::AtomicUsize,
+        inflight: std::sync::atomic::AtomicUsize,
+        short_by: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl ReadHandle for Native {
+        fn info(&self) -> &fsfast_core::FileInfo {
+            self.inner.info()
+        }
+        async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+            self.inner.read_at(offset, len).await
+        }
+        fn fills_caller_buffers(&self) -> bool {
+            true
+        }
+        async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.into_calls.fetch_add(1, SeqCst);
+            let now = self.inflight.fetch_add(1, SeqCst) + 1;
+            self.max_inflight.fetch_max(now, SeqCst);
+            // Later parts finish first.
+            for _ in 0..(8usize.saturating_sub((offset / 256) as usize % 8)) {
+                tokio::task::yield_now().await;
+            }
+            let data = self.inner.data();
+            let s = (offset as usize).min(data.len());
+            let e = (s + dst.len())
+                .min(data.len())
+                .saturating_sub(self.short_by)
+                .max(s);
+            dst[..e - s].copy_from_slice(&data[s..e]);
+            self.inflight.fetch_sub(1, SeqCst);
+            Ok(e - s)
+        }
+    }
+
+    fn native(size: usize, short_by: usize) -> (Arc<MemReadHandle>, Arc<Native>) {
+        let (m, _) = handle(size);
+        let n = Arc::new(Native {
+            inner: m.clone(),
+            into_calls: Default::default(),
+            max_inflight: Default::default(),
+            inflight: Default::default(),
+            short_by,
+        });
+        (m, n)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_handles_fill_the_destination_in_place() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (m, n) = native(5_000, 0);
+        let h: Arc<dyn ReadHandle> = n.clone();
+        let requests_before = m.requests();
+
+        // Multi-part into a borrowed buffer: one native call per part,
+        // bounded concurrency, clamped at EOF.
+        let mut buf = vec![0u8; 4_000];
+        let got = read_parallel_into(&h, 1_500, &mut buf, 256, 3, None)
+            .await
+            .unwrap();
+        assert_eq!(got, 3_500);
+        assert_eq!(&buf[..got], &m.data()[1_500..]);
+        assert_eq!(n.into_calls.swap(0, SeqCst), 3_500usize.div_ceil(256));
+        assert_eq!(n.max_inflight.swap(0, SeqCst), 3);
+
+        // Single part.
+        let mut small = [0u8; 100];
+        assert_eq!(
+            read_parallel_into(&h, 7, &mut small, 256, 3, None)
+                .await
+                .unwrap(),
+            100
+        );
+        assert_eq!(&small, &m.data()[7..107]);
+        assert_eq!(n.into_calls.swap(0, SeqCst), 1);
+
+        // The owning variant fills its parts' views natively too.
+        let out = read_parallel(&h, 0..5_000, 1_000, 4, None).await.unwrap();
+        assert_eq!(&out[..], &m.data()[..]);
+        assert_eq!(n.into_calls.swap(0, SeqCst), 5);
+
+        // None of it went through `read_at`.
+        assert_eq!(m.requests(), requests_before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_short_reads_are_protocol_errors() {
+        let (_, n) = native(2_000, 1);
+        let h: Arc<dyn ReadHandle> = n;
+        let mut buf = vec![0u8; 2_000];
+        let e = read_parallel_into(&h, 0, &mut buf, 256, 3, None)
+            .await
+            .unwrap_err();
+        assert!(is_short_read(&e), "{e}");
+        let e = read_parallel_into(&h, 0, &mut buf[..10], 256, 3, None)
+            .await
+            .unwrap_err();
+        assert!(is_short_read(&e), "{e}");
+        let e = read_parallel(&h, 0..2_000, 256, 3, None).await.unwrap_err();
+        assert!(is_short_read(&e), "{e}");
     }
 
     #[tokio::test(start_paused = true)]

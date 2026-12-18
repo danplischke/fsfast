@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::stream::BoxStream;
 use futures::{StreamExt, stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -101,6 +102,22 @@ pub struct ReadOptions {
     pub pin_version: bool,
     /// Backend-specific extras (e.g. S3 `SSECustomerKey`).
     pub extra: Options,
+    /// Metadata the caller already holds for this path: an entry of a
+    /// listing, the result of [`FileSystem::info`], or the `info` of an
+    /// earlier [`FileSystem::read_range`]. A backend may build the handle
+    /// from it instead of asking the server again (object stores: no HEAD
+    /// before the first GET).
+    ///
+    /// It is a hint, and it may be stale. A backend uses it only when
+    /// staleness cannot go unnoticed: either the handle's reads are pinned
+    /// to `known.version` (a replaced object then fails with
+    /// `PreconditionFailed`, exactly as if it had been replaced right after
+    /// a real open), or the handle does not depend on the size at open
+    /// ([`ReadHandle::current_size`] is `Some`). Otherwise, and whenever
+    /// `known` describes a directory or a different [`ReadOptions::version`],
+    /// the backend ignores it and opens as usual. Ignoring it is always
+    /// correct, which is what backends that do not know the field do.
+    pub known: Option<FileInfo>,
 }
 
 impl Default for ReadOptions {
@@ -110,9 +127,39 @@ impl Default for ReadOptions {
             version: None,
             pin_version: true,
             extra: Options::new(),
+            known: None,
         }
     }
 }
+
+impl ReadOptions {
+    /// These options with [`ReadOptions::known`] set.
+    pub fn with_known(mut self, info: FileInfo) -> Self {
+        self.known = Some(info);
+        self
+    }
+}
+
+/// The result of [`FileSystem::read_range`]: the bytes of a range together
+/// with what the same exchange told about the file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeRead {
+    /// The bytes of [`RangeRead::range`].
+    pub data: Bytes,
+    /// The absolute range `data` covers: the requested range resolved against
+    /// the file's size (a suffix range becomes absolute, an end past EOF is
+    /// clamped). `range.end - range.start == data.len()`.
+    pub range: Range<u64>,
+    /// Metadata of the file the bytes came from: at least its full `size`
+    /// and, on backends that can pin reads, the `version` `data` belongs to.
+    /// Passing it as [`ReadOptions::known`] opens a handle on the same
+    /// version without another metadata request.
+    pub info: FileInfo,
+}
+
+/// One page of a streamed listing ([`FileSystem::ls_pages`],
+/// [`FileSystem::find_pages`]).
+pub type ListPage = Vec<FileInfo>;
 
 /// Options for [`FileSystem::open_write`] and [`FileSystem::pipe_file`].
 #[derive(Debug, Clone, Default)]
@@ -170,6 +217,45 @@ pub trait ReadHandle: Send + Sync + fmt::Debug {
     /// at open ([`ReadHandle::current_size`] returns `Some`), `size` is the
     /// file's current size: data appended after open is returned.
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes>;
+
+    /// [`ReadHandle::read_at`] into caller memory: fill `dst` with the bytes
+    /// at `offset` and return how many were written, which is exactly
+    /// `min(dst.len(), size - offset)` (0 at/after EOF), under the same
+    /// rules as `read_at`. Bytes of `dst` past the returned count are
+    /// unspecified (a backend may have used them as scratch space).
+    ///
+    /// This is the path for destinations that already exist: a Python
+    /// `bytes`/`bytearray` being filled, a slice of a larger result buffer.
+    /// The default reads with `read_at` and copies once. Backends override
+    /// it to receive straight into `dst` (body chunks copied to their final
+    /// place as they arrive, decryption into the destination, `pread`),
+    /// which removes the intermediate buffer and its copy.
+    ///
+    /// On error, `dst` may be partly overwritten.
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        let data = self.read_at(offset, dst.len()).await?;
+        // A backend returning more than it was asked for breaks the
+        // `read_at` contract; never write past what the caller offered.
+        let n = data.len().min(dst.len());
+        dst[..n].copy_from_slice(&data[..n]);
+        Ok(n)
+    }
+
+    /// Whether [`ReadHandle::read_at_into`] is implemented natively, i.e.
+    /// receives into the destination without an intermediate buffer of the
+    /// whole request. `false` (the default) for the copying default.
+    ///
+    /// Readers use it to pick a strategy for a destination they only borrow
+    /// (which cannot be handed to spawned tasks): with a native
+    /// implementation they poll several `read_at_into` calls on disjoint
+    /// parts of the destination from one task; without one they keep
+    /// fetching owned buffers on separate tasks, where the backend's own CPU
+    /// work (assembly, decryption) runs in parallel, and copy at the end.
+    /// Return `true` when every `read_at_into` call fills the destination
+    /// without an intermediate buffer (not when only some reads do).
+    fn fills_caller_buffers(&self) -> bool {
+        false
+    }
 
     /// The file's current size, for handles whose reads are *not* pinned to
     /// the version observed at open (a local file being appended to), so
@@ -251,6 +337,39 @@ pub trait FileSystem: Send + Sync + fmt::Debug + 'static {
         find_bfs(self, path, opts).await
     }
 
+    /// [`FileSystem::ls`] as a stream of pages, for directories too large to
+    /// hold as one `Vec`: memory stays bounded by the page size as long as
+    /// the consumer keeps up, and the first entries are available after the
+    /// first server round trip.
+    ///
+    /// The pages together hold exactly the entries `ls` returns; their order
+    /// and sizes are the backend's (the protocol's own paging: 1000 keys on
+    /// S3, one QUERY_DIRECTORY / READDIR reply on SMB / SFTP). Empty pages
+    /// are allowed. An error ends the stream; pages already yielded stay
+    /// valid. Errors `ls` reports up front (`NotFound`) arrive as the first
+    /// item.
+    ///
+    /// The default yields the whole `ls` result as one page, so it is always
+    /// correct and never cheaper; backends with paged listings override it.
+    fn ls_pages<'a>(&'a self, path: &'a str) -> BoxStream<'a, Result<ListPage>> {
+        stream::once(async move { self.ls(path).await }).boxed()
+    }
+
+    /// [`FileSystem::find`] as a stream of pages (see
+    /// [`FileSystem::ls_pages`]). The pages together hold exactly the
+    /// entries `find` returns. Unlike `find`, the order is not specified:
+    /// sorting needs the whole result. Callers that need the sorted order
+    /// use `find`.
+    ///
+    /// The default yields the whole `find` result as one page.
+    fn find_pages<'a>(
+        &'a self,
+        path: &'a str,
+        opts: &'a FindOptions,
+    ) -> BoxStream<'a, Result<ListPage>> {
+        stream::once(async move { self.find(path, opts).await }).boxed()
+    }
+
     async fn exists(&self, path: &str) -> Result<bool> {
         match self.info(path).await {
             Ok(_) => Ok(true),
@@ -276,6 +395,31 @@ pub trait FileSystem: Send + Sync + fmt::Debug + 'static {
         let out = out?;
         closed?;
         Ok(out)
+    }
+
+    /// Read a byte range of a file and return, with the bytes, the file's
+    /// metadata as that same exchange reported it ([`RangeRead`]).
+    ///
+    /// This is the primitive for "read the start, then decide": a caller
+    /// that does not know the size asks for the first N bytes; if the file
+    /// is larger, `info` gives the full size and the version to pin, and
+    /// passing it as [`ReadOptions::known`] opens a handle for the rest
+    /// without a second metadata request and without reading the first
+    /// bytes again. Object stores override this with a single ranged GET
+    /// (the response carries the total size and the ETag / generation).
+    ///
+    /// `opts.version` selects a version as in [`FileSystem::open_read`];
+    /// `opts.known` may be used as described there.
+    ///
+    /// The default opens a handle, reads and closes, like
+    /// [`FileSystem::cat_file`].
+    async fn read_range(
+        &self,
+        path: &str,
+        range: ByteRange,
+        opts: &ReadOptions,
+    ) -> Result<RangeRead> {
+        read_range_via_handle(self, path, range, opts).await
     }
 
     /// Read many ranges of one file (fsspec `cat_ranges` for a single path).
@@ -495,6 +639,35 @@ pub trait FileSystem: Send + Sync + fmt::Debug + 'static {
     async fn close(&self) -> Result<()> {
         Ok(())
     }
+}
+
+/// Default [`FileSystem::read_range`] implementation: open a handle, read
+/// and close. Backends that override `read_range` fall back to it for the
+/// cases their single-request path does not cover.
+pub async fn read_range_via_handle<F: FileSystem + ?Sized>(
+    fs: &F,
+    path: &str,
+    range: ByteRange,
+    opts: &ReadOptions,
+) -> Result<RangeRead> {
+    let h = fs.open_read(path, opts).await?;
+    let r = range.resolve(h.size());
+    let out = if r.end > r.start {
+        h.read_at(r.start, (r.end - r.start) as usize).await
+    } else {
+        Ok(Bytes::new())
+    };
+    let closed = h.close().await;
+    let data = out?;
+    closed?;
+    // A handle whose size is not pinned may return fewer bytes than the
+    // size at open promised; `range` describes what was read.
+    let range = r.start..r.start + data.len() as u64;
+    Ok(RangeRead {
+        data,
+        range,
+        info: h.info().clone(),
+    })
 }
 
 /// Default [`ReadHandle::read_ranges`] implementation: clamp to size,

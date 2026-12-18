@@ -443,6 +443,75 @@ async fn range_bytes_handles_206_200_and_416() {
     assert_eq!(body.offset, n - 5);
 }
 
+/// `range_into` must select the same bytes as `range_bytes` for every
+/// status (206, 200 to a ranged GET, 416, a chunked body of unknown length)
+/// and every destination size (smaller than, equal to and larger than the
+/// selection), and must leave the connection reusable when it read the
+/// whole body.
+#[tokio::test]
+async fn range_into_matches_range_bytes() {
+    let (addr, _) = serve().await;
+    let c = client();
+    let d = data();
+    let n = d.len() as u64;
+    let ranges = [
+        ByteRange::Bounded { start: 10, end: 20 },
+        ByteRange::Bounded {
+            start: 0,
+            end: 10_000,
+        },
+        ByteRange::Bounded {
+            start: 9_990,
+            end: 20_000,
+        },
+        ByteRange::From(9_000),
+        ByteRange::Suffix(100),
+        ByteRange::Suffix(20_000),
+        ByteRange::Bounded { start: 0, end: 1 },
+        ByteRange::Bounded {
+            start: 20_000,
+            end: 30_000,
+        },
+        ByteRange::Full,
+    ];
+    for p in ["data", "norange", "chunked"] {
+        for r in ranges {
+            let w = r.resolve(n);
+            let want = &d[w.start as usize..w.end as usize];
+            for cap in [0usize, 1, want.len() / 2, want.len(), want.len() + 7] {
+                let url = format!("http://{addr}/{p}");
+                let dst = tokio::sync::Mutex::new(vec![0xEEu8; cap]);
+                let mut req = Request::get(&url).unwrap();
+                if r != ByteRange::Full {
+                    req = req.range(r);
+                }
+                let fill = c
+                    .send_with(req, |resp| {
+                        let dst = &dst;
+                        async move { resp.range_into(r, &mut dst.lock().await).await }
+                    })
+                    .await
+                    .unwrap_or_else(|e| panic!("{p} {r:?} cap {cap}: {e}"));
+                let dst = dst.into_inner();
+                let expect = want.len().min(cap);
+                assert_eq!(fill.len, expect, "{p} {r:?} cap {cap}");
+                assert_eq!(&dst[..expect], &want[..expect], "{p} {r:?} cap {cap}");
+                assert!(
+                    dst[expect..].iter().all(|b| *b == 0xEE),
+                    "{p} {r:?} cap {cap}: wrote past the reported length"
+                );
+                if expect > 0 {
+                    assert_eq!(fill.offset, w.start, "{p} {r:?} cap {cap}");
+                }
+                if p == "data" && r != ByteRange::Full {
+                    assert!(fill.ranged, "{p} {r:?} cap {cap}");
+                    assert_eq!(fill.total, Some(n), "{p} {r:?} cap {cap}");
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn request_bodies_are_sized_without_copies() {
     let (addr, _) = serve().await;
