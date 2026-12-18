@@ -379,11 +379,14 @@ async fn lost_put_blob_reply_is_retried_without_side_effects() {
     }
 }
 
-/// Create-only Put Blob whose reply is lost: the retry meets the blob the
-/// first attempt created and gets 409. Either answer is accepted (DST_PLAN
-/// section 14 decision 3); the blob must hold exactly the caller's bytes.
+// spec: none
+// fsfast's own rule (docs/DST_PLAN.md section 14, decision 3): a create-only
+// Put Blob whose reply is lost is not sent again, because the retry would meet
+// the blob the first attempt created and report the caller's own write as
+// `AlreadyExists`. The error says the outcome is unknown; the blob holds
+// exactly the caller's bytes.
 #[tokio::test]
-async fn lost_create_only_put_blob_is_ambiguous_but_applied_once() {
+async fn lost_create_only_put_blob_is_not_retried_and_never_already_exists() {
     for f in FAULTS {
         let w = World::new(&[]).await;
         w.fault("put_blob", 1, f);
@@ -391,10 +394,10 @@ async fn lost_create_only_put_blob_is_ambiguous_but_applied_once() {
         let r =
             w.fs.pipe_file("c/n", Bytes::from_static(b"mine"), &cn)
                 .await;
-        eprintln!("create-only Put Blob, {f:?}: {r:?}");
-        if let Err(e) = r {
-            assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{f:?}: {e}");
-        }
+        let e = r.expect_err("the reply was lost");
+        assert_ne!(e.kind(), ErrorKind::AlreadyExists, "{f:?}: {e}");
+        assert!(!e.is_retryable(), "{f:?}: {e}");
+        assert!(e.to_string().contains("unknown"), "{f:?}: {e}");
         assert_eq!(w.blob("n").as_deref(), Some(&b"mine"[..]), "{f:?}");
     }
 }

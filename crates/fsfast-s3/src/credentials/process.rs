@@ -11,9 +11,61 @@ use fsfast_core::{Error, ErrorKind, Result};
 use super::{Credentials, ProvideCredentials, credentials_from_json};
 use crate::profile::ProfileFiles;
 
-/// Split a command line like Python's `shlex.split` (POSIX mode, no
-/// comments), as botocore does for `credential_process`.
+/// Split a `credential_process` command line as botocore does on this system
+/// (`botocore.compat.compat_shell_split`).
 pub fn shell_split(s: &str) -> Result<Vec<String>> {
+    if cfg!(windows) {
+        windows_split(s)
+    } else {
+        posix_split(s)
+    }
+}
+
+/// The rules of the Windows C runtime: only spaces and tabs separate, only
+/// double quotes quote, and a backslash is an ordinary character (paths are
+/// full of them) unless a run of them ends at a double quote.
+fn windows_split(s: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    // `None` between words; a quoted empty word is `Some("")`.
+    let mut word: Option<String> = None;
+    let mut quoted = false;
+    let mut backslashes = 0usize;
+    for c in s.chars() {
+        if c == '\\' {
+            backslashes += 1;
+            word.get_or_insert_default().push(c);
+            continue;
+        }
+        let run = std::mem::take(&mut backslashes);
+        if c == '"' {
+            // Pairs of backslashes are one each; one left over escapes the
+            // quote.
+            let word = word.get_or_insert_default();
+            word.truncate(word.len() - run.div_ceil(2));
+            if run % 2 == 1 {
+                word.push('"');
+            } else {
+                quoted = !quoted;
+            }
+            continue;
+        }
+        if matches!(c, ' ' | '\t') && !quoted {
+            out.extend(word.take());
+        } else {
+            word.get_or_insert_default().push(c);
+        }
+    }
+    if quoted {
+        return Err(Error::invalid_input(
+            "credential_process: no closing quotation",
+        ));
+    }
+    out.extend(word);
+    Ok(out)
+}
+
+/// Python's `shlex.split` (POSIX mode, no comments).
+fn posix_split(s: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_word = false;
@@ -177,10 +229,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn splits_like_the_windows_c_runtime() {
+        // The rules and examples of "Parsing C++ command-line arguments"
+        // (Microsoft), which botocore's `_windows_shell_split` follows.
+        for (line, words) in [
+            (
+                r"C:\tools\helper.exe --profile dev",
+                &[r"C:\tools\helper.exe", "--profile", "dev"][..],
+            ),
+            (
+                r#""C:\Program Files\h.exe" a"#,
+                &[r"C:\Program Files\h.exe", "a"],
+            ),
+            (r#""a b c" d e"#, &["a b c", "d", "e"]),
+            (r#""ab\"c" "\\" d"#, &["ab\"c", "\\", "d"]),
+            (r#"a\\\b d"e f"g h"#, &[r"a\\\b", "de fg", "h"]),
+            (r#"a\\\"b c d"#, &[r#"a\"b"#, "c", "d"]),
+            (r#"a\\\\"b c" d e"#, &[r"a\\b c", "d", "e"]),
+            (r#"'a b' "" x\"#, &["'a", "b'", "", r"x\"]),
+            ("\ta\t  b ", &["a", "b"]),
+            ("", &[]),
+        ] {
+            assert_eq!(windows_split(line).unwrap(), words, "{line}");
+        }
+        assert!(windows_split(r#""open"#).is_err());
+        assert!(windows_split(r#""open\""#).is_err());
+    }
+
+    #[test]
     fn splits_like_shlex() {
-        assert_eq!(shell_split("a b  c").unwrap(), vec!["a", "b", "c"]);
+        assert_eq!(posix_split("a b  c").unwrap(), vec!["a", "b", "c"]);
         assert_eq!(
-            shell_split(r#"/bin/helper --profile 'my profile' "x \"y\" \$z" a\ b"#).unwrap(),
+            posix_split(r#"/bin/helper --profile 'my profile' "x \"y\" \$z" a\ b"#).unwrap(),
             vec![
                 "/bin/helper",
                 "--profile",
@@ -189,10 +269,10 @@ mod tests {
                 "a b"
             ]
         );
-        assert_eq!(shell_split(r#""a\b""#).unwrap(), vec![r"a\b"]);
-        assert_eq!(shell_split("''").unwrap(), vec![""]);
-        assert!(shell_split("'open").is_err());
-        assert!(shell_split("").unwrap().is_empty());
+        assert_eq!(posix_split(r#""a\b""#).unwrap(), vec![r"a\b"]);
+        assert_eq!(posix_split("''").unwrap(), vec![""]);
+        assert!(posix_split("'open").is_err());
+        assert!(posix_split("").unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -220,11 +300,13 @@ mod tests {
         assert_eq!(c.session_token(), Some("T"));
         assert!(c.expiry().is_some());
 
-        let e = ProcessProvider::run("sh -c 'echo nope >&2; exit 3'")
+        // Double quotes group on every system.
+        let e = ProcessProvider::run(r#"sh -c "echo nope >&2; exit 3""#)
             .await
             .unwrap_err();
         assert!(e.to_string().contains("nope"), "{e}");
-        let e = ProcessProvider::run(r#"sh -c 'echo {\"Version\": 2}'"#)
+        std::fs::write(&script, "echo '{\"Version\": 2}'\n").unwrap();
+        let e = ProcessProvider::run(&format!("sh \"{}\"", script.display()))
             .await
             .unwrap_err();
         assert!(e.to_string().contains("Unsupported version"), "{e}");

@@ -1111,6 +1111,7 @@ dependencies = [
  "fastrand",
  "fsfast-core",
  "fsfast-engine",
+ "fsfast-testkit",
  "futures",
  "parking_lot",
  "proptest",
@@ -1118,6 +1119,19 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "fsfast-ftp"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "fsfast-core",
+ "fsfast-testkit",
+ "proptest",
+ "tokio",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -3615,6 +3629,10 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "spec-coverage"
+version = "0.1.0"
 
 [[package]]
 name = "spki"

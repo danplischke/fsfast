@@ -403,7 +403,11 @@ pub(crate) async fn tree_connect(
     let sec = Security {
         session: Some(crypto.clone()),
         encrypt: crypto.encrypt_all,
-        force_sign: false,
+        // [MS-SMB2] 3.2.4.2.4: on 3.1.1 the TREE_CONNECT of an authenticated
+        // session is signed (unless encrypted) whether or not the session
+        // requires signing; 3.3.5.7 has the server disconnect otherwise.
+        // Guest and anonymous sessions have no key and stay unsigned.
+        force_sign: conn.neg().dialect == Dialect::SMB_3_1_1,
     };
     let raw = call(conn, &req, crypto.session_id, 0, &sec).await?;
     let share_path = format!("/{share}");
@@ -436,9 +440,10 @@ pub(crate) async fn tree_connect(
     })
 }
 
-/// FSCTL_VALIDATE_NEGOTIATE_INFO ([MS-SMB2] §3.2.5.14.12), required for
-/// 3.0 and 3.0.2 on signed sessions: detects a man in the middle that
-/// downgraded the NEGOTIATE.
+/// FSCTL_VALIDATE_NEGOTIATE_INFO ([MS-SMB2] §3.2.5.5, §3.2.5.14.12),
+/// required on every connection below 3.1.1 of a client that offers a 3.x
+/// dialect: detects a man in the middle that downgraded the NEGOTIATE, to
+/// 3.0 as well as to 2.x.
 pub(crate) async fn validate_negotiate(
     conn: &Connection,
     crypto: &Arc<SessionCrypto>,

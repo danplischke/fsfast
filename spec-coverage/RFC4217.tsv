@@ -1,0 +1,58 @@
+# id	quote	status	note
+RFC4217:1:1	it is understood that the Client and Server MAY actually be using SSL if they are so configured	not-applicable	rustls has no SSL 2/3; TLS 1.2 and 1.3 only (plan 6.9).
+RFC4217:4:1	The server listens on the normal FTP control port {FTP-PORT} and the session initiation is not secured at all.	planned	step 7: TLS; explicit TLS: the 220 greeting is read in clear on the normal port; implicit TLS is out of scope.
+RFC4217:4:2	the AUTH command is sent and the server MAY then allow TLS negotiation to take place	planned	step 7: TLS; the handshake starts only after a positive reply to AUTH.
+RFC4217:4.1:1	it SHOULD, in accordance with [RFC-2228], send the AUTH command with the parameter requesting TLS	planned	step 7: TLS; AUTH TLS.
+RFC4217:4.1:2	A client that receives an AUTH rejection MAY choose to continue with the session unprotected if it so desires.	planned	step 7: TLS; the MAY is not taken: with tls=True a refused AUTH is an error and nothing else is sent in clear.
+RFC4217:4.2:1	is the server response to an 'AUTH TLS' command that it will honour	planned	step 7: TLS; the ClientHello is sent after the complete 234 reply and not before.
+RFC4217:4.2:2	This document does not use the ADAT command and so the '334' reply is incorrect.	planned	step 7: TLS; a 334 to AUTH TLS is a Protocol error; no ADAT.
+RFC4217:4.2:3	the USER command MUST still be issued by the client	planned	step 7: TLS; USER follows the handshake always.
+RFC4217:4.2:4	the user must reauthorize (that is, reissue some or all of the USER, PASS, and ACCT commands) following an AUTH command	planned	step 7: TLS; login (USER, PASS, ACCT) happens only after AUTH; nothing is sent before AUTH.
+RFC4217:4.2:5	all other transfer parameters (other than the AUTH parameter) must be reset, almost as if a REIN command was issued	planned	step 7: TLS; no parameter is set before AUTH; TYPE and the rest are sent after login, so no state is carried across AUTH.
+RFC4217:5:1	the CCC command would be issued to return to a plaintext socket state	not-applicable	CCC is out of scope (plan section 2): the control connection stays protected.
+RFC4217:6:1	it MUST advertise supported AUTH, PBSZ, and PROT commands in the reply	planned	step 7: TLS; the FEAT decoder reads these lines; AUTH TLS is sent before FEAT and is not gated on them (plan 6.9: FEAT once, after login, on the protected channel).
+RFC4217:6:2	the AUTH command should have a reply that identifies 'TLS' as one of the possible parameters to AUTH	planned	step 7: TLS; the AUTH feature line carries parameters; parsed as label and parameters.
+RFC4217:7:1	The client obtains a port; sends the port number to the server; the server connects to the client.	not-applicable	Active mode is out of scope.
+RFC4217:7:2	For i) and ii), the FTP client MUST be the TLS client and the FTP server MUST be the TLS server.	planned	step 7: TLS; we connect (passive mode) and send the ClientHello on every data connection.
+RFC4217:7:3	this is explicitly excluded in the security extensions document [RFC-2228] and in this document	not-applicable	Server to server transfers are not implemented.
+RFC4217:8:1	The mechanism name for negotiating TLS is the character string identified in {TLS-PARM}.	planned	step 7: TLS; AUTH TLS; never AUTH SSL or TLS-C.
+RFC4217:8:2	the PBSZ command, followed by the PROT command sequence, MUST be used	planned	step 7: TLS; PBSZ 0 then PROT P on every control connection.
+RFC4217:8:3	The data connection state MAY be modified by the client issuing the PROT command	not-applicable	The level is set once to P per control connection and never changed.
+RFC4217:9:1	the security of subsequent data connections MUST be at that level until another PROT command is issued and accepted	planned	step 7: TLS; after 200 to PROT P a data connection that is not protected is never used (plan 6.9).
+RFC4217:9:2	the PROT command MUST be preceded by a PBSZ command	planned	step 7: TLS; order PBSZ, PROT.
+RFC4217:9:3	a PBSZ command MUST be preceded by a successful security data exchange	planned	step 7: TLS; PBSZ only after the handshake has completed.
+RFC4217:9:4	only Private (use TLS) and Clear (don't use TLS) are used	planned	step 7: TLS; only PROT P is sent; S and E never.
+RFC4217:9:5	With 'Clear' protection level, the data connection is made without TLS.	not-applicable	PROT C is out of scope: tls=True always asks for P.
+RFC4217:9:6	a TLS negotiation must take place on the data connection to the satisfaction of the Client and Server prior to any data being transmitted over the connection	planned	step 7: TLS; handshake (resumed from the control session) before the first byte of file data; a refused PROT P is an error.
+RFC4217:9:7	the PBSZ command MUST still be issued, but must have a parameter of '0'	planned	step 7: TLS; PBSZ 0.
+RFC4217:9:8	The initial state of the data connection MUST be 'Clear'	planned	step 7: TLS; Private is never assumed: PROT P is sent and must be answered 200 before the first data connection.
+RFC4217:10.2:1	The reply to indicate that the PROT setting is incorrect is '521 data connection cannot be opened with this PROT setting'	planned	step 7: TLS; error mapping of 521 to a transfer command. Server view; the plan's 6.8 table has no 521 row yet.
+RFC4217:10.2:2	follow the '150' command with a '522' reply, which indicates that the TLS negotiation failed or was unacceptable	planned	step 7: TLS; 522 after 150 is ConnectionFailed and the message names session reuse (plan 6.8).
+RFC4217:10.2:3	It is reasonable for the server to insist that the data connection uses a TLS cached session.	planned	step 7: TLS; data connections resume the control connection's session (plan 6.9, spike of step 1).
+RFC4217:10.2:4	This has an important impact on client design	planned	step 7: TLS; per control connection session store shared with its data connections.
+RFC4217:10.3:1	clients SHOULD be flexible enough to manage the securing of a session at the appropriate time	planned	step 7: TLS; becomes a deviation (owner, 2026-12-18): the order AUTH, PBSZ, PROT, USER is fixed (plan 6.9), as in ftplib.
+RFC4217:10.3:2	the client will need to ensure that the negotiations are all completed satisfactorily and will need to be able to sensibly inform the user	planned	step 7: TLS; a refused AUTH, PBSZ or PROT is an error that names the command and the reply.
+RFC4217:10.3:3	Clients SHOULD be coded in such a manner as to allow the timing of the AUTH, PBSZ, and PROT commands to be flexible and dictated by the server.	planned	step 7: TLS; becomes a deviation (owner, 2026-12-18): the order AUTH, PBSZ, PROT, USER is fixed (plan 6.9), see row 10.3:4.
+RFC4217:10.3:4	A client MUST allow a user to override the timing of these commands to suit a specific server.	planned	step 7: TLS; becomes a deviation (owner, 2026-12-18): the order AUTH, PBSZ, PROT, USER is fixed (plan 6.9), with no option to override it.
+RFC4217:10.3:5	a client SHOULD NOT insist on sending the AUTH as the first command in a session, nor should it insist on issuing a PBSZ/PROT pair directly after the AUTH	planned	step 7: TLS; becomes a deviation (owner, 2026-12-18): the order AUTH, PBSZ, PROT, USER is fixed (plan 6.9), so AUTH comes first and PBSZ/PROT directly after the handshake.
+RFC4217:10.3:6	the client should issue an unprotected QUIT command to end the session	planned	step 7: TLS; when the handshake did not start. The plan does not say what is sent on a failed negotiation.
+RFC4217:10.3:7	the client should issue a protected QUIT command to end the session	planned	step 7: TLS; when the session is up but refused by us. With rustls a certificate failure aborts the handshake, so this state may not arise.
+RFC4217:10.3:8	the client should simply drop the control connection	planned	step 7: TLS; a handshake failure (bad certificate unless tls_verify=False) closes the socket and nothing more is sent.
+RFC4217:10.4:1	a client will need to have commands that will allow the user to switch the protection level of the data connection dynamically	not-applicable	A library with tls=True always uses PROT P; no switching and no clear-first policy.
+RFC4217:10.4:2	a refusal by the server to accept a particular data transfer should not be read by the client as a refusal to accept that data protection level completely	planned	step 7: TLS; a 521/522 fails that operation; the connection and the pool keep PROT P.
+RFC4217:10.4:3	the TLS authentication of the client should be an authentication of a user on the client host	not-applicable	Client certificates are not in the plan's options.
+RFC4217:12.1:1	The order of the PBSZ/PROT pair and the USER/PASS pair (with respect to each other) is not important	planned	step 7: TLS; we send PBSZ/PROT before USER (plan 6.9), as the diagram does.
+RFC4217:12.1:2	The server would indicate this by issuing a '232' reply to the USER command	tested	232 to USER is a completed login. The plan does not mention 232.
+RFC4217:12.5:1	the connect()/accept() function is performed prior to the receipt of the reply from the STOR command	planned	step 4: reads, step 5: writes; the data connection is connected before the 150 is awaited.
+RFC4217:12.7:1	TLSneg() <---------> TLSneg()	planned	step 7: TLS; the data connection handshake follows the 150 in the diagram; plan 5.2: the data connection starts with a ClientHello.
+RFC4217:12.7:2	TLSshutdown() -------> TLSshutdown()	planned	step 7: TLS; an upload ends with our close_notify before the socket is closed. The only place the text speaks of closing the data TLS session; it states no rule for the receiving side (plan 6.9: a missing close_notify on a download is not an error).
+RFC4217:13:1	the TLS session(s) MUST be cleared and the control and data connections revert to unprotected, clear communications	not-applicable	REIN is not sent.
+RFC4217:14:1	the server SHOULD NOT rely on the use of SIGURG to process input on the control channel during data transfers	not-applicable	Server requirement.
+RFC4217:14:2	The client MUST send all data, including Telnet commands, across the TLS session.	planned	step 7: TLS; ABOR goes through the TLS session as a plain command line; no urgent data, no bytes outside TLS after the handshake.
+RFC4217:15.1.1:1	it is recommended that certificates used for server authentication of the TLS session contain the server identification information in a similar manner to those used for http servers	planned	step 7: TLS; the certificate is verified against the host name as for HTTPS (rustls-platform-verifier), unless tls_verify=False.
+RFC4217:15.1.1:2	It is strongly recommended that the certificate used for server authentication of Data connections be the same certificate as that used for the corresponding Control connection.	planned	step 7: TLS; data connections use the control connection's server name and resume its session, which binds them to the same server identity.
+RFC4217:15.1.2:1	it is strongly recommended that the certificate used for client authentication of Data connections be the same certificate as that used for the corresponding Control connection	not-applicable	Client certificates are not in the plan's options.
+RFC4217:16:1	The port assigned to the FTP control connection is 21.	planned	step 3: control connection; default port 21, also with tls=True (no implicit TLS port).
+RFC4217:17:1	the client MUST use 'TLS'	planned	step 7: TLS; the AUTH parameter is TLS.
+RFC4217:17:2	the server SHOULD accept 'TLS-C' as a synonym for 'TLS'	not-applicable	Server requirement; TLS-C is never sent.
+RFC4217:18:1	the ability of the server to refuse to have a complete TLS negotiation for each and every data connection	planned	step 7: TLS; session resumption on data connections is required, not optional (plan section 2).

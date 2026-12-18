@@ -179,7 +179,7 @@ pub(crate) fn stat_of(meta: &Metadata) -> Stat {
 /// falling back to the 64-bit file index when the id is zero, and
 /// `nNumberOfLinks`. `None` if the handle cannot be queried.
 #[cfg(windows)]
-fn file_ids(file: &File) -> Option<(u128, u64)> {
+pub(crate) fn file_ids(file: &File) -> Option<(u128, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,

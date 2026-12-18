@@ -18,6 +18,7 @@ use fsfast_core::{ByteRange, ErrorKind, FileSystem, Options, Value, WriteMode, W
 use fsfast_s3::encode::url_decode_plus;
 use fsfast_s3::profile::Env;
 use fsfast_s3::{S3FileSystem, S3Options};
+use fsfast_testkit::ledger;
 use parking_lot::Mutex;
 
 #[derive(Debug, Clone)]
@@ -1499,25 +1500,63 @@ async fn lost_put_object_response_is_retried_without_side_effects() {
     }
 }
 
-/// A create-only `PutObject` whose response was lost is retried; the retry
-/// meets the object the first attempt created and is refused with 412. The
-/// caller may see `AlreadyExists` for its own write (documented ambiguity,
-/// DST_PLAN section 14 decision 3), but the object must hold exactly the
-/// caller's bytes either way.
+// spec: none
+// fsfast's own rule (docs/DST_PLAN.md section 14, decision 3): a create-only
+// write is retried only when the service refused it. After a lost response
+// nobody knows whether the object was created, and a retry would meet it
+// and report the caller's own write as `AlreadyExists`: to a caller using
+// the write as a lock, that is losing a lock it holds. So the write is sent
+// once and the error says the outcome is unknown.
 #[tokio::test]
-async fn lost_create_only_put_is_ambiguous_but_applied_once() {
+async fn lost_create_only_put_is_not_retried_and_never_already_exists() {
     for how in LOST {
         let f = fake().await;
         let fs = s3(&f, &[("probe_conditional_writes", false.into())]);
         let cn = WriteOptions::default().with_mode(WriteMode::CreateNew);
         f.lost.lock().push(("PutObject", 1, how));
-        let r = fs.pipe_file("b/c", Bytes::from_static(b"mine"), &cn).await;
-        eprintln!("create-only PutObject, {how:?}: {r:?}");
-        if let Err(e) = r {
-            assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{how:?}: {e}");
-        }
+        let e = fs
+            .pipe_file("b/c", Bytes::from_static(b"mine"), &cn)
+            .await
+            .expect_err("the response was lost");
+        assert_ne!(e.kind(), ErrorKind::AlreadyExists, "{how:?}: {e}");
+        assert!(!e.is_retryable(), "{how:?}: {e}");
+        assert!(e.to_string().contains("unknown"), "{how:?}: {e}");
+        assert_eq!(f.requests("PutObject").len(), 1, "{how:?}");
         assert_eq!(f.store.lock().objects["b/c"].0, b"mine", "{how:?}");
+
+        // The same through a write handle.
+        let f = fake().await;
+        let fs = s3(&f, &[("probe_conditional_writes", false.into())]);
+        f.lost.lock().push(("PutObject", 1, how));
+        let mut w = fs.open_write("b/c", &cn).await.unwrap();
+        w.write(Bytes::from_static(b"mine")).await.unwrap();
+        let e = w.close().await.expect_err("the response was lost");
+        assert_ne!(e.kind(), ErrorKind::AlreadyExists, "{how:?}: {e}");
+        assert_eq!(f.requests("PutObject").len(), 1, "{how:?}");
     }
+}
+
+// spec: none
+// The other half of the rule: a throttle is the service refusing the
+// request (429, or S3's 503 `SlowDown`), so nothing was created and the
+// write is retried like any other. A real conflict is still reported.
+#[tokio::test]
+async fn throttled_create_only_put_is_retried() {
+    let f = fake().await;
+    let fs = s3(&f, &[("probe_conditional_writes", false.into())]);
+    let cn = WriteOptions::default().with_mode(WriteMode::CreateNew);
+    f.faults.lock().push(("PutObject", 1, 503, "SlowDown"));
+    fs.pipe_file("b/c", Bytes::from_static(b"mine"), &cn)
+        .await
+        .unwrap();
+    assert_eq!(f.requests("PutObject").len(), 2);
+    assert_eq!(f.store.lock().objects["b/c"].0, b"mine");
+    let e = fs
+        .pipe_file("b/c", Bytes::from_static(b"other"), &cn)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{e}");
+    assert_eq!(f.store.lock().objects["b/c"].0, b"mine");
 }
 
 #[tokio::test]
@@ -1722,6 +1761,261 @@ async fn reads_cut_mid_body_return_exact_bytes() {
             .unwrap();
         let got = h.read_at(1 << 20, 100_000).await.unwrap();
         assert_eq!(got, big.slice((1 << 20)..(1 << 20) + 100_000), "{how:?}");
+    }
+}
+
+/// `read_range` is one GET that returns the bytes and the object's
+/// metadata; that metadata, passed back as `ReadOptions::known`, opens a
+/// handle without a HEAD, pinned to the version the GET saw.
+#[tokio::test]
+async fn read_range_is_one_get_and_its_info_opens_without_a_head() {
+    use fsfast_core::ReadOptions;
+    let f = fake().await;
+    let fs = s3(&f, &[("request_size", Value::Int(1 << 20))]);
+    let w = WriteOptions::default();
+    let big = Bytes::from((0..(5u32 << 20) + 7).map(|i| i as u8).collect::<Vec<_>>());
+    fs.pipe_file("b/big", big.clone(), &w).await.unwrap();
+    let etag = etag_of(&big);
+    let head_info = fs.info("b/big").await.unwrap();
+    f.clear();
+
+    // A bounded range: one GET, no HEAD, full size and ETag in the info.
+    let r = fs
+        .read_range(
+            "b/big",
+            ByteRange::Bounded {
+                start: 10,
+                end: 1000,
+            },
+            &ReadOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.ops(), vec!["GetObject"]);
+    ledger::gate("s3.read_range.small.requests", f.ops().len() as u64);
+    assert_eq!(r.range, 10..1000);
+    assert_eq!(r.data, big.slice(10..1000));
+    assert_eq!(r.info.size, big.len() as u64);
+    assert_eq!(r.info.version.as_deref(), Some(etag.as_str()));
+    assert_eq!(r.info, head_info, "the info of a GET is the info of a HEAD");
+
+    // Open from that info: no request at all, and reads are pinned.
+    f.clear();
+    let h = fs
+        .open_read("b/big", &ReadOptions::default().with_known(r.info.clone()))
+        .await
+        .unwrap();
+    assert!(f.ops().is_empty(), "known info must replace the HEAD");
+    ledger::gate("s3.open_read.known.requests", f.ops().len() as u64);
+    assert_eq!(h.size(), big.len() as u64);
+    let tail = h.read_at(1000, big.len() - 1000).await.unwrap();
+    assert_eq!(tail, big.slice(1000..));
+    let gets = f.requests("GetObject");
+    assert!(!gets.is_empty());
+    assert!(gets.iter().all(|g| g.h("if-match") == Some(etag.as_str())));
+    assert!(f.requests("HeadObject").is_empty());
+
+    // Suffix and clamped ranges resolve against the real size.
+    f.clear();
+    let r = fs
+        .read_range("b/big", ByteRange::Suffix(9), &ReadOptions::default())
+        .await
+        .unwrap();
+    let n = big.len() as u64;
+    assert_eq!(
+        (r.range.clone(), &r.data[..]),
+        (n - 9..n, &big[big.len() - 9..])
+    );
+    let r = fs
+        .read_range(
+            "b/big",
+            ByteRange::Bounded {
+                start: n - 4,
+                end: n + 100,
+            },
+            &ReadOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.range.clone(), &r.data[..]),
+        (n - 4..n, &big[big.len() - 4..])
+    );
+    assert_eq!(f.ops(), vec!["GetObject", "GetObject"]);
+
+    // The whole object: first part, then the rest pinned to it. No HEAD,
+    // and no byte is requested twice.
+    f.clear();
+    let r = fs
+        .read_range("b/big", ByteRange::Full, &ReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(r.range, 0..n);
+    assert_eq!(r.data, big);
+    assert!(f.requests("HeadObject").is_empty());
+    let gets = f.requests("GetObject");
+    assert_eq!(gets.len(), 6);
+    assert!(gets[0].h("if-match").is_none());
+    assert!(
+        gets[1..]
+            .iter()
+            .all(|g| g.h("if-match") == Some(etag.as_str()))
+    );
+    let mut asked: Vec<(u64, u64)> = gets
+        .iter()
+        .map(|g| {
+            let r = g.h("range").unwrap().trim_start_matches("bytes=");
+            let (a, b) = r.split_once('-').unwrap();
+            (a.parse().unwrap(), b.parse::<u64>().unwrap() + 1)
+        })
+        .collect();
+    asked.sort();
+    assert_eq!(asked[0].0, 0);
+    assert!(asked.windows(2).all(|w| w[0].1 == w[1].0), "{asked:?}");
+    assert!(asked.last().unwrap().1 >= n);
+
+    // Empty and missing objects take the generic path and behave like it.
+    fs.pipe_file("b/empty", Bytes::new(), &w).await.unwrap();
+    let r = fs
+        .read_range("b/empty", ByteRange::Full, &ReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!((r.range, r.data.len(), r.info.size), (0..0, 0, 0));
+    let e = fs
+        .read_range("b/nope", ByteRange::Full, &ReadOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NotFound);
+}
+
+/// Known metadata that is stale must not be trusted silently: the handle's
+/// first read fails with `PreconditionFailed`, as for an object replaced
+/// after a real open. Metadata that cannot pin (no ETag, unpinned open,
+/// another path, a directory) is ignored and the HEAD is sent.
+#[tokio::test]
+async fn stale_or_unpinnable_known_info_is_never_trusted() {
+    use fsfast_core::{FileInfo, ReadOptions};
+    let f = fake().await;
+    let fs = s3(&f, &[]);
+    let w = WriteOptions::default();
+    fs.pipe_file("b/k", Bytes::from_static(b"version one"), &w)
+        .await
+        .unwrap();
+    let old = fs.info("b/k").await.unwrap();
+    fs.pipe_file("b/k", Bytes::from_static(b"version 2!!"), &w)
+        .await
+        .unwrap();
+
+    f.clear();
+    let h = fs
+        .open_read("b/k", &ReadOptions::default().with_known(old.clone()))
+        .await
+        .unwrap();
+    assert!(f.ops().is_empty());
+    let e = h.read_at(0, 11).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::PreconditionFailed);
+    let mut dst = [0u8; 11];
+    let e = h.read_at_into(0, &mut dst).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::PreconditionFailed);
+
+    let mut no_etag = old.clone();
+    no_etag.version = None;
+    let ignored = [
+        ("no etag", ReadOptions::default().with_known(no_etag)),
+        (
+            "unpinned",
+            ReadOptions {
+                pin_version: false,
+                ..ReadOptions::default()
+            }
+            .with_known(old.clone()),
+        ),
+        (
+            "other path",
+            ReadOptions::default().with_known(FileInfo {
+                name: "b/other".into(),
+                ..old.clone()
+            }),
+        ),
+        (
+            "directory",
+            ReadOptions::default().with_known(FileInfo::directory("b/k")),
+        ),
+    ];
+    for (what, opts) in ignored {
+        f.clear();
+        let h = fs.open_read("b/k", &opts).await.unwrap();
+        assert_eq!(f.ops(), vec!["HeadObject"], "{what}");
+        assert_eq!(
+            &h.read_at(0, 11).await.unwrap()[..],
+            b"version 2!!",
+            "{what}"
+        );
+    }
+}
+
+/// `read_at_into` returns the bytes `read_at` returns, through the same
+/// pinned GETs, for single-request and parallel reads, at EOF, and when a
+/// response is cut mid-body (the retry fills the destination again).
+#[tokio::test]
+async fn read_at_into_fills_the_destination_like_read_at() {
+    use fsfast_core::ReadOptions;
+    let f = fake().await;
+    let fs = s3(&f, &[("request_size", Value::Int(1 << 20))]);
+    let w = WriteOptions::default();
+    let big = Bytes::from(
+        (0..(5u32 << 20) + 7)
+            .map(|i| (i * 7) as u8)
+            .collect::<Vec<_>>(),
+    );
+    fs.pipe_file("b/big", big.clone(), &w).await.unwrap();
+    let h = fs
+        .open_read("b/big", &ReadOptions::default())
+        .await
+        .unwrap();
+    assert!(h.fills_caller_buffers());
+    let n = big.len();
+    let cases = [
+        (0usize, 10usize),
+        (5, 1 << 20),
+        (100, (2 << 20) + 1),
+        (0, n),
+        (n - 3, 100),
+        (n, 10),
+        (n + 5, 10),
+        (7, 0),
+    ];
+    for (off, len) in cases {
+        f.clear();
+        let want = h.read_at(off as u64, len).await.unwrap();
+        let plain = f.requests("GetObject").len();
+        f.clear();
+        let mut dst = vec![0xEEu8; len];
+        let got = h.read_at_into(off as u64, &mut dst).await.unwrap();
+        assert_eq!(got, want.len(), "offset {off} len {len}");
+        assert_eq!(&dst[..got], &want[..], "offset {off} len {len}");
+        assert!(
+            dst[got..].iter().all(|b| *b == 0xEE),
+            "offset {off} len {len}"
+        );
+        assert_eq!(
+            f.requests("GetObject").len(),
+            plain,
+            "offset {off} len {len}"
+        );
+        assert!(
+            f.requests("GetObject")
+                .iter()
+                .all(|g| g.h("if-match").is_some()),
+            "offset {off} len {len}"
+        );
+    }
+    for how in [Lost::BeforeResponse, Lost::MidBody] {
+        f.lost.lock().push(("GetObject", 1, how));
+        let mut dst = vec![0u8; 300_000];
+        let got = h.read_at_into(1 << 20, &mut dst).await.unwrap();
+        assert_eq!(got, dst.len(), "{how:?}");
+        assert_eq!(&dst[..], &big[(1 << 20)..(1 << 20) + 300_000], "{how:?}");
     }
 }
 

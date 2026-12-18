@@ -122,8 +122,13 @@ async fn extension_on_the_real_disk() {
     let lmd = symlink_metadata(&link).await.unwrap();
     assert_eq!(lmd.kind(), FileKind::Symlink);
     // Linux reports a symlink's own permission bits as 0o777 (umask
-    // does not apply); MemLocalIo models the same.
-    assert_eq!(lmd.unix_mode(), Some(0o777));
+    // does not apply); MemLocalIo models the same. macOS and the BSDs give
+    // a link bits of its own, cut by the umask like a file's.
+    if cfg!(target_os = "linux") {
+        assert_eq!(lmd.unix_mode(), Some(0o777));
+    } else {
+        assert!(lmd.unix_mode().is_some());
+    }
     assert_eq!(metadata(&link).await.unwrap().kind(), FileKind::File);
 
     // Exclusive creation with a mode (the profile store's temp files).

@@ -1,0 +1,6 @@
+# Test code may use `unwrap`, `expect` and indexing: a panic there is a test
+# failure, which is what a test is for. Production code of crates that take
+# the workspace lints may not (Cargo.toml, [workspace.lints.clippy]).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true

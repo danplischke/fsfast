@@ -237,6 +237,10 @@ mod tests {
     use proptest::prelude::*;
     use reqwest::header::HeaderValue;
 
+    // spec: RFC9110:14.4:1, RFC9110:14.4:2
+    // RFC 9110, 14.4 "Content-Range": `bytes */N` in a 416 carries the
+    // current length; a value whose last-pos is below its first-pos, or
+    // whose complete-length does not exceed its last-pos, is invalid.
     #[test]
     fn content_range_forms() {
         assert_eq!(

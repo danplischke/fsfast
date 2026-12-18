@@ -1,0 +1,9 @@
+# id	quote	status	note
+RFC9110:8.8.3.2:1	two entity tags are equivalent if both are not weak and their opaque-tags match character-by-character	tested	Only a strong ETag is used as a pin.
+RFC9110:13.1.1:1	An origin server MUST use the strong comparison function when comparing entity tags for If-Match	tested	Client side: a weak ETag is never sent in If-Match, it could not match.
+RFC9110:13.1.1:2	the origin server MAY indicate that the conditional request failed by responding with a 412 (Precondition Failed) status code	tested	A 412 to a pinned read is PreconditionFailed.
+RFC9110:14.1.2:1	If the selected representation is shorter than the specified suffix-length, the entire representation is used.	tested	
+RFC9110:14.2:1	A server MAY ignore the Range header field.	tested	A 200 to a ranged GET is cut to the requested window or adopted as the whole file.
+RFC9110:14.4:1	The complete-length in a 416 response indicates the current length of the selected representation.	tested	
+RFC9110:14.4:2	The recipient of an invalid Content-Range MUST NOT attempt to recombine the received content with a stored representation.	tested	An invalid Content-Range does not parse, so the response is a protocol error.
+RFC9110:15.3.7:1	the client can still understand a response that only partially satisfies its range request	tested	Reads ask again for the remainder.

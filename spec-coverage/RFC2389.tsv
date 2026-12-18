@@ -1,0 +1,23 @@
+# id	quote	status	note
+RFC2389:2.2:1	any reply to any FTP command (including QUIT) may be of the multiline format	tested	Control connection; the reply decoder accepts a multi-line reply to every command.
+RFC2389:3:1	must expect to see, in FEAT command responses, unknown features listed	tested	Unknown feature lines are kept and are not an error.
+RFC2389:3.1:1	The FEAT command consists solely of the word	tested	The command encoder sends FEAT and CRLF.
+RFC2389:3.1:2	It has no parameters or arguments.	tested	Sent without argument.
+RFC2389:3.2:1	it will respond to the FEAT command with a 500 or 502 reply	tested	500 or 502 means an empty feature set, not an error.
+RFC2389:3.2:2	Errors in the command syntax, such as giving parameters, will result in a 501 reply.	tested	We send no parameters, so a 501 is handled as the error-response alternative of feat-response.
+RFC2389:3.2:3	SHOULD respond with the "no-features" 211 reply	tested	A single-line 211 is an empty feature set.
+RFC2389:3.2:4	a 500 or 502 reply MAY also be used	tested	500/502 and the single-line 211 give the same empty feature set.
+RFC2389:3.2:5	exactly one response line is required and permitted	tested	The decoder tells the one-line 211 from the multi-line listing.
+RFC2389:3.2:6	Text on the first line of the reply is free form, and not interpreted	tested	The text after 211- is ignored.
+RFC2389:3.2:7	The syntax of other reply lines is precisely defined, and if present, MUST be exactly as specified.	tested	Decoder for the feature-listing grammar.
+RFC2389:3.2:8	feature = feature-label [ SP feature-parms ]	tested	A line is split at the first space into label and parameters (needed for MLST facts and AUTH TLS).
+RFC2389:3.2:9	each feature line in the feature-listing begins with a single space. That space is not optional, nor does it indicate general white space.	tested	The leading space is stripped, exactly one.
+RFC2389:3.2:10	Each extension supported must be listed on a separate line	tested	One feature per line.
+RFC2389:3.2:11	The feature-label and feature-parms are nominally case sensitive	tested	The labels we look up (MLST, SIZE, MDTM, REST, EPSV, AUTH, PBSZ, PROT, UTF8) are defined case-independently and are compared without regard to case.
+RFC2389:3.2:12	support for the FEAT command is indicated by return of a reply other than a 500 or 502 reply	tested	Any 211 marks FEAT as supported.
+RFC2389:3.2:13	The order in which the features are returned is of no importance	tested	Lookup by label, order ignored.
+RFC2389:3.2:14	it can assume that the only extensions the server supports are those that are listed in the FEAT response	planned	step 3: listings and metadata; with a 211 listing, a feature that is absent (MLST) is not tried.
+RFC2389:3.2:15	an error response to the FEAT command does not necessarily imply that those extensions are not supported	tested	An error reply leaves every extension unknown, not refused.
+RFC2389:3.2:16	User-PIs should test for such extensions individually if an error response has been received to the FEAT command.	planned	step 3: listings and metadata; without FEAT, MLSD, SIZE and MDTM are tried once and the outcome is remembered.
+RFC2389:4:1	The OPTS command MUST be implemented whenever the FEAT command is implemented.	tested	`OPTS MLST` is sent once per control connection when the server withholds type, size or modify (plan 6.5); this row is why a server with FEAT can be expected to accept it.
+RFC2389:4:2	opts = opts-cmd SP command-name	tested	`OPTS MLST` is sent once per control connection when the server withholds type, size or modify (plan 6.5); MLST is the only command name sent.

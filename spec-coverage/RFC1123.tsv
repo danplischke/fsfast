@@ -1,0 +1,58 @@
+# id	quote	status	note
+RFC1123:4.1.2.5:1	A User-FTP that uses STREAM mode SHOULD send a PORT command to assign a non-default data port before each transfer command is issued.	deviation	Met by other means: a new EPSV/PASV before every transfer gives a fresh port. PORT itself is not sent (plan section 2), as in ftplib's default. Test: every_transfer_has_its_own_passive_port.
+RFC1123:4.1.2.6:1	A server-FTP MUST implement the PASV command.	not-applicable	Server requirement. The client relies on it for the PASV fallback after EPSV.
+RFC1123:4.1.2.6:2	a new PASV command MUST be issued before each transfer command, to obtain a unique port pair	tested	A new EPSV/PASV precedes every transfer command. Third-party transfers themselves are out of scope.
+RFC1123:4.1.2.6:3	an FTP client cannot assume that the parentheses shown on page 40 of RFC-959 will be present	tested	227 is parsed with and without parentheses.
+RFC1123:4.1.2.6:4	a User-FTP program that interprets the PASV reply must scan the reply for the first digit of the host and port numbers	tested	The 227 parser scans for the six numbers.
+RFC1123:4.1.2.6:5	the host number h1,h2,h3,h4 is the IP address of the server host that is sending the reply	tested	An unroutable or 0.0.0.0 address in the reply is replaced by the control peer address.
+RFC1123:4.1.2.7:1	The data returned by an NLST command MUST contain only a simple list of legal pathnames	not-applicable	NLST is not sent: listings use MLSD, then LIST.
+RFC1123:4.1.2.7:2	The data returned by a LIST or NLST command SHOULD use an implied TYPE AN	planned	step 3: LIST data is read as text lines ending in CR LF or LF.
+RFC1123:4.1.2.7:3	unless the current type is EBCDIC, in which case an implied TYPE EN SHOULD be used	not-applicable	TYPE E is never set.
+RFC1123:4.1.2.10:1	Implementors MUST NOT assume any correspondence between READ boundaries on the control connection and the Telnet EOL sequences (CR LF).	tested	Reply decoder, fed a reply split at every byte boundary.
+RFC1123:4.1.2.10:2	must continue reading characters from the control connection until a complete Telnet EOL sequence is encountered	tested	A reply is not delivered before its last line is complete.
+RFC1123:4.1.2.10:3	a single READ from the control connection may include more than one FTP command	tested	The client side of it: one read may hold several replies (1yz and the final reply).
+RFC1123:4.1.2.11:1	A Server-FTP MUST send only correctly formatted replies on the control connection.	tested	A malformed reply is a Protocol error and the connection is discarded.
+RFC1123:4.1.2.11:2	contains no provision for a "spontaneous" reply message	tested	Reply accounting: every reply after the greeting is owed to a command; an unexpected one discards the connection.
+RFC1123:4.1.2.11:3	A Server-FTP SHOULD use the reply codes defined in RFC-959 whenever they apply.	not-applicable	Server requirement.
+RFC1123:4.1.2.11:4	a server-FTP MAY use a different reply code when needed, as long as the general rules of Section 4.2 are followed	tested	A code the error table does not know is classified by its first digit.
+RFC1123:4.1.2.11:5	a Server-FTP SHOULD send a 4xx (temporary failure) code when there is any reasonable possibility that a failed FTP will succeed a few hours later	planned	step 6: retry classification: 4yz is transient, 5yz is not.
+RFC1123:4.1.2.11:6	A User-FTP SHOULD generally use only the highest-order digit of a 3-digit reply code for making a procedural decision	tested	The command state machine decides on the first digit; the full code only selects the ErrorKind.
+RFC1123:4.1.2.11:7	A User-FTP MUST be able to handle multi-line replies.	tested	Reply decoder.
+RFC1123:4.1.2.11:8	if this limit is exceeded, the User-FTP MUST recover, e.g., by ignoring the excess lines until the end of the multi-line reply is reached	tested	The plan (5.2, reply parser) makes an over-long reply a bounded error; this row asks for recovery instead. To be settled in the plan before the test is written.
+RFC1123:4.1.2.11:9	A User-FTP SHOULD NOT interpret a 421 reply code ("Service not available, closing control connection") specially	planned	step 6: the plan (6.8) maps 421 to ConnectionFailed and lowers the pool ceiling at login; to be settled as a deviation or a changed design.
+RFC1123:4.1.2.11:10	SHOULD detect closing of the control connection by the server	planned	step 6: end of stream on the control connection marks it dead; the pool replaces it.
+RFC1123:4.1.2.12:1	The words "and the port used" in the second paragraph of this section of RFC-959 are erroneous (historical), and they should be ignored.	not-applicable	Corrects the RFC 959 5.2 sentence on server-initiated (active) data connections, which are out of scope.
+RFC1123:4.1.2.12:2	the default data transfer port (L-1) MUST be associated with the same local IP address as the corresponding control connection to port L	not-applicable	Server requirement on the default data port (active mode).
+RFC1123:4.1.2.12:3	A user-FTP MUST NOT send any Telnet controls other than SYNCH and IP on an FTP control connection.	tested	The command encoder never emits an IAC sequence. Doubling of 0xFF in latin-1 names is the open item of plan 5.2 (Paths).
+RFC1123:4.1.2.12:4	MUST NOT attempt to negotiate Telnet options on the control connection	tested	No option negotiation is sent.
+RFC1123:4.1.2.12:5	a server-FTP MUST be capable of accepting and refusing Telnet negotiations (i.e., sending DONT/WONT)	not-applicable	Server requirement.
+RFC1123:4.1.2.13:1	The following commands and options MUST be supported by every server-FTP and user-FTP	not-applicable	The backend sends the subset its operations need; each group has its own row below.
+RFC1123:4.1.2.13:2	Type: ASCII Non-print, IMAGE, LOCAL 8	planned	step 3 and 4: TYPE A for LIST, TYPE I for transfers. TYPE L 8 is never sent (equal to IMAGE on 8-bit hosts).
+RFC1123:4.1.2.13:3	Mode: Stream Structure: File, Record	planned	step 4: stream mode and file structure are the defaults relied on; MODE and STRU are never sent, record structure is not used.
+RFC1123:4.1.2.13:4	USER, PASS, ACCT	tested	
+RFC1123:4.1.2.13:5	PORT, PASV, TYPE, MODE, STRU	tested	PASV and TYPE. PORT (active mode), MODE and STRU are not sent.
+RFC1123:4.1.2.13:6	RETR, STOR, APPE	planned	step 4 (RETR), step 5 (STOR, APPE).
+RFC1123:4.1.2.13:7	RNFR, RNTO, DELE	planned	step 3.
+RFC1123:4.1.2.13:8	CWD, CDUP, RMD, MKD, PWD	planned	step 3: RMD and MKD. CWD, CDUP and PWD are not needed: all paths are absolute.
+RFC1123:4.1.2.13:9	LIST, NLST, SYST, STAT	planned	step 3: LIST. NLST, SYST and STAT are not sent.
+RFC1123:4.1.2.13:10	HELP, NOOP, QUIT	tested	(QUIT), step 6 (idle NOOP). HELP is not sent.
+RFC1123:4.1.2.13:11	*Record structure is REQUIRED only for hosts whose file systems support record structure.	not-applicable	No record structure in the fsspec model.
+RFC1123:4.1.3.1:1	All FTP implementations SHOULD recognize both forms of these commands, by simply equating them with extra entries in the command lookup table.	not-applicable	A command lookup table is a server matter; the client side is the next row.
+RFC1123:4.1.3.1:2	if the RFC-959 form of one of the above commands is rejected with a 500 or 502 response code, then try the experimental form	not-applicable	Optional ("can") and not in the plan: no step sends XMKD/XRMD. Reported for a plan decision.
+RFC1123:4.1.3.2:1	A Server-FTP process SHOULD have an idle timeout	planned	step 6: the reason for the idle NOOP and for replacing a pooled connection the server has closed.
+RFC1123:4.1.3.2:2	The idle timeout time SHOULD be configurable, and the default should be at least 5 minutes.	not-applicable	Server requirement; the default keepalive interval is chosen below it.
+RFC1123:4.1.3.2:3	will need timeouts on responses only if it is invoked from a program	planned	step 6: reply timeout (fsfast is always invoked from a program).
+RFC1123:4.1.3.3:1	an ABOR command should be possible at any time during a data transfer	tested	ABOR as a measured fallback for ending a transfer early (plan 6.2).
+RFC1123:4.1.3.3:2	some FTP implementations do not allow concurrent use of the data and control connections	tested	The early-close design awaits the one owed reply first and assumes no reply order (plan 6.2).
+RFC1123:4.1.3.3:3	Even such a minimal server must be prepared to accept and defer a STAT or ABOR command that arrives during data transfer.	not-applicable	Server requirement.
+RFC1123:4.1.3.4:1	has the format: 110 MARK ssss = rrrr	not-applicable	Restart markers need block or compressed mode; out of scope.
+RFC1123:4.1.3.4:2	it SHOULD force the data to that point to be written to stable storage	not-applicable	Restart markers: block mode only.
+RFC1123:4.1.3.4:3	MUST NOT assume that 110 replies will be returned synchronously with the data	not-applicable	Restart markers: block mode only.
+RFC1123:4.1.3.4:4	A 554 reply may result from a FTP service command that follows a REST command.	planned	step 4: 554 to RETR after REST. The error table of plan 6.8 does not list 554; its mapping is to be added there.
+RFC1123:4.1.3.4:5	A 555 reply may result from an APPE command or from any FTP service command following a REST command.	planned	step 4 and 5: 555 to RETR after REST or to APPE. The error table of plan 6.8 does not list 555; its mapping is to be added there.
+RFC1123:4.1.3.4:6	the FTP Restart mechanism requires that Block or Compressed mode be used for data transfer	not-applicable	Stream-mode restart is RFC 3659 section 5, which the ranged reads follow.
+RFC1123:4.1.4.1:1	User-FTP implementations MUST support remote pathnames as arbitrary character strings	tested	Paths are encoded with the configured encoding and passed through unchanged.
+RFC1123:4.1.4.1:2	remote pathnames can be of arbitrary length, and all the printing ASCII characters as well as space (0x20) must be allowed	tested	A path with spaces and every printing ASCII character round-trips.
+RFC1123:4.1.4.1:3	RFC-959 allows a pathname to contain any 7-bit ASCII character except CR or LF.	tested	CR or LF in a path is InvalidInput before anything is sent.
+RFC1123:4.1.4.2:1	A User-FTP program MUST implement a "QUOTE" command	not-applicable	Interactive user interface; a library has no command prompt. Not in the plan list (the plan took the heading for a contents line).
+RFC1123:4.1.4.4:1	The state machine in a User-FTP SHOULD be forgiving of missing and unexpected reply messages, in order to maintain command synchronization with the server.	tested	An unexpected second reply or silence discards the connection and the next operation uses a new one.

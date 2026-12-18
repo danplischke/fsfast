@@ -76,7 +76,16 @@ async fn negotiates_3_1_1_with_gmac_and_gcm() {
         i.signing,
         "signing is required by the server and by default"
     );
-    assert_eq!(i.signing_algorithm.as_deref(), Some("AES-GMAC"));
+    // The server picks among the algorithms offered (GMAC first). Samba
+    // 4.23.6 picked AES-GMAC until Ubuntu's 2:4.23.6+dfsg-1ubuntu2.8
+    // build, which picks AES-CMAC.
+    assert!(
+        matches!(
+            i.signing_algorithm.as_deref(),
+            Some("AES-GMAC" | "AES-CMAC")
+        ),
+        "{i:?}"
+    );
     assert_eq!(i.cipher.as_deref(), Some("AES-128-GCM"));
     assert!(!i.share_encrypted);
     let e = fs.connection_info(&env.enc_share).await.unwrap();

@@ -34,3 +34,7 @@ tempfile = "3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio = { workspace = true, features = ["test-util"] }
+
+# Not on the workspace lints yet (root Cargo.toml, [workspace.lints]): moving a
+# crate over is a change of its own that fixes what they report.
+[lints]

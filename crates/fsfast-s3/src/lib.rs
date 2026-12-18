@@ -120,7 +120,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use fsfast_core::{
-    ByteRange, Capabilities, Error, FileInfo, FileSystem, FindOptions, IoHints, Options,
+    ByteRange, Capabilities, Error, FileInfo, FileSystem, FindOptions, IoHints, Options, RangeRead,
     ReadHandle, ReadOptions, Result, WriteHandle, WriteOptions,
 };
 use fsfast_engine::budget::MemoryBudget;
@@ -532,6 +532,15 @@ impl FileSystem for S3FileSystem {
 
     async fn cat_file(&self, path: &str, range: ByteRange) -> Result<Bytes> {
         self.cat_file_impl(path, range).await
+    }
+
+    async fn read_range(
+        &self,
+        path: &str,
+        range: ByteRange,
+        opts: &ReadOptions,
+    ) -> Result<RangeRead> {
+        self.read_range_impl(path, range, opts).await
     }
 
     async fn pipe_file(&self, path: &str, data: Bytes, opts: &WriteOptions) -> Result<()> {

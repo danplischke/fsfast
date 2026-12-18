@@ -318,17 +318,22 @@ mod tests {
     #[test]
     #[cfg(feature = "local")]
     fn local_paths() {
+        // On Windows a path without a drive is on the current one, as in
+        // fsspec.
+        let cwd = std::env::current_dir().unwrap();
+        let cwd = cwd.to_str().unwrap();
+        let drive = if cfg!(windows) { &cwd[..2] } else { "" };
         let l = parse_location("/tmp/a/b/").unwrap();
         assert_eq!(l.backend.name(), "file");
-        assert_eq!(l.path, "/tmp/a/b");
+        assert_eq!(l.path, format!("{drive}/tmp/a/b"));
         assert!(l.trailing_slash);
         let l = parse_location("file:///tmp/x").unwrap();
-        assert_eq!(l.path, "/tmp/x");
+        assert_eq!(l.path, format!("{drive}/tmp/x"));
         let l = parse_location("local:///tmp/x").unwrap();
-        assert_eq!(l.path, "/tmp/x");
+        assert_eq!(l.path, format!("{drive}/tmp/x"));
         let l = parse_location("rel/x").unwrap();
         assert!(
-            l.path.starts_with('/') && l.path.ends_with("/rel/x"),
+            std::path::Path::new(&l.path).is_absolute() && l.path.ends_with("/rel/x"),
             "{}",
             l.path
         );

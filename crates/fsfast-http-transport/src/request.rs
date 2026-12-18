@@ -345,6 +345,7 @@ pub struct Request {
     pub(crate) op: OpKind,
     pub(crate) price: Option<PriceClass>,
     pub(crate) retry: Option<bool>,
+    pub(crate) refusals: Option<&'static [&'static str]>,
     pub(crate) pass: Vec<u16>,
     pub(crate) kinds: Vec<(u16, ErrorKind)>,
     pub(crate) timeout: Option<Duration>,
@@ -410,6 +411,7 @@ impl Request {
             headers: HeaderMap::new(),
             body: RequestBody::Empty,
             retry: None,
+            refusals: None,
             pass: Vec::new(),
             kinds: Vec::new(),
             timeout: None,
@@ -550,6 +552,24 @@ impl Request {
     /// Requests with a one-shot streaming body are never retried.
     pub fn retry_safe(mut self, safe: bool) -> Self {
         self.retry = Some(safe);
+        self
+    }
+
+    /// Retry this request only when the service refused it: a 429, or an
+    /// error carrying one of `codes` (the service's own error codes for a
+    /// request it did not carry out, e.g. S3 `SlowDown`). Any other failure
+    /// that would normally be retried (a lost connection, a timeout, a 5xx
+    /// without such a code) leaves it unknown whether the request was
+    /// applied; it is reported, not retried, with a message saying so.
+    ///
+    /// For requests whose retry would misreport their own earlier success:
+    /// a create-only write that was applied before its response was lost
+    /// meets its own object on the retry and fails with "already exists".
+    /// A 503 without one of `codes` may come from a proxy that had already
+    /// forwarded the request, so it counts as unknown.
+    pub fn retry_refused_only(mut self, codes: &'static [&'static str]) -> Self {
+        self.retry = Some(true);
+        self.refusals = Some(codes);
         self
     }
 

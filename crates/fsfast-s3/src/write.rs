@@ -271,7 +271,7 @@ impl S3PartSink {
             .body(Bytes::from(body))
             .retry_safe(true);
         if create_only {
-            call = call.header("if-none-match", "*")?;
+            call = call.create_only()?;
         }
         let path = self.path.clone();
         self.st
@@ -452,7 +452,7 @@ impl S3WriteHandle {
             .body(data);
         call.headers = self.put_headers.clone();
         if create_only {
-            call = call.header("if-none-match", "*")?;
+            call = call.create_only()?;
         }
         s.st.client
             .execute(call, |_resp| async { Ok(()) })
@@ -904,7 +904,7 @@ impl S3FileSystem {
                 .body(data);
             call.headers = option_headers(opts)?;
             if create_only {
-                call = call.header("if-none-match", "*")?;
+                call = call.create_only()?;
             }
             return st
                 .client

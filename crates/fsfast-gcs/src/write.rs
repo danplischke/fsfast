@@ -424,8 +424,18 @@ impl GCSFileSystem {
             .header(CONTENT_TYPE, ctype)
             .body(RequestBody::chunks(data))
         };
-        // gcsfs retries uploads; resending the same object is harmless.
-        let req = meta.kinds(req.retry_safe(true).path(path.to_owned()));
+        // gcsfs retries uploads; resending the same object is harmless,
+        // except create-only (`ifGenerationMatch=0`): applied before its
+        // response was lost, its retry would fail with 412 and report the
+        // caller's own object as `AlreadyExists`. That one is retried only
+        // after a 429 (docs/DST_PLAN.md section 14, decision 3; GCS's 503
+        // does not say that nothing was done).
+        let req = if meta.create_new {
+            req.retry_refused_only(&[])
+        } else {
+            req.retry_safe(true)
+        };
+        let req = meta.kinds(req.path(path.to_owned()));
         let obj = c.json(req).await?;
         hasher.validate(&obj, path)?;
         Ok(obj)

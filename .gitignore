@@ -40,3 +40,7 @@ specs/tla/*_TTrace_*.tla
 specs/tla/*_TTrace_*.bin
 specs/tla/SpecTE*
 specs/tla/states/
+
+# Specification texts that may not be redistributed (scripts/fetch-specs.sh).
+specs/pdf/
+specs/text/MS-*.txt

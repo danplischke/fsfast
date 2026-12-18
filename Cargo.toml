@@ -12,6 +12,7 @@ members = [
     "crates/fsfast-smb-proto",
     "crates/fsfast-smb",
     "crates/fsfast-sftp",
+    "crates/fsfast-ftp",
     "crates/fsfast-gcs",
     "crates/fsfast-azure",
     "crates/fsfast-py",
@@ -26,6 +27,8 @@ members = [
     # Fuzz targets (stable corpus replay); the cargo-fuzz package in fuzz/ is a
     # separate workspace, see docs/dst/fuzzing.md.
     "fuzz/targets",
+    # The specification-coverage gate (CLAUDE.md, "Specification coverage").
+    "tools/spec-coverage",
 ]
 exclude = ["fuzz"]
 
@@ -58,6 +61,19 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "fs", "io-util", "macros", "net"] }
 tracing = "0.1"
 parking_lot = "0.12"
+
+# The lints of crates whose manifest has `[lints] workspace = true`
+# (CLAUDE.md, "Build hygiene"). New crates take them; an existing crate is
+# moved over in a change of its own that fixes what they report. Test code
+# may unwrap, expect and index (clippy.toml): a panic there is a failure.
+[workspace.lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
 
 [profile.release]
 lto = "thin"

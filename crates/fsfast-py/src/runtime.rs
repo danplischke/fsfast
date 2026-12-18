@@ -1699,6 +1699,11 @@ asyncio.run(main())
         );
     }
 
+    // Unix only: the busy-wait belongs to the completion queue, which Windows'
+    // default event loop cannot have (`register_completer`). Calls go through
+    // `spawn_async_fallback` there, which never waits; the other tests of this
+    // module cover it.
+    #[cfg(unix)]
     #[test]
     fn async_busy_waits_for_short_blocking_steps_only_when_the_loop_is_idle() {
         assert_eq!(async_spin(), Duration::from_micros(DEFAULT_ASYNC_SPIN_US));

@@ -200,6 +200,26 @@ impl ReadHandle for LocalReadHandle {
         .await
     }
 
+    /// A small read into caller memory is one `pread` straight into `dst`
+    /// when the polling thread allows inline blocking (the Python bridge's
+    /// own executor): no buffer, no copy, no thread hop. It reads to the
+    /// file's current end, as `read_at` does. Everything else (a runtime
+    /// worker, which must not block; a read large enough to be split across
+    /// the pool) takes `read_at` and one copy.
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        let single = self.hints.request_size.max(64 << 10).saturating_mul(2);
+        if dst.len() <= single && fsfast_core::blocking::inline_allowed() {
+            // Cleared while it runs, as `blocking` does for its closure.
+            return fsfast_core::blocking::allow_inline(false, || {
+                pread_full(&self.file, offset, dst).map_err(|e| io_err(e, &self.name))
+            });
+        }
+        let data = self.read_at(offset, dst.len()).await?;
+        let n = data.len().min(dst.len());
+        dst[..n].copy_from_slice(&data[..n]);
+        Ok(n)
+    }
+
     /// `fstat` on the open descriptor: local files can grow (or shrink)
     /// while open, and readers follow them.
     async fn current_size(&self) -> Result<Option<u64>> {
@@ -319,12 +339,52 @@ pub(crate) fn still_linked_at(file: &File, path: &std::path::Path) -> bool {
     }
 }
 
-/// Windows cannot rename or delete a file that is open without
-/// `FILE_SHARE_DELETE` (std's default), so the path cannot have been
-/// replaced while the handle was open.
-#[cfg(not(unix))]
-pub(crate) fn still_linked_at(_file: &File, _path: &std::path::Path) -> bool {
-    true
+/// The same on Windows, by file id. std opens files with
+/// `FILE_SHARE_DELETE`, so others can rename or replace them meanwhile.
+#[cfg(windows)]
+pub(crate) fn still_linked_at(file: &File, path: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let there = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path);
+    let id = |f: &File| crate::stat::file_ids(f).map(|(ino, _)| ino);
+    there.is_ok_and(|there| id(file).is_some_and(|ino| id(&there) == Some(ino)))
+}
+
+/// Cut a file opened for appending back to `len`.
+#[cfg(unix)]
+pub(crate) fn cut_back(file: &File, len: u64) -> io::Result<()> {
+    file.set_len(len)
+}
+
+/// The same on Windows, where a handle for appending may not change the
+/// length ("access denied"). `ReOpenFile` gives one that may, for the same
+/// file whatever its path is by now.
+#[cfg(windows)]
+pub(crate) fn cut_back(file: &File, len: u64) -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile,
+    };
+    // SAFETY: the handle is valid, `file` owns it for the whole call.
+    let handle = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a valid handle that was just opened and that nothing else owns.
+    unsafe { File::from_raw_handle(handle) }.set_len(len)
 }
 
 /// Writes smaller than this are gathered in a buffer; larger ones are handed
@@ -540,7 +600,7 @@ impl WriteHandle for LocalWriteHandle {
         );
         blocking(move || {
             let r = match (&file, mode) {
-                (Some(f), WriteMode::Append) => f.set_len(len),
+                (Some(f), WriteMode::Append) => cut_back(f, len),
                 (None, WriteMode::Append) => Ok(()),
                 (Some(f), _) if !still_linked_at(f, &os_path) => Ok(()),
                 (_, WriteMode::Overwrite | WriteMode::CreateNew) => std::fs::remove_file(&os_path),

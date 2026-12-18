@@ -14,6 +14,14 @@ fn tmp() -> (tempfile::TempDir, String) {
     (d, root)
 }
 
+/// A path through a file. Windows does not tell that from a missing
+/// directory (`ERROR_PATH_NOT_FOUND`), and neither does Python there.
+const THROUGH_A_FILE: ErrorKind = if cfg!(windows) {
+    ErrorKind::NotFound
+} else {
+    ErrorKind::NotADirectory
+};
+
 fn opts(pairs: &[(&str, Value)]) -> Options {
     pairs
         .iter()
@@ -136,7 +144,7 @@ async fn info_has_fsspec_keys_and_values() {
     assert!(e.details().contains(&Detail::Errno(2)), "{e:?}");
     // Through a file.
     let e = fs.info(&format!("{f}/child")).await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::NotADirectory);
+    assert_eq!(e.kind(), THROUGH_A_FILE);
 }
 
 #[cfg(unix)]
@@ -401,12 +409,15 @@ async fn ls_semantics() {
     assert!(fs_.ls(&format!("{root}/d")).await.unwrap().is_empty());
     let e = fs_.ls(&format!("{root}/zz")).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::NotFound);
-    // The filesystem root lists with single-slash names.
+    // The filesystem root lists with single-slash names; on Windows `/` is
+    // the root of the current drive (`D:/`).
     let top = fs_.ls("/").await.unwrap();
-    assert!(
-        top.iter()
-            .all(|i| i.name.starts_with('/') && !i.name.starts_with("//"))
-    );
+    let start = strip_protocol("/").into_owned();
+    assert!(start.ends_with('/') && !top.is_empty());
+    for i in &top {
+        let rest = i.name.strip_prefix(start.as_str());
+        assert!(rest.is_some_and(|r| !r.contains('/')), "{}", i.name);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -570,7 +581,12 @@ async fn write_modes_and_abort() {
             .await
             .unwrap_err()
             .kind(),
-        ErrorKind::IsADirectory
+        // Python's `open` raises `PermissionError` there on Windows.
+        if cfg!(windows) {
+            ErrorKind::PermissionDenied
+        } else {
+            ErrorKind::IsADirectory
+        }
     );
     // Missing parent without auto_mkdir.
     let deep = format!("{root}/no/such/dir/f");
@@ -618,6 +634,18 @@ async fn write_modes_and_abort() {
     fs::rename(format!("{root}/other"), &r).unwrap();
     w.abort().await.unwrap();
     assert_eq!(fs::read(&r).unwrap(), b"theirs");
+
+    // An append is cut back in the file that was opened, not in the one
+    // that took its place.
+    let mut w = fs_.open_write(&r, &wo(WriteMode::Append)).await.unwrap();
+    w.write(Bytes::from_static(b" and more")).await.unwrap();
+    w.flush().await.unwrap();
+    let moved = format!("{root}/moved away");
+    fs::rename(&r, &moved).unwrap();
+    fs::write(&r, b"a longer one that is new").unwrap();
+    w.abort().await.unwrap();
+    assert_eq!(fs::read(&moved).unwrap(), b"theirs");
+    assert_eq!(fs::read(&r).unwrap(), b"a longer one that is new");
 
     // Dropping without close still writes the data (in the background).
     let dropped = format!("{root}/dropped");
@@ -731,7 +759,7 @@ async fn directories() {
             .await
             .unwrap_err()
             .kind(),
-        ErrorKind::NotADirectory
+        THROUGH_A_FILE
     );
 
     let e = fs_.rmdir(&format!("{root}/x")).await.unwrap_err();
@@ -841,6 +869,10 @@ async fn copy_move_put_get() {
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::IsADirectory);
     assert!(e.to_string().contains(&format!("-> '{root}/cd'")), "{e}");
+    // A directory never replaces a file.
+    let e = fs_.mv_file(&format!("{root}/p"), &moved).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&moved).unwrap(), data);
     fs_.mv_file(&format!("{root}/p"), &format!("{root}/p2"))
         .await
         .unwrap();
@@ -1060,11 +1092,18 @@ fn cancelled_write_poisons_the_handle() {
     });
 }
 
+/// `ENAMETOOLONG` of this system (36 on Linux, 63 on macOS).
+#[cfg(unix)]
+const ENAMETOOLONG: i32 = rustix::io::Errno::NAMETOOLONG.raw_os_error();
+
 /// Regression: errnos for which Python raises a plain `OSError` (here
 /// `ENAMETOOLONG` and `EINVAL`) were reported as `InvalidInput`, which the
 /// bindings turn into `ValueError`, so `except OSError` stopped catching
 /// them. fsspec's `shutil.move` also reports moving a directory into itself
 /// as `shutil.Error`, an `OSError`.
+// Unix only: the test is about errno values, and Windows reports a too
+// long name with its own error codes, not `ENAMETOOLONG`.
+#[cfg(unix)]
 #[tokio::test]
 async fn os_errors_without_a_python_subclass_are_io() {
     let (_d, root) = tmp();
@@ -1072,7 +1111,7 @@ async fn os_errors_without_a_python_subclass_are_io() {
     let long = format!("{root}/{}", "n".repeat(300));
     let e = fs_.info(&long).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Io, "{e}");
-    assert!(e.details().contains(&Detail::Errno(36)), "{e:?}");
+    assert!(e.details().contains(&Detail::Errno(ENAMETOOLONG)), "{e:?}");
     assert_eq!(e.path(), Some(long.as_str()));
     let e = fs_
         .pipe_file(&long, Bytes::from_static(b"x"), &WriteOptions::default())
@@ -1088,7 +1127,7 @@ async fn os_errors_without_a_python_subclass_are_io() {
         .await
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Io, "{e}");
-    assert!(e.details().contains(&Detail::Errno(36)), "{e:?}");
+    assert!(e.details().contains(&Detail::Errno(ENAMETOOLONG)), "{e:?}");
     // rename(2) reports the destination problem (ENOTDIR: `src` is a file),
     // but shutil.move's fallback opens the source first: its error wins.
     let e = fs_
@@ -1096,7 +1135,7 @@ async fn os_errors_without_a_python_subclass_are_io() {
         .await
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Io, "{e}");
-    assert!(e.details().contains(&Detail::Errno(36)), "{e:?}");
+    assert!(e.details().contains(&Detail::Errno(ENAMETOOLONG)), "{e:?}");
 
     fs::create_dir_all(format!("{root}/d/sub")).unwrap();
     let e = fs_
@@ -1118,7 +1157,11 @@ async fn os_errors_without_a_python_subclass_are_io() {
         .await
         .unwrap_err()
         .to_string();
-    assert_eq!(msg.matches("(errno 36)").count(), 1, "{msg}");
+    assert_eq!(
+        msg.matches(&format!("(errno {ENAMETOOLONG})")).count(),
+        1,
+        "{msg}"
+    );
 }
 
 /// Regression: `makedirs("x/new/.")` creates `x/new` in Python (os.makedirs
@@ -1141,14 +1184,26 @@ async fn makedirs_with_a_trailing_dot_component() {
     fs_.makedirs(&format!("{root}/new/."), true).await.unwrap();
     fs_.mkdir(&format!("{root}/deep/er/."), true).await.unwrap();
     assert!(Path::new(&format!("{root}/deep/er")).is_dir());
-    // Without create_parents fsspec calls os.mkdir, which fails.
-    assert_eq!(
-        fs_.mkdir(&format!("{root}/other/."), false)
-            .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::NotFound
-    );
+    // Without create_parents fsspec calls os.mkdir. POSIX looks for `other`
+    // and fails; Windows drops the dot first and creates it.
+    let made = fs_.mkdir(&format!("{root}/other/."), false).await;
+    if cfg!(windows) {
+        made.unwrap();
+        assert!(Path::new(&format!("{root}/other")).is_dir());
+    } else {
+        assert_eq!(made.unwrap_err().kind(), ErrorKind::NotFound);
+    }
+}
+
+/// A named pipe at `path`. `mkfifo(1)` exists on every Unix; rustix's
+/// `mknodat`/`mkfifoat` are not available on macOS.
+#[cfg(unix)]
+fn mkfifo(path: &str) {
+    let st = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("mkfifo");
+    assert!(st.success(), "mkfifo {path}");
 }
 
 /// Regression: `touch(fifo, truncate=True)` opened the pipe for writing and
@@ -1157,10 +1212,9 @@ async fn makedirs_with_a_trailing_dot_component() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn touch_truncate_of_a_named_pipe_does_not_hang() {
-    use rustix::fs::{CWD, FileType as RFileType, Mode, mknodat};
     let (_d, root) = tmp();
     let fifo = format!("{root}/pipe");
-    mknodat(CWD, fifo.as_str(), RFileType::Fifo, Mode::from(0o644), 0).unwrap();
+    mkfifo(&fifo);
     let fs_ = LocalFileSystem::new();
     let r = tokio::time::timeout(Duration::from_secs(5), fs_.touch(&fifo, true)).await;
     if r.is_err() {
@@ -1180,12 +1234,7 @@ async fn cat_file_reads_a_fifo_as_a_stream() {
     use std::io::Write as _;
     let (_d, root) = tmp();
     let fifo = format!("{root}/pipe");
-    rustix::fs::mkfifoat(
-        rustix::fs::CWD,
-        fifo.as_str(),
-        rustix::fs::Mode::from(0o600),
-    )
-    .unwrap();
+    mkfifo(&fifo);
     let fs = LocalFileSystem::from_options(Options::new()).unwrap();
     // fsspec reads the pipe's content (its stat size is 0).
     let payload: Vec<u8> = pattern(300_000);

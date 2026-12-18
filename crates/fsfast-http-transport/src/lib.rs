@@ -59,7 +59,7 @@ pub use error::{
 pub use range::{ContentRange, RangeReply, classify_range_response, parse_content_range};
 pub use request::{BodyLengthMismatch, Request, RequestBody, redact_url};
 pub use resolver::RotatingResolver;
-pub use response::{BodyStream, RangeBody, Response};
+pub use response::{BodyStream, RangeBody, RangeFill, Response};
 
 /// Re-exported HTTP types (from the `http` crate via reqwest).
 pub use reqwest::{Method, StatusCode, Url, Version, header};

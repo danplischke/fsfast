@@ -1,0 +1,23 @@
+[package]
+name = "fsfast-ftp"
+description = "fsspec-compatible FTP filesystem for fsfast (in progress, docs/phases/ftp-plan.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fsfast-core.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+# Passwords and the command lines that carry them are wiped on drop.
+zeroize = "1.8"
+
+[dev-dependencies]
+fsfast-testkit.workspace = true
+proptest = "1.5"
+
+[lints]
+workspace = true

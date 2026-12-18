@@ -27,12 +27,17 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use bytes::Bytes;
 use fsfast_core::{
-    ByteRange, Detail, Error, ErrorKind, FileInfo, IoHints, ReadHandle, ReadOptions, Result,
+    ByteRange, Detail, Error, ErrorKind, FileInfo, IoHints, RangeRead, ReadHandle, ReadOptions,
+    Result, read_range_via_handle,
 };
 use fsfast_engine::budget::MemoryBudget;
 use fsfast_engine::parallel::{read_parallel, read_parallel_into};
+use fsfast_engine::ranged::{
+    Assembly, RangeSource, first_window, read_at_into_retrying, read_into_split,
+};
 use fsfast_engine::tune::hints::{HintOverrides, HintsView};
-use fsfast_http_transport::{Method, RangeBody, Response};
+use fsfast_http_transport::header::{ACCEPT_ENCODING, HeaderValue};
+use fsfast_http_transport::{Method, RangeBody, RangeFill, Response};
 use futures::{StreamExt, stream};
 
 use crate::GCSFileSystem;
@@ -74,14 +79,27 @@ pub fn crc32c_b64(crc: u32) -> String {
     base64::engine::general_purpose::STANDARD.encode(crc.to_be_bytes())
 }
 
+/// Whether the body is the stored bytes, so the object's hash, size and
+/// byte ranges apply to it: the encoding it is sent in is the encoding it
+/// is stored in.
+///
+/// Every media GET asks with `Accept-Encoding: gzip`. Without it Cloud
+/// Storage decompresses an object stored with `Content-Encoding: gzip`
+/// ("decompressive transcoding") and silently ignores `Range`, answering
+/// every ranged read with the whole decompressed object, which the size
+/// from the metadata (the stored size) then truncated. With it the object
+/// is served as stored and ranges work, so reads return the stored
+/// (compressed) bytes, as Cloud Storage FUSE does. The transport never
+/// decodes a content coding.
 fn is_hashable(resp: &Response) -> bool {
-    let stored_identity = resp
-        .header_str("x-goog-stored-content-encoding")
-        .is_none_or(|e| e.eq_ignore_ascii_case("identity"));
-    let no_coding = resp
-        .header_str("content-encoding")
-        .is_none_or(|e| e.eq_ignore_ascii_case("identity"));
-    stored_identity && no_coding
+    let coding = |name: &str| {
+        resp.header_str(name)
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .unwrap_or("identity")
+            .to_ascii_lowercase()
+    };
+    coding("x-goog-stored-content-encoding") == coding("content-encoding")
 }
 
 /// How a 404 on a generation-pinned GET is reported.
@@ -111,6 +129,7 @@ pub(crate) async fn get_range(
         .with_opt("generation", generation);
     let req = client
         .request(Method::GET, &client.download_url(bucket, key), &q)?
+        .header(ACCEPT_ENCODING, HeaderValue::from_static("gzip"))
         .range(range)
         .path(path.to_owned());
     let res = client
@@ -127,6 +146,53 @@ pub(crate) async fn get_range(
             })
         })
         .await;
+    pinned_not_found(res, generation, pin, path)
+}
+
+/// One ranged GET of `bucket/key`, received straight into `dst` (at most
+/// `dst.len()` bytes of `range`).
+#[allow(clippy::too_many_arguments)]
+async fn get_range_into(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    range: ByteRange,
+    generation: Option<&str>,
+    pin: PinKind,
+    path: &str,
+    dst: &mut [u8],
+) -> Result<RangeFill> {
+    let q = Query::new()
+        .with("alt", "media")
+        .with_opt("generation", generation);
+    let req = client
+        .request(Method::GET, &client.download_url(bucket, key), &q)?
+        .header(ACCEPT_ENCODING, HeaderValue::from_static("gzip"))
+        .range(range)
+        .path(path.to_owned());
+    // `execute` may run the response closure once per attempt (it is `Fn`),
+    // each filling `dst` from its start again. Attempts are sequential, so
+    // the lock is never contended; it lends the exclusive borrow to the
+    // attempt that is running.
+    let dst = tokio::sync::Mutex::new(dst);
+    let dst = &dst;
+    let res = client
+        .execute(req, |resp| async move {
+            let mut dst = dst.lock().await;
+            resp.range_into(range, &mut dst).await
+        })
+        .await;
+    pinned_not_found(res, generation, pin, path)
+}
+
+/// A 404 on a GET pinned to the generation observed when reading started
+/// means the object changed underneath: `PreconditionFailed`.
+fn pinned_not_found<T>(
+    res: Result<T>,
+    generation: Option<&str>,
+    pin: PinKind,
+    path: &str,
+) -> Result<T> {
     match res {
         Err(e) if e.kind() == ErrorKind::NotFound && pin == PinKind::Observed => Err(Error::new(
             ErrorKind::PreconditionFailed,
@@ -155,6 +221,37 @@ pub(crate) struct RangeReader {
     pub generation: Option<String>,
     pub pin: PinKind,
     pub hints: HintsView,
+}
+
+impl RangeSource for RangeReader {
+    fn size(&self) -> u64 {
+        self.info.size
+    }
+
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn noun(&self) -> &'static str {
+        "object"
+    }
+
+    /// Body frames are copied to their place in `dst` as they arrive
+    /// (`Response::range_into`): no buffer of the whole request.
+    async fn get_range_into(&self, range: ByteRange, dst: &mut [u8]) -> Result<usize> {
+        let fill = get_range_into(
+            &self.fs.inner.client,
+            &self.bucket,
+            &self.key,
+            range,
+            self.generation.as_deref(),
+            self.pin,
+            &self.path,
+            dst,
+        )
+        .await?;
+        Ok(fill.len)
+    }
 }
 
 #[async_trait]
@@ -208,6 +305,14 @@ impl ReadHandle for RangeReader {
             }
         }
         Err(Error::protocol("server keeps returning short ranges").with_path(&self.path))
+    }
+
+    fn fills_caller_buffers(&self) -> bool {
+        true
+    }
+
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        read_at_into_retrying(self, offset, dst).await
     }
 }
 
@@ -276,6 +381,24 @@ impl ReadHandle for GcsReadHandle {
         .await
     }
 
+    fn fills_caller_buffers(&self) -> bool {
+        true
+    }
+
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        let hints = self.inner.hints.snapshot();
+        let dyn_inner: Arc<dyn ReadHandle> = self.inner.clone();
+        read_into_split(
+            &dyn_inner,
+            offset,
+            dst,
+            hints.request_size,
+            hints.max_concurrency,
+            Some(&self.budget),
+        )
+        .await
+    }
+
     async fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         fsfast_core::read_ranges_coalesced(self, ranges).await
     }
@@ -300,9 +423,30 @@ impl GCSFileSystem {
             )));
         }
         let requested = coalesce_generation(opts.version.as_deref(), sp.generation.as_deref())?;
-        let info = self
-            .get_object(&sp.bucket, &sp.key, requested.as_deref())
-            .await?;
+        // Caller-supplied metadata (`ReadOptions::known`) replaces the
+        // metadata request when the reads can be pinned to its generation:
+        // a stale entry then fails with `PreconditionFailed` on the first
+        // GET, as an object replaced right after a metadata request would
+        // (or keeps reading that generation on a versioned bucket).
+        // Unpinned opens, explicit generations and entries without a
+        // generation ask the server as usual.
+        let known = opts.known.as_ref().filter(|k| {
+            opts.pin_version
+                && requested.is_none()
+                && k.is_file()
+                && k.name == sp.full()
+                && k.version.as_deref().is_some_and(|g| !g.is_empty())
+        });
+        let info = match known {
+            Some(k) => {
+                check_object_name(&sp.key, &k.name)?;
+                k.clone()
+            }
+            None => {
+                self.get_object(&sp.bucket, &sp.key, requested.as_deref())
+                    .await?
+            }
+        };
         let (generation, pin) = match requested {
             Some(g) => (Some(g), PinKind::Requested),
             None if opts.pin_version => match &info.version {
@@ -331,6 +475,107 @@ impl GCSFileSystem {
                 hints,
             }),
             budget: self.inner.budget.clone(),
+        })
+    }
+
+    /// `read_range`: one ranged media GET, whose headers give the object's
+    /// size (`Content-Range`) and generation (`X-Goog-Generation`). A
+    /// request larger than two parts starts with a GET of one part and
+    /// reads the rest through a handle opened from that metadata: no
+    /// metadata request, nothing read twice, every later GET pinned to the
+    /// first response's generation.
+    ///
+    /// The returned info carries the name, size and generation only (a
+    /// media response has no object resource); it is enough to open a
+    /// pinned handle with [`ReadOptions::known`].
+    ///
+    /// Falls back to the generic open-read-close when the single GET cannot
+    /// describe the object: an empty or oversized suffix range, a response
+    /// without size or generation, an object served transcoded (its ranges
+    /// and sizes are not those of the stored bytes).
+    pub(crate) async fn read_range_impl(
+        &self,
+        path: &str,
+        range: ByteRange,
+        opts: &ReadOptions,
+    ) -> Result<RangeRead> {
+        let sp = split_path(path, self.inner.opts.version_aware);
+        let part = self.inner.hints.snapshot().request_size as u64;
+        let first = first_window(range, part, true);
+        // Path errors, explicit generations, options and metadata the
+        // caller already has are `open_read`'s business.
+        let (Some(first), false, true, true, None, None) = (
+            first,
+            sp.key.is_empty(),
+            opts.version.is_none(),
+            opts.extra.is_empty(),
+            sp.generation.as_ref(),
+            opts.known.as_ref(),
+        ) else {
+            return read_range_via_handle(self, path, range, opts).await;
+        };
+        let name = sp.full();
+        check_object_name(&sp.key, &name)?;
+        let f = get_range(
+            &self.inner.client,
+            &sp.bucket,
+            &sp.key,
+            first,
+            None,
+            PinKind::None,
+            &name,
+        )
+        .await?;
+        let (true, true, Some(total), Some(generation)) = (
+            f.body.ranged,
+            f.hashable,
+            f.body.total,
+            f.generation.filter(|g| !g.is_empty()),
+        ) else {
+            return read_range_via_handle(self, path, range, opts).await;
+        };
+        let mut info = FileInfo::file(name.clone(), total);
+        info.version = Some(generation);
+        let want = range.resolve(total);
+        let have = f.body.offset..f.body.offset + f.body.data.len() as u64;
+        if f.body.data.is_empty() && want.end > want.start {
+            // 416 or an empty answer: let the generic path decide.
+            return read_range_via_handle(self, path, range, opts).await;
+        }
+        if have.start != want.start {
+            return Err(Error::protocol(format!(
+                "server returned bytes from {} for a request of {range:?}",
+                have.start
+            ))
+            .with_path(&name));
+        }
+        if have.end >= want.end {
+            let data = f.body.data.slice(..(want.end - want.start) as usize);
+            return Ok(RangeRead {
+                data,
+                range: want,
+                info,
+            });
+        }
+        // The rest, through a handle built from what the first GET said.
+        let h = self
+            .open_read_impl(
+                path,
+                &ReadOptions {
+                    block_size: opts.block_size,
+                    ..ReadOptions::default()
+                }
+                .with_known(info.clone()),
+            )
+            .await?;
+        let rest = (want.end - have.end) as usize;
+        let mut out = Assembly::new(&f.body.data, rest, &name)?;
+        let got = h.read_at_into(have.end, out.rest()).await?;
+        let data = out.finish(got);
+        Ok(RangeRead {
+            range: want.start..want.start + data.len() as u64,
+            data,
+            info,
         })
     }
 

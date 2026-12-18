@@ -286,3 +286,70 @@ fn opening_a_named_pipe_is_never_inline() {
     writer.join().unwrap();
     drop(handle);
 }
+
+/// `read_at_into` returns what `read_at` returns: small reads (one inline
+/// `pread` into the destination, done in the first poll), reads at and past
+/// the end, large reads through the pool, and from a runtime worker.
+// spec: none
+// The read contract of fsfast-core (`ReadHandle::read_at_into`).
+#[test]
+fn read_at_into_is_an_inline_pread_for_small_reads() {
+    let rt = runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f.bin");
+    let data: Vec<u8> = (0..(3u32 << 20) + 11).map(|i| (i * 13) as u8).collect();
+    std::fs::write(&path, &data).unwrap();
+    let fs = LocalFileSystem::new();
+    let p = path.to_str().unwrap();
+    let h = block_on_inline(&rt, fs.open_read(p, &fsfast_core::ReadOptions::default())).unwrap();
+    let n = data.len();
+
+    // Small: complete in the first poll, on this thread.
+    let mut dst = vec![0xEEu8; 4096];
+    let dispatched = fsfast_core::blocking::pool_dispatches();
+    match first_poll(&rt, h.read_at_into(1000, &mut dst)) {
+        Poll::Ready(r) => assert_eq!(r.unwrap(), 4096),
+        Poll::Pending => panic!("a small read_at_into must complete inline"),
+    }
+    fsfast_testkit::ledger::gate(
+        "local.read_at_into.small.pool_dispatches",
+        fsfast_core::blocking::pool_dispatches().wrapping_sub(dispatched),
+    );
+    assert_eq!(&dst[..], &data[1000..5096]);
+
+    for (off, len) in [
+        (0usize, 10usize),
+        (n - 3, 100),
+        (n, 10),
+        (n + 5, 10),
+        (7, 0),
+        (5, n),
+        (0, n + 77),
+    ] {
+        let want = block_on_inline(&rt, h.read_at(off as u64, len)).unwrap();
+        let mut dst = vec![0xEEu8; len];
+        let got = block_on_inline(&rt, h.read_at_into(off as u64, &mut dst)).unwrap();
+        assert_eq!(got, want.len(), "offset {off} len {len}");
+        assert_eq!(&dst[..got], &want[..], "offset {off} len {len}");
+        assert!(
+            dst[got..].iter().all(|b| *b == 0xEE),
+            "offset {off} len {len}"
+        );
+        // On a runtime worker (inline blocking not allowed): the same bytes.
+        let h2 = h.clone();
+        let (got2, dst2) = rt.block_on(async move {
+            tokio::spawn(async move {
+                let mut dst = vec![0xEEu8; len];
+                let got = h2.read_at_into(off as u64, &mut dst).await.unwrap();
+                (got, dst)
+            })
+            .await
+            .unwrap()
+        });
+        assert_eq!(
+            (got2, &dst2[..got2]),
+            (got, &dst[..got]),
+            "offset {off} len {len}"
+        );
+    }
+}

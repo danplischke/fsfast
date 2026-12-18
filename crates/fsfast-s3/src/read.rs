@@ -20,15 +20,20 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use fsfast_core::{
-    ByteRange, Error, ErrorKind, FileInfo, IoHints, ReadHandle, ReadOptions, Result,
+    ByteRange, Error, ErrorKind, FileInfo, IoHints, RangeRead, ReadHandle, ReadOptions, Result,
+    read_range_via_handle,
 };
 use fsfast_engine::budget::MemoryBudget;
 use fsfast_engine::parallel::{read_parallel, read_parallel_into};
+use fsfast_engine::ranged::{
+    Assembly, RangeSource, first_window, read_at_into_retrying, read_into_split,
+};
 use fsfast_engine::tune::hints::{HintOverrides, HintsView};
-use fsfast_http_transport::{Method, RangeBody};
+use fsfast_http_transport::{Method, RangeBody, RangeFill};
 use futures::{StreamExt, stream};
 
 use crate::client::Call;
+use crate::info::ObjectMeta;
 use crate::params::{Op, Params};
 use crate::path::split_path;
 use crate::{S3FileSystem, State};
@@ -64,6 +69,31 @@ pub(crate) async fn get_range(
     extra: Option<&Params>,
     path: &str,
 ) -> Result<Fetched> {
+    let call = range_call(bucket, key, range, pin, extra, path)?;
+    st.client
+        .execute(call, |resp| async move {
+            let etag = resp.etag().map(str::to_owned);
+            let version_id = resp.header_str("x-amz-version-id").map(str::to_owned);
+            check_local_pin(pin, etag.as_deref(), path)?;
+            let body = resp.range_bytes(range).await?;
+            Ok(Fetched {
+                body,
+                etag,
+                version_id,
+            })
+        })
+        .await
+}
+
+/// The GET of `range` of `bucket/key`, pinned as `pin` says.
+fn range_call<'a>(
+    bucket: &'a str,
+    key: &'a str,
+    range: ByteRange,
+    pin: &Pin,
+    extra: Option<&'a Params>,
+    path: &'a str,
+) -> Result<Call<'a>> {
     let mut call = Call::new(Op::GetObject, Method::GET, path)
         .bucket(bucket)
         .key(key)
@@ -76,28 +106,51 @@ pub(crate) async fn get_range(
         Pin::Version(v) => call = call.query("versionId", v.clone()),
         Pin::None | Pin::Local(_) => {}
     }
+    Ok(call)
+}
+
+/// The `local_expiry_check` comparison of a response's ETag.
+fn check_local_pin(pin: &Pin, etag: Option<&str>, path: &str) -> Result<()> {
+    if let Pin::Local(expected) = pin
+        && etag != Some(expected.as_str())
+    {
+        return Err(Error::new(
+            ErrorKind::PreconditionFailed,
+            format!(
+                "The remote file corresponding to filename {path} and Etag {expected} no longer exists."
+            ),
+        )
+        .with_path(path)
+        .with_retryable(false));
+    }
+    Ok(())
+}
+
+/// One ranged GET of `bucket/key`, received straight into `dst` (at most
+/// `dst.len()` bytes of `range`).
+#[allow(clippy::too_many_arguments)]
+async fn get_range_into(
+    st: &State,
+    bucket: &str,
+    key: &str,
+    range: ByteRange,
+    pin: &Pin,
+    extra: Option<&Params>,
+    path: &str,
+    dst: &mut [u8],
+) -> Result<RangeFill> {
+    let call = range_call(bucket, key, range, pin, extra, path)?;
+    // `execute` may run the response closure once per attempt (it is `Fn`),
+    // and each attempt fills `dst` from its start again. The attempts are
+    // sequential, so this lock is never contended; it only lends the
+    // exclusive borrow to whichever attempt is running.
+    let dst = tokio::sync::Mutex::new(dst);
+    let dst = &dst;
     st.client
         .execute(call, |resp| async move {
-            let etag = resp.etag().map(str::to_owned);
-            let version_id = resp.header_str("x-amz-version-id").map(str::to_owned);
-            if let Pin::Local(expected) = pin
-                && etag.as_deref() != Some(expected.as_str())
-            {
-                return Err(Error::new(
-                    ErrorKind::PreconditionFailed,
-                    format!(
-                        "The remote file corresponding to filename {path} and Etag {expected} no longer exists."
-                    ),
-                )
-                .with_path(path)
-                .with_retryable(false));
-            }
-            let body = resp.range_bytes(range).await?;
-            Ok(Fetched {
-                body,
-                etag,
-                version_id,
-            })
+            check_local_pin(pin, resp.etag(), path)?;
+            let mut dst = dst.lock().await;
+            resp.range_into(range, &mut dst).await
         })
         .await
 }
@@ -114,6 +167,37 @@ pub(crate) struct RangeReader {
     pin: Pin,
     extra: Option<Params>,
     hints: HintsView,
+}
+
+impl RangeSource for RangeReader {
+    fn size(&self) -> u64 {
+        self.info.size
+    }
+
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn noun(&self) -> &'static str {
+        "object"
+    }
+
+    /// Body frames are copied to their place in `dst` as they arrive
+    /// (`Response::range_into`): no buffer of the whole request.
+    async fn get_range_into(&self, range: ByteRange, dst: &mut [u8]) -> Result<usize> {
+        let fill = get_range_into(
+            &self.st,
+            &self.bucket,
+            &self.key,
+            range,
+            &self.pin,
+            self.extra.as_ref(),
+            &self.path,
+            dst,
+        )
+        .await?;
+        Ok(fill.len)
+    }
 }
 
 #[async_trait]
@@ -182,6 +266,14 @@ impl ReadHandle for RangeReader {
         }
         Ok(Bytes::from(buf))
     }
+
+    fn fills_caller_buffers(&self) -> bool {
+        true
+    }
+
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        read_at_into_retrying(self, offset, dst).await
+    }
 }
 
 /// An open S3 object for reading.
@@ -242,8 +334,42 @@ impl ReadHandle for S3ReadHandle {
         .await
     }
 
+    fn fills_caller_buffers(&self) -> bool {
+        true
+    }
+
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        let hints = self.inner.hints.snapshot();
+        read_into_split(
+            &self.dyn_inner(),
+            offset,
+            dst,
+            hints.request_size,
+            hints.max_concurrency,
+            Some(&self.budget),
+        )
+        .await
+    }
+
     async fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         fsfast_core::read_ranges_coalesced(self, ranges).await
+    }
+}
+
+/// The pin for an object whose ETag and version id are known (from a HEAD,
+/// a GET or caller-supplied metadata), when no explicit version was asked
+/// for.
+fn pin_for(
+    version_aware: bool,
+    local_expiry_check: bool,
+    version_id: Option<&str>,
+    etag: Option<&str>,
+) -> Pin {
+    match (version_aware, version_id, etag) {
+        (true, Some(v), _) if v != "null" => Pin::Version(v.to_owned()),
+        (_, _, Some(e)) if local_expiry_check => Pin::Local(e.to_owned()),
+        (_, _, Some(e)) => Pin::IfMatch(e.to_owned()),
+        _ => Pin::None,
     }
 }
 
@@ -281,26 +407,51 @@ impl S3FileSystem {
         };
         let st = self.state().await?;
         let name = format!("{}/{}", sp.bucket, sp.key);
-        let meta = self
-            .head_object(
-                &st,
-                &sp.bucket,
-                &sp.key,
-                version.as_deref(),
-                extra.as_ref(),
-                &name,
-            )
-            .await?;
-        let etag = meta.etag.clone().filter(|e| !e.is_empty());
-        let pin = match (&version, opts.pin_version) {
-            (Some(v), _) => Pin::Version(v.clone()),
-            (None, false) => Pin::None,
-            (None, true) => match (o.version_aware, &meta.version_id, &etag) {
-                (true, Some(v), _) if v != "null" => Pin::Version(v.clone()),
-                (_, _, Some(e)) if o.local_expiry_check => Pin::Local(e.clone()),
-                (_, _, Some(e)) => Pin::IfMatch(e.clone()),
-                _ => Pin::None,
-            },
+        // Caller-supplied metadata (`ReadOptions::known`) replaces the HEAD
+        // when every read can be pinned to it: a stale entry then fails
+        // with `PreconditionFailed` on the first GET, exactly as an object
+        // replaced right after a HEAD would. Without a pin (unpinned open,
+        // no ETag in the entry) or with an explicit version, staleness
+        // could go unnoticed, so the HEAD is sent as usual.
+        let known = opts
+            .known
+            .as_ref()
+            .filter(|k| opts.pin_version && version.is_none() && k.is_file() && k.name == name)
+            .and_then(|k| {
+                let pin = pin_for(
+                    o.version_aware,
+                    o.local_expiry_check,
+                    k.extra.get("VersionId").and_then(|v| v.as_str()),
+                    k.version.as_deref().filter(|e| !e.is_empty()),
+                );
+                (pin != Pin::None).then(|| (k.clone(), pin))
+            });
+        let (info, pin) = match known {
+            Some(known) => known,
+            None => {
+                let meta = self
+                    .head_object(
+                        &st,
+                        &sp.bucket,
+                        &sp.key,
+                        version.as_deref(),
+                        extra.as_ref(),
+                        &name,
+                    )
+                    .await?;
+                let etag = meta.etag.clone().filter(|e| !e.is_empty());
+                let pin = match (&version, opts.pin_version) {
+                    (Some(v), _) => Pin::Version(v.clone()),
+                    (None, false) => Pin::None,
+                    (None, true) => pin_for(
+                        o.version_aware,
+                        o.local_expiry_check,
+                        meta.version_id.as_deref(),
+                        etag.as_deref(),
+                    ),
+                };
+                (meta.to_info(name.clone()), pin)
+            }
         };
         // A per-open `block_size` is an exact pin over the live hints.
         let hints = HintsView::new(
@@ -315,13 +466,117 @@ impl S3FileSystem {
                 st: st.clone(),
                 bucket: sp.bucket,
                 key: sp.key,
-                path: name.clone(),
-                info: meta.to_info(name),
+                path: name,
+                info,
                 pin,
                 extra,
                 hints,
             }),
             budget: st.budget.clone(),
+        })
+    }
+
+    /// `read_range`: one ranged GET whose response gives the bytes and the
+    /// object's metadata (the headers of a GET are those of a HEAD, and
+    /// `Content-Range` carries the full size). A request larger than two
+    /// parts starts with a GET of one part and reads the rest through a
+    /// handle opened from that metadata: no HEAD, nothing read twice, every
+    /// later GET pinned to the first response.
+    ///
+    /// Falls back to the generic open-read-close when the single GET cannot
+    /// describe the object: an empty or oversized suffix range, a server
+    /// that ignores ranges or states no total size, a 416.
+    pub(crate) async fn read_range_impl(
+        &self,
+        path: &str,
+        range: ByteRange,
+        opts: &ReadOptions,
+    ) -> Result<RangeRead> {
+        let o = &self.inner.opts;
+        let sp = split_path(path, o.version_aware);
+        let part = self.inner.hints.snapshot().request_size as u64;
+        let first = first_window(range, part, true);
+        // Path errors, explicit versions and metadata the caller already
+        // has are `open_read`'s business.
+        let (Some(first), false, true, None) = (
+            first,
+            sp.key.is_empty(),
+            opts.version.is_none(),
+            opts.known.as_ref(),
+        ) else {
+            return read_range_via_handle(self, path, range, opts).await;
+        };
+        let extra = if opts.extra.is_empty() {
+            None
+        } else {
+            Some(Params::from_map(&opts.extra, "open")?)
+        };
+        let st = self.state().await?;
+        let name = format!("{}/{}", sp.bucket, sp.key);
+        let pin = match &sp.version_id {
+            Some(v) => Pin::Version(v.clone()),
+            None => Pin::None,
+        };
+        let call = range_call(&sp.bucket, &sp.key, first, &pin, extra.as_ref(), &name)?;
+        let name_ref = name.as_str();
+        let got = st
+            .client
+            .execute(call, |resp| async move {
+                if resp.status().as_u16() != 206 {
+                    return Ok(None);
+                }
+                let meta = ObjectMeta::from_headers(resp.headers(), name_ref).ok();
+                let body = resp.range_bytes(first).await?;
+                Ok(meta.map(|m| (m, body)))
+            })
+            .await?;
+        let Some((mut meta, body)) = got else {
+            return read_range_via_handle(self, path, range, opts).await;
+        };
+        let Some(total) = body.total else {
+            return read_range_via_handle(self, path, range, opts).await;
+        };
+        // `Content-Length` of a 206 is the length of the range.
+        meta.size = total;
+        let info = meta.to_info(name.clone());
+        let want = range.resolve(total);
+        let have = body.offset..body.offset + body.data.len() as u64;
+        if have.start != want.start {
+            return Err(Error::protocol(format!(
+                "server returned bytes from {} for a request of {range:?}",
+                have.start
+            ))
+            .with_path(&name));
+        }
+        if have.end >= want.end {
+            let data = body.data.slice(..(want.end - want.start) as usize);
+            return Ok(RangeRead {
+                data,
+                range: want,
+                info,
+            });
+        }
+        // The rest, through a handle built from what the first GET said.
+        let rest = (want.end - have.end) as usize;
+        let h = self
+            .open_read_impl(
+                path,
+                &ReadOptions {
+                    extra: opts.extra.clone(),
+                    block_size: opts.block_size,
+                    pin_version: true,
+                    ..ReadOptions::default()
+                }
+                .with_known(info.clone()),
+            )
+            .await?;
+        let mut out = Assembly::new(&body.data, rest, &name)?;
+        let got = h.read_at_into(have.end, out.rest()).await?;
+        let data = out.finish(got);
+        Ok(RangeRead {
+            range: want.start..want.start + data.len() as u64,
+            data,
+            info,
         })
     }
 

@@ -9,6 +9,10 @@
 //! those lines afterwards; password authentication keeps working for
 //! everyone else. It is skipped when that file cannot be written (needs to
 //! run as root or as the test user) or `ssh-keygen` is missing.
+//!
+//! Unix only: it sets and checks Unix file modes and owners on the key
+//! files and drives the local OpenSSH server of `scripts/test-services.sh`.
+#![cfg(unix)]
 
 mod common;
 

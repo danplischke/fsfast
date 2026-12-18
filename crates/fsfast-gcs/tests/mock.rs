@@ -16,6 +16,7 @@ use fsfast_core::{
     ByteRange, Detail, ErrorKind, FileSystem, Options, ReadOptions, Value, WriteMode, WriteOptions,
 };
 use fsfast_gcs::{GCSFileSystem, GcsEnv, crc32c_b64};
+use fsfast_testkit::ledger;
 use parking_lot::Mutex;
 use serde_json::{Value as Json, json};
 
@@ -466,17 +467,27 @@ async fn adc_file_from_the_environment() {
         env2,
     );
     assert_eq!(fs.project().await.unwrap().as_deref(), Some("env-proj"));
-    // google-auth's default() bills GOOGLE_CLOUD_QUOTA_PROJECT.
+    // google-auth's default() bills GOOGLE_CLOUD_QUOTA_PROJECT. On a server
+    // of its own: `info` asks for the object and for a listing at once and
+    // returns when the object answers, so the listing of the `info` above
+    // (sent without a quota project) can reach a shared server after any
+    // point this test could mark in its log.
+    let mock = Mock::start(|s| gcs_handler(s, "adc-tok")).await;
+    let path = dir.path().join("adc-quota.json");
+    let key: BTreeMap<String, Json> = sa_key(&format!("{}/token", mock.url()))
+        .into_iter()
+        .map(|(k, v)| (k, json!(v.as_str().unwrap())))
+        .collect();
+    std::fs::write(&path, serde_json::to_vec(&key).unwrap()).unwrap();
     let env3 = GcsEnv::from_pairs([
         ("GOOGLE_APPLICATION_CREDENTIALS", path.to_str().unwrap()),
         ("GOOGLE_CLOUD_QUOTA_PROJECT", "quota-proj"),
         ("NO_GCE_CHECK", "true"),
     ]);
     let fs = fs_with(&mock.url(), &[], env3);
-    let before = mock.seen().len();
     assert_eq!(fs.info("bkt/obj").await.unwrap().size, 3);
     let seen = mock.seen();
-    let gcs: Vec<_> = seen[before..]
+    let gcs: Vec<_> = seen
         .iter()
         .filter(|s| s.path.starts_with("/storage"))
         .collect();
@@ -1131,6 +1142,284 @@ async fn cat_ranges_rereads_when_generations_differ() {
     );
 }
 
+/// A mock bucket holding one object `bkt/obj` of `data` at generation 7:
+/// ranged media GETs (404 for any other pinned generation) and the object
+/// resource.
+async fn one_object(data: Vec<u8>) -> Mock {
+    Mock::start(move |s| {
+        let len = data.len();
+        if s.path == "/storage/v1/b/bkt/o/obj" {
+            return Reply::json(200, object("bkt", "obj", len, 7));
+        }
+        if s.path != "/download/storage/v1/b/bkt/o/obj" {
+            return Reply::gcs_error(404, "notFound", "No such object");
+        }
+        if s.param("generation").is_some_and(|g| g != "7") {
+            return Reply::gcs_error(404, "notFound", "No such object");
+        }
+        let Some(range) = s.header("range").and_then(|r| r.strip_prefix("bytes=")) else {
+            return Reply::new(200)
+                .header("x-goog-generation", "7")
+                .body(data.clone());
+        };
+        let (a, b) = range.split_once('-').unwrap();
+        let (a, b) = match (a.parse::<usize>(), b.parse::<usize>()) {
+            (Ok(a), Ok(b)) => (a, b.min(len - 1)),
+            (Ok(a), Err(_)) => (a, len - 1),
+            (Err(_), Ok(n)) => (len.saturating_sub(n), len - 1),
+            _ => return Reply::new(400),
+        };
+        if a >= len {
+            return Reply::new(416).header("content-range", &format!("bytes */{len}"));
+        }
+        Reply::new(206)
+            .header("content-range", &format!("bytes {a}-{b}/{len}"))
+            .header("x-goog-generation", "7")
+            .body(data[a..=b].to_vec())
+    })
+    .await
+}
+
+fn is_media(s: &Seen) -> bool {
+    s.path.starts_with("/download/")
+}
+
+/// `read_range` is one media GET that returns the bytes with the object's
+/// size and generation; that info, passed back as `ReadOptions::known`,
+/// opens a handle without a metadata request, pinned to the generation.
+#[tokio::test]
+async fn read_range_is_one_get_and_its_info_opens_without_a_metadata_request() {
+    let data: Vec<u8> = (0..(5u32 << 20) + 7).map(|i| (i * 3) as u8).collect();
+    let n = data.len() as u64;
+    let mock = one_object(data.clone()).await;
+    let fs = fs_with(
+        &mock.url(),
+        &[
+            ("token", Value::from("anon")),
+            ("request_size", Value::Int(1 << 20)),
+        ],
+        no_gce(),
+    );
+
+    let r = fs
+        .read_range(
+            "bkt/obj",
+            ByteRange::Bounded {
+                start: 10,
+                end: 1000,
+            },
+            &ReadOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mock.seen().len(), 1);
+    ledger::gate("gcs.read_range.small.requests", mock.seen().len() as u64);
+    assert!(is_media(&mock.seen()[0]));
+    assert_eq!(r.range, 10..1000);
+    assert_eq!(&r.data[..], &data[10..1000]);
+    assert_eq!(r.info.name, "bkt/obj");
+    assert_eq!(r.info.size, n);
+    assert_eq!(r.info.version.as_deref(), Some("7"));
+
+    // Open from that info: no request, and every read carries generation=7.
+    let before = mock.seen().len();
+    let h = fs
+        .open_read(
+            "bkt/obj",
+            &ReadOptions::default().with_known(r.info.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mock.seen().len(), before, "known info must replace the GET");
+    ledger::gate(
+        "gcs.open_read.known.requests",
+        (mock.seen().len() - before) as u64,
+    );
+    assert_eq!(h.size(), n);
+    assert_eq!(
+        &h.read_at(1000, data.len() - 1000).await.unwrap()[..],
+        &data[1000..]
+    );
+    let after: Vec<Seen> = mock.seen().into_iter().skip(before).collect();
+    assert!(!after.is_empty());
+    assert!(
+        after
+            .iter()
+            .all(|s| is_media(s) && s.param("generation").as_deref() == Some("7"))
+    );
+
+    // Suffix ranges resolve against the real size, in one GET.
+    let before = mock.seen().len();
+    let r = fs
+        .read_range("bkt/obj", ByteRange::Suffix(9), &ReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.range.clone(), &r.data[..]),
+        (n - 9..n, &data[data.len() - 9..])
+    );
+    assert_eq!(mock.seen().len(), before + 1);
+
+    // The whole object: first part, then the rest pinned to its generation,
+    // with no metadata request and no byte asked for twice.
+    let before = mock.seen().len();
+    let r = fs
+        .read_range("bkt/obj", ByteRange::Full, &ReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(r.range, 0..n);
+    assert_eq!(&r.data[..], &data[..]);
+    let gets: Vec<Seen> = mock.seen().into_iter().skip(before).collect();
+    assert_eq!(gets.len(), 6);
+    ledger::gate(
+        "gcs.read_range.5mib_in_1mib_parts.requests",
+        gets.len() as u64,
+    );
+    assert!(gets.iter().all(is_media));
+    assert!(gets[0].param("generation").is_none());
+    assert!(
+        gets[1..]
+            .iter()
+            .all(|s| s.param("generation").as_deref() == Some("7"))
+    );
+    let mut asked: Vec<(u64, u64)> = gets
+        .iter()
+        .map(|g| {
+            let r = g.header("range").unwrap().trim_start_matches("bytes=");
+            let (a, b) = r.split_once('-').unwrap();
+            (a.parse().unwrap(), b.parse::<u64>().unwrap() + 1)
+        })
+        .collect();
+    asked.sort();
+    assert_eq!(asked[0].0, 0);
+    assert!(asked.windows(2).all(|w| w[0].1 == w[1].0), "{asked:?}");
+
+    // A range past the end takes the generic path and reads as empty.
+    let r = fs
+        .read_range(
+            "bkt/obj",
+            ByteRange::Bounded {
+                start: n + 5,
+                end: n + 9,
+            },
+            &ReadOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!((r.range, r.data.len(), r.info.size), (n..n, 0, n));
+}
+
+/// Known metadata that is stale fails the first read with
+/// `PreconditionFailed`; metadata that cannot pin is ignored and the object
+/// resource is fetched.
+#[tokio::test]
+async fn stale_or_unpinnable_known_info_is_never_trusted() {
+    use fsfast_core::FileInfo;
+    let data = vec![9u8; 100];
+    let mock = one_object(data).await;
+    let fs = fs_with(&mock.url(), &[("token", Value::from("anon"))], no_gce());
+    let mut stale = FileInfo::file("bkt/obj", 100);
+    stale.version = Some("6".into());
+
+    let h = fs
+        .open_read("bkt/obj", &ReadOptions::default().with_known(stale.clone()))
+        .await
+        .unwrap();
+    assert!(mock.seen().is_empty());
+    let e = h.read_at(0, 10).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::PreconditionFailed, "{e}");
+    let mut dst = [0u8; 10];
+    let e = h.read_at_into(0, &mut dst).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::PreconditionFailed, "{e}");
+
+    let ignored = [
+        (
+            "no generation",
+            ReadOptions::default().with_known(FileInfo::file("bkt/obj", 100)),
+        ),
+        (
+            "unpinned",
+            ReadOptions {
+                pin_version: false,
+                ..ReadOptions::default()
+            }
+            .with_known(stale.clone()),
+        ),
+        (
+            "other path",
+            ReadOptions::default().with_known(FileInfo {
+                name: "bkt/other".into(),
+                ..stale.clone()
+            }),
+        ),
+        (
+            "directory",
+            ReadOptions::default().with_known(FileInfo::directory("bkt/obj")),
+        ),
+    ];
+    for (what, opts) in ignored {
+        let before = mock.seen().len();
+        let h = fs.open_read("bkt/obj", &opts).await.unwrap();
+        let seen: Vec<Seen> = mock.seen().into_iter().skip(before).collect();
+        assert_eq!(seen.len(), 1, "{what}");
+        assert!(!is_media(&seen[0]), "{what}");
+        assert_eq!(h.read_at(0, 10).await.unwrap().len(), 10, "{what}");
+    }
+}
+
+/// `read_at_into` returns the bytes `read_at` returns with the same number
+/// of pinned GETs, for single-request and parallel reads and at EOF.
+#[tokio::test]
+async fn read_at_into_fills_the_destination_like_read_at() {
+    let data: Vec<u8> = (0..(5u32 << 20) + 7).map(|i| (i * 7) as u8).collect();
+    let mock = one_object(data.clone()).await;
+    let fs = fs_with(
+        &mock.url(),
+        &[
+            ("token", Value::from("anon")),
+            ("request_size", Value::Int(1 << 20)),
+        ],
+        no_gce(),
+    );
+    let h = fs
+        .open_read("bkt/obj", &ReadOptions::default())
+        .await
+        .unwrap();
+    assert!(h.fills_caller_buffers());
+    let n = data.len();
+    let cases = [
+        (0usize, 10usize),
+        (5, 1 << 20),
+        (100, (2 << 20) + 1),
+        (0, n),
+        (n - 3, 100),
+        (n, 10),
+        (n + 5, 10),
+        (7, 0),
+    ];
+    for (off, len) in cases {
+        let before = mock.seen().len();
+        let want = h.read_at(off as u64, len).await.unwrap();
+        let plain = mock.seen().len() - before;
+        let before = mock.seen().len();
+        let mut dst = vec![0xEEu8; len];
+        let got = h.read_at_into(off as u64, &mut dst).await.unwrap();
+        assert_eq!(got, want.len(), "offset {off} len {len}");
+        assert_eq!(&dst[..got], &want[..], "offset {off} len {len}");
+        assert!(
+            dst[got..].iter().all(|b| *b == 0xEE),
+            "offset {off} len {len}"
+        );
+        let seen: Vec<Seen> = mock.seen().into_iter().skip(before).collect();
+        assert_eq!(seen.len(), plain, "offset {off} len {len}");
+        assert!(
+            seen.iter()
+                .all(|s| s.param("generation").as_deref() == Some("7")),
+            "offset {off} len {len}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn whole_downloads_are_crc32c_checked() {
     let good = b"hello world".to_vec();
@@ -1514,4 +1803,169 @@ async fn a_fresh_instance_starts_with_64_requests_per_host() {
         first_wave(&[("limit_per_host", Value::Int(8))], 32).await,
         8
     );
+}
+
+/// `one_object`, stored with `Content-Encoding: gzip`, served as Cloud
+/// Storage serves such objects: as stored (ranges honoured, the encoding
+/// named) to a request that accepts gzip; otherwise decompressed, whole,
+/// whatever `Range` says.
+async fn gzip_object(stored: Vec<u8>, plain: Vec<u8>) -> Mock {
+    Mock::start(move |s| {
+        let len = stored.len();
+        if s.path == "/storage/v1/b/bkt/o/obj" {
+            return Reply::json(200, object("bkt", "obj", len, 7));
+        }
+        if s.path != "/download/storage/v1/b/bkt/o/obj" {
+            return Reply::gcs_error(404, "notFound", "No such object");
+        }
+        let accepts = s
+            .header("accept-encoding")
+            .is_some_and(|v| v.split(',').any(|e| e.trim() == "gzip"));
+        if !accepts {
+            return Reply::new(200)
+                .header("x-goog-generation", "7")
+                .header("x-goog-stored-content-encoding", "gzip")
+                .body(plain.clone());
+        }
+        let as_stored = |r: Reply| {
+            r.header("x-goog-generation", "7")
+                .header("content-encoding", "gzip")
+                .header("x-goog-stored-content-encoding", "gzip")
+        };
+        let Some(range) = s.header("range").and_then(|r| r.strip_prefix("bytes=")) else {
+            return as_stored(Reply::new(200)).body(stored.clone());
+        };
+        let (a, b) = range.split_once('-').unwrap();
+        let (a, b) = match (a.parse::<usize>(), b.parse::<usize>()) {
+            (Ok(a), Ok(b)) => (a, b.min(len - 1)),
+            (Ok(a), Err(_)) => (a, len - 1),
+            (Err(_), Ok(n)) => (len.saturating_sub(n), len - 1),
+            _ => return Reply::new(400),
+        };
+        if a >= len {
+            return Reply::new(416).header("content-range", &format!("bytes */{len}"));
+        }
+        as_stored(Reply::new(206))
+            .header("content-range", &format!("bytes {a}-{b}/{len}"))
+            .body(stored[a..=b].to_vec())
+    })
+    .await
+}
+
+// spec: none
+// Cloud Storage "Transcoding of gzip-compressed files": a request without
+// `Accept-Encoding: gzip` for an object stored with `Content-Encoding:
+// gzip` is answered decompressed and its `Range` header is "silently
+// ignored"; with the header the object is "served as-is". The object's
+// size, generation and CRC32C describe the stored bytes, so those are what
+// every read returns (as Cloud Storage FUSE does); reading the decompressed
+// form by range is not possible.
+#[tokio::test]
+async fn gzip_stored_objects_read_as_stored_with_working_ranges() {
+    let stored: Vec<u8> = (0..(3u32 << 20) + 5).map(|i| (i * 7) as u8).collect();
+    let plain: Vec<u8> = (0..(9u32 << 20)).map(|i| (i * 11) as u8).collect();
+    let n = stored.len();
+    let mock = gzip_object(stored.clone(), plain).await;
+    let fs = fs_with(
+        &mock.url(),
+        &[
+            ("token", Value::from("anon")),
+            ("request_size", Value::Int(1 << 20)),
+        ],
+        no_gce(),
+    );
+
+    assert!(fs.cat_file("bkt/obj", ByteRange::Full).await.unwrap()[..] == stored[..]);
+    let part = fs
+        .cat_file(
+            "bkt/obj",
+            ByteRange::Bounded {
+                start: 100,
+                end: 150,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(part[..] == stored[100..150]);
+    let tail = fs.cat_file("bkt/obj", ByteRange::Suffix(9)).await.unwrap();
+    assert!(tail[..] == stored[n - 9..]);
+
+    let h = fs
+        .open_read("bkt/obj", &ReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(h.info().size, n as u64);
+    assert!(h.read_at(5, 1000).await.unwrap()[..] == stored[5..1005]);
+    assert!(h.read_at(0, n).await.unwrap()[..] == stored[..]);
+    let mut dst = vec![0u8; n - 7];
+    assert_eq!(h.read_at_into(7, &mut dst).await.unwrap(), n - 7);
+    assert!(dst[..] == stored[7..]);
+
+    let r = fs
+        .read_range("bkt/obj", ByteRange::From(1 << 20), &ReadOptions::default())
+        .await
+        .unwrap();
+    assert!(r.data[..] == stored[1 << 20..]);
+    assert_eq!(r.info.size, n as u64);
+
+    for s in mock.seen().iter().filter(|s| is_media(s)) {
+        assert_eq!(s.header("accept-encoding"), Some("gzip"), "{}", s.path);
+    }
+}
+
+// spec: none
+// fsfast's own rule (docs/DST_PLAN.md section 14, decision 3): a create-only
+// upload (`ifGenerationMatch=0`) is retried only when Cloud Storage refused
+// it (429). After a failure that leaves it open whether the object was
+// created (here: created, then answered 500), a retry would get 412 and
+// report the caller's own object as `AlreadyExists`.
+#[tokio::test]
+async fn create_only_uploads_are_retried_only_when_refused() {
+    // (objects created, upload requests seen, status of the first answer)
+    let state = Arc::new(Mutex::new((0u32, 0u32)));
+    for first in [500u16, 503, 429] {
+        *state.lock() = (0, 0);
+        let st = state.clone();
+        let mock = Mock::start(move |s| {
+            if s.method != "POST" || s.path != "/upload/storage/v1/b/bkt/o" {
+                return Reply::new(404);
+            }
+            let mut g = st.lock();
+            g.1 += 1;
+            if g.1 == 1 && first == 429 {
+                // Refused: nothing is created.
+                return Reply::gcs_error(429, "rateLimitExceeded", "slow down");
+            }
+            if g.0 > 0 {
+                return Reply::gcs_error(412, "conditionNotMet", "Precondition failed");
+            }
+            g.0 += 1;
+            if g.1 == 1 {
+                // Created, but the caller is told it failed.
+                return Reply::gcs_error(first, "backendError", "try again");
+            }
+            Reply::json(
+                200,
+                json!({"name": s.param("name").unwrap_or_default(), "size": s.body.len().to_string()}),
+            )
+        })
+        .await;
+        let fs = fs_with(&mock.url(), &[("token", Value::from("anon"))], no_gce());
+        let opts = WriteOptions::default().with_mode(WriteMode::CreateNew);
+        let r = fs
+            .pipe_file("bkt/lock", Bytes::from_static(b"z"), &opts)
+            .await;
+        let (created, requests) = *state.lock();
+        assert_eq!(created, 1, "{first}");
+        if first == 429 {
+            r.unwrap_or_else(|e| panic!("{first}: {e}"));
+            assert_eq!(requests, 2, "{first}");
+        } else {
+            let e = r.expect_err("the outcome is unknown");
+            assert_ne!(e.kind(), ErrorKind::AlreadyExists, "{first}: {e}");
+            assert!(!e.is_retryable(), "{first}: {e}");
+            assert!(e.to_string().contains("unknown"), "{first}: {e}");
+            assert_eq!(requests, 1, "{first}");
+        }
+    }
 }

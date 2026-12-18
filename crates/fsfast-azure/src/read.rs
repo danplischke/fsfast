@@ -19,13 +19,17 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use fsfast_core::{
-    ByteRange, Error, ErrorKind, FileInfo, IoHints, ReadHandle, ReadOptions, Result,
+    ByteRange, Error, ErrorKind, FileInfo, IoHints, RangeRead, ReadHandle, ReadOptions, Result,
+    read_range_via_handle,
 };
 use fsfast_engine::parallel::{read_parallel, read_parallel_into};
+use fsfast_engine::ranged::{
+    Assembly, RangeSource, first_window, read_at_into_retrying, read_into_split,
+};
 use fsfast_engine::stats::OpKind;
 use fsfast_engine::tune::hints::{HintOverrides, HintsView};
 use fsfast_http_transport::header::{HeaderName, HeaderValue, IF_MATCH};
-use fsfast_http_transport::{Method, RangeBody};
+use fsfast_http_transport::{Method, RangeBody, RangeFill, Request};
 
 use crate::client::Query;
 use crate::info::BlobProps;
@@ -85,30 +89,7 @@ pub(crate) async fn get_range(
     pin: &Pin,
     path: &str,
 ) -> Result<Fetched> {
-    let version = match pin {
-        Pin::Version(v) => Some(v.as_str()),
-        _ => None,
-    };
-    let q = Query::new().with_opt("versionid", version);
-    let mut req = sh
-        .client
-        .request(Method::GET, &sh.client.blob_url(container, blob), &q)?
-        .op(OpKind::Read)
-        .path(path.to_owned());
-    if let Some(h) = range_header(range) {
-        req = req
-            .header(
-                HeaderName::from_static("x-ms-range"),
-                HeaderValue::from_str(&h).expect("digits are a valid header value"),
-            )
-            .allow_status(416);
-    }
-    if let Pin::IfMatch(e) = pin {
-        req = req.header(
-            IF_MATCH,
-            HeaderValue::from_str(e).map_err(|_| Error::protocol("invalid ETag"))?,
-        );
-    }
+    let req = range_request(sh, container, blob, range, pin, path)?;
     let name = blob.to_owned();
     sh.client
         .execute(req, |resp| {
@@ -143,6 +124,80 @@ pub(crate) async fn get_range(
         .await
 }
 
+/// The GET of `range` of `container/blob`, pinned as `pin` says.
+fn range_request(
+    sh: &Shared,
+    container: &str,
+    blob: &str,
+    range: ByteRange,
+    pin: &Pin,
+    path: &str,
+) -> Result<Request> {
+    let version = match pin {
+        Pin::Version(v) => Some(v.as_str()),
+        _ => None,
+    };
+    let q = Query::new().with_opt("versionid", version);
+    let mut req = sh
+        .client
+        .request(Method::GET, &sh.client.blob_url(container, blob), &q)?
+        .op(OpKind::Read)
+        .path(path.to_owned());
+    if let Some(h) = range_header(range) {
+        req = req
+            .header(
+                HeaderName::from_static("x-ms-range"),
+                HeaderValue::from_str(&h).expect("digits are a valid header value"),
+            )
+            .allow_status(416);
+    }
+    if let Pin::IfMatch(e) = pin {
+        req = req.header(
+            IF_MATCH,
+            HeaderValue::from_str(e).map_err(|_| Error::protocol("invalid ETag"))?,
+        );
+    }
+    Ok(req)
+}
+
+/// One ranged GET of `container/blob`, received straight into `dst` (at
+/// most `dst.len()` bytes of `range`).
+async fn get_range_into(
+    sh: &Shared,
+    container: &str,
+    blob: &str,
+    range: ByteRange,
+    pin: &Pin,
+    path: &str,
+    dst: &mut [u8],
+) -> Result<RangeFill> {
+    let req = range_request(sh, container, blob, range, pin, path)?;
+    // `execute` may run the response closure once per attempt (it is `Fn`),
+    // each filling `dst` from its start again. Attempts are sequential, so
+    // the lock is never contended; it lends the exclusive borrow to the
+    // attempt that is running.
+    let dst = tokio::sync::Mutex::new(dst);
+    let dst = &dst;
+    sh.client
+        .execute(req, |resp| async move {
+            // Azurite's empty 206 for a range starting at the end, see
+            // `get_range`.
+            if let Some((s, e, total)) = resp.header_str("content-range").and_then(parse_cr)
+                && e < s
+            {
+                return Ok(RangeFill {
+                    len: 0,
+                    offset: s.min(total),
+                    total: Some(total),
+                    ranged: true,
+                });
+            }
+            let mut dst = dst.lock().await;
+            resp.range_into(range, &mut dst).await
+        })
+        .await
+}
+
 /// Pinned single-request reads (the engine's parallel reader splits large
 /// reads into calls of this).
 #[derive(Debug)]
@@ -154,6 +209,36 @@ pub(crate) struct BlobReader {
     info: FileInfo,
     pin: Pin,
     hints: HintsView,
+}
+
+impl RangeSource for BlobReader {
+    fn size(&self) -> u64 {
+        self.info.size
+    }
+
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn noun(&self) -> &'static str {
+        "blob"
+    }
+
+    /// Body frames are copied to their place in `dst` as they arrive
+    /// (`Response::range_into`): no buffer of the whole request.
+    async fn get_range_into(&self, range: ByteRange, dst: &mut [u8]) -> Result<usize> {
+        let fill = get_range_into(
+            &self.sh,
+            &self.container,
+            &self.blob,
+            range,
+            &self.pin,
+            &self.path,
+            dst,
+        )
+        .await?;
+        Ok(fill.len)
+    }
 }
 
 #[async_trait]
@@ -216,6 +301,14 @@ impl ReadHandle for BlobReader {
         }
         Ok(Bytes::from(buf))
     }
+
+    fn fills_caller_buffers(&self) -> bool {
+        true
+    }
+
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        read_at_into_retrying(self, offset, dst).await
+    }
 }
 
 /// An open blob for reading: reads up to 2 × `request_size` are one ranged
@@ -271,6 +364,23 @@ impl ReadHandle for AzureReadHandle {
         .await
     }
 
+    fn fills_caller_buffers(&self) -> bool {
+        true
+    }
+
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        let hints = self.inner.hints.snapshot();
+        read_into_split(
+            &self.dyn_inner(),
+            offset,
+            dst,
+            hints.request_size,
+            hints.max_concurrency,
+            Some(&self.inner.sh.budget),
+        )
+        .await
+    }
+
     async fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         fsfast_core::read_ranges_coalesced(self, ranges).await
     }
@@ -316,6 +426,41 @@ impl AzureBlobFileSystem {
             return Err(Error::is_a_directory(full));
         }
         let version = self.read_version(p.version_id, opts)?;
+        // A per-open `block_size` is an exact pin over the live hints.
+        let hints = HintsView::new(
+            self.sh.hints.clone(),
+            HintOverrides {
+                request_size: opts.block_size.map(|b| b.max(1)),
+                ..HintOverrides::default()
+            },
+        );
+        // Caller-supplied metadata (`ReadOptions::known`) replaces `Get Blob
+        // Properties` when the reads can be pinned to its ETag: a stale
+        // entry then fails with `PreconditionFailed` on the first GET, as a
+        // blob replaced right after the properties request would. Unpinned
+        // opens, explicit versions and entries without an ETag ask the
+        // service as usual. (`known.is_file()` excludes directory markers.)
+        let known = opts
+            .known
+            .as_ref()
+            .filter(|k| opts.pin_version && version.is_none() && k.is_file() && k.name == full)
+            .and_then(|k| {
+                let etag = k.extra.get("etag").and_then(|v| v.as_str())?;
+                (!etag.trim_matches('"').is_empty()).then(|| (k.clone(), etag.to_owned()))
+            });
+        if let Some((info, etag)) = known {
+            return Ok(AzureReadHandle {
+                inner: Arc::new(BlobReader {
+                    sh: self.sh.clone(),
+                    container: p.container.to_owned(),
+                    blob: p.blob.to_owned(),
+                    path: full,
+                    info,
+                    pin: Pin::IfMatch(etag),
+                    hints,
+                }),
+            });
+        }
         let props = match self.head_blob(p.container, p.blob, version, &full).await {
             Ok(props) => props,
             Err(e) if e.kind() == ErrorKind::NotFound && version.is_none() => {
@@ -334,14 +479,6 @@ impl AzureBlobFileSystem {
             (None, Some(e)) if opts.pin_version => Pin::IfMatch(e.clone()),
             _ => Pin::None,
         };
-        // A per-open `block_size` is an exact pin over the live hints.
-        let hints = HintsView::new(
-            self.sh.hints.clone(),
-            HintOverrides {
-                request_size: opts.block_size.map(|b| b.max(1)),
-                ..HintOverrides::default()
-            },
-        );
         let info = props.to_info(p.container, self.sh.cfg.version_aware);
         Ok(AzureReadHandle {
             inner: Arc::new(BlobReader {
@@ -353,6 +490,90 @@ impl AzureBlobFileSystem {
                 pin,
                 hints,
             }),
+        })
+    }
+
+    /// `read_range`: one ranged GET, whose headers are the blob's properties
+    /// (`Content-Range` carries the full size). A request larger than two
+    /// parts starts with a GET of one part and reads the rest through a
+    /// handle opened from those properties: no `Get Blob Properties`,
+    /// nothing read twice, every later GET pinned to the first response's
+    /// ETag.
+    ///
+    /// Falls back to the generic open-read-close when the single GET cannot
+    /// describe the blob: suffix and empty ranges (the service has no
+    /// suffix ranges), a 416, a directory marker, a response without an
+    /// ETag.
+    pub(crate) async fn read_range_impl(
+        &self,
+        path: &str,
+        range: ByteRange,
+        opts: &ReadOptions,
+    ) -> Result<RangeRead> {
+        let p = split_path(path, self.sh.cfg.version_aware);
+        let part = self.sh.hints.snapshot().request_size as u64;
+        // Azure has no suffix ranges (`x-ms-range` needs a start).
+        let first = first_window(range, part, false);
+        // Path errors, versions, options and metadata the caller already
+        // has are `open_read`'s business.
+        let (Some(first), false, true, true, None, None) = (
+            first,
+            p.blob.is_empty(),
+            opts.version.is_none(),
+            opts.extra.is_empty(),
+            p.version_id,
+            opts.known.as_ref(),
+        ) else {
+            return read_range_via_handle(self, path, range, opts).await;
+        };
+        let full = p.full();
+        let f = get_range(&self.sh, p.container, p.blob, first, &Pin::None, &full).await?;
+        let Some(props) = f
+            .props
+            .filter(|props| !props.is_dir_marker() && props.etag.is_some() && f.body.ranged)
+        else {
+            return read_range_via_handle(self, path, range, opts).await;
+        };
+        let info = props.to_info(p.container, self.sh.cfg.version_aware);
+        let want = range.resolve(props.size);
+        let have = f.body.offset..f.body.offset + f.body.data.len() as u64;
+        if f.body.data.is_empty() || info.name != full {
+            return read_range_via_handle(self, path, range, opts).await;
+        }
+        if have.start != want.start {
+            return Err(Error::protocol(format!(
+                "server returned bytes from {} for a request of {range:?}",
+                have.start
+            ))
+            .with_path(&full));
+        }
+        if have.end >= want.end {
+            let data = f.body.data.slice(..(want.end - want.start) as usize);
+            return Ok(RangeRead {
+                data,
+                range: want,
+                info,
+            });
+        }
+        // The rest, through a handle built from what the first GET said.
+        let h = self
+            .open_read_impl(
+                path,
+                &ReadOptions {
+                    block_size: opts.block_size,
+                    ..ReadOptions::default()
+                }
+                .with_known(info.clone()),
+            )
+            .await?;
+        let rest = (want.end - have.end) as usize;
+        let mut out = Assembly::new(&f.body.data, rest, &full)?;
+        let got = h.read_at_into(have.end, out.rest()).await?;
+        let data = out.finish(got);
+        Ok(RangeRead {
+            range: want.start..want.start + data.len() as u64,
+            data,
+            info,
         })
     }
 

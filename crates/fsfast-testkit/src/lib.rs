@@ -70,6 +70,7 @@ macro_rules! ensure_eq {
 
 mod checks;
 mod ctx;
+pub mod ledger;
 pub mod pattern;
 
 use std::collections::BTreeSet;

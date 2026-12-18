@@ -400,6 +400,9 @@ mod tests {
         assert_eq!(response_url(&final_url, "http://h"), "http://other/~file");
     }
 
+    // spec: RFC9110:8.8.3.2:1
+    // RFC 9110, 8.8.3.2 "Comparison": only entity tags that are not weak
+    // are equivalent under the strong comparison If-Match uses.
     #[test]
     fn strong_etags() {
         assert!(is_strong_etag("\"abc\""));
