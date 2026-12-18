@@ -509,6 +509,8 @@ fn run_python(python: &str, root: &Path, ops: &[String], exact: bool) -> Vec<Str
     std::fs::write(&script, SCRIPT).unwrap();
     std::fs::write(&ops_file, ops.join("\n") + "\n").unwrap();
     let out = Command::new(python)
+        // Names outside ASCII: Windows' default encoding is not UTF-8.
+        .env("PYTHONUTF8", "1")
         .arg("-I")
         .arg(&script)
         .arg(root.to_str().unwrap())

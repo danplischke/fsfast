@@ -273,8 +273,8 @@ python bench/run.py --targets s3 smb --impls fsfast,reference -w W1,W3 --profile
   - `cargo test` with and without the services;
   - the Python tests and the abstract compliance suite against the services;
   - an `fsf` smoke benchmark;
-  - abi3 wheels for Linux x86_64/aarch64 and macOS universal2, plus Windows
-    as best effort.
+  - the tests that need no service on macOS and Windows as well;
+  - abi3 wheels for Linux x86_64/aarch64, macOS universal2 and Windows x64.
 
   `bench.yml` runs nightly benchmarks with a regression report. The
   workflows were validated locally (actionlint, and the job commands run on

@@ -30,7 +30,7 @@ use fsfast_memory::MemoryFileSystem;
 use fsfast_testkit::pattern::XorShift;
 
 const SCRIPT: &str = r#"
-import sys
+import errno, sys
 from fsspec.implementations.memory import MemoryFileSystem
 
 fs = MemoryFileSystem(global_store=False, skip_instance_cache=True)
@@ -42,7 +42,7 @@ def err(e):
     if isinstance(e, NotADirectoryError): return "NotADirectory"
     if isinstance(e, NotImplementedError): return "Unsupported"
     if isinstance(e, ValueError): return "InvalidInput"
-    if isinstance(e, OSError) and e.errno == 39: return "DirectoryNotEmpty"
+    if isinstance(e, OSError) and e.errno == errno.ENOTEMPTY: return "DirectoryNotEmpty"
     return "Other:" + type(e).__name__
 
 def info(i):
@@ -460,6 +460,8 @@ async fn compare(python: &str, name: &str, ops: &[String]) {
     std::fs::write(&script, SCRIPT).unwrap();
     std::fs::write(&ops_file, ops.join("\n") + "\n").unwrap();
     let out = Command::new(python)
+        // Names outside ASCII: Windows' default encoding is not UTF-8.
+        .env("PYTHONUTF8", "1")
         .arg("-I")
         .arg(&script)
         .arg(&ops_file)

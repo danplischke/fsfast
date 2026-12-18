@@ -172,21 +172,16 @@ jobs:
         run: cargo test -p fsfast-core -p fsfast-engine --features fsfast-core/sim,fsfast-engine/sim --locked --lib
 
   # The same tests on the other systems fsfast ships wheels for (CLAUDE.md,
-  # "Operating systems"). Windows is non-blocking until its first green run:
-  # nothing but the wheel build has been exercised there so far.
+  # "Operating systems"), with the comparisons against real Python that need
+  # no service.
   os-tests:
     name: cargo test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
-    continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-latest
-            experimental: false
-          - os: windows-latest
-            experimental: true
+        os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -196,6 +191,9 @@ jobs:
         shell: bash
         run: |
           echo "PYO3_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+          # Not `command -v`: that is a path of Git's shell on Windows, which
+          # the tests could not start.
+          python -c 'import sys; print("FSFAST_TEST_FSSPEC_PYTHON=" + sys.executable)' >> "$GITHUB_ENV"
           if [ "$RUNNER_OS" = "macOS" ]; then
             echo "DYLD_LIBRARY_PATH=${pythonLocation}/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
           fi
@@ -206,6 +204,8 @@ jobs:
         with:
           shared-key: os-tests-${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: The reference implementations
+        run: python -m pip install -r .github/requirements-test.txt
       # No services here: every service-backed test prints a skip and passes.
       - name: cargo test (production features, without fsfast-sim)
         run: cargo test --workspace --exclude fsfast-sim --locked --no-fail-fast
@@ -300,9 +300,6 @@ jobs:
     name: wheel ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
-    # Windows is best effort (see docs/dev/ci.md): a failure there is
-    # reported but does not fail the workflow.
-    continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
@@ -311,24 +308,20 @@ jobs:
             os: ubuntu-latest
             target: x86_64
             manylinux: "2_28"
-            experimental: false
           - name: linux-aarch64
             # Native arm64 runner: the wheel is built in the manylinux
             # container and then tested on the same machine.
             os: ubuntu-24.04-arm
             target: aarch64
             manylinux: "2_28"
-            experimental: false
           - name: macos-universal2
             os: macos-latest
             target: universal2-apple-darwin
             manylinux: ""
-            experimental: false
           - name: windows-x64
             os: windows-latest
             target: x64
             manylinux: ""
-            experimental: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
