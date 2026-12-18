@@ -966,6 +966,9 @@ async fn open_files_follow_size_changes() {
 /// A non-UTF-8 file name must not be listed under a lossy name that
 /// belongs to (or aliases) another file: listing fails, as with paramiko.
 /// Needs the server's home directory to be visible locally.
+// Unix only: the name is made from raw bytes, which Windows file names
+// (UTF-16) cannot hold.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn non_utf8_names_are_not_aliased() {
     use std::os::unix::ffi::OsStrExt;
