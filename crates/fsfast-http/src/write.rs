@@ -15,6 +15,9 @@
 
 use std::fmt;
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 
 use bytes::Bytes;
 use fsfast_core::{
@@ -121,6 +124,9 @@ enum State {
     },
     Streaming {
         tx: Option<mpsc::Sender<io::Result<Bytes>>>,
+        /// Set by `close` before it drops `tx`: only then does the end of
+        /// the queue mean the end of the body.
+        finished: Arc<AtomicBool>,
         task: AbortOnDrop<Result<()>>,
     },
     Closed,
@@ -202,14 +208,45 @@ impl HttpWriteHandle {
 
     fn start_streaming(&mut self) {
         let (tx, mut rx) = mpsc::channel::<io::Result<Bytes>>(STREAM_QUEUE);
-        let body = futures::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        let finished = Arc::new(AtomicBool::new(false));
+        let complete = finished.clone();
+        let mut ended = false;
+        // The queue closing is not the end of the body unless `close` said
+        // so. An aborted or dropped handle closes it too, and its request
+        // task is only cancelled afterwards: a body that ended cleanly in
+        // between would be sent with its final chunk, and the server would
+        // store a truncated file as a complete upload. So that end is an
+        // error, which makes the transport drop the connection mid-body.
+        let body = futures::stream::poll_fn(move |cx| {
+            if ended {
+                return Poll::Ready(None);
+            }
+            match rx.poll_recv(cx) {
+                Poll::Ready(None) => {
+                    ended = true;
+                    if complete.load(Ordering::Acquire) {
+                        Poll::Ready(None)
+                    } else {
+                        Poll::Ready(Some(Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "upload aborted",
+                        ))))
+                    }
+                }
+                other => other,
+            }
+        });
         let req = self.template.clone().body(RequestBody::stream(body, None));
         let client = self.client.clone();
         let task = AbortOnDrop::spawn(async move {
             let resp = client.send(req).await?;
             finish_upload(resp).await
         });
-        self.state = State::Streaming { tx: Some(tx), task };
+        self.state = State::Streaming {
+            tx: Some(tx),
+            finished,
+            task,
+        };
     }
 }
 
@@ -294,7 +331,8 @@ impl HttpWriteHandle {
                 };
                 res
             }
-            State::Streaming { tx, task } => {
+            State::Streaming { tx, finished, task } => {
+                finished.store(true, Ordering::Release);
                 drop(tx);
                 let res = join(task).await;
                 self.state = if res.is_ok() {
