@@ -289,7 +289,10 @@ fn main() {
         .map(|s| {
             let p = engine.join(s.path);
             println!("cargo:rerun-if-changed={}", p.display());
+            // A Windows checkout may have CRLF line endings
+            // (`core.autocrlf`); the texts to replace are written with LF.
             let text = std::fs::read_to_string(&p)
+                .map(|t| t.replace("\r\n", "\n"))
                 .map_err(|e| format!("cannot read {}: {e}", p.display()));
             (s, text)
         })
