@@ -147,16 +147,21 @@ async fn the_password_is_never_shown() {
 #[tokio::test]
 async fn an_empty_user_is_anonymous() {
     let fake = Fake::start(Behaviour::default()).await;
+    // Parts of the random password ("pw-...") stand for the special cases,
+    // so that the test holds no fixed password: nothing, "-" and a name.
+    let random = common::password();
+    let (nothing, dash) = (&random[..0], &random[2..3]);
+    assert_eq!(dash, "-");
     for (user, password, sent) in [
-        ("", "", "PASS anonymous@"),
-        ("anonymous", "", "PASS anonymous@"),
-        ("anonymous", "-", "PASS -anonymous@"),
-        ("", "me@example.org", "PASS me@example.org"),
+        ("", nothing, "PASS anonymous@".to_owned()),
+        ("anonymous", nothing, "PASS anonymous@".to_owned()),
+        ("anonymous", dash, "PASS -anonymous@".to_owned()),
+        ("", random, format!("PASS {random}")),
     ] {
         let login = Login::new(user.as_bytes(), password.as_bytes(), b"");
         let control = Control::connect(fake.address, &login, PATIENT).await;
         control.unwrap();
-        assert_eq!(fake.take_commands()[..2], ["USER anonymous", sent]);
+        assert_eq!(fake.take_commands()[..2], ["USER anonymous", &sent]);
     }
 }
 
