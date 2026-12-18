@@ -559,7 +559,8 @@ impl FileSystem for LocalFileSystem {
             if auto_mkdir {
                 ops::ensure_parent(&os).map_err(|e| io_err(e, &p))?;
             }
-            let mut file = ops::open_for_write(&os, mode).map_err(|e| open_err(e, &os, &p))?;
+            let mut file =
+                ops::open_for_whole_write(&os, mode).map_err(|e| open_err(e, &os, &p))?;
             let original_len = if mode == WriteMode::Append {
                 file.metadata().map_err(|e| io_err(e, &p))?.len()
             } else {

@@ -90,7 +90,7 @@ system.
 | Function | Must hold on every system |
 |---|---|
 | `rename(src, dst)` | Replaces a non-directory only with a non-directory. Directory onto file: `AlreadyExists`. File onto directory: `IsADirectory`. After an error both paths are unchanged. |
-| `open_for_write(path, mode)` | `CreateNew` on anything that exists, directories and dangling links included: `AlreadyExists`. |
+| `open_for_write(path, mode)` | `CreateNew` on a file or a dangling link: `AlreadyExists`. On a directory: the error of Python's `open(path, "xb")` there (`EXCL_OPEN_DIR` below). `pipe_file` and copies report a directory as `AlreadyExists` on every system, as fsspec's `pipe_file(mode="create")` does. *Changed on 2026-12-19: the first comparison with fsspec on Windows showed that this row was wrong.* |
 | `open_error(err, path)` | The kind Python's `open()` reports there. |
 | `truncate(path)` | Never blocks on a named pipe. |
 | `cut_back(file, len)` | Works on a handle opened for appending, and on that file whatever its path names by now. |
@@ -118,6 +118,7 @@ the same ones:
 | Constant | POSIX | Windows |
 |---|---|---|
 | `OPEN_DIR` (a directory opened as a file) | `IsADirectory` | `PermissionDenied` |
+| `EXCL_OPEN_DIR` (a directory opened with `xb`) | `AlreadyExists` | `PermissionDenied` |
 | `THROUGH_A_FILE` (a path through a file) | `NotADirectory` | `NotFound` |
 | `REMOVE_DIR_AS_FILE` (`rm_file` on a directory) | by system, as measured | as measured |
 | `KEEPS_TRAILING_DOTS` (names, and `mkdir("x/.")`) | true | false |

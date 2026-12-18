@@ -90,9 +90,8 @@ fn is_fifo(_m: &Metadata) -> bool {
 /// Open `dst` for writing in `mode` (`wb`: create or truncate, `xb`: create
 /// exclusively with `O_EXCL`, `ab`: create or append).
 ///
-/// Windows refuses `xb` on an existing directory with "access denied". That
-/// is reported as `AlreadyExists`, as on POSIX: it is what the caller of an
-/// exclusive creation asks about.
+/// An existing directory fails as in Python's `open()`: on Windows with
+/// "access denied" in every mode, `xb` included.
 pub(crate) fn open_for_write(dst: &Path, mode: WriteMode) -> io::Result<File> {
     let mut oo = OpenOptions::new();
     match mode {
@@ -100,17 +99,24 @@ pub(crate) fn open_for_write(dst: &Path, mode: WriteMode) -> io::Result<File> {
         WriteMode::CreateNew => oo.write(true).create_new(true),
         WriteMode::Append => oo.append(true).create(true),
     };
-    match oo.open(dst) {
-        Err(e)
-            if cfg!(windows)
-                && mode == WriteMode::CreateNew
-                && e.kind() == io::ErrorKind::PermissionDenied
-                && fs::symlink_metadata(dst).is_ok() =>
+    oo.open(dst)
+}
+
+/// [`open_for_write`] for operations that write a whole file (`pipe_file`,
+/// copies). fsspec's `pipe_file(mode="create")` asks whether the path exists
+/// before it opens it, so a directory is `AlreadyExists` on Windows too.
+pub(crate) fn open_for_whole_write(dst: &Path, mode: WriteMode) -> io::Result<File> {
+    open_for_write(dst, mode).map_err(|e| {
+        if cfg!(windows)
+            && mode == WriteMode::CreateNew
+            && e.kind() == io::ErrorKind::PermissionDenied
+            && fs::symlink_metadata(dst).is_ok()
         {
-            Err(io::Error::from(io::ErrorKind::AlreadyExists))
+            io::Error::from(io::ErrorKind::AlreadyExists)
+        } else {
+            e
         }
-        r => r,
-    }
+    })
 }
 
 /// `shutil.copyfile(src, dst)`: copy the content only (the destination gets
@@ -147,7 +153,7 @@ pub(crate) fn copy_file(src: &Path, dst: &Path, mode: WriteMode) -> io::Result<u
             )));
         }
     }
-    let mut writer = open_for_write(dst, mode)?;
+    let mut writer = open_for_whole_write(dst, mode)?;
     let original_len = if mode == WriteMode::Append {
         writer.metadata()?.len()
     } else {

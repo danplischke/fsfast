@@ -81,6 +81,10 @@ for line in open(sys.argv[2], encoding="utf-8"):
             # fsspec's pipe_file(mode="create") is a non-atomic exists() check
             # plus "wb" (it writes through a dangling symlink); fsfast's
             # CreateNew is atomic O_EXCL, which is fsspec's open(path, "xb").
+            # On a directory the two differ on Windows: PermissionError from
+            # open, FileExistsError from pipe_file.
+            if os.path.isdir(a[0]):
+                fs.pipe_file(a[0], b"y", mode="create")
             with fs.open(a[0], "xb") as fh:
                 fh.write(b"y")
             r = "ok"

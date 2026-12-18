@@ -197,10 +197,21 @@ pub(crate) async fn open_write_create_new(ctx: &Ctx) -> CheckResult {
     if ctx.caps.hierarchical {
         let dir = ctx.path("a_dir");
         ctx.ensure_dir(&dir).await?;
+        // Python's open(directory, "xb") is a PermissionError on Windows,
+        // and so fsspec's local filesystem.
+        let kinds: &[ErrorKind] = if cfg!(windows) {
+            &[
+                ErrorKind::AlreadyExists,
+                ErrorKind::IsADirectory,
+                ErrorKind::PermissionDenied,
+            ]
+        } else {
+            &[ErrorKind::AlreadyExists, ErrorKind::IsADirectory]
+        };
         expect_err(
             format!("open_write({dir:?}, CreateNew) of a directory"),
             ctx.fs.open_write(&dir, &opts(WriteMode::CreateNew)).await,
-            &[ErrorKind::AlreadyExists, ErrorKind::IsADirectory],
+            kinds,
         )?;
     }
     Ok(())

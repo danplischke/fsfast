@@ -574,8 +574,19 @@ async fn write_modes_and_abort() {
             .await
             .unwrap_err()
             .kind(),
-        ErrorKind::AlreadyExists
+        // As Python's `open(directory, "xb")`.
+        if cfg!(windows) {
+            ErrorKind::PermissionDenied
+        } else {
+            ErrorKind::AlreadyExists
+        }
     );
+    // `pipe_file(mode="create")` finds the directory first, on every system.
+    let e = fs_
+        .pipe_file(&root, Bytes::from_static(b"x"), &wo(WriteMode::CreateNew))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::AlreadyExists);
     assert_eq!(
         fs_.open_write(&root, &WriteOptions::default())
             .await
