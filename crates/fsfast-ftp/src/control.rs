@@ -36,12 +36,15 @@ pub struct Login {
 }
 
 impl Login {
-    /// `user`, `password` and `account`; an empty user is `anonymous` with
-    /// the password `anonymous@`, as in Python's ftplib.
+    /// `user`, `password` and `account`. As in Python's ftplib, an empty user
+    /// is `anonymous`, and `anonymous@` completes that user's password if it
+    /// is empty or `-`.
     pub fn new(user: &[u8], password: &[u8], account: &[u8]) -> Login {
-        let (user, password) = match user {
-            b"" => (&b"anonymous"[..], &b"anonymous@"[..]),
-            _ => (user, password),
+        let user = if user.is_empty() { b"anonymous" } else { user };
+        let password: &[u8] = match (user, password) {
+            (b"anonymous", b"") => b"anonymous@",
+            (b"anonymous", b"-") => b"-anonymous@",
+            _ => password,
         };
         Login {
             user: user.to_vec(),
@@ -66,6 +69,19 @@ pub struct Server {
     /// `EPSV` does not work here: refused, or its ports cannot be reached
     /// (a middlebox that only understands `PASV`).
     use_pasv: AtomicBool,
+    /// `MLSD` or `MLST` is not implemented although `FEAT` lists it.
+    use_list: AtomicBool,
+}
+
+impl Server {
+    /// From now on list with `LIST`.
+    pub(crate) fn give_up_mlsd(&self) {
+        self.use_list.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mlsd_given_up(&self) -> bool {
+        self.use_list.load(Ordering::Relaxed)
+    }
 }
 
 /// A logged-in control connection in `TYPE I`.
@@ -77,6 +93,8 @@ pub struct Control {
     decoder: ReplyDecoder,
     /// Every reply owed has been read (see the module documentation).
     in_step: bool,
+    /// `TYPE I` is in effect; only false around a `LIST`.
+    image: bool,
     /// Bound on every connect and every reply.
     timeout: Duration,
     features: Features,
@@ -93,6 +111,7 @@ impl Control {
             buf: BytesMut::with_capacity(4096),
             decoder: ReplyDecoder::default(),
             in_step: false,
+            image: false,
             timeout: limit,
             features: Features::default(),
             listing: Listing::List,
@@ -109,20 +128,47 @@ impl Control {
         control.log_in(login).await?;
         let feat = control.command("FEAT", None).await?;
         control.features = Features::from_reply(&feat);
-        let binary = control.command("TYPE", Some(b"I")).await?;
-        if binary.class() != 2 {
-            return Err(needed("TYPE I", &binary));
-        }
+        control.set_image(true).await?;
         control.listing = control.features.listing();
+        if feat.class() != 2 && control.has_mlst().await? {
+            // Without `FEAT` each extension is to be tried (RFC 2389, 3.2).
+            control.listing = Listing::Mlsd;
+        }
         if let Listing::MlsdAfterOpts(facts) = &control.listing {
             let argument = format!("MLST {facts}");
             let reply = control.command("OPTS", Some(argument.as_bytes())).await?;
-            control.listing = match reply.class() {
-                2 => Listing::Mlsd,
-                _ => Listing::List,
+            control.listing = if sends_type(&reply) {
+                Listing::Mlsd
+            } else {
+                Listing::List
             };
         }
         Ok(control)
+    }
+
+    /// Whether `MLST` works and gives types: asked about the root, which
+    /// every server has.
+    pub(crate) async fn has_mlst(&mut self) -> Result<bool> {
+        let reply = self.command("MLST", Some(b"/")).await?;
+        let mut lines = reply.inner_lines().iter();
+        Ok(reply.class() == 2
+            && lines.any(|l| l.to_ascii_lowercase().windows(5).any(|w| w == b"type=")))
+    }
+
+    /// `TYPE I` for files, `TYPE A` for `LIST` (RFC 959, 4.1.3).
+    pub(crate) async fn set_image(&mut self, image: bool) -> Result<()> {
+        let (what, argument) = if image {
+            ("TYPE I", b"I")
+        } else {
+            ("TYPE A", b"A")
+        };
+        self.image = false;
+        let reply = self.command("TYPE", Some(argument)).await?;
+        if reply.class() != 2 {
+            return Err(needed(what, &reply));
+        }
+        self.image = image;
+        Ok(())
     }
 
     /// `USER`, then `PASS` and `ACCT` as far as the server asks for them
@@ -155,9 +201,26 @@ impl Control {
     }
 
     /// True when the server owes nothing and has sent nothing unasked, so
-    /// that the next reply will belong to the next command.
+    /// that the next reply will belong to the next command, and transfers
+    /// are in `TYPE I`.
     pub fn is_reusable(&self) -> bool {
-        self.in_step && self.buf.is_empty()
+        self.in_step && self.image && self.buf.is_empty()
+    }
+
+    /// Every reply owed has been read, whatever the type in effect.
+    pub(crate) fn is_in_step(&self) -> bool {
+        self.in_step
+    }
+
+    /// [`Control::is_reusable`], and the server has not closed the
+    /// connection while it was idle, as far as this side knows.
+    pub fn is_alive(&mut self) -> bool {
+        self.is_reusable() && self.check_silence("the next command").is_ok()
+    }
+
+    /// Bound on every connect and every reply.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     /// Send a command that has one reply, and return that reply whatever its
@@ -409,7 +472,18 @@ async fn open(
     }
 }
 
-fn io_error(what: &str, e: std::io::Error) -> Error {
+/// Whether the reply to `OPTS MLST` promises the type fact. It repeats the
+/// facts it accepted (RFC 3659, 7.9.1); servers that answer with other words
+/// are taken at their 200.
+fn sends_type(reply: &Reply) -> bool {
+    let text = String::from_utf8_lossy(reply.text()).to_ascii_lowercase();
+    reply.class() == 2
+        && text
+            .strip_prefix("mlst opts")
+            .is_none_or(|facts| facts.split([' ', ';']).any(|f| f == "type"))
+}
+
+pub(crate) fn io_error(what: &str, e: std::io::Error) -> Error {
     Error::connection(format!("{what}: {e}")).with_source(e)
 }
 

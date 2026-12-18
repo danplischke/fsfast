@@ -6,7 +6,7 @@
 // Each test binary uses a part of it.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -41,13 +41,41 @@ pub enum Early {
     Hangup,
 }
 
+/// What `MLSD` and `LIST` say about a path that does not exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missing {
+    /// 550 in place of the 150.
+    Refused,
+    /// An empty listing (vsftpd).
+    Empty,
+    /// An empty listing that ends with a 450 (ProFTPD).
+    Late,
+}
+
 /// Behaviour of a [`Fake`].
 #[derive(Clone)]
 pub struct Behaviour {
     pub greeting: Vec<u8>,
     /// Raw replies that replace the usual one, by verb; empty for silence.
     pub replies: HashMap<&'static str, Vec<u8>>,
+    /// Replies that replace the usual one a single time, over all
+    /// connections.
+    pub once: Once,
     pub files: HashMap<&'static str, Vec<u8>>,
+    pub directories: Vec<&'static str>,
+    /// Data sent for `MLSD` and `LIST` of a path instead of the truth.
+    pub listings: HashMap<&'static str, Vec<u8>>,
+    /// The final reply after the entries of a listing, in place of the 226.
+    pub broken_off: Option<&'static str>,
+    pub missing: Missing,
+    /// Refusals end with the text of the Unix error (ProFTPD) instead of
+    /// saying nothing (vsftpd), and `LIST` of a file gives its full path.
+    pub unix: bool,
+    /// `MLST`, `MLSD` and `LIST` take brackets for a pattern: `x[1]` is
+    /// `x1` (seen on a home router; vsftpd does it for `LIST`).
+    pub patterns: bool,
+    /// `RNTO` replaces an existing file.
+    pub replaces: bool,
     pub early: Early,
     /// Sent before the 150 of a transfer.
     pub before_preliminary: Vec<u8>,
@@ -64,7 +92,15 @@ impl Default for Behaviour {
         Behaviour {
             greeting: b"220 ready\r\n".to_vec(),
             replies: HashMap::new(),
+            once: Vec::new(),
             files: HashMap::new(),
+            directories: Vec::new(),
+            listings: HashMap::new(),
+            broken_off: None,
+            missing: Missing::Refused,
+            unix: false,
+            patterns: false,
+            replaces: true,
             early: Early::TwoReplies,
             before_preliminary: Vec::new(),
             split: false,
@@ -80,13 +116,43 @@ impl Behaviour {
         self
     }
 
+    pub fn once(mut self, verb: &'static str, raw: &'static str) -> Self {
+        self.once.push((verb, raw));
+        self
+    }
+
+    pub fn directory(mut self, path: &'static str) -> Self {
+        self.directories.push(path);
+        self
+    }
+
+    pub fn listing(mut self, path: &'static str, data: &[u8]) -> Self {
+        self.listings.insert(path, data.to_vec());
+        self
+    }
+
+    /// Without `MLST` and `MLSD`.
+    pub fn list_only(self) -> Self {
+        self.reply("FEAT", "211-x\r\n SIZE\r\n211 End\r\n")
+            .reply("MLST", "500 what?\r\n")
+            .reply("MLSD", "500 what?\r\n")
+    }
+
     pub fn file(mut self, name: &'static str, data: Vec<u8>) -> Self {
         self.files.insert(name, data);
         self
     }
 }
 
+/// Files with their content, directories with `None`.
+type Tree = BTreeMap<String, Option<Vec<u8>>>;
+
+/// Replies to give once, by verb.
+type Once = Vec<(&'static str, &'static str)>;
+
 pub struct Fake {
+    tree: Arc<Mutex<Tree>>,
+    once: Arc<Mutex<Once>>,
     pub address: SocketAddr,
     commands: Arc<Mutex<Vec<String>>>,
     data_connections: Arc<AtomicU64>,
@@ -99,12 +165,19 @@ impl Fake {
     }
 
     pub fn serve(listener: TcpListener, behaviour: Behaviour) -> Fake {
+        let mut tree = Tree::from([("/".to_owned(), None)]);
+        tree.extend(behaviour.directories.iter().map(|d| (d.to_string(), None)));
+        let files = behaviour.files.clone().into_iter();
+        tree.extend(files.map(|(name, data)| (name.to_owned(), Some(data))));
         let fake = Fake {
+            once: Arc::new(Mutex::new(behaviour.once.clone())),
+            tree: Arc::new(Mutex::new(tree)),
             address: listener.local_addr().unwrap(),
             commands: Arc::default(),
             data_connections: Arc::default(),
         };
         let (commands, data) = (fake.commands.clone(), fake.data_connections.clone());
+        let (tree, once) = (fake.tree.clone(), fake.once.clone());
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let (read, write) = stream.into_split();
@@ -116,6 +189,11 @@ impl Fake {
                     data_connections: data.clone(),
                     passive: None,
                     restart: 0,
+                    tree: tree.clone(),
+                    once: once.clone(),
+                    ascii: true,
+                    working: "/".to_owned(),
+                    renaming: None,
                 };
                 tokio::spawn(session.run());
             }
@@ -135,6 +213,32 @@ impl Fake {
     /// connections.
     pub fn take_commands(&self) -> Vec<String> {
         std::mem::take(&mut self.commands.lock().unwrap())
+    }
+
+    /// Set [`Behaviour::once`] on a running server.
+    pub fn arm(&self, once: Once) {
+        *self.once.lock().unwrap() = once;
+    }
+
+    /// Whether every reply to give once was given.
+    pub fn is_spent(&self) -> bool {
+        self.once.lock().unwrap().is_empty()
+    }
+
+    /// What is on the server, in order; directories end with a slash.
+    pub fn paths(&self) -> Vec<String> {
+        let tree = self.tree.lock().unwrap();
+        tree.iter()
+            .filter(|(path, _)| *path != "/")
+            .map(|(path, data)| match data {
+                Some(_) => path.clone(),
+                None => format!("{path}/"),
+            })
+            .collect()
+    }
+
+    pub fn content(&self, path: &str) -> Vec<u8> {
+        self.tree.lock().unwrap()[path].clone().unwrap()
     }
 
     pub fn data_connections(&self) -> u64 {
@@ -169,6 +273,40 @@ struct Session {
     data_connections: Arc<AtomicU64>,
     passive: Option<TcpListener>,
     restart: usize,
+    tree: Arc<Mutex<Tree>>,
+    once: Arc<Mutex<Once>>,
+    ascii: bool,
+    working: String,
+    renaming: Option<String>,
+}
+
+/// Why something is refused, as `strerror` says it.
+const MISSING: &str = "No such file or directory";
+const EXISTS: &str = "File exists";
+const NO_DIRECTORY: &str = "Not a directory";
+const IS_DIRECTORY: &str = "Is a directory";
+const NOT_EMPTY: &str = "Directory not empty";
+const DENIED: &str = "Permission denied";
+
+fn parent(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(slash) => &path[..slash],
+    }
+}
+
+fn base(path: &str) -> &str {
+    &path[path.rfind('/').map_or(0, |slash| slash + 1)..]
+}
+
+/// Whether `path` is an entry of `directory`.
+fn is_child(directory: &str, path: &str) -> bool {
+    path != "/" && path.starts_with('/') && parent(path) == directory
+}
+
+fn facts(kind: &str, data: Option<&Vec<u8>>) -> String {
+    let size = data.map_or(4096, Vec::len);
+    format!("modify=20261218214908;perm=adfrw;size={size};type={kind};UNIX.mode=0644;")
 }
 
 impl Session {
@@ -213,8 +351,19 @@ impl Session {
     }
 
     async fn answer(&mut self, verb: &str, argument: &str) -> std::io::Result<()> {
+        if verb == "TYPE" {
+            self.ascii = argument == "A";
+        }
         if let Some(raw) = self.b.replies.get(verb).cloned() {
             return self.say(&raw).await;
+        }
+        let once = {
+            let mut once = self.once.lock().unwrap();
+            let position = once.iter().position(|(v, _)| *v == verb);
+            position.map(|position| once.remove(position).1)
+        };
+        if let Some(raw) = once {
+            return self.say(raw.as_bytes()).await;
         }
         let text = match verb {
             "USER" => "331 password please\r\n".to_owned(),
@@ -224,6 +373,14 @@ impl Session {
                        MLST type*;size*;modify*;perm;unique*;\r\n211 End\r\n"
                 .to_owned(),
             "TYPE" | "NOOP" | "OPTS" => "200 ok\r\n".to_owned(),
+            "MLST" | "CWD" | "MKD" | "RMD" | "DELE" | "RNFR" | "RNTO" => {
+                match self.tree_command(verb, argument) {
+                    Ok(reply) => reply,
+                    Err(reason) if self.b.unix => format!("550 {argument}: {reason}\r\n"),
+                    Err(_) => "550 Failed.\r\n".to_owned(),
+                }
+            }
+            "MLSD" | "LIST" => return self.list(verb, argument).await,
             "EPSV" => {
                 let port = self.listen().await;
                 format!("229 Entering Extended Passive Mode (|||{port}|)\r\n")
@@ -239,14 +396,156 @@ impl Session {
                 self.restart = argument.parse().expect("REST takes a number");
                 "350 send RETR\r\n".to_owned()
             }
-            "SIZE" => match self.b.files.get(argument) {
-                Some(data) => format!("213 {}\r\n", data.len()),
-                None => "550 no such file\r\n".to_owned(),
+            "SIZE" => match self.tree.lock().unwrap().get(argument) {
+                Some(Some(data)) => format!("213 {}\r\n", data.len()),
+                _ => "550 no such file\r\n".to_owned(),
             },
             "RETR" => return self.retrieve(argument).await,
             _ => "500 what?\r\n".to_owned(),
         };
         self.say(text.as_bytes()).await
+    }
+
+    fn tree_command(&mut self, verb: &str, path: &str) -> Result<String, &'static str> {
+        let mut tree = self.tree.lock().unwrap();
+        let node = tree.get(path);
+        let above = match tree.get(parent(path)) {
+            Some(None) => Ok(()),
+            Some(Some(_)) => Err(NO_DIRECTORY),
+            None => Err(MISSING),
+        };
+        let ok = "250 ok\r\n".to_owned();
+        match (verb, node) {
+            ("MLST", Some(_)) if self.b.patterns && path.contains('[') => {
+                let other = path.replace(['[', ']'], "");
+                let line = match tree.get(&other) {
+                    Some(data) => format!(" {} {other}", facts("file", data.as_ref())),
+                    None => format!("550 {path}: {MISSING}"),
+                };
+                Ok(format!("250- x\r\n{line}\r\n250 End\r\n"))
+            }
+            ("MLST", Some(data)) => {
+                let kind = if data.is_some() { "file" } else { "dir" };
+                let facts = facts(kind, data.as_ref());
+                // Another spelling of the name than the one asked for.
+                Ok(format!("250-x\r\n {facts} /.{path}\r\n250 End\r\n"))
+            }
+            ("CWD", Some(None)) => {
+                self.working = path.to_owned();
+                // As in RFC 959's own example.
+                Ok("200 directory changed\r\n".to_owned())
+            }
+            ("CWD", Some(_)) => Err(NO_DIRECTORY),
+            ("MKD", Some(_)) => Err(EXISTS),
+            ("MKD", None) => {
+                above?;
+                if parent(path) == "/locked" {
+                    return Err(DENIED);
+                }
+                tree.insert(path.to_owned(), None);
+                Ok(format!("257 \"{path}\" created\r\n"))
+            }
+            ("RMD", Some(Some(_))) => Err(NO_DIRECTORY),
+            ("DELE", Some(None)) => Err(IS_DIRECTORY),
+            ("DELE" | "RMD" | "RNFR", Some(_)) if parent(path) == "/locked" => Err(DENIED),
+            ("RMD", Some(None)) if tree.keys().any(|p| is_child(path, p)) => Err(NOT_EMPTY),
+            ("DELE" | "RMD", Some(_)) => {
+                tree.remove(path);
+                Ok(ok)
+            }
+            ("RNFR", Some(_)) => {
+                self.renaming = Some(path.to_owned());
+                Ok("350 and now?\r\n".to_owned())
+            }
+            ("RNTO", node) => {
+                let from = self.renaming.take().expect("RNFR comes before RNTO");
+                above?;
+                match node {
+                    Some(None) => return Err(IS_DIRECTORY),
+                    Some(Some(_)) if !self.b.replaces => return Err("Already there"),
+                    // Refused for a reason that has to do with the source.
+                    _ if from.ends_with("stuck") => return Err("Cannot be moved"),
+                    _ => {}
+                }
+                let inside = format!("{from}/");
+                let moved: Vec<String> = tree
+                    .keys()
+                    .filter(|p| **p == from || p.starts_with(&inside))
+                    .cloned()
+                    .collect();
+                for old in moved {
+                    let data = tree.remove(&old).unwrap();
+                    tree.insert(format!("{path}{}", &old[from.len()..]), data);
+                }
+                Ok(ok)
+            }
+            _ => Err(MISSING),
+        }
+    }
+
+    async fn list(&mut self, verb: &str, argument: &str) -> std::io::Result<()> {
+        assert_eq!(self.ascii, verb == "LIST", "{verb} in the wrong type");
+        let path = if argument.is_empty() {
+            self.working.clone()
+        } else if verb == "MLSD" && self.b.patterns {
+            argument.replace(['[', ']'], "")
+        } else {
+            argument.to_owned()
+        };
+        let tree = self.tree.lock().unwrap().clone();
+        let pattern = argument.contains(['[', '*', '?']);
+        let mut last = self.b.broken_off.unwrap_or("226 done\r\n").to_owned();
+        let mut out = Vec::new();
+        let long = |data: &Option<Vec<u8>>, name: &str| {
+            let mode = if data.is_some() {
+                "-rw-r--r--"
+            } else {
+                "drwxr-xr-x"
+            };
+            let size = data.as_ref().map_or(4096, Vec::len);
+            format!("{mode}   1 ann      users  {size:>8} Dec 18 21:49 {name}\r\n")
+        };
+        match (verb, tree.get(&path)) {
+            _ if self.b.listings.contains_key(path.as_str()) => {
+                out.extend_from_slice(&self.b.listings[path.as_str()]);
+            }
+            ("LIST", _) if pattern => {}
+            (_, Some(None)) => {
+                if verb == "MLSD" {
+                    out.extend(format!("{} .\r\n", facts("cdir", None)).bytes());
+                }
+                for (child, data) in tree.iter().filter(|(p, _)| is_child(&path, p)) {
+                    let name = base(child);
+                    if verb == "LIST" {
+                        if !name.starts_with('.') {
+                            out.extend(long(data, name).bytes());
+                        }
+                        continue;
+                    }
+                    let kind = if data.is_some() { "file" } else { "dir" };
+                    out.extend(format!("{} {name}\r\n", facts(kind, data.as_ref())).bytes());
+                }
+            }
+            ("LIST", Some(data)) => {
+                let name = if self.b.unix { &path } else { base(&path) };
+                out.extend(long(data, name).bytes());
+            }
+            (_, Some(Some(_))) => return self.say(b"501 a file\r\n").await,
+            (_, None) => match self.b.missing {
+                Missing::Refused => return self.say(b"550 Failed.\r\n").await,
+                Missing::Empty => {}
+                Missing::Late => last = format!("450 {path}: {MISSING}\r\n"),
+            },
+        }
+        let Some(listener) = self.passive.take() else {
+            std::future::pending::<()>().await;
+            return Ok(());
+        };
+        let (stream, _) = listener.accept().await?;
+        self.data_connections.fetch_add(1, Ordering::SeqCst);
+        self.say(b"150 here it comes\r\n").await?;
+        send(stream, &out).await?;
+        self.say(last.as_bytes()).await
     }
 
     async fn listen(&mut self) -> u16 {
@@ -262,7 +561,9 @@ impl Session {
 
     async fn retrieve(&mut self, name: &str) -> std::io::Result<()> {
         let restart = std::mem::take(&mut self.restart);
-        let Some(data) = self.b.files.get(name).cloned() else {
+        assert!(!self.ascii, "files are transferred in TYPE I");
+        let data = self.tree.lock().unwrap().get(name).cloned().flatten();
+        let Some(data) = data else {
             return self.say(b"550 no such file\r\n").await;
         };
         let Some(listener) = self.passive.take() else {

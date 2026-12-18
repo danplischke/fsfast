@@ -9,7 +9,11 @@ repository.workspace = true
 
 [dependencies]
 fsfast-core.workspace = true
+fsfast-engine.workspace = true
+async-trait.workspace = true
 bytes.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 # Passwords and the command lines that carry them are wiped on drop.

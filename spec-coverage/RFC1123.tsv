@@ -6,7 +6,7 @@ RFC1123:4.1.2.6:3	an FTP client cannot assume that the parentheses shown on page
 RFC1123:4.1.2.6:4	a User-FTP program that interprets the PASV reply must scan the reply for the first digit of the host and port numbers	tested	The 227 parser scans for the six numbers.
 RFC1123:4.1.2.6:5	the host number h1,h2,h3,h4 is the IP address of the server host that is sending the reply	tested	An unroutable or 0.0.0.0 address in the reply is replaced by the control peer address.
 RFC1123:4.1.2.7:1	The data returned by an NLST command MUST contain only a simple list of legal pathnames	not-applicable	NLST is not sent: listings use MLSD, then LIST.
-RFC1123:4.1.2.7:2	The data returned by a LIST or NLST command SHOULD use an implied TYPE AN	planned	step 3: LIST data is read as text lines ending in CR LF or LF.
+RFC1123:4.1.2.7:2	The data returned by a LIST or NLST command SHOULD use an implied TYPE AN	tested	LIST data is read as text lines ending in CR LF or LF.
 RFC1123:4.1.2.7:3	unless the current type is EBCDIC, in which case an implied TYPE EN SHOULD be used	not-applicable	TYPE E is never set.
 RFC1123:4.1.2.10:1	Implementors MUST NOT assume any correspondence between READ boundaries on the control connection and the Telnet EOL sequences (CR LF).	tested	Reply decoder, fed a reply split at every byte boundary.
 RFC1123:4.1.2.10:2	must continue reading characters from the control connection until a complete Telnet EOL sequence is encountered	tested	A reply is not delivered before its last line is complete.
@@ -27,14 +27,14 @@ RFC1123:4.1.2.12:3	A user-FTP MUST NOT send any Telnet controls other than SYNCH
 RFC1123:4.1.2.12:4	MUST NOT attempt to negotiate Telnet options on the control connection	tested	No option negotiation is sent.
 RFC1123:4.1.2.12:5	a server-FTP MUST be capable of accepting and refusing Telnet negotiations (i.e., sending DONT/WONT)	not-applicable	Server requirement.
 RFC1123:4.1.2.13:1	The following commands and options MUST be supported by every server-FTP and user-FTP	not-applicable	The backend sends the subset its operations need; each group has its own row below.
-RFC1123:4.1.2.13:2	Type: ASCII Non-print, IMAGE, LOCAL 8	planned	step 3 and 4: TYPE A for LIST, TYPE I for transfers. TYPE L 8 is never sent (equal to IMAGE on 8-bit hosts).
+RFC1123:4.1.2.13:2	Type: ASCII Non-print, IMAGE, LOCAL 8	tested	TYPE A for LIST, TYPE I for transfers. TYPE L 8 is never sent (equal to IMAGE on 8-bit hosts).
 RFC1123:4.1.2.13:3	Mode: Stream Structure: File, Record	planned	step 4: stream mode and file structure are the defaults relied on; MODE and STRU are never sent, record structure is not used.
 RFC1123:4.1.2.13:4	USER, PASS, ACCT	tested	
 RFC1123:4.1.2.13:5	PORT, PASV, TYPE, MODE, STRU	tested	PASV and TYPE. PORT (active mode), MODE and STRU are not sent.
 RFC1123:4.1.2.13:6	RETR, STOR, APPE	planned	step 4 (RETR), step 5 (STOR, APPE).
-RFC1123:4.1.2.13:7	RNFR, RNTO, DELE	planned	step 3.
-RFC1123:4.1.2.13:8	CWD, CDUP, RMD, MKD, PWD	planned	step 3: RMD and MKD. CWD, CDUP and PWD are not needed: all paths are absolute.
-RFC1123:4.1.2.13:9	LIST, NLST, SYST, STAT	planned	step 3: LIST. NLST, SYST and STAT are not sent.
+RFC1123:4.1.2.13:7	RNFR, RNTO, DELE	tested	
+RFC1123:4.1.2.13:8	CWD, CDUP, RMD, MKD, PWD	tested	RMD and MKD. CWD, CDUP and PWD are not needed: all paths are absolute.
+RFC1123:4.1.2.13:9	LIST, NLST, SYST, STAT	tested	NLST, SYST and STAT are not sent.
 RFC1123:4.1.2.13:10	HELP, NOOP, QUIT	tested	(QUIT), step 6 (idle NOOP). HELP is not sent.
 RFC1123:4.1.2.13:11	*Record structure is REQUIRED only for hosts whose file systems support record structure.	not-applicable	No record structure in the fsspec model.
 RFC1123:4.1.3.1:1	All FTP implementations SHOULD recognize both forms of these commands, by simply equating them with extra entries in the command lookup table.	not-applicable	A command lookup table is a server matter; the client side is the next row.

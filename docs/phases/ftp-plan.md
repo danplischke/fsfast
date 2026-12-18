@@ -62,7 +62,7 @@ Why FTP is slow today, which is what the design attacks:
 | TLS session resumption on data connections | yes, required | vsftpd checks `SSL_session_reused()` on the data connection (`ssl.c:442-443`, as read by the reviewer); ProFTPD and FileZilla Server defaults **to verify**. |
 | Pool of control connections | yes | The only way to get concurrent transfers in FTP. |
 | `MLSD`/`MLST`, with Unix `LIST` fallback | yes | Reference does MLSD, then a Unix `LIST` parse. **Scope change (section 16, D3):** `OPTS MLST` is sent once per control connection when the server offers `type`, `size` or `modify` but does not send them by default. |
-| `REST`+`RETR` ranged reads, `APPE`, `RNFR`/`RNTO`, `SIZE`, `MDTM` | yes | |
+| `REST`+`RETR` ranged reads, `APPE`, `RNFR`/`RNTO`, `SIZE` | yes | `MDTM` is not needed (6.5). |
 | `encoding`: `utf-8` and `latin-1` | yes | Other names fail with `InvalidInput` in this phase. |
 
 ### Deferred (each needs its own measurement before it is built)
@@ -912,11 +912,33 @@ parked read streams. Pre-arming is deferred (section 2).
   `unix.group`, `unix.mode`), and `LIST <file>` is unsafe for names with
   glob characters such as the testkit's `parens (1) [2] {3}`
   (`checks/meta.rs:305`). Cost: 4 commands and a data connection, in the
-  ledger. Whether MLST facts equal the MLSD facts of the same entry on
-  each server is **to verify** (differential test).
+  ledger. MLST facts equal the MLSD facts of the same entry on
+  ProFTPD and the LAN server (live test).
 - A 550 to a listing, or an empty `LIST`, is resolved with one probe
   (`MLST`, or `CWD`): a file gives `[info]`, nothing gives `NotFound`, a
   directory gives `[]`.
+- **Measured in step 3** (vsftpd 3.0.5, ProFTPD 1.3.8c, the LAN server):
+  - Names with `[`, `*`, `?` … may be taken for patterns: vsftpd answers
+    `LIST x[1]` with success and no entry; the LAN server answers
+    `MLSD x[1]` with the listing of `x1` and `MLST x[1]` with a 250 that
+    has a 550 line inside. `CWD`, `SIZE`, `RETR`, `DELE`, `RMD`, `RNFR`
+    are literal on all three. So such a directory is entered with `CWD`
+    and listed without a name (one command more, only for such names), and
+    an `MLST` entry with another name than the one asked for is replaced
+    by the entry of the parent's listing.
+  - ProFTPD reports a missing path to `LIST` only in the final reply, with
+    a 450. vsftpd reports it not at all, nor a directory without access.
+  - `LIST` leaves out names that start with a dot; `info` asks for those
+    with `SIZE`, then `CWD`.
+  - `LIST` of a file prints its name (vsftpd) or full path (ProFTPD), so a
+    single line with the name of the path is checked with `CWD`.
+  - Replies that end with the text of a Unix error (ProFTPD) are believed
+    and save the probe; vsftpd never gives a reason.
+- `MDTM` is not sent: `MLST`/`MLSD` give the time, and on a `LIST`-only
+  server it would cost a command per file for something the reference does
+  not have.
+- `.` and `..` in a path are `InvalidInput` (RFC 3659 6.2.1 gives them no
+  meaning; the parent computed here could differ from the server's).
 - `ls_pages` yields entries as the data connection delivers them.
 - **Symlinks and other types.** The Python dict's `type` must be what
   the reference gives: on `LIST` a symlink is `file`, named by the part
@@ -1006,7 +1028,11 @@ An IPv6 peer whose server refuses `EPSV` is an error saying so.
   existing path, `APPE`, no size command) the write fails with an error
   that says the outcome is unknown.
 - **`mv_file`**: `RNFR`, `RNTO`. If `RNTO` is refused and a probe shows
-  the target exists: `DELE` target, `RNFR`, `RNTO`. The testkit moves a
+  the target exists: rename the target to `.<name>.<random>.fsfast-tmp`,
+  rename the source, `DELE` the old target; if the second rename fails, the
+  target is renamed back. (Changed in step 3: the first version deleted the
+  target before the second attempt. The refusal may have another reason,
+  and then the target would have been lost.) The testkit moves a
   file onto an existing one (`mutate.rs:169-177`). Because of this
   fallback `atomic_rename = false`.
 - **`cp_file`** is overridden: with two connections available, one `RETR`
@@ -1341,6 +1367,7 @@ Each step ends with `scripts/gate.sh fsfast-ftp` green.
 | 0 status (2026-12-18) | (a) **done**: `scripts/normalise-rfc.py`, wired into `scripts/fetch-specs.sh`; it removes page headers and footers and adds no word (checked by a word-level diff); APPENDIX II is read under section 8 (4.1). (b) **done**: 763 rows (4.2). (c) **done** (section 3, section 14). (d) **partly**: the Docker images in `scripts/ftp-services/` exist; `scripts/test-services.sh` does not know them yet. (e) **done** with step 2. |
 | 1 status | **done**, result: go with TLS 1.2 by default (6.9, section 16 A). |
 | 2 status (2026-12-18) | **done**: `proto/`, `control.rs`, the fake server, live tests on vsftpd, ProFTPD and the LAN server; the early-close variant is `ABOR` and close (6.2). `OPTS MLST` names the facts sent by default as well as the missing ones, because the command replaces the selection (RFC 3659 7.9) and the `UNIX.*` facts would be lost otherwise. The data connect overlaps `REST`/`RETR`; when an `EPSV` port cannot be reached the control connection is lost and the retry uses `PASV`. Rows of step 2 that belong to options and `TYPE A` moved to step 3. |
+| 3 status (2026-12-18) | **done**: `FtpFileSystem` with `info`, `ls`, `ls_pages`, `find`, `mkdir`, `rmdir`, `rm_file`, `mv_file`; options; a first pool (limit, bounded wait, dead connections replaced; growth limits and keepalive stay in step 6). The same test matrix runs on the fake with every combination of `MLSD`/`LIST`, codes with and without reasons, and three ways to list a missing path, and the same live test on vsftpd, ProFTPD and the LAN server. Findings: 6.5, "Measured". |
 | 0 (**blocking**) | (a) Normalise the seven RFC texts and make RFC 959, 1123, 2228 sections findable (4.1), in a change of its own, with `RFC9110` and `MS-SMB2` shown unchanged. (b) Extract the rows of **all** sections listed in 4.2 into `spec-coverage/RFC*.tsv` (`planned` until their step). (c) Create `.venv` with fsspec (owner approval) and check section 3 against the installed release. (d) Test services. (e) Add the crate to the root `Cargo.toml`. **No protocol code before (a) and (b).** |
 | 1 | TLS session-reuse spike (throwaway code): rustls against vsftpd and ProFTPD, TLS 1.2 and 1.3, 20 uploads then 20 downloads on one control connection. Go/no-go per 6.9. |
 | 2 | Fake server; reply decoder and command encoder; control connection with reply accounting, login, FEAT; `EPSV`/`PASV`; the three early-close variants measured on the live servers and the default chosen. |
@@ -1452,8 +1479,8 @@ Servers and libraries (steps 1 and 2):
 15. Resolved (step 2): vsftpd gives the size of the whole file, ProFTPD
     what remains; the LAN server gives none in the part of the reply
     looked at. So N proves an ignored `REST` on no server by itself.
-16. Whether MLST facts equal the MLSD facts of the same entry, per server.
-17. Whether `RNTO` replaces an existing file, per server.
+16. Resolved (step 3): they do on ProFTPD and the LAN server (live test).
+17. Resolved (step 3): vsftpd, ProFTPD and the LAN server replace it.
 18. suppaftp's session-reuse limitation with rustls; the state of
     `async-ftp`.
 19. Per-IP connection limits and idle timeouts of the target servers.

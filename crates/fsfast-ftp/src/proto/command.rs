@@ -14,6 +14,31 @@ pub enum Encoding {
 }
 
 impl Encoding {
+    /// The encoding called `name` in Python.
+    pub fn from_name(name: &str) -> Option<Encoding> {
+        match name.to_ascii_lowercase().replace('_', "-").as_str() {
+            "utf-8" | "utf8" => Some(Encoding::Utf8),
+            "latin-1" | "latin1" | "iso-8859-1" | "iso8859-1" => Some(Encoding::Latin1),
+            _ => None,
+        }
+    }
+
+    /// The text of `bytes`. A name that is not valid in the encoding is an
+    /// error, as in the reference: a name changed to make it valid could not
+    /// be sent back to the server.
+    pub fn decode(self, bytes: &[u8]) -> Result<String> {
+        match self {
+            Encoding::Utf8 => std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| {
+                Error::protocol(format!(
+                    "the server sent the name {:?}, which is not UTF-8; \
+                     encoding=\"latin-1\" accepts every name",
+                    String::from_utf8_lossy(bytes)
+                ))
+            }),
+            Encoding::Latin1 => Ok(bytes.iter().copied().map(char::from).collect()),
+        }
+    }
+
     /// The bytes of `text`; an error when the encoding has no such character.
     pub fn encode(self, text: &str) -> Result<Vec<u8>> {
         match self {

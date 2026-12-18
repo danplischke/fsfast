@@ -147,14 +147,17 @@ async fn the_password_is_never_shown() {
 #[tokio::test]
 async fn an_empty_user_is_anonymous() {
     let fake = Fake::start(Behaviour::default()).await;
-    let login = Login::new(b"", common::password().as_bytes(), b"");
-    Control::connect(fake.address, &login, PATIENT)
-        .await
-        .unwrap();
-    assert_eq!(
-        fake.take_commands()[..2],
-        ["USER anonymous", "PASS anonymous@"]
-    );
+    for (user, password, sent) in [
+        ("", "", "PASS anonymous@"),
+        ("anonymous", "", "PASS anonymous@"),
+        ("anonymous", "-", "PASS -anonymous@"),
+        ("", "me@example.org", "PASS me@example.org"),
+    ] {
+        let login = Login::new(user.as_bytes(), password.as_bytes(), b"");
+        let control = Control::connect(fake.address, &login, PATIENT).await;
+        control.unwrap();
+        assert_eq!(fake.take_commands()[..2], ["USER anonymous", sent]);
+    }
 }
 
 // spec: RFC959:5.4:1, RFC959:5.4:4, RFC959:5.4:5, RFC959:4.2.2:2
@@ -210,20 +213,30 @@ async fn every_reply_may_be_multi_line_and_split() {
 }
 
 // spec: RFC2389:3.2:1, RFC2389:3.2:2, RFC2389:3.2:3, RFC2389:3.2:4
-// spec: RFC2389:3.2:12, RFC2389:3.2:15
+// spec: RFC2389:3.2:12, RFC2389:3.2:14, RFC2389:3.2:15, RFC2389:3.2:16
+// spec: RFC3659:7.8:1
 // RFC 2389, 3.2: 500, 502, another error and a one-line 211 all mean that
-// nothing was announced, and the session goes on.
+// nothing was announced, and the session goes on. After an error the
+// extensions are tried one by one, here `MLST`.
 #[tokio::test]
 async fn a_server_without_features_is_usable() {
     for raw in ["500 what\r\n", "501 no\r\n", "502 no\r\n", "211 none\r\n"] {
         let fake = Fake::start(Behaviour::default().reply("FEAT", raw)).await;
         let control = fake.connect().await.unwrap();
         assert!(control.features().get("SIZE").is_none());
-        assert_eq!(*control.listing(), Listing::List);
+        let tried = fake.take_commands().contains(&"MLST /".to_owned());
+        assert_eq!(tried, !raw.starts_with("211"), "{raw}");
+        let expected = if tried { Listing::Mlsd } else { Listing::List };
+        assert_eq!(*control.listing(), expected);
     }
+    let without = Behaviour::default()
+        .list_only()
+        .reply("FEAT", "500 what\r\n");
+    let control = Fake::start(without).await.connect().await.unwrap();
+    assert_eq!(*control.listing(), Listing::List);
 }
 
-// spec: RFC2389:4:1, RFC2389:4:2, RFC3659:7.9:1
+// spec: RFC2389:4:1, RFC2389:4:2, RFC3659:7.9:1, RFC3659:7.9.1:1
 // RFC 3659, 7.9: `OPTS MLST` selects the facts, once per connection and only
 // on a server that would not send `type`, `size` or `modify`. If it refuses,
 // its listings cannot be used.
@@ -243,12 +256,17 @@ async fn withheld_facts_are_asked_for() {
         commands.len() as u64,
     );
 
-    let refusing = Behaviour::default()
-        .reply("FEAT", feat)
-        .reply("OPTS", "501 no\r\n");
-    let fake = Fake::start(refusing).await;
-    let control = fake.connect().await.unwrap();
-    assert_eq!(*control.listing(), Listing::List);
+    for (raw, expected) in [
+        ("501 no\r\n", Listing::List),
+        ("200 MLST OPTS size;modify;\r\n", Listing::List),
+        ("200 MLST OPTS\r\n", Listing::List),
+        ("200 MLST OPTS Size;Type;\r\n", Listing::Mlsd),
+        ("200 fine\r\n", Listing::Mlsd),
+    ] {
+        let behaviour = Behaviour::default().reply("FEAT", feat).reply("OPTS", raw);
+        let control = Fake::start(behaviour).await.connect().await.unwrap();
+        assert_eq!(*control.listing(), expected, "{raw}");
+    }
 }
 
 // spec: RFC959:3.1.1.3:4, RFC959:5.4:15, RFC959:5.4:16
