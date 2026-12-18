@@ -348,12 +348,20 @@ mod tests {
             check(
                 Error::new(ErrorKind::DirectoryNotEmpty, "not empty"),
                 "OSError",
-                Some(39),
+                Some(libc::ENOTEMPTY),
             );
             check(Error::invalid_input("bad"), "ValueError", None);
             check(Error::unsupported("sign"), "NotImplementedError", None);
-            check(Error::timeout("slow"), "TimeoutError", Some(110));
-            check(Error::connection("down"), "ConnectionError", Some(104));
+            check(
+                Error::timeout("slow"),
+                "TimeoutError",
+                Some(libc::ETIMEDOUT),
+            );
+            check(
+                Error::connection("down"),
+                "ConnectionError",
+                Some(libc::ECONNRESET),
+            );
             check(
                 Error::new(ErrorKind::Throttled, "slow down"),
                 "OSError",
@@ -369,12 +377,14 @@ mod tests {
             assert_eq!(http, 412);
             assert!(exc.getattr("ntstatus").unwrap().is_none());
             // A native errno picks the OSError subclass and the errno.
-            let io = std::io::Error::from_raw_os_error(36); // ENAMETOOLONG
+            // (Errno numbers differ between systems: 36 on Linux, 63 on
+            // macOS, where 36 is EINPROGRESS.)
+            let io = std::io::Error::from_raw_os_error(libc::ENAMETOOLONG);
             let e = Error::from(io).with_kind(ErrorKind::Io).with_path("/long");
-            let exc = check(e, "OSError", Some(36));
+            let exc = check(e, "OSError", Some(libc::ENAMETOOLONG));
             assert_eq!(
                 exc.str().unwrap().to_string(),
-                "[Errno 36] File name too long: '/long'"
+                format!("[Errno {}] File name too long: '/long'", libc::ENAMETOOLONG)
             );
             let e =
                 Error::new(ErrorKind::NotFound, "gone").with_detail(Detail::NtStatus(0xC000_0034));

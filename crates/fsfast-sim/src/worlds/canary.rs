@@ -132,12 +132,16 @@ fn raw_getrandom() -> [u8; 16] {
 
 #[cfg(not(target_os = "linux"))]
 fn raw_getrandom() -> [u8; 16] {
-    // No raw system call elsewhere: use the address of a fresh allocation
-    // (ASLR), which is just as unseedable.
-    let b = Box::new(0u8);
-    let a = (&*b as *const u8 as usize as u64).to_le_bytes();
+    // No interposer outside Linux, so any operating-system randomness is as
+    // unseedable as the raw system call: the keys of a fresh `RandomState`.
+    // (The address of a fresh allocation, used before, is the same in both
+    // runs of a double run in one process: the allocator hands the freed
+    // block out again.)
+    use std::hash::BuildHasher;
+    #[allow(clippy::disallowed_types)] // the canary is the violation
+    let k = std::collections::hash_map::RandomState::new().hash_one(0u64);
     let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&a);
+    out[..8].copy_from_slice(&k.to_le_bytes());
     out
 }
 

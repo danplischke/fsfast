@@ -1060,6 +1060,9 @@ fn cancelled_write_poisons_the_handle() {
     });
 }
 
+/// `ENAMETOOLONG` of this system (36 on Linux, 63 on macOS).
+const ENAMETOOLONG: i32 = rustix::io::Errno::NAMETOOLONG.raw_os_error();
+
 /// Regression: errnos for which Python raises a plain `OSError` (here
 /// `ENAMETOOLONG` and `EINVAL`) were reported as `InvalidInput`, which the
 /// bindings turn into `ValueError`, so `except OSError` stopped catching
@@ -1072,7 +1075,7 @@ async fn os_errors_without_a_python_subclass_are_io() {
     let long = format!("{root}/{}", "n".repeat(300));
     let e = fs_.info(&long).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Io, "{e}");
-    assert!(e.details().contains(&Detail::Errno(36)), "{e:?}");
+    assert!(e.details().contains(&Detail::Errno(ENAMETOOLONG)), "{e:?}");
     assert_eq!(e.path(), Some(long.as_str()));
     let e = fs_
         .pipe_file(&long, Bytes::from_static(b"x"), &WriteOptions::default())
@@ -1088,7 +1091,7 @@ async fn os_errors_without_a_python_subclass_are_io() {
         .await
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Io, "{e}");
-    assert!(e.details().contains(&Detail::Errno(36)), "{e:?}");
+    assert!(e.details().contains(&Detail::Errno(ENAMETOOLONG)), "{e:?}");
     // rename(2) reports the destination problem (ENOTDIR: `src` is a file),
     // but shutil.move's fallback opens the source first: its error wins.
     let e = fs_
@@ -1096,7 +1099,7 @@ async fn os_errors_without_a_python_subclass_are_io() {
         .await
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Io, "{e}");
-    assert!(e.details().contains(&Detail::Errno(36)), "{e:?}");
+    assert!(e.details().contains(&Detail::Errno(ENAMETOOLONG)), "{e:?}");
 
     fs::create_dir_all(format!("{root}/d/sub")).unwrap();
     let e = fs_
@@ -1118,7 +1121,11 @@ async fn os_errors_without_a_python_subclass_are_io() {
         .await
         .unwrap_err()
         .to_string();
-    assert_eq!(msg.matches("(errno 36)").count(), 1, "{msg}");
+    assert_eq!(
+        msg.matches(&format!("(errno {ENAMETOOLONG})")).count(),
+        1,
+        "{msg}"
+    );
 }
 
 /// Regression: `makedirs("x/new/.")` creates `x/new` in Python (os.makedirs
@@ -1151,16 +1158,26 @@ async fn makedirs_with_a_trailing_dot_component() {
     );
 }
 
+/// A named pipe at `path`. `mkfifo(1)` exists on every Unix; rustix's
+/// `mknodat`/`mkfifoat` are not available on macOS.
+#[cfg(unix)]
+fn mkfifo(path: &str) {
+    let st = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("mkfifo");
+    assert!(st.success(), "mkfifo {path}");
+}
+
 /// Regression: `touch(fifo, truncate=True)` opened the pipe for writing and
 /// blocked a thread until a reader appeared; fsspec's `os.truncate` fails at
 /// once.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn touch_truncate_of_a_named_pipe_does_not_hang() {
-    use rustix::fs::{CWD, FileType as RFileType, Mode, mknodat};
     let (_d, root) = tmp();
     let fifo = format!("{root}/pipe");
-    mknodat(CWD, fifo.as_str(), RFileType::Fifo, Mode::from(0o644), 0).unwrap();
+    mkfifo(&fifo);
     let fs_ = LocalFileSystem::new();
     let r = tokio::time::timeout(Duration::from_secs(5), fs_.touch(&fifo, true)).await;
     if r.is_err() {
@@ -1180,12 +1197,7 @@ async fn cat_file_reads_a_fifo_as_a_stream() {
     use std::io::Write as _;
     let (_d, root) = tmp();
     let fifo = format!("{root}/pipe");
-    rustix::fs::mkfifoat(
-        rustix::fs::CWD,
-        fifo.as_str(),
-        rustix::fs::Mode::from(0o600),
-    )
-    .unwrap();
+    mkfifo(&fifo);
     let fs = LocalFileSystem::from_options(Options::new()).unwrap();
     // fsspec reads the pipe's content (its stat size is 0).
     let payload: Vec<u8> = pattern(300_000);

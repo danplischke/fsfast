@@ -22,7 +22,11 @@ fn dst(args: &[&str]) -> (bool, String) {
 fn canaries_with_interposer() {
     let (ok, text) = dst(&["canaries"]);
     assert!(ok, "{text}");
-    assert!(text.contains("interposer true"), "{text}");
+    // The interposer defines libc symbols in the executable, which is built
+    // for Linux only (src/bin/dst/main.rs); elsewhere `dst` runs without
+    // it and the canaries are held to their expectations without one.
+    let interposed = cfg!(target_os = "linux");
+    assert!(text.contains(&format!("interposer {interposed}")), "{text}");
 }
 
 #[test]
