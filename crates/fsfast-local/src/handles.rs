@@ -200,6 +200,26 @@ impl ReadHandle for LocalReadHandle {
         .await
     }
 
+    /// A small read into caller memory is one `pread` straight into `dst`
+    /// when the polling thread allows inline blocking (the Python bridge's
+    /// own executor): no buffer, no copy, no thread hop. It reads to the
+    /// file's current end, as `read_at` does. Everything else (a runtime
+    /// worker, which must not block; a read large enough to be split across
+    /// the pool) takes `read_at` and one copy.
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        let single = self.hints.request_size.max(64 << 10).saturating_mul(2);
+        if dst.len() <= single && fsfast_core::blocking::inline_allowed() {
+            // Cleared while it runs, as `blocking` does for its closure.
+            return fsfast_core::blocking::allow_inline(false, || {
+                pread_full(&self.file, offset, dst).map_err(|e| io_err(e, &self.name))
+            });
+        }
+        let data = self.read_at(offset, dst.len()).await?;
+        let n = data.len().min(dst.len());
+        dst[..n].copy_from_slice(&data[..n]);
+        Ok(n)
+    }
+
     /// `fstat` on the open descriptor: local files can grow (or shrink)
     /// while open, and readers follow them.
     async fn current_size(&self) -> Result<Option<u64>> {

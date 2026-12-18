@@ -330,6 +330,27 @@ impl<'a> ReadPipeline<'a> {
         }
         Ok(buf.freeze())
     }
+
+    /// Read the range straight into `dst` (at most `dst.len()` bytes;
+    /// fewer only at the end of the file): each READ reply's data is copied
+    /// once, to its place, instead of into a buffer of the whole range that
+    /// the caller then copies again.
+    pub async fn collect_into(mut self, dst: &mut [u8]) -> Result<usize> {
+        let mut filled = 0usize;
+        // Chunks come in offset order, without gaps.
+        while let Some(chunk) = self.next_chunk().await? {
+            for part in chunk.chunks() {
+                let room = dst.len() - filled;
+                let take = part.len().min(room);
+                dst[filled..filled + take].copy_from_slice(&part[..take]);
+                filled += take;
+            }
+            if filled == dst.len() {
+                break;
+            }
+        }
+        Ok(filled)
+    }
 }
 
 /// READ-window observations of one filesystem's handles (a tuner signal;
@@ -556,6 +577,54 @@ impl ReadHandle for SftpReadHandle {
         });
         if let Ok(b) = &r {
             self.stats.add_bytes_read(b.len() as u64);
+        }
+        if let Some(w) = &self.windows {
+            w.note(self.window.load(Ordering::Relaxed));
+        }
+        r
+    }
+
+    fn fills_caller_buffers(&self) -> bool {
+        true
+    }
+
+    /// [`ReadHandle::read_at`] into caller memory: the same pipeline (to
+    /// the file's current end), one copy per READ reply.
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.check_open()?;
+        let end = offset.saturating_add(dst.len() as u64).min(i64::MAX as u64);
+        if dst.is_empty() || offset >= end {
+            return Ok(0);
+        }
+        let _turn = self
+            .calls
+            .acquire()
+            .await
+            .map_err(|_| Error::invalid_input("read on a closed SFTP handle"))?;
+        let known = self.known_size.load(Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        let (r, ttfb) = crate::ttfb::scope(
+            ReadPipeline::new(
+                &self.lease,
+                &self.handle,
+                &self.info.name,
+                offset,
+                end,
+                &self.window,
+                self.max_inflight,
+            )
+            .with_budget(&self.budget)
+            .until_eof(known.min(end))
+            .collect_into(&mut dst[..(end - offset) as usize]),
+        )
+        .await;
+        self.stats.record(&RequestRecord {
+            bytes_in: r.as_ref().map_or(0, |n| *n as u64),
+            ttfb,
+            ..RequestRecord::new(OpKind::Read, t.elapsed(), r.is_ok())
+        });
+        if let Ok(n) = &r {
+            self.stats.add_bytes_read(*n as u64);
         }
         if let Some(w) = &self.windows {
             w.note(self.window.load(Ordering::Relaxed));
@@ -1811,6 +1880,67 @@ mod tests {
             t.min_us
         );
         assert!(l.min_us >= 450_000, "latency {} us", l.min_us);
+        server.abort();
+    }
+
+    /// `read_at_into` returns the bytes `read_at` returns: pipelined
+    /// reads, a read ending at EOF, one past it, and a destination larger
+    /// than the file.
+    // spec: none
+    // The read contract of fsfast-core (`ReadHandle::read_at_into`).
+    #[tokio::test]
+    async fn read_at_into_fills_the_destination_like_read_at() {
+        let content = Bytes::from((0..64u32 << 10).map(|i| (i * 7) as u8).collect::<Vec<_>>());
+        let (tx, rx, srx, stx) = pair();
+        let server = delayed_server(srx, stx, content.clone(), |_, _| Duration::ZERO);
+        let s = Session::start(
+            tx,
+            rx,
+            SessionOptions {
+                read_chunk: Some(8 << 10),
+                ..Default::default()
+            },
+            "t".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let stats = Arc::new(Stats::new());
+        let h = SftpReadHandle::new(
+            Lease::new(s),
+            Bytes::from_static(b"H"),
+            FileInfo::file("/f", content.len() as u64),
+            16,
+            stats.clone(),
+        );
+        assert!(h.fills_caller_buffers());
+        let n = content.len();
+        for (off, len) in [
+            (0usize, 10usize),
+            (5, 8 << 10),
+            (100, (20 << 10) + 1),
+            (0, n),
+            (0, n + 500),
+            (n - 3, 100),
+            (n, 10),
+            (7, 0),
+        ] {
+            let want = h.read_at(off as u64, len).await.unwrap();
+            let before = stats.snapshot().bytes_read;
+            let mut dst = vec![0xEEu8; len];
+            let got = h.read_at_into(off as u64, &mut dst).await.unwrap();
+            assert_eq!(got, want.len(), "offset {off} len {len}");
+            assert_eq!(&dst[..got], &want[..], "offset {off} len {len}");
+            assert!(
+                dst[got..].iter().all(|b| *b == 0xEE),
+                "offset {off} len {len}"
+            );
+            assert_eq!(
+                stats.snapshot().bytes_read - before,
+                got as u64,
+                "offset {off} len {len}"
+            );
+        }
         server.abort();
     }
 }
