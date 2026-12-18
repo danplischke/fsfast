@@ -884,6 +884,13 @@ async fn copy_move_put_get() {
     let e = fs_.mv_file(&format!("{root}/p"), &moved).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::AlreadyExists);
     assert_eq!(fs::read(&moved).unwrap(), data);
+    // Nor can it move below one.
+    let e = fs_
+        .mv_file(&format!("{root}/p"), &format!("{moved}/child"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), THROUGH_A_FILE);
+    assert!(Path::new(&format!("{root}/p/q/copy")).is_file());
     fs_.mv_file(&format!("{root}/p"), &format!("{root}/p2"))
         .await
         .unwrap();

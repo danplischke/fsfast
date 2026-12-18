@@ -536,7 +536,8 @@ fn run_python(python: &str, root: &Path, ops: &[String], exact: bool) -> Vec<Str
     lines
 }
 
-fn report(name: &str, ops: &[String], expected: &[String], got: &[String]) {
+/// The differences between the two results, empty if there are none.
+fn report(name: &str, ops: &[String], expected: &[String], got: &[String]) -> String {
     let mut msg = String::new();
     // The operations leading up to the first difference (state drifts show
     // up later than the operation that caused them).
@@ -555,11 +556,13 @@ fn report(name: &str, ops: &[String], expected: &[String], got: &[String]) {
             }
         }
     }
-    assert!(
-        count == 0,
+    if count == 0 {
+        return String::new();
+    }
+    format!(
         "{name}: {count} of {} results differ from fsspec:\n{msg}",
         ops.len()
-    );
+    )
 }
 
 fn python() -> Option<String> {
@@ -589,7 +592,8 @@ async fn read_only_results_are_identical_to_fsspec() {
     for op in &ops {
         got.push(run_rust(&fs, &root, true, op).await);
     }
-    report("read-only", &ops, &expected, &got);
+    let diff = report("read-only", &ops, &expected, &got);
+    assert!(diff.is_empty(), "{diff}");
 }
 
 #[tokio::test]
@@ -600,6 +604,8 @@ async fn random_mutations_behave_like_fsspec() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8);
+    // All seeds run before the test fails: one run shows every difference.
+    let mut diffs = String::new();
     for seed in 1..=seeds {
         let (dpy, drs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         build_tree(dpy.path());
@@ -612,6 +618,7 @@ async fn random_mutations_behave_like_fsspec() {
         for op in &ops {
             got.push(run_rust(&fs, &root, false, op).await);
         }
-        report(&format!("seed {seed}"), &ops, &expected, &got);
+        diffs += &report(&format!("seed {seed}"), &ops, &expected, &got);
     }
+    assert!(diffs.is_empty(), "{diffs}");
 }

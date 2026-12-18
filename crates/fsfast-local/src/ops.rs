@@ -448,6 +448,18 @@ pub(crate) fn rename_or_move(src: &Path, dst: &Path) -> io::Result<()> {
         {
             Err(dir_onto_file(dst))
         }
+        // Moving a directory below a file. The code Windows reports for that
+        // has no kind of its own; the `os.mkdir` of shutil.move's fallback,
+        // whose error fsspec users see, fails with ERROR_PATH_NOT_FOUND.
+        #[cfg(windows)]
+        Err(_)
+            if fs::symlink_metadata(src).is_ok_and(|m| m.is_dir())
+                && dst.parent().is_some_and(|p| p.is_file()) =>
+        {
+            Err(io::Error::from_raw_os_error(
+                windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND as i32,
+            ))
+        }
         r => r,
     }
 }
