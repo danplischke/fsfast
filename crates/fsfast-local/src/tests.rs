@@ -14,6 +14,14 @@ fn tmp() -> (tempfile::TempDir, String) {
     (d, root)
 }
 
+/// A path through a file. Windows does not tell that from a missing
+/// directory (`ERROR_PATH_NOT_FOUND`), and neither does Python there.
+const THROUGH_A_FILE: ErrorKind = if cfg!(windows) {
+    ErrorKind::NotFound
+} else {
+    ErrorKind::NotADirectory
+};
+
 fn opts(pairs: &[(&str, Value)]) -> Options {
     pairs
         .iter()
@@ -136,7 +144,7 @@ async fn info_has_fsspec_keys_and_values() {
     assert!(e.details().contains(&Detail::Errno(2)), "{e:?}");
     // Through a file.
     let e = fs.info(&format!("{f}/child")).await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::NotADirectory);
+    assert_eq!(e.kind(), THROUGH_A_FILE);
 }
 
 #[cfg(unix)]
@@ -401,12 +409,15 @@ async fn ls_semantics() {
     assert!(fs_.ls(&format!("{root}/d")).await.unwrap().is_empty());
     let e = fs_.ls(&format!("{root}/zz")).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::NotFound);
-    // The filesystem root lists with single-slash names.
+    // The filesystem root lists with single-slash names; on Windows `/` is
+    // the root of the current drive (`D:/`).
     let top = fs_.ls("/").await.unwrap();
-    assert!(
-        top.iter()
-            .all(|i| i.name.starts_with('/') && !i.name.starts_with("//"))
-    );
+    let start = strip_protocol("/").into_owned();
+    assert!(start.ends_with('/') && !top.is_empty());
+    for i in &top {
+        let rest = i.name.strip_prefix(start.as_str());
+        assert!(rest.is_some_and(|r| !r.contains('/')), "{}", i.name);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -570,7 +581,12 @@ async fn write_modes_and_abort() {
             .await
             .unwrap_err()
             .kind(),
-        ErrorKind::IsADirectory
+        // Python's `open` raises `PermissionError` there on Windows.
+        if cfg!(windows) {
+            ErrorKind::PermissionDenied
+        } else {
+            ErrorKind::IsADirectory
+        }
     );
     // Missing parent without auto_mkdir.
     let deep = format!("{root}/no/such/dir/f");
@@ -618,6 +634,18 @@ async fn write_modes_and_abort() {
     fs::rename(format!("{root}/other"), &r).unwrap();
     w.abort().await.unwrap();
     assert_eq!(fs::read(&r).unwrap(), b"theirs");
+
+    // An append is cut back in the file that was opened, not in the one
+    // that took its place.
+    let mut w = fs_.open_write(&r, &wo(WriteMode::Append)).await.unwrap();
+    w.write(Bytes::from_static(b" and more")).await.unwrap();
+    w.flush().await.unwrap();
+    let moved = format!("{root}/moved away");
+    fs::rename(&r, &moved).unwrap();
+    fs::write(&r, b"a longer one that is new").unwrap();
+    w.abort().await.unwrap();
+    assert_eq!(fs::read(&moved).unwrap(), b"theirs");
+    assert_eq!(fs::read(&r).unwrap(), b"a longer one that is new");
 
     // Dropping without close still writes the data (in the background).
     let dropped = format!("{root}/dropped");
@@ -731,7 +759,7 @@ async fn directories() {
             .await
             .unwrap_err()
             .kind(),
-        ErrorKind::NotADirectory
+        THROUGH_A_FILE
     );
 
     let e = fs_.rmdir(&format!("{root}/x")).await.unwrap_err();
@@ -841,6 +869,10 @@ async fn copy_move_put_get() {
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::IsADirectory);
     assert!(e.to_string().contains(&format!("-> '{root}/cd'")), "{e}");
+    // A directory never replaces a file.
+    let e = fs_.mv_file(&format!("{root}/p"), &moved).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&moved).unwrap(), data);
     fs_.mv_file(&format!("{root}/p"), &format!("{root}/p2"))
         .await
         .unwrap();
@@ -1152,14 +1184,15 @@ async fn makedirs_with_a_trailing_dot_component() {
     fs_.makedirs(&format!("{root}/new/."), true).await.unwrap();
     fs_.mkdir(&format!("{root}/deep/er/."), true).await.unwrap();
     assert!(Path::new(&format!("{root}/deep/er")).is_dir());
-    // Without create_parents fsspec calls os.mkdir, which fails.
-    assert_eq!(
-        fs_.mkdir(&format!("{root}/other/."), false)
-            .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::NotFound
-    );
+    // Without create_parents fsspec calls os.mkdir. POSIX looks for `other`
+    // and fails; Windows drops the dot first and creates it.
+    let made = fs_.mkdir(&format!("{root}/other/."), false).await;
+    if cfg!(windows) {
+        made.unwrap();
+        assert!(Path::new(&format!("{root}/other")).is_dir());
+    } else {
+        assert_eq!(made.unwrap_err().kind(), ErrorKind::NotFound);
+    }
 }
 
 /// A named pipe at `path`. `mkfifo(1)` exists on every Unix; rustix's

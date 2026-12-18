@@ -51,7 +51,16 @@ async fn handler(State(st): State<Arc<Shared>>, req: AxRequest) -> AxResponse {
             } else {
                 5
             };
-            tokio::time::sleep(Duration::from_millis(ms)).await;
+            let delay = Duration::from_millis(ms);
+            if cfg!(windows) {
+                // tokio's timers tick every 15.6 ms there, which hides the
+                // steps of 3 ms; a thread's sleep is precise.
+                tokio::task::spawn_blocking(move || std::thread::sleep(delay))
+                    .await
+                    .unwrap();
+            } else {
+                tokio::time::sleep(delay).await;
+            }
             st.in_flight.fetch_sub(1, Ordering::SeqCst);
             "ok".into_response()
         }

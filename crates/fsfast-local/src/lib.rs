@@ -567,7 +567,7 @@ impl FileSystem for LocalFileSystem {
             };
             if let Err(e) = file.write_all(&data) {
                 let undo = match mode {
-                    WriteMode::Append => file.set_len(original_len),
+                    WriteMode::Append => handles::cut_back(&file, original_len),
                     WriteMode::Overwrite | WriteMode::CreateNew => ops::remove_written(file, &os),
                 };
                 if let Err(u) = undo {

@@ -1710,14 +1710,19 @@ async def main():
     # Idle loop: the step is usually waited for on this thread and the
     # future comes back resolved (timing-dependent, so not every time).
     done_at_once = 0
+    took = []
     for i in range(3000):
+        t = time.perf_counter()
         f = op('blocking', i)
         done_at_once += f.done()
+        took.append(time.perf_counter() - t)
         assert await f == 'blocking%d' % (3 * i)
         del f  # a held result would stop the next call from spinning
         if done_at_once >= 10:
             break
-    assert done_at_once >= 10, 'rarely resolved by the busy-wait'
+    took = [round(sorted(took)[len(took) * p // 100] * 1e6) for p in (1, 10, 50, 90)]
+    assert done_at_once >= 10, (
+        f'only {done_at_once} resolved by the busy-wait; calls took {took} us (p1, p10, p50, p90)')
     # Other callbacks ready (e.g. gather's tasks): no busy-wait, the
     # results come through the completion queue. (Whether a given call
     # completes at once is timing-dependent: under load a busy pool thread

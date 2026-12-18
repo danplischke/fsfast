@@ -284,7 +284,11 @@ fn manual_commands_on_the_local_filesystem() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert_eq!(
         text.lines().collect::<Vec<_>>(),
-        [s("src/a.txt"), s("src/sub")]
+        // Listed names have forward slashes on Windows too, as in fsspec.
+        [s("src/a.txt"), s("src/sub")].map(|p| match cfg!(windows) {
+            true => p.replace('\\', "/"),
+            false => p,
+        })
     );
     let out = ok(&["ls", "-l", &s("src")]);
     let text = String::from_utf8(out.stdout).unwrap();

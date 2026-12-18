@@ -128,9 +128,12 @@ fn error_from_io_kinds() {
         assert_eq!(e.kind(), kind, "{io:?}");
         assert!(e.details().is_empty(), "no raw errno for {io:?}");
     }
-    let e: Error = std::io::Error::from_raw_os_error(13).into();
+    // EACCES; on Windows the system's codes are not errnos:
+    // ERROR_ACCESS_DENIED.
+    let denied = if cfg!(windows) { 5 } else { 13 };
+    let e: Error = std::io::Error::from_raw_os_error(denied).into();
     assert_eq!(e.kind(), ErrorKind::PermissionDenied);
-    assert_eq!(e.details(), &[Detail::Errno(13)]);
+    assert_eq!(e.details(), &[Detail::Errno(denied)]);
 }
 
 // --- OptionReader ---------------------------------------------------------------

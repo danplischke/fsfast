@@ -490,6 +490,11 @@ mod tests {
                 -1_000_001,
                 -86_400_000_000_000,
             ] {
+                // Windows counts time in steps of 100 ns.
+                let ns = match cfg!(windows) {
+                    true => ns.div_euclid(100) * 100,
+                    false => ns,
+                };
                 let t = if ns >= 0 {
                     UNIX_EPOCH + Duration::from_nanos(ns as u64)
                 } else {

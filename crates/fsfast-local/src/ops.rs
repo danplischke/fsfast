@@ -89,6 +89,10 @@ fn is_fifo(_m: &Metadata) -> bool {
 
 /// Open `dst` for writing in `mode` (`wb`: create or truncate, `xb`: create
 /// exclusively with `O_EXCL`, `ab`: create or append).
+///
+/// Windows refuses `xb` on an existing directory with "access denied". That
+/// is reported as `AlreadyExists`, as on POSIX: it is what the caller of an
+/// exclusive creation asks about.
 pub(crate) fn open_for_write(dst: &Path, mode: WriteMode) -> io::Result<File> {
     let mut oo = OpenOptions::new();
     match mode {
@@ -96,7 +100,17 @@ pub(crate) fn open_for_write(dst: &Path, mode: WriteMode) -> io::Result<File> {
         WriteMode::CreateNew => oo.write(true).create_new(true),
         WriteMode::Append => oo.append(true).create(true),
     };
-    oo.open(dst)
+    match oo.open(dst) {
+        Err(e)
+            if cfg!(windows)
+                && mode == WriteMode::CreateNew
+                && e.kind() == io::ErrorKind::PermissionDenied
+                && fs::symlink_metadata(dst).is_ok() =>
+        {
+            Err(io::Error::from(io::ErrorKind::AlreadyExists))
+        }
+        r => r,
+    }
 }
 
 /// `shutil.copyfile(src, dst)`: copy the content only (the destination gets
@@ -143,7 +157,7 @@ pub(crate) fn copy_file(src: &Path, dst: &Path, mode: WriteMode) -> io::Result<u
         Ok(n) => Ok(n),
         Err(e) => {
             let undo = match mode {
-                WriteMode::Append => writer.set_len(original_len),
+                WriteMode::Append => crate::handles::cut_back(&writer, original_len),
                 WriteMode::Overwrite | WriteMode::CreateNew => remove_written(writer, dst),
             };
             if let Err(u) = undo {
@@ -377,7 +391,21 @@ fn dir_onto_file(dst: &Path) -> io::Error {
 /// directory moved to a destination whose parents are missing succeeds
 /// (`copytree` creates them), and a directory moved onto a file is
 /// `AlreadyExists`.
+///
+/// On Windows, `std::fs::rename` replaces a file with a directory, and
+/// refuses the opposite with "access denied". Both are checked before, for
+/// the same results as on POSIX.
 pub(crate) fn rename_or_move(src: &Path, dst: &Path) -> io::Result<()> {
+    if cfg!(windows)
+        && let Ok(to) = fs::symlink_metadata(dst)
+        && let Ok(from) = fs::symlink_metadata(src)
+    {
+        match (from.is_dir(), to.is_dir()) {
+            (true, false) => return Err(dir_onto_file(dst)),
+            (false, true) => return Err(io::Error::from(io::ErrorKind::IsADirectory)),
+            _ => {}
+        }
+    }
     match fs::rename(src, dst) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
             tracing::debug!(src = %src.display(), dst = %dst.display(), "cross-device move: copying");
@@ -434,11 +462,18 @@ fn utime_now(path: &Path) -> io::Result<()> {
     utimensat(CWD, path, &times, AtFlags::empty()).map_err(io::Error::from)
 }
 
+/// The same on Windows, with the access rights and flags of CPython's
+/// `os.utime`: they also work for directories and read-only files.
 #[cfg(windows)]
 fn utime_now(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+    };
     let now = std::time::SystemTime::now();
     OpenOptions::new()
-        .write(true)
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?
         .set_times(fs::FileTimes::new().set_accessed(now).set_modified(now))
 }
@@ -494,7 +529,13 @@ mod tests {
         );
         assert_eq!(
             makedirs(&f.join("sub/leaf"), true).unwrap_err().kind(),
-            io::ErrorKind::NotADirectory
+            // Windows does not tell a file in the way from a missing
+            // directory; Python raises `FileNotFoundError` there as well.
+            if cfg!(windows) {
+                io::ErrorKind::NotFound
+            } else {
+                io::ErrorKind::NotADirectory
+            }
         );
     }
 
@@ -655,7 +696,12 @@ mod tests {
         assert_eq!(fs::metadata(&f).unwrap().len(), 0);
         assert_eq!(
             touch(t.path(), true).unwrap_err().kind(),
-            io::ErrorKind::IsADirectory
+            // `os.truncate` of a directory: `PermissionError` on Windows.
+            if cfg!(windows) {
+                io::ErrorKind::PermissionDenied
+            } else {
+                io::ErrorKind::IsADirectory
+            }
         );
         touch(t.path(), false).unwrap();
     }

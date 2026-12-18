@@ -315,7 +315,12 @@ mod tests {
         );
         let io = std::io::Error::from_raw_os_error(2);
         let e: Error = io.into();
-        assert_eq!(strerror(&e), "No such file or directory");
+        // The system's text, which Python shows as well.
+        let text = match cfg!(windows) {
+            true => "The system cannot find the file specified",
+            false => "No such file or directory",
+        };
+        assert_eq!(strerror(&e), text);
         let e = Error::protocol("bad frame").with_source(std::io::Error::other("short read"));
         assert_eq!(strerror(&e), "bad frame: short read");
     }

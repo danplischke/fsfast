@@ -291,6 +291,12 @@ pub(crate) async fn special_names(ctx: &Ctx) -> CheckResult {
     // on SMB, 1024-byte S3 keys). Avoids characters that are invalid on
     // common filesystems (`?*:<>|"\`).
     let long = format!("long-{}", "x".repeat(195));
+    // Windows drops dots at the end of a local name, so there is no such file.
+    let dots = if cfg!(windows) && ctx.fs.protocols().contains(&"file") {
+        "comma,dot..dot"
+    } else {
+        "comma,dot.dot.."
+    };
     let names_ = [
         "with space.txt",
         ".hidden",
@@ -303,7 +309,7 @@ pub(crate) async fn special_names(ctx: &Ctx) -> CheckResult {
         "quote'single",
         "parens (1) [2] {3}",
         "dollar$and@at",
-        "comma,dot.dot..",
+        dots,
     ];
     for n in names_ {
         let p = ctx.path(n);
