@@ -24,7 +24,7 @@ use crate::errors::to_pyerr;
 use crate::knobs::{ReadKnobs, WriteKnobs};
 use crate::ops::{self, FsInner, OnError, OpenReadOptions, write_mode};
 use crate::out::{Converted, PyOut, convert};
-use crate::runtime::{block_on, block_on_inline, drive, runtime, spawn_async};
+use crate::runtime::{block_on, block_on_inline, runtime, spawn_async};
 
 /// A Rust filesystem backend (local, memory, ...) created by
 /// `make_filesystem(protocol, options)`.
@@ -1603,7 +1603,7 @@ fn cat_direct<'py>(py: Python<'py>, d: ops::DirectCat) -> PyResult<Bound<'py, Py
     let (obj, mut buf) = zeroed_bytes(py, len)?;
     let dst = buf.as_mut_slice();
     let slot = runtime();
-    let got = raise(py, py.detach(|| drive(&slot, d.fill(dst)))?)?;
+    let got = raise(py, py.detach(|| d.fill(&slot, dst))?)?;
     if got == len {
         return Ok(obj);
     }

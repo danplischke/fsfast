@@ -96,7 +96,7 @@ pub(crate) fn proptest_cases(default: u32) -> u32 {
 pub use aimd::{AimdConfig, AimdLimiter, AimdPermit, Outcome};
 pub use budget::{BudgetGuard, MemoryBudget};
 pub use concurrency::{AbortOnDrop, map_ordered, try_map_ordered};
-pub use parallel::{read_parallel, read_parallel_into};
+pub use parallel::{PartsInto, read_parallel, read_parallel_into};
 pub use reader::{BlockCacheConfig, CacheMode, FileReader, ReaderConfig};
 pub use retry::{
     RetryAfter, RetryEvent, RetryPolicy, retry, retry_after_hint, retry_notify, retry_with_stats,

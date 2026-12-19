@@ -883,6 +883,40 @@ TTFB: SMB 21.0-22.4 ms and 81.1-81.2 ms, SFTP 21.0-21.9 ms and
 80.8-81.1 ms, against floors of 16 and 64 ms. A/A ratios 0.998-1.010
 (lower ≥ 0.989).
 
+## Large downloads (2026-12-19)
+
+`cat_file` of a large file over HTTP ran at 0.51x the speed of `curl -o
+/dev/null` on the CI runner (2,247 against 4,404 MB/s), while it was the
+fastest of those that return the data (obstore: 1,863 MB/s). What it spent
+its time on was memory, not HTTP:
+
+* The result is a new `bytes` object, and the first write to each of its
+  4 KiB pages is a page fault. `curl` writes to the same small buffer again
+  and again. Buffers of 4 MiB and more now ask for 2 MiB pages
+  (`madvise(MADV_HUGEPAGE)`, Linux only; NumPy does the same).
+* One thread copied everything out of the receive buffers. `cat_file` now
+  has a second thread for it, with backends that receive into the caller's
+  buffer (HTTP, S3, GCS, Azure, SFTP).
+
+A 256 MiB file in the page cache, best / median of 12 runs in ms. This is a
+model in Rust of the steps that `cat_file` takes, not a run of the benchmark:
+a Linux container on an Apple silicon Mac (4 cores, kernel 7.0, 4 KiB pages),
+loopback, and a server that uses `sendfile`:
+
+| | best | median |
+|---|---|---|
+| before | 107.0 | 110.5 |
+| huge pages | 72.0 | 73.4 |
+| second thread | 83.8 | 89.4 |
+| both | 52.4 | 54.5 |
+| both, four threads | 50.1 | 51.7 |
+| one plain connection, into new memory (huge pages) | 61.0 | 63.0 |
+| one plain connection, data thrown away (what `curl -o /dev/null` does) | 40.8 | 42.0 |
+
+The last line remains out of reach for anything that returns the data. Where
+the network is slower than the copying was (about 2 GB/s), the time should
+not change, only the CPU use; that was not measured.
+
 ## Method
 
 `bench/run.py` (see [bench/README.md](../bench/README.md)) runs each
