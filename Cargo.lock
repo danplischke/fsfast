@@ -1133,6 +1133,7 @@ dependencies = [
  "futures",
  "parking_lot",
  "proptest",
+ "socket2",
  "tokio",
  "tracing",
  "zeroize",

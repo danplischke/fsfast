@@ -20,6 +20,10 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 /// Time limit of clients in tests that expect an answer.
 pub const PATIENT: Duration = Duration::from_secs(20);
 
+/// Of data connections: small, so that a client that stops reading is
+/// noticed and the bytes sent in vain are those in its own buffer.
+const SEND_BUFFER: usize = 16 * 1024;
+
 /// What the server does when the client ends a download early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Early {
@@ -79,12 +83,21 @@ pub struct Behaviour {
     pub early: Early,
     /// Sent before the 150 of a transfer.
     pub before_preliminary: Vec<u8>,
+    /// The 150 of a download, or what is sent in its place.
+    pub preliminary: &'static str,
     /// Send replies one byte at a time.
     pub split: bool,
     /// The port in the reply to `EPSV` accepts no connection.
     pub dead_epsv: bool,
     /// After the reply to this verb, send this unasked and close.
     pub last_words: Option<(&'static str, Vec<u8>)>,
+    /// Wait this long before every answer, like a network does.
+    pub latency: Duration,
+    /// `REST` is answered 350 and changes nothing.
+    pub ignores_restart: bool,
+    /// End the next downloads after so many bytes, with this final reply
+    /// (empty for none), over all connections.
+    pub cuts: Cuts,
 }
 
 impl Default for Behaviour {
@@ -103,9 +116,13 @@ impl Default for Behaviour {
             replaces: true,
             early: Early::TwoReplies,
             before_preliminary: Vec::new(),
+            preliminary: "150 here it comes\r\n",
             split: false,
             dead_epsv: false,
             last_words: None,
+            latency: Duration::ZERO,
+            ignores_restart: false,
+            cuts: Vec::new(),
         }
     }
 }
@@ -150,12 +167,47 @@ type Tree = BTreeMap<String, Option<Vec<u8>>>;
 /// Replies to give once, by verb.
 type Once = Vec<(&'static str, &'static str)>;
 
+type Cuts = Vec<(usize, &'static str)>;
+
+/// What reached the server, over all connections.
+#[derive(Default)]
+struct Counters {
+    data_connections: AtomicU64,
+    /// Bytes written to data sockets, read by the client or not.
+    data_bytes: AtomicU64,
+    sessions: Gauge,
+    downloads: Gauge,
+}
+
+/// How many there are now, and how many there were at most.
+#[derive(Default)]
+struct Gauge(Mutex<(usize, usize)>);
+
+impl Gauge {
+    fn enter(self: &Gauge) -> impl Drop + '_ {
+        struct Entered<'a>(&'a Gauge);
+        impl Drop for Entered<'_> {
+            fn drop(&mut self) {
+                self.0.0.lock().unwrap().0 -= 1;
+            }
+        }
+        let mut counts = self.0.lock().unwrap();
+        counts.0 += 1;
+        counts.1 = counts.1.max(counts.0);
+        Entered(self)
+    }
+
+    fn most(&self) -> usize {
+        self.0.lock().unwrap().1
+    }
+}
+
 pub struct Fake {
     tree: Arc<Mutex<Tree>>,
     once: Arc<Mutex<Once>>,
     pub address: SocketAddr,
     commands: Arc<Mutex<Vec<String>>>,
-    data_connections: Arc<AtomicU64>,
+    counters: Arc<Counters>,
 }
 
 impl Fake {
@@ -174,9 +226,10 @@ impl Fake {
             tree: Arc::new(Mutex::new(tree)),
             address: listener.local_addr().unwrap(),
             commands: Arc::default(),
-            data_connections: Arc::default(),
+            counters: Arc::default(),
         };
-        let (commands, data) = (fake.commands.clone(), fake.data_connections.clone());
+        let cuts = Arc::new(Mutex::new(behaviour.cuts.clone()));
+        let (commands, counters) = (fake.commands.clone(), fake.counters.clone());
         let (tree, once) = (fake.tree.clone(), fake.once.clone());
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -186,7 +239,8 @@ impl Fake {
                     read: BufReader::new(read),
                     write,
                     commands: commands.clone(),
-                    data_connections: data.clone(),
+                    counters: counters.clone(),
+                    cuts: cuts.clone(),
                     passive: None,
                     restart: 0,
                     tree: tree.clone(),
@@ -242,7 +296,24 @@ impl Fake {
     }
 
     pub fn data_connections(&self) -> u64 {
-        self.data_connections.load(Ordering::SeqCst)
+        self.counters.data_connections.load(Ordering::SeqCst)
+    }
+
+    pub fn data_bytes(&self) -> u64 {
+        self.counters.data_bytes.load(Ordering::SeqCst)
+    }
+
+    /// The most control connections and downloads there were at a time.
+    pub fn most(&self) -> (usize, usize) {
+        let counters = &self.counters;
+        (counters.sessions.most(), counters.downloads.most())
+    }
+
+    pub fn set_file(&self, path: &str, data: Vec<u8>) {
+        self.tree
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), Some(data));
     }
 }
 
@@ -270,7 +341,8 @@ struct Session {
     read: BufReader<OwnedReadHalf>,
     write: OwnedWriteHalf,
     commands: Arc<Mutex<Vec<String>>>,
-    data_connections: Arc<AtomicU64>,
+    counters: Arc<Counters>,
+    cuts: Arc<Mutex<Cuts>>,
     passive: Option<TcpListener>,
     restart: usize,
     tree: Arc<Mutex<Tree>>,
@@ -311,6 +383,8 @@ fn facts(kind: &str, data: Option<&Vec<u8>>) -> String {
 
 impl Session {
     async fn run(mut self) {
+        let counters = self.counters.clone();
+        let _entered = counters.sessions.enter();
         let greeting = self.b.greeting.clone();
         // An error means that the client is gone.
         let _ = self.say(&greeting).await;
@@ -351,6 +425,9 @@ impl Session {
     }
 
     async fn answer(&mut self, verb: &str, argument: &str) -> std::io::Result<()> {
+        if !self.b.latency.is_zero() {
+            tokio::time::sleep(self.b.latency).await;
+        }
         if verb == "TYPE" {
             self.ascii = argument == "A";
         }
@@ -393,13 +470,19 @@ impl Session {
                 format!("227 Entering Passive Mode (0,0,0,0,{high},{low})\r\n")
             }
             "REST" => {
-                self.restart = argument.parse().expect("REST takes a number");
+                let digits = argument.bytes().all(|b| b.is_ascii_digit());
+                assert!(digits, "REST takes a number, not {argument:?}");
+                self.restart = argument.parse().unwrap();
                 "350 send RETR\r\n".to_owned()
             }
-            "SIZE" => match self.tree.lock().unwrap().get(argument) {
-                Some(Some(data)) => format!("213 {}\r\n", data.len()),
-                _ => "550 no such file\r\n".to_owned(),
-            },
+            "SIZE" => {
+                // In `TYPE A` the answer would be another number.
+                assert!(!self.ascii, "SIZE is about TYPE I");
+                match self.tree.lock().unwrap().get(argument) {
+                    Some(Some(data)) => format!("213 {}\r\n", data.len()),
+                    _ => "550 no such file\r\n".to_owned(),
+                }
+            }
             "RETR" => return self.retrieve(argument).await,
             _ => "500 what?\r\n".to_owned(),
         };
@@ -542,16 +625,19 @@ impl Session {
             return Ok(());
         };
         let (stream, _) = listener.accept().await?;
-        self.data_connections.fetch_add(1, Ordering::SeqCst);
+        // macOS does not take it over from the listener.
+        socket2::SockRef::from(&stream).set_send_buffer_size(SEND_BUFFER)?;
+        self.counters
+            .data_connections
+            .fetch_add(1, Ordering::SeqCst);
         self.say(b"150 here it comes\r\n").await?;
-        send(stream, &out).await?;
+        send(stream, &out, &self.counters.data_bytes).await?;
         self.say(last.as_bytes()).await
     }
 
     async fn listen(&mut self) -> u16 {
         let socket = TcpSocket::new_v4().unwrap();
-        // Small, so that a client that stops reading is noticed.
-        socket.set_send_buffer_size(16 * 1024).unwrap();
+        socket.set_send_buffer_size(SEND_BUFFER as u32).unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let listener = socket.listen(1).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -560,23 +646,47 @@ impl Session {
     }
 
     async fn retrieve(&mut self, name: &str) -> std::io::Result<()> {
-        let restart = std::mem::take(&mut self.restart);
+        let mut restart = std::mem::take(&mut self.restart);
+        if self.b.ignores_restart {
+            restart = 0;
+        }
         assert!(!self.ascii, "files are transferred in TYPE I");
         let data = self.tree.lock().unwrap().get(name).cloned().flatten();
         let Some(data) = data else {
             return self.say(b"550 no such file\r\n").await;
         };
+        if restart > data.len() && self.b.unix {
+            return self.say(b"554 Restart offset out of range\r\n").await;
+        }
+        let cut = {
+            let mut cuts = self.cuts.lock().unwrap();
+            (!cuts.is_empty()).then(|| cuts.remove(0))
+        };
+        let counters = self.counters.clone();
+        let _entered = counters.downloads.enter();
         let Some(listener) = self.passive.take() else {
             // Like the real ones: wait for a connection that never comes.
             std::future::pending::<()>().await;
             return Ok(());
         };
         let (stream, _) = listener.accept().await?;
-        self.data_connections.fetch_add(1, Ordering::SeqCst);
+        // macOS does not take it over from the listener.
+        socket2::SockRef::from(&stream).set_send_buffer_size(SEND_BUFFER)?;
+        self.counters
+            .data_connections
+            .fetch_add(1, Ordering::SeqCst);
         let before = self.b.before_preliminary.clone();
         self.say(&before).await?;
-        self.say(b"150 here it comes\r\n").await?;
-        if send(stream, &data[restart..]).await.is_ok() {
+        self.say(self.b.preliminary.as_bytes()).await?;
+        let mut rest = data.get(restart..).unwrap_or_default();
+        if let Some((len, _)) = cut {
+            rest = &rest[..len];
+        }
+        let sent = send(stream, rest, &counters.data_bytes).await;
+        if let Some((_, last)) = cut {
+            return self.say(last.as_bytes()).await;
+        }
+        if sent.is_ok() {
             return self.say(b"226 done\r\n").await;
         }
         if self.b.early == Early::Hangup {
@@ -607,13 +717,14 @@ impl Session {
 }
 
 /// Send in pieces of uneven size, as networks deliver them.
-async fn send(mut stream: TcpStream, mut data: &[u8]) -> std::io::Result<()> {
+async fn send(mut stream: TcpStream, mut data: &[u8], sent: &AtomicU64) -> std::io::Result<()> {
     for size in [1, 1461, 65536].into_iter().cycle() {
         if data.is_empty() {
             break;
         }
         let (piece, rest) = data.split_at(size.min(data.len()));
         stream.write_all(piece).await?;
+        sent.fetch_add(piece.len() as u64, Ordering::SeqCst);
         data = rest;
     }
     stream.shutdown().await?;

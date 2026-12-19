@@ -1,33 +1,40 @@
 //! [`FtpFileSystem`].
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::{Bytes, BytesMut};
 use fsfast_core::{
-    Capabilities, Error, ErrorKind, FileInfo, FileSystem, ListPage, Options, ReadHandle,
+    ByteRange, Capabilities, Error, ErrorKind, FileInfo, FileSystem, ListPage, Options, ReadHandle,
     ReadOptions, Result, WriteHandle, WriteOptions, path as paths,
 };
 use fsfast_engine::retry::{RetryPolicy, retry};
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 
+use crate::control::receive;
 use crate::error::{code, is_refusal, reply_error, resolved, stated_kind};
 use crate::info::from_facts;
 use crate::listing::{End, Lister, Step, is_missing_command, is_pattern};
 use crate::options::FtpConfig;
 use crate::pool::Pool;
 use crate::proto::{Encoding, Listing, MlsxEntry, Reply};
+use crate::read::Reader;
 
 /// An FTP server as a filesystem. Paths are absolute, `/` is the root the
 /// server shows.
 ///
-/// So far it lists, creates, renames and deletes; reading and writing files
-/// come with the next steps of the plan.
-#[derive(Debug)]
+/// So far it lists, reads, creates directories, renames and deletes; writing
+/// files comes with the next step of the plan. Clones share the connections.
+///
+/// FTP has no version of a file, so a file that is replaced while it is read
+/// can give bytes of both versions.
+#[derive(Debug, Clone)]
 pub struct FtpFileSystem {
-    pool: Arc<Pool>,
+    pub(crate) pool: Arc<Pool>,
     encoding: Encoding,
-    retry: RetryPolicy,
+    pub(crate) retry: RetryPolicy,
 }
 
 impl FtpFileSystem {
@@ -132,10 +139,9 @@ impl FtpFileSystem {
         }
         let argument = self.encoding.encode(path)?;
         let mut lease = self.pool.get().await?;
-        let size = lease.control.command("SIZE", Some(&argument)).await?;
-        let text = String::from_utf8_lossy(size.text()).trim().parse();
+        let size = lease.control.size(&self.pool.server, &argument).await;
         lease.give_back();
-        if let (213, Ok(size)) = (size.code(), text) {
+        if let Some(size) = size? {
             return Ok(FileInfo::file(path, size));
         }
         match self.can_enter(path).await? {
@@ -268,6 +274,115 @@ impl FtpFileSystem {
             5 => Ok(false),
             _ => Err(reply_error("CWD", &reply)),
         }
+    }
+
+    async fn open(&self, path: &str) -> Result<Reader> {
+        let mut info = self.info(path).await?;
+        if info.is_dir() {
+            return Err(Error::is_a_directory(path));
+        }
+        info.size = match self.exact_size(path).await? {
+            Some(size) => size,
+            None => {
+                self.check_listed_size(path, info.size).await?;
+                info.size
+            }
+        };
+        self.reader(path, info)
+    }
+
+    fn reader(&self, path: &str, info: FileInfo) -> Result<Reader> {
+        let argument = self.encoding.encode(path)?;
+        Ok(Reader::new(self.clone(), path, argument, info))
+    }
+
+    /// [`FtpFileSystem::open`] for a caller that does not look at the `info`
+    /// of the handle, without the command for it.
+    async fn open_for_reads(&self, path: &str) -> Result<Reader> {
+        match self.exact_size(path).await? {
+            Some(size) => self.reader(path, FileInfo::file(path, size)),
+            None => self.open(path).await,
+        }
+    }
+
+    pub(crate) async fn exact_size(&self, path: &str) -> Result<Option<u64>> {
+        let argument = self.encoding.encode(path)?;
+        retry(&self.retry, || async {
+            let mut lease = self.pool.get().await?;
+            let size = lease.control.size(&self.pool.server, &argument).await;
+            lease.give_back();
+            size
+        })
+        .await
+        .map_err(|e| e.with_path(path))
+    }
+
+    /// The size in a listing "may not be precise" (RFC 3659, 7.5.7), and
+    /// this server has no better one. Make sure that the file does not go on
+    /// after it, or its rest would be missing without a word. If it ends
+    /// before, the read that finds out fails.
+    async fn check_listed_size(&self, path: &str, size: u64) -> Result<()> {
+        let argument = self.encoding.encode(path)?;
+        let more = retry(&self.retry, || async {
+            let server = &self.pool.server;
+            if size > 0 && !server.can_restart() {
+                return Ok(None);
+            }
+            let mut lease = self.pool.get().await?;
+            let more = lease.control.has_bytes_at(server, &argument, size).await;
+            lease.give_back();
+            more
+        })
+        .await
+        .map_err(|e| e.with_path(path))?;
+        if more == Some(true) {
+            return Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                format!(
+                    "the server lists this file with {size} bytes and has more of it; \
+                     only reading it whole is possible"
+                ),
+            )
+            .with_path(path));
+        }
+        Ok(())
+    }
+
+    async fn read_whole(&self, path: &str) -> Result<Bytes> {
+        let argument = self.encoding.encode(path)?;
+        let mut lease = self.pool.get().await?;
+        let control = &mut lease.control;
+        let started = control
+            .transfer(&self.pool.server, "RETR", Some(&argument), 0)
+            .await;
+        let mut data = match started {
+            Ok(data) => data,
+            Err(e) => {
+                lease.give_back();
+                return Err(e);
+            }
+        };
+        let mut content = BytesMut::with_capacity(64 << 10);
+        while receive("a file", &mut data, &mut content, control.timeout()).await? > 0 {
+            if content.len() == content.capacity() {
+                // Double it: growing by a little each time copies a lot.
+                content.reserve(content.len());
+            }
+        }
+        // Only this reply says that the end was not a broken connection.
+        let complete = control.finish("RETR", data).await;
+        lease.give_back();
+        complete.map(|_| content.freeze())
+    }
+
+    /// Why a command for a file (`RETR`, `DELE`) on `path` was refused with
+    /// `error`.
+    pub(crate) async fn why_not_a_file(&self, path: &str, error: Error) -> Error {
+        self.why_refused(path, error, |info| match info.is_dir() {
+            true => ErrorKind::IsADirectory,
+            false => ErrorKind::PermissionDenied,
+        })
+        .await
     }
 
     /// Why `MKD path` was refused with `error`.
@@ -463,8 +578,30 @@ impl FileSystem for FtpFileSystem {
         .boxed()
     }
 
-    async fn open_read(&self, _: &str, _: &ReadOptions) -> Result<Arc<dyn ReadHandle>> {
-        Err(Error::unsupported("reading files over FTP (not yet)"))
+    async fn open_read(&self, path: &str, _: &ReadOptions) -> Result<Arc<dyn ReadHandle>> {
+        Ok(Arc::new(self.open(&normal(path)?).await?))
+    }
+
+    /// The whole file is one transfer, whose end the server marks; its size
+    /// is not asked for. For a part of it the size is enough.
+    async fn cat_file(&self, path: &str, range: ByteRange) -> Result<Bytes> {
+        let path = normal(path)?;
+        if range == ByteRange::Full {
+            return match retry(&self.retry, || self.read_whole(&path)).await {
+                Ok(data) => Ok(data),
+                Err(e) => Err(self.why_not_a_file(&path, e).await.with_path(path)),
+            };
+        }
+        let handle = self.open_for_reads(&path).await?;
+        let range = range.resolve(handle.size());
+        let len = usize::try_from(range.end.saturating_sub(range.start))
+            .map_err(|_| Error::invalid_input("range too large for memory"))?;
+        handle.read_at(range.start, len).await
+    }
+
+    async fn cat_ranges(&self, path: &str, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        let handle = self.open_for_reads(&normal(path)?).await?;
+        handle.read_ranges(ranges).await
     }
 
     async fn open_write(&self, _: &str, _: &WriteOptions) -> Result<Box<dyn WriteHandle>> {
@@ -475,12 +612,7 @@ impl FileSystem for FtpFileSystem {
         let path = normal(path)?;
         match self.change("DELE", &path).await {
             Ok(_) => Ok(()),
-            Err(e) => Err(self
-                .why_refused(&path, e, |info| match info.is_dir() {
-                    true => ErrorKind::IsADirectory,
-                    false => ErrorKind::PermissionDenied,
-                })
-                .await),
+            Err(e) => Err(self.why_not_a_file(&path, e).await),
         }
     }
 

@@ -38,46 +38,46 @@ RFC3659:3.2:3	Various 4xy replies are also possible in appropriate circumstances
 RFC3659:3.3:1	a server-FTP process that supports the MDTM command MUST include a line containing the single word "MDTM"	tested	FEAT parser records MDTM.
 RFC3659:3.3:2	This MAY be sent in upper or lower case or a mixture of both (it is case insensitive)	tested	Feature names compare case-insensitively.
 RFC3659:3.3:3	The one-space indentation of the feature lines is mandatory [6].	tested	FEAT parser, with the RFC 2389 rows.
-RFC3659:4:1	This is the exact number of octets (8 bit bytes) that would be transmitted over the data connection should that file be transmitted.	planned	step 4: SIZE is taken as the byte count of a TYPE I transfer.
-RFC3659:4:2	the result of the SIZE command is dependent on the currently established STRU, MODE, and TYPE parameters	planned	step 4: SIZE is only sent on a connection in TYPE I (never between the TYPE A and TYPE I of a LIST).
+RFC3659:4:1	This is the exact number of octets (8 bit bytes) that would be transmitted over the data connection should that file be transmitted.	tested	SIZE is taken as the byte count of a TYPE I transfer.
+RFC3659:4:2	the result of the SIZE command is dependent on the currently established STRU, MODE, and TYPE parameters	tested	SIZE is only sent on a connection in TYPE I (never between the TYPE A and TYPE I of a LIST).
 RFC3659:4:3	Estimates of the file transfer size MUST NOT be returned; only precise information is acceptable.	planned	step 5: server requirement the lost-226 check (`SIZE` equals bytes sent, plan 6.6) relies on.
-RFC3659:4.1:1	size = "Size" SP pathname CRLF	planned	step 4: command encoder.
-RFC3659:4.1:2	size-response = "213" SP 1*DIGIT CRLF / error-response	planned	step 4: 213 parser, value as u64.
-RFC3659:4.1:3	when there is no error, the format MUST be exactly as specified	planned	step 4: a 213 whose text is not digits is a Protocol error.
-RFC3659:4.2:1	because the entity named cannot be transferred in the current MODE and TYPE (or at all), then a 550 reply should be sent	planned	step 4: error mapping for SIZE.
-RFC3659:4.2:2	Where the command cannot be correctly parsed, a 500 or 501 reply should be sent	planned	step 4: 500/502 to SIZE: the server has no SIZE.
-RFC3659:4.2:3	The presence of the 550 error response to a SIZE command MUST NOT be taken by the client as an indication that the file cannot be transferred in the current MODE and TYPE.	planned	step 4: a 550 to SIZE never stops a following RETR and is not NotFound by itself.
-RFC3659:4.2:4	A server may generate this error for other reasons -- for instance if the processing overhead is considered too great.	planned	step 4: a 550 to SIZE means the size is unknown.
-RFC3659:4.2:5	Various 4xy replies are also possible in appropriate circumstances.	planned	step 4: 4yz to SIZE is a transient error.
+RFC3659:4.1:1	size = "Size" SP pathname CRLF	tested	Command encoder.
+RFC3659:4.1:2	size-response = "213" SP 1*DIGIT CRLF / error-response	tested	213 parser, value as u64.
+RFC3659:4.1:3	when there is no error, the format MUST be exactly as specified	tested	A 213 whose text is not digits is a Protocol error.
+RFC3659:4.2:1	because the entity named cannot be transferred in the current MODE and TYPE (or at all), then a 550 reply should be sent	tested	Error mapping for SIZE.
+RFC3659:4.2:2	Where the command cannot be correctly parsed, a 500 or 501 reply should be sent	tested	502 to SIZE: the server has none and is not asked again. 500 and 501: the size is unknown.
+RFC3659:4.2:3	The presence of the 550 error response to a SIZE command MUST NOT be taken by the client as an indication that the file cannot be transferred in the current MODE and TYPE.	tested	A 550 to SIZE never stops a following RETR and is not NotFound by itself.
+RFC3659:4.2:4	A server may generate this error for other reasons -- for instance if the processing overhead is considered too great.	tested	A 550 to SIZE means the size is unknown.
+RFC3659:4.2:5	Various 4xy replies are also possible in appropriate circumstances.	tested	4yz to SIZE is a transient error.
 RFC3659:4.3:1	a server-FTP process that supports the SIZE command MUST include a line containing the single word "SIZE"	tested	FEAT parser records SIZE.
 RFC3659:4.3:2	This word is case insensitive, and MAY be sent in any mixture of upper or lower case	tested	Feature names compare case-insensitively.
 RFC3659:4.3:3	The one-space indentation of the feature lines is mandatory [6].	tested	FEAT parser, with the RFC 2389 rows.
 RFC3659:4.4:1	user-PIs should not used this command unless this precision is essential	tested	`info` takes the size from MLST or the listing; SIZE is sent only where there is no MLST and for the lost-226 check.
-RFC3659:5.1:1	restart markers can be implied by the octet offset into the data stream	planned	step 4: the REST argument is the byte offset of the read.
-RFC3659:5.1:2	If the data representation TYPE is IMAGE and the STRUcture is File, for many systems the file will be stored exactly in the same format as it is sent across the data connection.	planned	step 4: REST offsets are file offsets only because every transfer is TYPE I, STRU F, MODE S.
-RFC3659:5.1:3	If the user-FTP process is intending to restart a retrieve, it will directly calculate the restart marker and send that information in the RESTart command.	planned	step 4: `REST off` then `RETR`.
-RFC3659:5.3:1	rest = "Rest" SP 1*DIGIT CRLF	planned	step 4: command encoder: decimal digits only.
-RFC3659:5.3:2	transfer to not actually send, effectively causing the transmission to be restarted at a later point	planned	step 4: the bytes received after `REST off` start at `off`.
-RFC3659:5.3:3	A value of zero effectively disables restart, causing the entire file to be transmitted.	planned	step 4: offset 0 needs no REST (but see RFC3659:5.3:16 for a connection with a pending restart point).
-RFC3659:5.3:4	The server-PI will respond to the REST command with a 350 reply, indicating that the REST parameter has been saved	planned	step 4: 350 is the success reply to REST.
-RFC3659:5.3:5	another command, which should be either RETR or STOR, should then follow to complete the restart	planned	step 4: REST is followed by RETR only.
-RFC3659:5.3:6	rest-response = "350" SP *TCHAR CRLF / error-response	planned	step 4: reply handling for REST.
+RFC3659:5.1:1	restart markers can be implied by the octet offset into the data stream	tested	The REST argument is the byte offset of the read.
+RFC3659:5.1:2	If the data representation TYPE is IMAGE and the STRUcture is File, for many systems the file will be stored exactly in the same format as it is sent across the data connection.	tested	REST offsets are file offsets only because every transfer is TYPE I, STRU F, MODE S.
+RFC3659:5.1:3	If the user-FTP process is intending to restart a retrieve, it will directly calculate the restart marker and send that information in the RESTart command.	tested	`REST off` then `RETR`.
+RFC3659:5.3:1	rest = "Rest" SP 1*DIGIT CRLF	tested	Command encoder: decimal digits only.
+RFC3659:5.3:2	transfer to not actually send, effectively causing the transmission to be restarted at a later point	tested	The bytes received after `REST off` start at `off`.
+RFC3659:5.3:3	A value of zero effectively disables restart, causing the entire file to be transmitted.	tested	Offset 0 is sent without REST.
+RFC3659:5.3:4	The server-PI will respond to the REST command with a 350 reply, indicating that the REST parameter has been saved	tested	350 is the success reply to REST.
+RFC3659:5.3:5	another command, which should be either RETR or STOR, should then follow to complete the restart	tested	REST is followed by RETR only.
+RFC3659:5.3:6	rest-response = "350" SP *TCHAR CRLF / error-response	tested	Reply handling for REST.
 RFC3659:5.3:7	Server-FTP processes may permit transfer commands other than RETR and STOR, such as APPE and STOU, to complete a restart; however, this is not recommended.	planned	step 5: REST is never sent before APPE, STOR or STOU.
 RFC3659:5.3:8	If APPE (append) is permitted, it MUST act identically to STOR when a restart marker has been set.	not-applicable	Server only, and the client never sends REST before APPE.
-RFC3659:5.3:9	Use with RETR is comparatively well defined in all cases, as the client bears the responsibility of merging the retrieved data with the partially retrieved file.	planned	step 4: ranged reads are REST + RETR.
-RFC3659:5.3:10	It may choose to use the data obtained other than to complete an earlier transfer, or to re-retrieve data that had been retrieved before.	planned	step 4: the sentence that allows REST + RETR for random access.
+RFC3659:5.3:9	Use with RETR is comparatively well defined in all cases, as the client bears the responsibility of merging the retrieved data with the partially retrieved file.	tested	Ranged reads are REST + RETR.
+RFC3659:5.3:10	It may choose to use the data obtained other than to complete an earlier transfer, or to re-retrieve data that had been retrieved before.	tested	The sentence that allows REST + RETR for random access.
 RFC3659:5.3:11	The results are undefined if a client uses REST to do other than restart to complete a transfer of a file that had previously failed to completely transfer.	planned	step 5: read with the two sentences before it: about STOR; no write path sends REST.
-RFC3659:5.3:12	The REST command must be the last command issued before the data transfer command that is to cause a restarted, rather than a complete, file transfer.	planned	step 4: order is `EPSV`/`PASV`, `REST`, `RETR`: nothing between REST and RETR.
-RFC3659:5.3:13	The effect of issuing a REST command at any other time is undefined.	planned	step 4: REST is only ever sent directly before RETR.
-RFC3659:5.3:14	it may save the restart value and apply it to the next data transfer command	planned	step 4: a connection whose RETR did not follow its REST may carry a restart point.
-RFC3659:5.3:15	a user-PI that has issued a REST command, but that has not successfully transmitted the following data transfer command for any reason, should send another REST command before the next data transfer command	planned	step 4: a connection with an accepted REST and no RETR is marked; its next transfer is preceded by REST.
-RFC3659:5.3:16	If that transfer is not to be restarted, then "REST 0" should be issued.	planned	step 4: the only case where `REST 0` is sent; uploads and listings on a marked connection included.
-RFC3659:5.3:17	An error response will follow a REST command only when the server does not implement the command, or when the restart marker value is syntactically invalid for the current transfer mode	planned	step 4: an error reply to REST means no REST: the pool remembers and falls back (plan 6.2).
-RFC3659:5.3:18	Any other errors, including such problems as restart marker out of range, should be reported when the following transfer command is issued.	planned	step 4: an offset beyond the end may be accepted with 350 and refused at RETR; reads at or past the known size send nothing.
-RFC3659:5.3:19	Such errors will cause that transfer request to be rejected with an error indicating the invalid restart attempt.	planned	step 4: an error reply to RETR after REST on a file that shrank maps to an empty read or an error, pinned by the test.
+RFC3659:5.3:12	The REST command must be the last command issued before the data transfer command that is to cause a restarted, rather than a complete, file transfer.	tested	Order is `EPSV`/`PASV`, `REST`, `RETR`: nothing between REST and RETR.
+RFC3659:5.3:13	The effect of issuing a REST command at any other time is undefined.	tested	REST is only ever sent directly before RETR.
+RFC3659:5.3:14	it may save the restart value and apply it to the next data transfer command	tested	A connection whose RETR did not follow its REST is not used again.
+RFC3659:5.3:15	a user-PI that has issued a REST command, but that has not successfully transmitted the following data transfer command for any reason, should send another REST command before the next data transfer command	not-applicable	The connection is closed instead (plan 6.2), so it has no next transfer. Test: a_refused_transfer (control.rs).
+RFC3659:5.3:16	If that transfer is not to be restarted, then "REST 0" should be issued.	not-applicable	The connection is closed instead (plan 6.2), so it has no next transfer. Test: a_refused_transfer (control.rs).
+RFC3659:5.3:17	An error response will follow a REST command only when the server does not implement the command, or when the restart marker value is syntactically invalid for the current transfer mode	tested	Any 5yz but 530 to REST means that there is none: the pool remembers, and the start of the file is discarded up to a bound.
+RFC3659:5.3:18	Any other errors, including such problems as restart marker out of range, should be reported when the following transfer command is issued.	tested	A start beyond the end only happens when the file became shorter: refused at RETR (ProFTPD) or an empty transfer (vsftpd). Reads past the known size send nothing.
+RFC3659:5.3:19	Such errors will cause that transfer request to be rejected with an error indicating the invalid restart attempt.	tested	An error to RETR after REST on a file that became shorter is PreconditionFailed.
 RFC3659:5.4:1	it MUST include, in the response to the FEAT command [6], a line containing exactly the string "REST STREAM"	tested	FEAT parser records `REST STREAM`.
 RFC3659:5.4:2	This string is not case sensitive, but it SHOULD be transmitted in upper case.	tested	Compared case-insensitively.
-RFC3659:5.4:3	Where REST is not supported at all or supported only in block or compressed modes, the REST line MUST NOT be included in the FEAT response.	planned	step 4: fake-server personality without `REST STREAM` (plan 5.1); what the client concludes from the missing line is pinned there.
+RFC3659:5.4:3	Where REST is not supported at all or supported only in block or compressed modes, the REST line MUST NOT be included in the FEAT response.	tested	A server that does not list REST STREAM is tested once, with a start at the end of the file, before its REST is trusted.
 RFC3659:5.4:4	The one-space indentation of the feature lines is mandatory [6].	tested	FEAT parser, with the RFC 2389 rows.
 RFC3659:6.1:1	no elementary file name shall contain the character "/"	tested	A child path is the listed directory, `/`, and the entry name.
 RFC3659:6.1:2	a TVFS file name may not be empty	tested	Such an entry is skipped.
@@ -176,8 +176,8 @@ RFC3659:7.5.6:1	lang-fact = "Lang" "=" token	not-applicable	Passed through in `e
 RFC3659:7.5.6:2	Server-FTP implementations MUST NOT guess language values.	not-applicable	Server only.
 RFC3659:7.5.7:1	size-fact = "Size" "=" 1*DIGIT	tested	`FileInfo.size` for type file; 0 for everything else (plan 6.5).
 RFC3659:7.5.7:2	The size fact applies to non-directory file types	tested	A directory entry has size 0 whatever the fact says.
-RFC3659:7.5.7:3	Client-FTP implementations must understand this size may not be precise and may change between the time of a MLST and RETR operation.	planned	step 4: a stream shorter or longer than the size fact: the plan's shrunk-file and completeness rules (5.2, 6.2) are checked against this sentence.
-RFC3659:7.5.7:4	Clients that need highly accurate size information for some particular reason should use the SIZE command as defined in section 4.	planned	step 4: the plan takes the reader's size from MLST and answers reads past it locally (6.2); this sentence says that number is approximate. Reported to the plan owner.
+RFC3659:7.5.7:3	Client-FTP implementations must understand this size may not be precise and may change between the time of a MLST and RETR operation.	tested	The size in MLST, MLSD and LIST is used for info and ls only.
+RFC3659:7.5.7:4	Clients that need highly accurate size information for some particular reason should use the SIZE command as defined in section 4.	tested	The size of an open file comes from SIZE.
 RFC3659:7.5.8:1	media-type = "Media-Type" "=" <per IANA guidelines>	not-applicable	Passed through in `extra`, not interpreted.
 RFC3659:7.5.8:2	Server-FTP implementations MUST NOT guess media type values.	not-applicable	Server only.
 RFC3659:7.5.9:1	charset-type = "Charset" "=" token	not-applicable	Passed through in `extra`; names are decoded with the `encoding` option, not per entry.

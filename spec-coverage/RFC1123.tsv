@@ -28,10 +28,10 @@ RFC1123:4.1.2.12:4	MUST NOT attempt to negotiate Telnet options on the control c
 RFC1123:4.1.2.12:5	a server-FTP MUST be capable of accepting and refusing Telnet negotiations (i.e., sending DONT/WONT)	not-applicable	Server requirement.
 RFC1123:4.1.2.13:1	The following commands and options MUST be supported by every server-FTP and user-FTP	not-applicable	The backend sends the subset its operations need; each group has its own row below.
 RFC1123:4.1.2.13:2	Type: ASCII Non-print, IMAGE, LOCAL 8	tested	TYPE A for LIST, TYPE I for transfers. TYPE L 8 is never sent (equal to IMAGE on 8-bit hosts).
-RFC1123:4.1.2.13:3	Mode: Stream Structure: File, Record	planned	step 4: stream mode and file structure are the defaults relied on; MODE and STRU are never sent, record structure is not used.
+RFC1123:4.1.2.13:3	Mode: Stream Structure: File, Record	tested	Stream mode and file structure are the defaults relied on; MODE and STRU are never sent, record structure is not used.
 RFC1123:4.1.2.13:4	USER, PASS, ACCT	tested	
 RFC1123:4.1.2.13:5	PORT, PASV, TYPE, MODE, STRU	tested	PASV and TYPE. PORT (active mode), MODE and STRU are not sent.
-RFC1123:4.1.2.13:6	RETR, STOR, APPE	planned	step 4 (RETR), step 5 (STOR, APPE).
+RFC1123:4.1.2.13:6	RETR, STOR, APPE	tested	RETR; STOR and APPE follow in step 5.
 RFC1123:4.1.2.13:7	RNFR, RNTO, DELE	tested	
 RFC1123:4.1.2.13:8	CWD, CDUP, RMD, MKD, PWD	tested	RMD and MKD. CWD, CDUP and PWD are not needed: all paths are absolute.
 RFC1123:4.1.2.13:9	LIST, NLST, SYST, STAT	tested	NLST, SYST and STAT are not sent.
@@ -48,8 +48,8 @@ RFC1123:4.1.3.3:3	Even such a minimal server must be prepared to accept and defe
 RFC1123:4.1.3.4:1	has the format: 110 MARK ssss = rrrr	not-applicable	Restart markers need block or compressed mode; out of scope.
 RFC1123:4.1.3.4:2	it SHOULD force the data to that point to be written to stable storage	not-applicable	Restart markers: block mode only.
 RFC1123:4.1.3.4:3	MUST NOT assume that 110 replies will be returned synchronously with the data	not-applicable	Restart markers: block mode only.
-RFC1123:4.1.3.4:4	A 554 reply may result from a FTP service command that follows a REST command.	planned	step 4: 554 to RETR after REST. The error table of plan 6.8 does not list 554; its mapping is to be added there.
-RFC1123:4.1.3.4:5	A 555 reply may result from an APPE command or from any FTP service command following a REST command.	planned	step 4 and 5: 555 to RETR after REST or to APPE. The error table of plan 6.8 does not list 555; its mapping is to be added there.
+RFC1123:4.1.3.4:4	A 554 reply may result from a FTP service command that follows a REST command.	tested	554 to RETR after REST (ProFTPD, for a start beyond the end): the size is asked for again, and a file that became shorter is PreconditionFailed.
+RFC1123:4.1.3.4:5	A 555 reply may result from an APPE command or from any FTP service command following a REST command.	tested	555 to RETR after REST is Unsupported; APPE follows in step 5 (no REST is sent before it).
 RFC1123:4.1.3.4:6	the FTP Restart mechanism requires that Block or Compressed mode be used for data transfer	not-applicable	Stream-mode restart is RFC 3659 section 5, which the ranged reads follow.
 RFC1123:4.1.4.1:1	User-FTP implementations MUST support remote pathnames as arbitrary character strings	tested	Paths are encoded with the configured encoding and passed through unchanged.
 RFC1123:4.1.4.1:2	remote pathnames can be of arbitrary length, and all the printing ASCII characters as well as space (0x20) must be allowed	tested	A path with spaces and every printing ASCII character round-trips.

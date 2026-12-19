@@ -2,42 +2,42 @@
 RFC959:3.1.1.1:1	This is the default type and must be accepted by all FTP implementations.	tested	LIST is sent in TYPE A without probing for it; a new connection is in this type until TYPE I is sent.
 RFC959:3.1.1.1:2	the <CRLF> sequence should be used where necessary to denote the end of a line of text	tested	LIST output is split into lines at CRLF.
 RFC959:3.1.1.1:3	data must be interpreted as 8-bit bytes	tested	Listing bytes are decoded with the encoding option; the high bit is kept.
-RFC959:3.1.1.3:1	The data are sent as contiguous bits which, for transfer, are packed into the 8-bit transfer bytes.	planned	step 4: reads; step 5: writes. Files are transferred in TYPE I and the bytes are passed on unchanged.
-RFC959:3.1.1.3:2	The receiving site must store the data as contiguous bits.	planned	step 4: reads. The client as receiver delivers exactly the bytes of the data connection.
+RFC959:3.1.1.3:1	The data are sent as contiguous bits which, for transfer, are packed into the 8-bit transfer bytes.	tested	Files are transferred in TYPE I and the bytes are passed on unchanged. Uploads follow in step 5.
+RFC959:3.1.1.3:2	The receiving site must store the data as contiguous bits.	tested	The client as receiver delivers exactly the bytes of the data connection.
 RFC959:3.1.1.3:3	This padding, which must be all zeros, may occur only at the end of the file	not-applicable	storage padding on record-oriented server systems; the client neither adds nor strips padding.
 RFC959:3.1.1.3:4	It is recommended that this type be accepted by all FTP implementations.	tested	Login sends TYPE I; a 504 or 502 to it is Unsupported (recommended, not required of servers).
 RFC959:3.1.2.1:1	File structure is the default to be assumed if the STRUcture command has not been used.	tested	STRU is never sent; the client relies on this default.
-RFC959:3.1.2.1:2	In file-structure there is no internal structure and the file is considered to be a continuous sequence of data bytes.	planned	step 4: reads. Offsets and sizes count the bytes of the data connection.
+RFC959:3.1.2.1:2	In file-structure there is no internal structure and the file is considered to be a continuous sequence of data bytes.	tested	Offsets and sizes count the bytes of the data connection.
 RFC959:3.2:1	The user-process default data port is the same as the control connection port (i.e., U).	not-applicable	default data ports need the server to connect to the client: active mode is out of scope (plan section 2).
-RFC959:3.2:2	The transfer byte size is 8-bit bytes.	planned	step 4: reads; step 5: writes.
-RFC959:3.2:3	shall "listen" on the data port prior to sending a transfer request command	planned	step 4: reads. In passive mode the listener is the server: PASV/EPSV is answered before the transfer command is sent.
+RFC959:3.2:2	The transfer byte size is 8-bit bytes.	tested	RETR. Uploads follow in step 5.
+RFC959:3.2:3	shall "listen" on the data port prior to sending a transfer request command	tested	In passive mode the listener is the server: PASV/EPSV is answered before the transfer command is sent.
 RFC959:3.2:4	The server, upon receiving the transfer request, will initiate the data connection to the port.	not-applicable	active mode is out of scope (plan section 2); the client connects to the passive port.
 RFC959:3.2:5	Every FTP implementation must support the use of the default data ports, and only the USER-PI can initiate a change to non-default ports.	not-applicable	active mode is out of scope (plan section 2): the client always changes the port with PASV/EPSV and never listens.
 RFC959:3.2:6	It is possible for the user to specify an alternate data port by use of the PORT command.	not-applicable	PORT is never sent: active mode and server-to-server transfers are out of scope (plan section 2).
 RFC959:3.2:7	The exception to this is when the user-DTP is sending the data in a transfer mode that requires the connection to be closed to indicate EOF.	planned	step 5: writes. After STOR/APPE data the client closes the data connection to mark the end of the file.
-RFC959:3.2:8	1. The server has completed sending data in a transfer mode that requires a close to indicate EOF.	planned	step 4: reads. The end of RETR/LIST data is the server's close of the data connection.
+RFC959:3.2:8	1. The server has completed sending data in a transfer mode that requires a close to indicate EOF.	tested	The end of RETR/LIST data is the server's close of the data connection.
 RFC959:3.2:9	2. The server receives an ABORT command from the user.	tested	The ABOR variant of ending a transfer early (plan 6.2) expects the data connection to be closed by the server.
-RFC959:3.2:10	3. The port specification is changed by a command from the user.	planned	step 4: reads. A passive address is used for one transfer; a new PASV/EPSV precedes every transfer.
+RFC959:3.2:10	3. The port specification is changed by a command from the user.	tested	A passive address is used for one transfer; a new PASV/EPSV precedes every transfer.
 RFC959:3.2:11	4. The control connection is closed legally or otherwise.	planned	step 6: pool. Discarding a control connection also ends its transfer; the data socket is closed with it.
-RFC959:3.2:12	5. An irrecoverable error condition occurs.	planned	step 4: reads. A data close followed by a 4yz/5yz reply instead of 226/250 is an error, not end of file.
-RFC959:3.2:13	the server must indicate to the user-process by either a 250 or 226 reply only	planned	step 4: reads. Both 226 and 250 complete a transfer.
+RFC959:3.2:12	5. An irrecoverable error condition occurs.	tested	A data close followed by a 4yz/5yz reply instead of 226/250 is an error, not end of file.
+RFC959:3.2:13	the server must indicate to the user-process by either a 250 or 226 reply only	tested	Both 226 and 250 complete a transfer.
 RFC959:3.3:1	All FTP implementations must support use of the default data connection ports, and only the User-PI may initiate the use of non-default ports.	not-applicable	active mode is out of scope (plan section 2); the default ports are never used.
 RFC959:3.3:2	The User-PI may specify a non-default user side data port with the PORT command.	not-applicable	PORT is never sent: active mode is out of scope (plan section 2).
 RFC959:3.3:3	The User-PI may request the server side to identify a non-default server side data port with the PASV command.	tested	EPSV first, PASV as the fallback (plan 6.5a).
 RFC959:3.3:4	it is permitted to do both commands to use new ports on both ends of the data connection	not-applicable	PORT is never sent; the client side uses an ephemeral port chosen by the system.
-RFC959:3.3:5	When using the stream mode of data transfer the end of the file must be indicated by closing the connection.	planned	step 4: reads; step 5: writes. One data connection per transfer.
-RFC959:3.3:6	The first is to negotiate a non-default port.	planned	step 4: reads. Every transfer gets a new passive port, so several transfers follow each other on one control connection.
+RFC959:3.3:5	When using the stream mode of data transfer the end of the file must be indicated by closing the connection.	tested	One data connection per transfer. Uploads follow in step 5.
+RFC959:3.3:6	The first is to negotiate a non-default port.	tested	Every transfer gets a new passive port, so several transfers follow each other on one control connection.
 RFC959:3.3:7	The second is to use another transfer mode.	not-applicable	block and compressed mode are out of scope (plan section 2).
-RFC959:3.3:8	The stream transfer mode is inherently unreliable, since one can not determine if the connection closed prematurely or not.	planned	step 4: reads. A data close counts as end of file only with the 226/250 reply, and with the byte count where the size is known.
+RFC959:3.3:8	The stream transfer mode is inherently unreliable, since one can not determine if the connection closed prematurely or not.	tested	A data close is the end of a whole file only with the 226/250 reply; a read of an open file is complete with the bytes that SIZE promised.
 RFC959:3.4:1	There are three modes: one which formats the data and allows for restart procedures; one which also compresses the data for efficient transfer; and one which passes the data with little or no processing.	not-applicable	only the last (stream) is used; block and compressed mode, 3.4.2 and 3.4.3, are out of scope (plan section 2).
-RFC959:3.4:2	All data transfers must be completed with an end-of-file (EOF) which may be explicitly stated or implied by the closing of the data connection.	planned	step 4: reads; step 5: writes. Stream mode with file structure: the close is the EOF.
+RFC959:3.4:2	All data transfers must be completed with an end-of-file (EOF) which may be explicitly stated or implied by the closing of the data connection.	tested	Stream mode with file structure: the close is the EOF. Uploads follow in step 5.
 RFC959:3.4:3	End-of-line in an ASCII or EBCDIC file with no record structure should be indicated by <CRLF> or <NL>, respectively.	tested	Applies to LIST output in TYPE A only; files are never transferred in ASCII.
-RFC959:3.4.1:1	The data is transmitted as a stream of bytes.	planned	step 4: reads; step 5: writes.
+RFC959:3.4.1:1	The data is transmitted as a stream of bytes.	tested	RETR. Uploads follow in step 5.
 RFC959:3.4.1:2	In a record structured file EOR and EOF will each be indicated by a two-byte control code.	not-applicable	record structure is out of scope (plan section 2); with file structure a 0xFF byte is data and is not escaped.
-RFC959:3.4.1:3	If the structure is a file structure, the EOF is indicated by the sending host closing the data connection and all bytes are data bytes.	planned	step 4: reads; step 5: writes. Includes 0xFF bytes, which pass unchanged in both directions.
+RFC959:3.4.1:3	If the structure is a file structure, the EOF is indicated by the sending host closing the data connection and all bytes are data bytes.	tested	Includes 0xFF bytes, which pass unchanged. Uploads follow in step 5.
 RFC959:3.5:1	The restart procedure is defined only for the block and compressed modes of data transfer.	not-applicable	block-mode restart markers are out of scope (plan section 2); REST in stream mode is RFC 3659 section 5.
 RFC959:3.5:2	either directly or over the control connection in a 110 reply	not-applicable	restart markers are out of scope (plan section 2); no 110 is expected in stream mode.
-RFC959:3.5:3	The restart command is transmitted over the control connection and is immediately followed by the command (such as RETR, STOR or LIST) which was being executed when the system failure occurred.	planned	step 4: reads. REST is followed at once by RETR on the same control connection.
+RFC959:3.5:3	The restart command is transmitted over the control connection and is immediately followed by the command (such as RETR, STOR or LIST) which was being executed when the system failure occurred.	tested	REST is followed at once by RETR on the same control connection.
 RFC959:4.1.1:1	The argument field is a Telnet string identifying the user.	tested	
 RFC959:4.1.1:2	This command will normally be the first command transmitted by the user after the control connections are made	tested	USER follows the greeting; with tls=True the AUTH/PBSZ/PROT exchange of RFC 4217 comes first (step 7).
 RFC959:4.1.1:3	Additional identification information in the form of a password and/or an account command may also be required by some servers.	tested	PASS after 331, ACCT after 332.
@@ -59,7 +59,7 @@ RFC959:4.1.1:18	then the REIN command should be used instead of QUIT	not-applica
 RFC959:4.1.1:19	An unexpected close on the control connection will cause the server to take the effective action of an abort (ABOR) and a logout (QUIT).	planned	step 6: pool. Relied on when a connection with an owed reply is discarded (plan 6.2).
 RFC959:4.1.2:1	the commands specifying data transfer parameters are required only if the default parameter values are to be changed	tested	Only TYPE and PASV are sent; STRU and MODE never.
 RFC959:4.1.2:2	The default value is the last specified value	tested	TYPE I is sent once per connection and holds until changed; TYPE A around LIST is undone at once (plan 6.5).
-RFC959:4.1.2:3	The commands may be in any order except that they must precede the FTP service request.	planned	step 4: reads. TYPE and PASV/EPSV come before REST and the transfer command.
+RFC959:4.1.2:3	The commands may be in any order except that they must precede the FTP service request.	tested	TYPE and PASV/EPSV come before REST and the transfer command.
 RFC959:4.1.2:4	The argument is a HOST-PORT specification for the data port to be used in data connection.	not-applicable	PORT is never sent: active mode is out of scope (plan section 2).
 RFC959:4.1.2:5	This address information is broken into 8-bit fields and the value of each field is transmitted as a decimal number (in character string representation).	tested	Stated for PORT, used to decode the 227 reply: port = p1 * 256 + p2.
 RFC959:4.1.2:6	The fields are separated by commas.	tested	Decoding the 227 reply.
@@ -78,10 +78,10 @@ RFC959:4.1.2:18	B - Block	not-applicable	MODE is never sent: block and compresse
 RFC959:4.1.2:19	The default transfer mode is Stream.	tested	Relied on; MODE is never sent.
 RFC959:4.1.3:1	The syntax of pathnames must conform to server site conventions (with standard defaults applicable), and the language conventions of the control connection.	tested	Command encoder. Absolute /-separated paths in the encoding option; other path syntaxes are out of scope (plan section 2).
 RFC959:4.1.3:2	a "rename from" command must be followed by a "rename to" command	tested	RNFR and RNTO are consecutive on one connection.
-RFC959:4.1.3:3	the restart command must be followed by the interrupted service command (e.g., STOR or RETR)	planned	step 4: reads. REST then RETR, nothing between them.
-RFC959:4.1.3:4	shall always be sent over the data connection, except for certain informative replies	planned	step 4: reads. File and listing bytes are read from the data connection only.
-RFC959:4.1.3:5	This command causes the server-DTP to transfer a copy of the file, specified in the pathname, to the server- or user-DTP at the other end of the data connection.	planned	step 4: reads. RETR.
-RFC959:4.1.3:6	The status and contents of the file at the server site shall be unaffected.	planned	step 4: reads. Server requirement the client relies on: RETR is idempotent and is retried.
+RFC959:4.1.3:3	the restart command must be followed by the interrupted service command (e.g., STOR or RETR)	tested	REST then RETR, nothing between them.
+RFC959:4.1.3:4	shall always be sent over the data connection, except for certain informative replies	tested	File and listing bytes are read from the data connection only.
+RFC959:4.1.3:5	This command causes the server-DTP to transfer a copy of the file, specified in the pathname, to the server- or user-DTP at the other end of the data connection.	tested	RETR.
+RFC959:4.1.3:6	The status and contents of the file at the server site shall be unaffected.	tested	Server requirement the client relies on: RETR is idempotent and is retried.
 RFC959:4.1.3:7	This command causes the server-DTP to accept the data transferred via the data connection and to store the data as a file at the server site.	planned	step 5: writes. STOR.
 RFC959:4.1.3:8	If the file specified in the pathname exists at the server site, then its contents shall be replaced by the data being transferred.	planned	step 5: writes. Overwrite is one STOR.
 RFC959:4.1.3:9	A new file is created at the server site if the file specified in the pathname does not already exist.	planned	step 5: writes. Create is one STOR; touch of a missing file is an empty STOR.
@@ -89,9 +89,9 @@ RFC959:4.1.3:10	The 250 Transfer Started response must include the name generate
 RFC959:4.1.3:11	If the file specified in the pathname exists at the server site, then the data shall be appended to that file; otherwise the file specified in the pathname shall be created at the server site.	planned	step 5: writes. WriteMode::Append is one APPE sent in close().
 RFC959:4.1.3:12	This command may be required by some servers to reserve sufficient storage to accommodate the new file to be transferred.	not-applicable	ALLO is never sent; the reference does not send it either. A server that requires it answers STOR with an error, which is reported.
 RFC959:4.1.3:13	This command shall be followed by a STORe or APPEnd command.	not-applicable	ALLO is never sent.
-RFC959:4.1.3:14	The argument field represents the server marker at which file transfer is to be restarted.	planned	step 4: reads. In stream mode the marker is a decimal byte offset (RFC 3659 section 5).
-RFC959:4.1.3:15	This command does not cause file transfer but skips over the file to the specified data checkpoint.	planned	step 4: reads. REST is answered 350 and opens no data connection.
-RFC959:4.1.3:16	This command shall be immediately followed by the appropriate FTP service command which shall cause file transfer to resume.	planned	step 4: reads. REST then RETR.
+RFC959:4.1.3:14	The argument field represents the server marker at which file transfer is to be restarted.	tested	In stream mode the marker is a decimal byte offset (RFC 3659 section 5).
+RFC959:4.1.3:15	This command does not cause file transfer but skips over the file to the specified data checkpoint.	tested	REST is answered 350 and opens no data connection.
+RFC959:4.1.3:16	This command shall be immediately followed by the appropriate FTP service command which shall cause file transfer to resume.	tested	REST then RETR.
 RFC959:4.1.3:17	This command specifies the old pathname of the file which is to be renamed.	tested	
 RFC959:4.1.3:18	This command must be immediately followed by a "rename to" command specifying the new file pathname.	tested	After a 350, RNTO is the next command.
 RFC959:4.1.3:19	This command specifies the new pathname of the file specified in the immediately preceding "rename from" command.	tested	
@@ -139,7 +139,7 @@ RFC959:4.2:8	The user-process then simply needs to search for the second occurre
 RFC959:4.2:9	If an intermediary line begins with a 3-digit number, the Server must pad the front to avoid confusion.	tested	Reply decoder. An intermediary line with another code, or indented, does not end the reply.
 RFC959:4.2:10	This scheme assumes that multi-line replies may not be nested.	tested	Reply decoder. A line 'ddd-' inside a multi-line reply is text.
 RFC959:4.2:11	The first digit denotes whether the response is good, bad or incomplete.	tested	The reply class drives the command state machine.
-RFC959:4.2:12	The requested action is being initiated; expect another reply before proceeding with a new command.	planned	step 4: reads. After a 1yz exactly one final reply is owed.
+RFC959:4.2:12	The requested action is being initiated; expect another reply before proceeding with a new command.	tested	After a 1yz exactly one final reply is owed.
 RFC959:4.2:13	The user-process sending another command before the completion reply would be in violation of protocol	tested	No command is sent while a reply is owed (pipelining is deferred, plan section 2). The ABOR fallback is the exception 4.1.3 allows.
 RFC959:4.2:14	The server-FTP process may send at most, one 1yz reply per command.	tested	Reply accounting. A second 1yz is Protocol and the connection is discarded.
 RFC959:4.2:15	The requested action has been successfully completed. A new request may be initiated.	tested	2yz is success, whatever the last two digits.
@@ -168,8 +168,8 @@ RFC959:4.2.1:4	Requested file action successful (for example, file transfer or f
 RFC959:4.2.1:5	This reply is useful only to the human user.	not-applicable	HELP is never sent.
 RFC959:4.2.2:1	110 Restart marker reply.	not-applicable	restart markers are out of scope (plan section 2); the (110) in the transfer tables of 5.4 is not expected in stream mode.
 RFC959:4.2.2:2	120 Service ready in nnn minutes.	tested	After 120 the client keeps waiting for the 220, bounded by timeout.
-RFC959:4.2.2:3	125 Data connection already open; transfer starting.	planned	step 4: reads. Same meaning as 150 for the client: one final reply is owed.
-RFC959:4.2.2:4	150 File status okay; about to open data connection.	planned	step 4: reads; step 5: writes.
+RFC959:4.2.2:3	125 Data connection already open; transfer starting.	tested	Same meaning as 150 for the client: one final reply is owed.
+RFC959:4.2.2:4	150 File status okay; about to open data connection.	tested	RETR. Uploads follow in step 5.
 RFC959:4.2.2:5	200 Command okay.	tested	TYPE, NOOP.
 RFC959:4.2.2:6	202 Command not implemented, superfluous at this site.	tested	Success, e.g. to PASS or ACCT.
 RFC959:4.2.2:7	211 System status, or system help reply.	not-applicable	STAT and HELP are never sent; the 211 of FEAT is a row of RFC 2389.
@@ -180,7 +180,7 @@ RFC959:4.2.2:11	215 NAME system type.	not-applicable	SYST is never sent.
 RFC959:4.2.2:12	220 Service ready for new user.	tested	
 RFC959:4.2.2:13	221 Service closing control connection.	planned	step 6: pool. The reply to QUIT.
 RFC959:4.2.2:14	225 Data connection open; no transfer in progress.	tested	A possible reply to ABOR (5.4); counted like 226.
-RFC959:4.2.2:15	226 Closing data connection.	planned	step 4: reads; step 5: writes. The transfer is complete.
+RFC959:4.2.2:15	226 Closing data connection.	tested	The transfer is complete. Uploads follow in step 5.
 RFC959:4.2.2:16	227 Entering Passive Mode (h1,h2,h3,h4,p1,p2).	tested	PASV reply decoder. Six numbers; the four of the host are ignored (plan 6.5a).
 RFC959:4.2.2:17	230 User logged in, proceed.	tested	
 RFC959:4.2.2:18	250 Requested file action okay, completed.	tested	CWD, RNTO, DELE, RMD; also accepted as the end of a transfer.
@@ -189,8 +189,8 @@ RFC959:4.2.2:20	331 User name okay, need password.	tested
 RFC959:4.2.2:21	332 Need account for login.	tested	
 RFC959:4.2.2:22	350 Requested file action pending further information.	tested	RNFR and REST.
 RFC959:4.2.2:23	421 Service not available, closing control connection.	planned	step 6: ConnectionFailed, retried; at login with a limit text it lowers the pool ceiling (plan 6.8).
-RFC959:4.2.2:24	425 Can't open data connection.	planned	step 4: ConnectionFailed, retried (plan 6.8).
-RFC959:4.2.2:25	426 Connection closed; transfer aborted.	planned	step 4: ConnectionFailed, retried, reads resume at the delivered offset (plan 6.8); expected after an early close.
+RFC959:4.2.2:24	425 Can't open data connection.	tested	ConnectionFailed, retried.
+RFC959:4.2.2:25	426 Connection closed; transfer aborted.	tested	ConnectionFailed, retried; reads of an open file go on from the last byte received. Expected after an early end.
 RFC959:4.2.2:26	450 Requested file action not taken.	tested	Io, retried a bounded number of times (plan 6.8).
 RFC959:4.2.2:27	451 Requested action aborted: local error in processing.	tested	Io, retried for listings and metadata (plan 6.8).
 RFC959:4.2.2:28	452 Requested action not taken. Insufficient storage space in system.	planned	step 5: 452 is Io with ENOSPC (plan 6.8).
@@ -217,12 +217,12 @@ RFC959:5.2:6	The server shall initiate the data connection from his own default 
 RFC959:5.2:7	all FTP implementation must support data transfer using the default port	not-applicable	active mode is out of scope (plan section 2).
 RFC959:5.2:8	When data is to be transferred between two servers, A and B	not-applicable	server-to-server transfers are out of scope (plan section 2).
 RFC959:5.2:9	A->C : 227 Entering Passive Mode. A1,A2,A3,A4,a1,a2	tested	PASV reply decoder. This 227 has no parentheses, unlike 4.2.1: the decoder looks for six numbers, not for brackets.
-RFC959:5.2:10	The data connection shall be closed by the server under the conditions described in the Section on Establishing Data Connections.	planned	step 4: reads. See the rows of 3.2.
+RFC959:5.2:10	The data connection shall be closed by the server under the conditions described in the Section on Establishing Data Connections.	tested	See the rows of 3.2.
 RFC959:5.2:11	where closing the connection is not required to indicate the end-of-file, the server must do so immediately	not-applicable	concerns block and compressed mode; in stream mode the close is the end of file.
 RFC959:5.2:12	the user must "listen" on a closed data port BEFORE sending the transfer request	not-applicable	active mode is out of scope (plan section 2).
-RFC959:5.2:13	the server sends a reply (226) after closing the data connection	planned	step 4: reads. The final reply is awaited after the data EOF, bounded by timeout (plan 6.7).
-RFC959:5.2:14	the user-PI should wait for one of these replies before issuing a new transfer command	planned	step 4: reads. A connection is reused only when no reply is owed (plan 6.2).
-RFC959:5.2:15	it should promptly read any remaining data queued on the connection and issue the close on its own side	planned	step 4: reads; step 5: writes. Data sockets are read to EOF and closed; the early close of plan 6.2 deliberately does not read the rest.
+RFC959:5.2:13	the server sends a reply (226) after closing the data connection	tested	The final reply is awaited after the data EOF, bounded by timeout (plan 6.7).
+RFC959:5.2:14	the user-PI should wait for one of these replies before issuing a new transfer command	tested	A connection is reused only when no reply is owed (plan 6.2).
+RFC959:5.2:15	it should promptly read any remaining data queued on the connection and issue the close on its own side	tested	Data sockets are read to EOF and closed; the early close of plan 6.2 deliberately does not read the rest. Uploads follow in step 5.
 RFC959:5.3:1	The command codes are four or fewer alphabetic characters.	tested	Command encoder.
 RFC959:5.3:2	Upper and lower case alphabetic characters are to be treated identically.	not-applicable	server requirement; the client sends upper case.
 RFC959:5.3:3	The command codes and the argument fields are separated by one or more spaces.	tested	Command encoder. Exactly one space, so that a name with leading spaces survives.
@@ -243,12 +243,12 @@ RFC959:5.3.1:10	<CRLF> PASV <CRLF>	tested	Passive mode. (The quote starts at the
 RFC959:5.3.1:11	TYPE <SP> <type-code> <CRLF>	tested	TYPE I; step 3: TYPE A.
 RFC959:5.3.1:12	STRU <SP> <structure-code> <CRLF>	not-applicable	STRU is never sent (plan section 2).
 RFC959:5.3.1:13	MODE <SP> <mode-code> <CRLF>	not-applicable	MODE is never sent (plan section 2).
-RFC959:5.3.1:14	RETR <SP> <pathname> <CRLF>	planned	step 4: reads.
+RFC959:5.3.1:14	RETR <SP> <pathname> <CRLF>	tested	RETR.
 RFC959:5.3.1:15	STOR <SP> <pathname> <CRLF>	planned	step 5: writes.
 RFC959:5.3.1:16	<CRLF> STOU <CRLF>	not-applicable	STOU is never sent. (The quote starts at the end of the line before: the tool wants three words.)
 RFC959:5.3.1:17	APPE <SP> <pathname> <CRLF>	planned	step 5: writes.
 RFC959:5.3.1:18	ALLO <SP> <decimal-integer> [<SP> R <SP> <decimal-integer>] <CRLF>	not-applicable	ALLO is never sent.
-RFC959:5.3.1:19	REST <SP> <marker> <CRLF>	planned	step 4: reads.
+RFC959:5.3.1:19	REST <SP> <marker> <CRLF>	tested	REST with the offset in decimal digits.
 RFC959:5.3.1:20	RNFR <SP> <pathname> <CRLF>	tested	
 RFC959:5.3.1:21	RNTO <SP> <pathname> <CRLF>	tested	
 RFC959:5.3.1:22	<CRLF> ABOR <CRLF>	tested	The ABOR variant of plan 6.2. (The quote starts at the end of the line before: the tool wants three words.)
@@ -268,8 +268,8 @@ RFC959:5.3.2:2	<password> ::= <string>	tested
 RFC959:5.3.2:3	<account-information> ::= <string>	tested	
 RFC959:5.3.2:4	<string> ::= <char> | <char><string>	tested	Command encoder. At least one character: an empty username becomes anonymous with password anonymous@ (plan section 2).
 RFC959:5.3.2:5	<char> ::= any of the 128 ASCII characters except <CR> and <LF>	deviation	CR, LF and also NUL are refused; bytes above 127 are sent, see 5.3:6. Test: line_ends_and_nul_in_arguments_are_refused.
-RFC959:5.3.2:6	<marker> ::= <pr-string>	planned	step 4: reads. The REST argument is decimal digits.
-RFC959:5.3.2:7	<pr-char> ::= printable characters, any ASCII code 33 through 126	planned	step 4: reads. Digits are in this range; no space in the marker.
+RFC959:5.3.2:6	<marker> ::= <pr-string>	tested	The REST argument is decimal digits.
+RFC959:5.3.2:7	<pr-char> ::= printable characters, any ASCII code 33 through 126	tested	Digits are in this range; no space in the marker.
 RFC959:5.3.2:8	<byte-size> ::= <number>	not-applicable	TYPE L is out of scope (plan section 2).
 RFC959:5.3.2:9	<host-port> ::= <host-number>,<port-number>	tested	PASV reply decoder (the 227 text uses this form).
 RFC959:5.3.2:10	<host-number> ::= <number>,<number>,<number>,<number>	tested	PASV reply decoder; the host is parsed and ignored (plan 6.5a).
@@ -282,7 +282,7 @@ RFC959:5.3.2:16	<mode-code> ::= S | B | C	not-applicable	MODE is never sent.
 RFC959:5.3.2:17	<pathname> ::= <string>	tested	Command encoder. The path is the rest of the line, spaces included; the root is sent as /, never as an empty string.
 RFC959:5.3.2:18	<decimal-integer> ::= any decimal integer	not-applicable	used by ALLO only, which is never sent.
 RFC959:5.4:1	The user should wait for this initial primary success or failure response before sending further commands.	tested	One command at a time per control connection (pipelining is deferred, plan section 2).
-RFC959:5.4:2	Certain commands require a second reply for which the user should also wait.	planned	step 4: reads. The final reply of a transfer is awaited before the connection is reused.
+RFC959:5.4:2	Certain commands require a second reply for which the user should also wait.	tested	The final reply of a transfer is awaited before the connection is reused.
 RFC959:5.4:3	Under normal circumstances, a server will send a 220 reply, "awaiting input", when the connection is completed.	tested	
 RFC959:5.4:4	The user should wait for this greeting message before sending any commands.	tested	Nothing is sent before the 220, bounded by timeout.
 RFC959:5.4:5	a 120 "expected delay" reply should be sent immediately and a 220 reply when ready	tested	120 then 220.
@@ -297,9 +297,9 @@ RFC959:5.4:13	CWD 250 500, 501, 502, 421, 530, 550	tested	The existence probe. A
 RFC959:5.4:14	QUIT 221 500	planned	step 6: pool. The connection is closed whatever the reply.
 RFC959:5.4:15	PASV 227 500, 501, 502, 421, 530	tested	Passive mode.
 RFC959:5.4:16	TYPE 200 500, 501, 504, 421, 530	tested	TYPE I; step 3: TYPE A.
-RFC959:5.4:17	REST 500, 501, 502, 421, 530 350	planned	step 4: reads. A refused REST starts the fallbacks of plan 6.2.
+RFC959:5.4:17	REST 500, 501, 502, 421, 530 350	tested	A refused REST starts the fallbacks of plan 6.2.
 RFC959:5.4:18	STOR 125, 150 (110) 226, 250 425, 426, 451, 551, 552 532, 450, 452, 553 500, 501, 421, 530	planned	step 5: writes.
-RFC959:5.4:19	RETR 125, 150 (110) 226, 250 425, 426, 451 450, 550 500, 501, 421, 530	planned	step 4: reads.
+RFC959:5.4:19	RETR 125, 150 (110) 226, 250 425, 426, 451 450, 550 500, 501, 421, 530	tested	RETR.
 RFC959:5.4:20	LIST 125, 150 226, 250 425, 426, 451 450 500, 501, 502, 421, 530	tested	550 is not in this list but servers send it for a missing path; it is handled (plan 6.5).
 RFC959:5.4:21	APPE 125, 150 (110) 226, 250 425, 426, 451, 551, 552 532, 450, 550, 452, 553 500, 501, 502, 421, 530	planned	step 5: writes.
 RFC959:5.4:22	RNFR 450, 550 500, 501, 502, 421, 530 350	tested	
@@ -312,10 +312,10 @@ RFC959:5.4:28	NOOP 200 500 421	planned	step 6: keepalive.
 RFC959:6:1	Only the first digit of the reply codes is used.	tested	The command state machine works on the reply class; the full code only selects the ErrorKind.
 RFC959:6:2	For each command or command sequence there are three possible outcomes: success (S), failure (F), and error (E).	tested	Success, an error mapped by plan 6.8 (F), or Protocol with the connection discarded (E).
 RFC959:6:3	ABOR, ALLO, DELE, CWD, CDUP, SMNT, HELP, MODE, NOOP, PASV, QUIT, SITE, PORT, SYST, STAT, RMD, MKD, PWD, STRU, and TYPE.	tested	For the single-reply commands we send (ABOR, DELE, CWD, NOOP, PASV, QUIT, RMD, MKD, TYPE) a 1yz or 3yz is Protocol.
-RFC959:6:4	APPE, LIST, NLST, REIN, RETR, STOR, and STOU.	planned	step 4: reads; step 5: writes. APPE, LIST, RETR, STOR: an optional 1yz, then one final reply; 3yz is Protocol.
+RFC959:6:4	APPE, LIST, NLST, REIN, RETR, STOR, and STOU.	tested	APPE, LIST, RETR, STOR: an optional 1yz, then one final reply; 3yz is Protocol. Uploads follow in step 5.
 RFC959:6:5	in the first group the 100 series replies are unexpected and therefore treated as error	tested	Reply accounting.
 RFC959:6:6	perhaps the simplest of these is the rename sequence	tested	RNFR: 3yz goes on to RNTO, 4yz/5yz fails, 1yz/2yz is Protocol; RNTO: 2yz succeeds.
-RFC959:6:7	Where "cmd" is APPE, STOR, or RETR.	planned	step 4: reads. REST: 3yz goes on to RETR, 4yz/5yz fails. REST before STOR/APPE is not used (random_write = false).
+RFC959:6:7	Where "cmd" is APPE, STOR, or RETR.	tested	REST: 3yz goes on to RETR, 4yz/5yz fails. REST before STOR/APPE is not used (random_write = false).
 RFC959:6:8	The most complicated diagram is for the Login sequence:	tested	USER: 2yz done, 3yz PASS; PASS: 2yz done, 3yz ACCT; ACCT: 2yz done; 1yz anywhere is Protocol.
 RFC959:8:1	This protocol is assigned the service port 21 (25 octal), that is L=21.	tested	The default of the port option.
 RFC959:8:2	The "pathname" argument should be created (removed) as a subdirectory of the current working directory, unless the "pathname" string contains sufficient information to specify otherwise to the server	tested	Mkdir, rmdir. MKD and RMD always get an absolute path. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)

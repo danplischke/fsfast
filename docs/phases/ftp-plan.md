@@ -845,6 +845,51 @@ say so.
 **`read_range`** (overridden): `MLST`, `SIZE`, `EPSV`, [`REST`], `RETR`; `info`
 from the `MLST`.
 
+**Changed by step 4 (2026-12-19).** Where this differs from the text
+above, this holds.
+
+- **No probe streams.** Bytes sent in vain after one read of a new
+  connection, in KiB, sender's buffer fixed at 8 KiB, 5 runs each on
+  loopback (Linux 7.0 in Docker, macOS 27):
+
+  | Read | Linux, default | Linux, `SO_RCVBUF` 64 KiB | macOS, default | macOS, 64 KiB |
+  |---|---|---|---|---|
+  | 4 KiB | 124 | 124 | 380–444 | 316–380 |
+  | 64 KiB | 128 | 128 | 576 | 512 |
+  | 1 MiB | 192–704 | 64–128 | 384 | 320 |
+
+  (The macOS numbers include its sender's buffer, which ignored the 8 KiB.)
+  A new connection starts with a small window by itself, so for the small
+  reads the probe was meant for it saves nothing on Linux and one buffer of
+  64 KiB on macOS. For that it would have cost a second download per
+  sequential reader and a window of 64 KiB per round trip. Windows was not
+  measured.
+- **One skip bound, 2 MiB** (two parts of the reader's four), also between
+  waiting reads and while a stream is being set up: with it the parts of a
+  read find one stream in any order of arrival. 16 MiB where `REST` does not
+  work. Chosen by this argument and not yet measured on a slow link.
+- **`read_ranges` is not overridden.** The default issues the ranges as
+  concurrent reads, which share a stream; the gaps are discarded and take
+  no memory.
+- **Opening a new stream ends the parked ones of the handle.** Their
+  connections are then ready sooner; random reads take turns on two.
+- **`REST` is tested when it is not promised.** A server whose `FEAT` does
+  not list `REST STREAM` gets one download from the end of a file before
+  its `REST` is trusted: bytes there mean that it is ignored. This replaces
+  the detection at the end of the file, which came after wrong bytes had
+  been returned. A server that lists it and ignores it is not detected.
+- **Server without `SIZE`**: the listed size is confirmed at `open_read`
+  (one download from there) and not at the first read past it, because the
+  reader above would never make that read. An imprecise listing therefore
+  fails the open with `PreconditionFailed`. A listing without a usable size
+  counts as size 0 and ends the same way.
+- **`cat_file` with a range** sends `SIZE` without `MLST`. `cat_file` of a
+  whole file that breaks off is read again from the start (it has no size
+  to check a continuation against); reads of an open file go on from the
+  last byte.
+- **The `(N bytes)` of the 150 is not used** (14, 15): it adds nothing to
+  a 226, and a file that grows would fail.
+
 ### 6.3 Round trips per operation (warm pool, plain FTP, defaults)
 
 One command per round trip; the data connect overlaps the next command.
@@ -1220,13 +1265,10 @@ are transfer-completion replies sent.
 | `ftp.read_range.small.commands` | 4 (`MLST SIZE EPSV RETR`) | commands |
 | `ftp.reader.read_all_64mib.commands` | 4 (`MLST SIZE EPSV RETR`), through `FileReader` `open().read()` | commands |
 | `ftp.reader.read_all_64mib.data_connections` | 1 | connections |
-| `ftp.reader.read_64k_loop_64mib.data_connections` | 2 (the probe stream, then its replacement once the handle is sequential) | connections |
-| `ftp.read_at.first_half_then_close.commands` | 3 (`EPSV RETR ABOR`) | commands |
-| `ftp.read_at.first_half_then_close.final_replies` | 2 | replies |
+| `ftp.read_at.4k_in_a_row.downloads` | 1 (256 reads) | downloads |
+| `ftp.read_at.first_part_then_close.commands` | 3 (`EPSV RETR ABOR`) | commands |
 | `ftp.read_at.random.commands_per_read` | 4 (`EPSV REST RETR ABOR`) | commands |
 | `ftp.read_at.random_4k.server_bytes_per_read` | 1 (bytes the fake wrote to the data socket for one 4 KiB read, in steps of 256 KiB rounded up, maximum of 100 reads) | 256 KiB steps |
-| `ftp.read_at.client_bytes_per_1000` | 1000 (bytes the client takes from data sockets per 1000 delivered, no gap skipping) | bytes per 1000 |
-| `ftp.read_at_into.1mib.allocations` | measured, then fixed (own test binary) | allocations |
 | `ftp.ls.mlsd.commands` | 2 | commands |
 | `ftp.ls.list.commands` | 4 | commands |
 | `ftp.pipe_file.small.commands` | 2 | commands |
@@ -1238,6 +1280,13 @@ are transfer-completion replies sent.
 | `ftp.rm_file.commands` | 1 | commands |
 | `ftp.mv_file.commands` | 2 | commands |
 | `ftp.cp_file.small.connections1.commands` | 4 (`EPSV RETR EPSV STOR`) | commands |
+
+Dropped in step 4: the final replies of an early end (always two, tested
+for every kind of server), the bytes the client takes per byte delivered
+(the fake cannot see it; the reads of 24 MiB in pieces bound what is sent),
+and the allocations of `read_at_into` (the fake allocates in the same
+process). The 64 KiB loop through `FileReader` is bounded and not gated: the
+order in which its readahead tasks arrive is not fixed.
 
 No row for a `SIZE` at end of file: with `current_size() = None` there is
 none; the one `SIZE` in `ftp.reader.read_all_64mib.commands = 4` is the one
@@ -1368,6 +1417,7 @@ Each step ends with `scripts/gate.sh fsfast-ftp` green.
 | 1 status | **done**, result: go with TLS 1.2 by default (6.9, section 16 A). |
 | 2 status (2026-12-18) | **done**: `proto/`, `control.rs`, the fake server, live tests on vsftpd, ProFTPD and the LAN server; the early-close variant is `ABOR` and close (6.2). `OPTS MLST` names the facts sent by default as well as the missing ones, because the command replaces the selection (RFC 3659 7.9) and the `UNIX.*` facts would be lost otherwise. The data connect overlaps `REST`/`RETR`; when an `EPSV` port cannot be reached the control connection is lost and the retry uses `PASV`. Rows of step 2 that belong to options and `TYPE A` moved to step 3. |
 | 3 status (2026-12-18) | **done**: `FtpFileSystem` with `info`, `ls`, `ls_pages`, `find`, `mkdir`, `rmdir`, `rm_file`, `mv_file`; options; a first pool (limit, bounded wait, dead connections replaced; growth limits and keepalive stay in step 6). The same test matrix runs on the fake with every combination of `MLSD`/`LIST`, codes with and without reasons, and three ways to list a missing path, and the same live test on vsftpd, ProFTPD and the LAN server. Findings: 6.5, "Measured". |
+| 4 status (2026-12-19) | **done**: `src/read.rs` (streams with waiting reads, parking in the pool, `REST` fallbacks), `cat_file`, `open_read`. The same reads on 13 kinds of fake server, and on vsftpd, ProFTPD and the LAN server. What turned out different from 6.2 is listed there under "Changed by step 4". Not measured: the skip bound on a real or `netem` link (step 9). |
 | 0 (**blocking**) | (a) Normalise the seven RFC texts and make RFC 959, 1123, 2228 sections findable (4.1), in a change of its own, with `RFC9110` and `MS-SMB2` shown unchanged. (b) Extract the rows of **all** sections listed in 4.2 into `spec-coverage/RFC*.tsv` (`planned` until their step). (c) Create `.venv` with fsspec (owner approval) and check section 3 against the installed release. (d) Test services. (e) Add the crate to the root `Cargo.toml`. **No protocol code before (a) and (b).** |
 | 1 | TLS session-reuse spike (throwaway code): rustls against vsftpd and ProFTPD, TLS 1.2 and 1.3, 20 uploads then 20 downloads on one control connection. Go/no-go per 6.9. |
 | 2 | Fake server; reply decoder and command encoder; control connection with reply accounting, login, FEAT; `EPSV`/`PASV`; the three early-close variants measured on the live servers and the default chosen. |
@@ -1488,9 +1538,9 @@ Servers and libraries (steps 1 and 2):
 21. Whether the engine's readahead window honours `max_concurrency`
     (not needed by the chosen design; recorded because it was the reason
     to reject the alternative).
-22. The thresholds of 6.2 (skip bound, probe-stream buffer, sequential
-    detection, idle parking time, discard bound): first values, to be
-    measured in step 4.
+22. Partly resolved (step 4): probe streams are not needed (6.2,
+    "Changed by step 4"). The skip bound, the parking time of 1 s and the
+    discard bound are still unmeasured on a slow link (step 9).
 
 Added by step 0 and step 1 (section 16):
 
