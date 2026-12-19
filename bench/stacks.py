@@ -17,6 +17,9 @@ belongs to it. The implementations take turns (``--rounds``). Each program
 returns a sum that is compared with the one computed when the data was made.
 
     python bench/stacks.py --target s3 --scale default --rounds 3 --out DIR
+
+``--record DIR`` writes down what each program reads (``record_reads.py``)
+instead of timing it.
 """
 
 from __future__ import annotations
@@ -43,21 +46,25 @@ IMPLS = ["fsfast", "reference", "native", "local"]
 URL_SCHEME = {"s3": "s3", "gcs": "gs", "azure": "abfs"}
 
 #: rows and row-group size of the wide file, rows per file of the partitioned
-#: data set, edge and depth of the cube.
+#: data set, edge and depth of the cube, rows per day of the mixed file.
 SCALES: dict[str, dict[str, int]] = {
-    "tiny": {"rows": 20_000, "group": 5_000, "part_rows": 500, "edge": 128, "depth": 8},
-    # About 170 MB wide, 48 files of 2.5 MB, a cube of 1024 chunks of 128 KiB.
+    "tiny": {"rows": 20_000, "group": 5_000, "part_rows": 500, "edge": 128, "depth": 8, "day": 1_000},
+    # About 170 MB wide, 48 files of 2.5 MB, a cube of 1024 chunks of 128 KiB,
+    # about 100 MB mixed.
     "default": {
         "rows": 1_000_000,
         "group": 100_000,
         "part_rows": 15_000,
         "edge": 1024,
         "depth": 32,
+        "day": 50_000,
     },
 }
 COLUMNS = [f"c{i:02d}" for i in range(20)]
 YEARS, MONTHS = (2021, 2022, 2023, 2024), range(1, 13)
 CHUNK = (64, 64, 8)
+#: The mixed file has one row group per day; the query wants some of them.
+DAYS, WANTED = 24, [0, 1, 4, 5, 9, 10, 11, 15, 18, 22]
 
 
 # ---------------------------------------------------------------------------
@@ -95,6 +102,7 @@ def make_data(root: Path, scale: dict[str, int]) -> dict[str, float]:
             total += s
             march += s if month == 3 else 0.0
     expected["march"], expected["parts"] = march, total
+    expected["mixed"] = make_mixed(root / "mixed.parquet", scale["day"])
     cube = rng.random((scale["edge"], scale["edge"], scale["depth"]), dtype="float32")
     xr.Dataset({"v": (("y", "x", "t"), cube)}).to_zarr(
         root / "cube.zarr",
@@ -104,6 +112,43 @@ def make_data(root: Path, scale: dict[str, int]) -> dict[str, float]:
     )
     expected["cube"] = float(cube.sum(dtype="float64"))
     return expected
+
+
+def make_mixed(path: Path, rows: int) -> float:
+    """A table like those people have, where nothing repeats at the same
+    distance: days with few and many rows, and columns of numbers, categories,
+    text and gaps. Returns the sum :func:`pandas_mixed` expects."""
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    rng = np.random.default_rng(0xDA7A)
+    total, writer = 0.0, None
+    for day in range(DAYS):
+        n = int(rows * rng.uniform(0.4, 1.8))
+        letters = rng.integers(97, 123, size=(n, 60), dtype="uint8")
+        text = letters.tobytes().decode()
+        ends = rng.integers(0, 60, size=n)
+        amount, score = rng.gamma(2.0, 50.0, n).round(2), rng.random(n)
+        table = pa.table(
+            {
+                "day": np.full(n, day, dtype="int32"),
+                "kind": rng.choice(["view", "click", "order"], n, p=[0.9, 0.09, 0.01]),
+                "note": [text[60 * i : 60 * i + e] for i, e in enumerate(ends)],
+                "amount": amount,
+                "gaps": pa.array(rng.random(n), mask=rng.random(n) < 0.95),
+                "user": rng.integers(0, 50_000, n),
+                "extra": rng.random(n),
+                "score": score,
+            }
+        )
+        writer = writer or pq.ParquetWriter(path, table.schema)
+        writer.write_table(table, row_group_size=n)
+        if day in WANTED:
+            total += float(amount.sum() + score.sum())
+    assert writer is not None
+    writer.close()
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +295,18 @@ def pandas_all_columns(a: Access) -> float:
     return float(df[COLUMNS].sum().sum())
 
 
+def pandas_mixed(a: Access) -> float:
+    import pandas as pd
+
+    df = pd.read_parquet(
+        a.path("mixed.parquet"),
+        columns=["kind", "amount", "score"],
+        filters=[("day", "in", WANTED)],
+        filesystem=a.arrow_fs(),
+    )
+    return float(df["amount"].sum() + df["score"].sum())
+
+
 def arrow_dataset(a: Access) -> float:
     import pyarrow.compute as pc
     import pyarrow.dataset as ds
@@ -303,6 +360,7 @@ def xarray_zarr(a: Access) -> float:
 PROGRAMS: dict[str, tuple[Callable[[Access], float], str, set[str]]] = {
     "pandas, 2 of 20 columns": (pandas_two_columns, "two_columns", set()),
     "pandas, all columns": (pandas_all_columns, "all_columns", set()),
+    "pandas, some days of a mixed table": (pandas_mixed, "mixed", set()),
     "pyarrow dataset, filtered": (arrow_dataset, "march", set()),
     "DuckDB query": (duckdb_query, "two_columns", set()),
     # dask writes through fsspec only.
@@ -337,10 +395,33 @@ def child(a: argparse.Namespace) -> int:
     fn, key, _ = PROGRAMS[name]
     try:
         access = Access(a.impl, a.target, spec["base"])
+        if a.record:
+            return record(access, fn, spec["expected"][key], a)
         doc = measure(access, fn, spec["expected"][key], a.repeat)
     except Exception as e:  # noqa: BLE001 - recorded, the others still run
         doc = {"error": f"{type(e).__name__}: {e}"[:1000]}
         traceback.print_exc()
+    print(json.dumps(doc))
+    return 0
+
+
+def record(access: Access, fn: Any, expected: float, a: argparse.Namespace) -> int:
+    """Run the program as :func:`measure` does and save what it read."""
+    from fsfast._file import FsfastFile
+    from record_reads import Recorder
+
+    recorder = Recorder()
+    recorder.install(FsfastFile)
+    reset = access.reset
+
+    def next_run() -> None:
+        recorder.run += 1
+        reset()
+
+    access.reset = next_run  # type: ignore[method-assign]
+    doc = measure(access, fn, expected, a.repeat)
+    name = "".join(c if c.isalnum() else "-" for c in a.program)
+    recorder.save(a.record / f"reads-{a.target}-{name}.jsonl")
     print(json.dumps(doc))
     return 0
 
@@ -470,6 +551,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repeat", type=int, default=2, help="timed runs per round")
     ap.add_argument("--timeout", type=float, default=600, help="seconds per process")
     ap.add_argument("--out", type=Path, default=HERE / "results" / "raw")
+    ap.add_argument(
+        "--programs", default="", help="only those whose name contains this"
+    )
+    ap.add_argument("--record", type=Path, help="record fsfast's reads in this folder")
     ap.add_argument("--child", help=argparse.SUPPRESS)
     ap.add_argument("--impl", choices=IMPLS, help=argparse.SUPPRESS)
     ap.add_argument("--program", help=argparse.SUPPRESS)
@@ -480,6 +565,11 @@ def main(argv: list[str] | None = None) -> int:
     from run import redact
 
     impls = [i for i in a.impls.split(",") if i != "native" or a.target == "s3"]
+    if a.record:
+        impls, a.rounds = ["fsfast"], 1
+    programs = {p: v for p, v in PROGRAMS.items() if a.programs in p}
+    if not programs:
+        ap.error(f"no program has {a.programs!r} in its name")
     if bad := sorted(set(impls) - set(IMPLS)):
         ap.error(f"unknown implementation(s) {bad}")
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -501,13 +591,15 @@ def main(argv: list[str] | None = None) -> int:
         created = True
         fs.put(f"{data}/", f"{base}/", recursive=True)
         for r in range(a.rounds):
-            for program, (_, _, without) in PROGRAMS.items():
+            for program, (_, _, without) in programs.items():
                 todo = [i for i in impls if i not in without]
                 for impl in todo if r % 2 == 0 else todo[::-1]:
                     where = str(data) if impl == "local" else base
                     spec = json.dumps({"base": where, "expected": expected})
                     cmd = [sys.executable, __file__, "--target", a.target]
                     cmd += ["--impl", impl, "--program", program, "--child", spec]
+                    if a.record:
+                        cmd += ["--record", str(a.record.resolve())]
                     got = run_child([*cmd, "--repeat", str(a.repeat)], a.timeout)
                     print(
                         f"round {r + 1}, {program}, {impl}: "
@@ -518,7 +610,8 @@ def main(argv: list[str] | None = None) -> int:
                     by = results.setdefault(program, {})
                     by[impl] = merge(by.get(impl), got)
         # Written before the cleanup, which may fail.
-        write_results(a, stamp, impls, results)
+        if not a.record:
+            write_results(a, stamp, impls, results)
     finally:
         if created:
             try:

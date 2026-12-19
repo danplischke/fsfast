@@ -125,3 +125,47 @@ def test_main_writes_the_results_before_the_cleanup(
     assert "| p | 1.000 | 1.000 | n/a | 1.000 | reference | 1.00x |" in md.read_text()
     monkeypatch.setattr(stacks, "run_child", lambda *_: {"error": "boom"})
     assert stacks.main(args) == 1
+
+
+def test_recorder_knows_where_each_thread_reads() -> None:
+    """Two threads take turns on one file: seek, seek, read, read."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from record_reads import Recorder
+
+    class File:
+        def __init__(self, fs: object, path: str) -> None:
+            self.path, self.size, self.pos, self.closed = path, 100, 0, False
+
+        def seek(self, pos: int) -> int:
+            self.pos = pos
+            return pos
+
+        def tell(self) -> int:
+            return self.pos
+
+        def read(self, length: int = -1) -> bytes:
+            self.pos += length
+            return bytes(length)
+
+        def readinto(self, b: bytearray) -> int:
+            return len(b)
+
+        def close(self) -> None:
+            self.closed = True
+
+    recorder = Recorder()
+    recorder.install(File)
+    f = File(None, "p")
+    one, two = ThreadPoolExecutor(1), ThreadPoolExecutor(1)
+    one.submit(f.seek, 10).result()
+    two.submit(f.seek, 50).result()
+    one.submit(f.read, 5).result()
+    two.submit(f.readinto, bytearray(7)).result()
+    one.submit(f.read, 5).result()
+    f.close()
+    f.close()
+    got = [(e["op"], e["offset"], e["length"]) for e in recorder.events]
+    reads = [("read", 10, 5), ("read", 50, 7), ("read", 15, 5)]
+    assert got == [("open", 0, 0), *reads, ("close", 0, 0)]
+    assert len({e["thread"] for e in recorder.events}) == 3
