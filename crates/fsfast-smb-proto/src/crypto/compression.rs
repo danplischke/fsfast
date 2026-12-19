@@ -429,10 +429,17 @@ mod tests {
         assert_eq!(pattern.checked_size(), Ok(1002));
         assert_eq!(pattern.decompress().unwrap().len(), 1002);
 
-        // F-fuzz-007: patterns longer and shorter than the announced size.
-        for repetitions in [u32::MAX, size - 1] {
+        // F-fuzz-007: patterns longer and shorter than the announced size,
+        // and sizes above the limit that the pattern would really produce.
+        let wrong = [
+            (size, u32::MAX),
+            (size, size - 1),
+            (size + 1, size + 1),
+            (u32::MAX, u32::MAX),
+        ];
+        for (announced, repetitions) in wrong {
             let t = CompressionTransform::Unchained {
-                original_compressed_segment_size: size,
+                original_compressed_segment_size: announced,
                 algorithm: CompressionAlgorithm::PATTERN_V1,
                 uncompressed: Bytes::new(),
                 compressed: pattern_v1_payload(1, repetitions),
