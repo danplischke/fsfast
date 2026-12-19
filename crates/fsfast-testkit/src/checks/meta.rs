@@ -291,8 +291,11 @@ pub(crate) async fn special_names(ctx: &Ctx) -> CheckResult {
     // on SMB, 1024-byte S3 keys). Avoids characters that are invalid on
     // common filesystems (`?*:<>|"\`).
     let long = format!("long-{}", "x".repeat(195));
-    // Windows drops dots at the end of a local name, so there is no such file.
-    let dots = if cfg!(windows) && ctx.fs.protocols().contains(&"file") {
+    // Windows drops dots at the end of a local name, and Azure at the end of
+    // a blob's, so there is no such file.
+    let protocols = ctx.fs.protocols();
+    let dropped = cfg!(windows) && protocols.contains(&"file") || protocols.contains(&"abfs");
+    let dots = if dropped {
         "comma,dot..dot"
     } else {
         "comma,dot.dot.."

@@ -11,11 +11,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fsfast_core::{FileSystem, FindOptions, Options, Value};
 use fsfast_gcs::{GCSFileSystem, GcsEnv};
 
-/// The emulator endpoint from `scripts/test-services.sh env`.
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// An existing bucket of the real service (`FSFAST_TEST_GCS_BUCKET`), in
+/// which every test works below a prefix of its own. The access token comes
+/// from `FSFAST_TEST_GCS_TOKEN` (a short-lived one, e.g. of an impersonated
+/// service account); it needs no right to create buckets, so the parts of
+/// the tests about buckets themselves are left out.
+pub fn real_bucket() -> Option<String> {
+    env("FSFAST_TEST_GCS_BUCKET")
+}
+
+/// The service to test: the emulator of `scripts/test-services.sh env`, or
+/// the real one.
 pub fn endpoint() -> Option<String> {
-    std::env::var("FSFAST_TEST_GCS_ENDPOINT")
-        .ok()
-        .filter(|v| !v.is_empty())
+    match real_bucket() {
+        Some(_) => Some("https://storage.googleapis.com".into()),
+        None => env("FSFAST_TEST_GCS_ENDPOINT"),
+    }
 }
 
 pub fn skip(what: &str) {
@@ -27,8 +42,13 @@ pub fn skip(what: &str) {
 pub fn options(endpoint: &str, extra: &[(&str, Value)]) -> Options {
     let mut o = Options::new();
     o.insert("endpoint_url".into(), Value::from(endpoint));
-    o.insert("token".into(), Value::from("anon"));
-    o.insert("project".into(), Value::from("test-project"));
+    if real_bucket().is_some() {
+        let token = env("FSFAST_TEST_GCS_TOKEN").expect("FSFAST_TEST_GCS_TOKEN for the bucket");
+        o.insert("token".into(), Value::from(token));
+    } else {
+        o.insert("token".into(), Value::from("anon"));
+        o.insert("project".into(), Value::from("test-project"));
+    }
     for (k, v) in extra {
         o.insert((*k).into(), v.clone());
     }
@@ -60,6 +80,21 @@ pub fn unique_bucket(tag: &str) -> String {
     )
 }
 
+/// An empty place for one test: a new bucket, or a prefix in the real one.
+pub async fn new_root(fs: &GCSFileSystem, tag: &str) -> String {
+    let name = unique_bucket(tag);
+    if let Some(bucket) = real_bucket() {
+        return format!("{bucket}/{name}");
+    }
+    fs.mkdir(&name, true).await.unwrap();
+    name
+}
+
+/// Whether `root` is a bucket made for the test, not a prefix in one.
+pub fn is_bucket(root: &str) -> bool {
+    !root.contains('/')
+}
+
 /// Delete everything in `bucket` and the bucket itself.
 pub async fn destroy_bucket(fs: &GCSFileSystem, bucket: &str) {
     if let Ok(all) = fs.find(bucket, &FindOptions::default()).await {
@@ -70,7 +105,9 @@ pub async fn destroy_bucket(fs: &GCSFileSystem, bucket: &str) {
             }
         }
     }
-    if let Err(e) = fs.rmdir(bucket).await {
+    if is_bucket(bucket)
+        && let Err(e) = fs.rmdir(bucket).await
+    {
         eprintln!("cleanup: rmdir({bucket}): {e}");
     }
 }

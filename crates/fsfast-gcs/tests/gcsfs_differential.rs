@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::process::Command;
 
 use bytes::Bytes;
-use common::{destroy_bucket, endpoint, filesystem, unique_bucket};
+use common::{destroy_bucket, endpoint, filesystem, real_bucket, unique_bucket};
 use fsfast_core::{ByteRange, ErrorKind, FileInfo, FileSystem, FindOptions, Value, WriteOptions};
 use serde_json::{Value as J, json};
 use sha2::Digest as _;
@@ -141,7 +141,8 @@ fn sha256_hex(d: &[u8]) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn matches_gcsfs() {
-    let Some(ep) = endpoint() else {
+    // gcsfs is set up for the emulator only.
+    let Some(ep) = endpoint().filter(|_| real_bucket().is_none()) else {
         return common::skip("matches_gcsfs");
     };
     let Ok(python) = std::env::var("FSFAST_TEST_FSSPEC_PYTHON") else {

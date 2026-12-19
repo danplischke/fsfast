@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::process::Command;
 
 use bytes::Bytes;
-use common::{destroy_bucket, filesystem, s3_env, unique_bucket};
+use common::{S3Env, destroy_bucket, filesystem, s3_env, unique_bucket};
 use fsfast_core::{ByteRange, ErrorKind, FileInfo, FileSystem, FindOptions, Value, WriteOptions};
 use serde_json::{Value as J, json};
 
@@ -130,7 +130,8 @@ fn canonical(v: &J) -> J {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn matches_s3fs() {
-    let Some(env) = s3_env() else {
+    // s3fs is set up for the local server only.
+    let Some(env @ S3Env::Local { .. }) = s3_env() else {
         return common::skip("matches_s3fs");
     };
     let Ok(python) = std::env::var("FSFAST_TEST_FSSPEC_PYTHON") else {

@@ -718,9 +718,16 @@ async fn sas_anonymous_and_account_key_access() {
 
     // Anonymous access to a public container.
     let pubc = unique_container("public");
-    fs.create_container_with_access(&pubc, Some("container"))
-        .await
-        .unwrap();
+    let made = fs
+        .create_container_with_access(&pubc, Some("container"))
+        .await;
+    if let Err(e) = &made
+        && e.to_string().contains("Public access is not permitted")
+    {
+        eprintln!("anonymous access left out: the account does not allow public containers");
+        return destroy_container(&fs, &c).await;
+    }
+    made.unwrap();
     fs.pipe_file(
         &format!("{pubc}/p"),
         Bytes::from_static(b"open"),
@@ -761,7 +768,7 @@ async fn special_blob_names() {
         "q?x=1",
         "hash#x",
         "semi;colon",
-        "dots..",
+        "..dots",
         "x~y",
     ] {
         let p = format!("{c}/{name}");
