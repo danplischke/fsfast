@@ -23,7 +23,8 @@ Programs also ask for one file's details several times in a row (DuckDB: ten
 requests to open a Parquet file three times). The references send each of
 those requests, because the file may have changed in between. Here an answer
 is reused for ``info_expiry_time`` seconds, one by default, so a change made by
-somebody else may go unnoticed for that long; 0 asks every time.
+somebody else may go unnoticed for that long; 0 asks every time, which is also
+the default with ``use_listings_cache=False``.
 """
 
 from __future__ import annotations
@@ -117,7 +118,10 @@ class ObjectStoreFileSystem(FsfastFileSystem):
     #: Most answers kept for ``info_expiry_time``.
     _MAX_RECENT = 10_000
 
-    def __init__(self, *args: Any, info_expiry_time: float = 1, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, info_expiry_time: float | None = None, **kwargs: Any) -> None:
+        if info_expiry_time is None:
+            # Who turns off cached listings wants fresh answers.
+            info_expiry_time = 1 if kwargs.get("use_listings_cache", True) else 0
         if info_expiry_time < 0:
             raise ValueError("info_expiry_time must not be negative")
         self.info_expiry_time = info_expiry_time

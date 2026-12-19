@@ -159,6 +159,7 @@ def test_answers_are_reused_for_the_time_given(store: Any) -> None:
     path = f"{store.root}/a"
     store.other.pipe(path, DATA)
     assert store.fs().info_expiry_time == 1
+    assert store.fs(use_listings_cache=False).info_expiry_time == 0
     fs = store.fs(info_expiry_time=0)
     store.requests()
     _like_duckdb(fs, path)

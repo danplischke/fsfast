@@ -298,7 +298,8 @@ every backend and every definition-of-done item, with the evidence. In short:
   declares itself free-threading safe.
 - **S3, GCS and Azure remember a file's details for one second.** A change made
   by another program can go unnoticed for that long. fsfast's own writes are
-  seen at once. `info_expiry_time=0` turns it off, as in the references.
+  seen at once. `info_expiry_time=0` or `use_listings_cache=False` turns it off.
+  The references ask the server every time.
 - **Not implemented from the plan:**
   - Tier-2 backends: reference/kerchunk, zip/tar, Hugging Face, FTP/FTPS,
     WebDAV, HDFS.
