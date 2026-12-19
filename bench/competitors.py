@@ -360,6 +360,8 @@ class OpendalFS:
         scheme, config = opendal_config(target, self.bucket, opts, real)
         self.aop = opendal.AsyncOperator(scheme, **config)
         self.op = opendal.Operator(scheme, **config)
+        #: Set once the service has refused a batch delete.
+        self._one_by_one = False
         self._parallel: bool | None = None
         self.large_read_method: str | None = None
 
@@ -480,12 +482,25 @@ class OpendalFS:
     def rm_file(self, path: str) -> None:
         self.op.delete(self.key(path))
 
+    def _delete(self, keys: list[str]) -> None:
+        if not self._one_by_one:
+            try:
+                # delete_many sends the service's batch request where it has one.
+                self.op.delete_many(keys)
+                return
+            except Exception:  # noqa: BLE001 - whatever the service answers
+                # fake-gcs-server has no batch endpoint: single requests,
+                # as many at once as the others send.
+                self._one_by_one = True
+        self.gather([partial(self.aop.delete, k) for k in keys], CONCURRENCY)
+
     def rm(self, path: str | list[str], recursive: bool = False) -> None:
         if isinstance(path, list):
-            # delete_many sends the service's batch request where it has one.
-            self.op.delete_many([(self.key(p), {}) for p in path])
+            self._delete([self.key(p) for p in path])
             return
-        self.op.remove_all(self.key(path).rstrip("/") + "/")
+        keys = [self.key(p) for p in self.find(path)]
+        if keys:
+            self._delete(keys)
         if path == self.bucket and self.remove_bucket:
             self.remove_bucket(path)
 
