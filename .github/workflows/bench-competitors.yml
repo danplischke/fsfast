@@ -122,8 +122,10 @@ jobs:
           args+=($SET)
           if [ -n "$NET" ]; then
             scripts/test-services.sh start proxy
+            # sudo drops the environment, and not every sudo has -E.
+            mapfile -t vars < <(env | grep -E '^(FSFAST_[A-Z0-9_]+|PATH|HOME|LD_LIBRARY_PATH|NO_PROXY|no_proxy)=')
             # shellcheck disable=SC2086 # TARGETS is a space-separated list
-            sudo -E env "PATH=$PATH" "$(command -v python)" bench/run.py --targets $TARGETS --net-profile "$NET" "${args[@]}"
+            sudo env "${vars[@]}" "$(command -v python)" bench/run.py --targets $TARGETS --net-profile "$NET" "${args[@]}"
           else
             # shellcheck disable=SC2086
             python bench/run.py --targets $TARGETS "${args[@]}"

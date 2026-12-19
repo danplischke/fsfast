@@ -431,3 +431,12 @@ def test_a_mount_needs_an_empty_page_cache(
     monkeypatch.setenv("FSFAST_BENCH_DROP_CACHES", "false")
     doc = worker("smb", "mount", "/root")
     assert doc.get("error") or all(r.get("error") for r in doc["results"]), doc
+
+
+def test_a_run_that_measures_nothing_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in list(os.environ):
+        if name.startswith("FSFAST_"):
+            monkeypatch.delenv(name)
+    assert run.main(["--targets", "s3", "--impls", "reference", "--out", str(tmp_path)])
