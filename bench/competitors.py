@@ -39,10 +39,13 @@ def split_ranges(size: int, part: int = PART) -> list[tuple[int, int]]:
     return [(s, min(s + part, size)) for s in range(0, size, part)]
 
 
-def obstore_store(target: str, bucket: str, opts: dict[str, Any], real: bool) -> Any:
+def obstore_store(
+    target: str, bucket: str, opts: dict[str, Any], real: bool, **more: Any
+) -> Any:
     """The obstore store of one bucket. ``opts`` are the target's fsspec
     ``storage_options`` (an emulator's address and test login); for a real
-    service obstore finds the credentials itself, from the environment."""
+    service obstore finds the credentials itself, from the environment.
+    ``more`` goes to ``S3Store``."""
     from obstore import store
 
     if target == "http":
@@ -55,7 +58,7 @@ def obstore_store(target: str, bucket: str, opts: dict[str, Any], real: bool) ->
             region = (opts.get("client_kwargs") or {}).get("region_name")
             if region:
                 kw["region"] = region
-            return store.S3Store(bucket, **kw)
+            return store.S3Store(bucket, **kw, **more)
         return store.S3Store(
             bucket,
             endpoint=opts["endpoint_url"],
@@ -64,6 +67,7 @@ def obstore_store(target: str, bucket: str, opts: dict[str, Any], real: bool) ->
             region="us-east-1",
             virtual_hosted_style_request=False,
             client_options={"allow_http": True},
+            **more,
         )
     if target == "gcs":
         if real:

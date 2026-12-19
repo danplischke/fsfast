@@ -241,7 +241,7 @@ def py_versions(python: str) -> dict[str, str | None]:
         "import importlib.metadata as m, json\n"
         "out = {}\n"
         "for p in ['fsfast', 'fsspec', 's3fs', 'gcsfs', 'adlfs', 'smbprotocol', 'paramiko', 'sshfs',\n"
-        "          'obstore', 'asyncssh', 'aiohttp', 'aiobotocore', 'botocore', 'azure-storage-blob', 'cryptography']:\n"
+        "          'obstore', 'pandas', 'pyarrow', 'duckdb', 'dask', 'xarray', 'zarr', 'asyncssh', 'aiohttp', 'aiobotocore', 'botocore', 'azure-storage-blob', 'cryptography']:\n"
         "    try: out[p] = m.version(p)\n"
         "    except Exception: out[p] = None\n"
         "print(json.dumps(out))\n"
@@ -1678,6 +1678,8 @@ def merge_rounds(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for k in ("error", "errors"):
             if run.get(k):
                 first.setdefault(k, run[k])
+        if peak := max(r.get("max_rss_mib", 0) for r in (first, run)):
+            first["max_rss_mib"] = peak
         have = {(r["workload"], r["name"]): r for r in first.get("results", [])}
         for r in run.get("results", []):
             mine = have.get((r["workload"], r["name"]))
@@ -1710,7 +1712,10 @@ def report(doc: dict[str, Any]) -> str:
     medians."""
     by: dict[str, dict[str, dict[tuple[str, str], dict[str, Any]]]] = {}
     notes: dict[str, list[str]] = {}
+    rss: dict[tuple[str, str], float] = {}
     for run in doc.get("runs", []):
+        if run.get("max_rss_mib"):
+            rss[run.get("target", "?"), run.get("impl", "fsf")] = run["max_rss_mib"]
         t = by.setdefault(run.get("target", "?"), {})
         res = t.setdefault(run.get("impl", "fsf"), {})
         for r in run.get("results", []):
@@ -1777,6 +1782,9 @@ def report(doc: dict[str, Any]) -> str:
                     row.append(f"{a / b:.2f}x" if a and b else "")
             lines.append("| " + " | ".join(row) + " |")
         lines.append("")
+        if peaks := {i: rss[target, i] for i in cols if (target, i) in rss}:
+            text = ", ".join(f"{i} {v:,.0f}" for i, v in peaks.items())
+            lines.append(f"Peak memory of the process in MiB: {text}.\n")
         for n in notes.get(target, []):
             lines.append(f"Note: {n}.\n")
     if table := fastest(doc):

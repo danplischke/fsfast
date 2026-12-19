@@ -272,7 +272,7 @@ jobs:
       - name: Python tests
         run: .venv/bin/python -m pytest tests/python -q -ra
       - name: Benchmark harness and compliance runner tests
-        run: .venv/bin/python -m pytest bench/test_bench.py tests/compliance/test_runner.py -q -ra -p no:cacheprovider
+        run: .venv/bin/python -m pytest bench/test_bench.py bench/test_stacks.py tests/compliance/test_runner.py -q -ra -p no:cacheprovider
       - name: Compliance (fsspec abstract suite on every backend)
         run: FSFAST_COMPLIANCE_REPORTS="$PWD/compliance-reports" tests/compliance/run.sh abstract
       - name: fsf smoke benchmark on every service

@@ -138,3 +138,105 @@ jobs:
         with:
           name: competitors-${{ matrix.name }}
           path: bench-results/
+
+  # pandas, pyarrow, DuckDB, dask and xarray on top of the filesystems.
+  programs:
+    needs: build
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: programs-s3, target: s3 }
+          - { name: programs-s3-rtt20, target: s3, net: rtt20-1g }
+          - { name: programs-gcs, target: gcs }
+          - { name: programs-azure, target: azure }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          name: bench-build
+          path: dist
+      - name: Install fsfast, the references and the programs
+        run: |
+          python -m pip install -q -r .github/requirements-test.txt -r bench/requirements-programs.txt dist/*.whl
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends iproute2 iptables
+      - name: Start test services
+        run: .github/scripts/ci-services.sh
+      - name: Run the programs
+        env:
+          TARGET: ${{ matrix.target }}
+          NET: ${{ matrix.net }}
+        run: |
+          args=(bench/stacks.py --target "$TARGET" --scale default --rounds 3 --out bench-results)
+          if [ -n "$NET" ]; then
+            # DuckDB downloads its S3 reader once; the shaped network has no way out.
+            python -c 'import duckdb; duckdb.execute("INSTALL httpfs")'
+            scripts/test-services.sh start proxy
+            # sudo drops the environment, and not every sudo has -E.
+            mapfile -t vars < <(env | grep -E '^(FSFAST_[A-Z0-9_]+|PATH|HOME|LD_LIBRARY_PATH|NO_PROXY|no_proxy)=')
+            sudo env "${vars[@]}" "$(command -v python)" bench/netem/netem.py exec "$NET" -- \
+              "$(command -v python)" "${args[@]}"
+          else
+            python "${args[@]}"
+          fi
+      - name: Summary
+        if: always()
+        run: cat bench-results/*.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.name }}
+          path: bench-results/
+
+  # 1 GiB objects, reads and writes in separate processes. The peak memory of
+  # the read process is that of cat_file, which returns the whole object.
+  large:
+    needs: build
+    name: large-${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [local, memory, s3, gcs, azure, smb, sftp]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          name: bench-build
+          path: dist
+      - name: Install fsfast, the references and the competitors
+        run: |
+          chmod +x dist/fsf
+          python -m pip install -q -r .github/requirements-test.txt obstore==0.12.1 dist/*.whl
+      - name: Start test services
+        if: matrix.target != 'local' && matrix.target != 'memory'
+        run: .github/scripts/ci-services.sh
+      - name: Read and write 1 GiB
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          status=0
+          for w in W1 W2; do
+            python bench/run.py --fsf dist/fsf --profile large --targets "$TARGET" -w "$w" --set repeat=3 \
+              --impls fsfast,reference,sshfs,obstore --out bench-results --label "large-$TARGET-$w" || status=1
+          done
+          exit $status
+      - name: Summary
+        if: always()
+        run: cat bench-results/*.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: large-${{ matrix.target }}
+          path: bench-results/
