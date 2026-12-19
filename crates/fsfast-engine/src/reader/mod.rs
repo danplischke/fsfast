@@ -180,6 +180,7 @@ impl ReaderConfig {
 }
 
 /// Resolved, shared parameters of a reader.
+#[derive(Clone)]
 struct Ctx {
     handle: Arc<dyn ReadHandle>,
     size: u64,
@@ -472,6 +473,25 @@ enum State {
     Whole(Whole),
 }
 
+/// Exact reads of a [`FileReader`]'s file that share nothing with the reader
+/// but the handle and the memory budget: no position, no cache, so any number
+/// of threads can read at once ([`FileReader::beside`]).
+pub struct BesideReader(Ctx);
+
+impl BesideReader {
+    /// Fill `dst` with the bytes at `pos`, which must all lie within the
+    /// size the file had when it was opened; in parallel parts when large.
+    /// `false` if the file has shrunk since and ends before that: the
+    /// [`FileReader`] finds its new end.
+    pub async fn read_into(&self, pos: u64, dst: &mut [u8]) -> Result<bool> {
+        match self.0.fetch_into(pos, dst).await {
+            Ok(()) => Ok(true),
+            Err(e) if is_short_read(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// Positioned, cached reader over a [`ReadHandle`]; see the module docs.
 ///
 /// Methods take `&mut self`; wrap the reader in a mutex to share it. Read
@@ -563,6 +583,14 @@ impl FileReader {
             stats.add_file();
             ra.set_stats(stats);
         }
+    }
+
+    /// A reader for threads that find this one busy; see [`BesideReader`].
+    /// `None` for the cache modes whose point is that reads share what was
+    /// fetched (blocks and the whole file).
+    pub fn beside(&self) -> Option<BesideReader> {
+        matches!(self.mode, CacheMode::None | CacheMode::Readahead)
+            .then(|| BesideReader(self.ctx.clone()))
     }
 
     /// The underlying handle.
