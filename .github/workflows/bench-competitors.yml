@@ -42,7 +42,6 @@ jobs:
         include:
           - { name: unlocked-pandas, target: s3, net: rtt20-1g, unlocked: "1", args: "--rounds 10 --programs pandas --impls fsfast,native" }
           - { name: unlocked-dataset, target: s3, net: rtt20-1g, unlocked: "1", args: "--rounds 10 --programs dataset --impls fsfast,native" }
-          - { name: locked-dataset, target: s3, net: rtt20-1g, args: "--rounds 10 --programs dataset --impls fsfast,native" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

@@ -1,3 +1,4 @@
+import numpy as np
 import pyarrow as pa
 from Cython.Build import cythonize
 from setuptools import Extension, setup
@@ -9,7 +10,7 @@ setup(
         Extension(
             "fsfast_arrow",
             ["fsfast_arrow.pyx"],
-            include_dirs=[pa.get_include()],
+            include_dirs=[pa.get_include(), np.get_include()],
             libraries=pa.get_libraries(),
             library_dirs=pa.get_library_dirs(),
             runtime_library_dirs=pa.get_library_dirs(),
