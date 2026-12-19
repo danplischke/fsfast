@@ -38,6 +38,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+#: The baseline is from before a file's details were remembered for a second
+#: (``info_expiry_time``), so the scenarios turn that off: what they compare is
+#: the requests of the reads and writes. (Leave it out to record with a
+#: version that does not know the option.)
+ASK_EVERY_TIME = {"info_expiry_time": 0}
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
@@ -239,6 +244,7 @@ def backends() -> dict[str, Backend]:
                 secret=os.environ["FSFAST_TEST_S3_SECRET"],
                 endpoint_url=url,
                 skip_instance_cache=True,
+                **ASK_EVERY_TIME,
             ),
             root=_bucket_root,
             put=lambda fs, p, d: fs.pipe_file(p, d),
@@ -253,7 +259,7 @@ def backends() -> dict[str, Backend]:
             write_size=20 * MiB,
             upstream=lambda: _fixed(gcs),
             make_fs=lambda url: fsfast.GCSFileSystem(
-                endpoint_url=url, token="anon", project="test", skip_instance_cache=True
+                endpoint_url=url, token="anon", project="test", skip_instance_cache=True, **ASK_EVERY_TIME
             ),
             root=_bucket_root,
             put=lambda fs, p, d: fs.pipe_file(p, d),
@@ -267,7 +273,7 @@ def backends() -> dict[str, Backend]:
         def az_fs(url: str) -> Any:
             blob = url + up.path
             cs = re.sub(r"BlobEndpoint=[^;]*;?", "", conn).rstrip(";") + f";BlobEndpoint={blob};"
-            return fsfast.AzureBlobFileSystem(connection_string=cs, skip_instance_cache=True)
+            return fsfast.AzureBlobFileSystem(connection_string=cs, skip_instance_cache=True, **ASK_EVERY_TIME)
 
         out["azure"] = Backend(
             name="azure",
