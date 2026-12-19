@@ -7,6 +7,14 @@
 //! it may need to re-attach (signal checks, conversions), and a thread that
 //! blocked on it while attached would deadlock with it.
 //!
+//! **Threads sharing a reader.** Programs call `seek` and then `read` and
+//! rely on no other thread getting in between, because an fsspec file's
+//! `seek` only sets a number and never releases the interpreter (DuckDB's
+//! positional reads, for example). So `seek` never waits for the state
+//! either: it leaves its target in [`RustReader`]'s `sought`, and the next
+//! operation takes it while still attached and begins there, whatever other
+//! threads do to the state in the meantime.
+//!
 //! **Fork safety.** An open file's background work (prefetches, writes in
 //! flight) runs on the parent's runtime, which has no threads in a forked
 //! child: awaiting it would hang, and cancelling it could block on a lock
@@ -20,6 +28,7 @@
 
 use std::io::SeekFrom;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
@@ -47,6 +56,10 @@ const INLINE_WRITE_MAX: usize = 64 << 10;
 /// `read(n)` of at least this many bytes reads straight into the result
 /// `bytes` object instead of assembling a buffer and copying it.
 const DIRECT_READ_MIN: usize = 2 << 20;
+
+/// No position: the value of [`RustReader`]'s `sought` when nobody sought.
+/// [`seek_target`] never returns it.
+const NOWHERE: u64 = u64::MAX;
 
 /// A file method called by a Python signal handler while an operation on
 /// the same file is in progress on the same thread (see [`crate::owned`]):
@@ -219,12 +232,8 @@ impl ReaderState {
         parts.iter().rev().flat_map(|p| p.iter().copied()).collect()
     }
 
-    fn seek(&mut self, to: SeekFrom) -> Result<u64> {
+    fn seek(&mut self, target: u64) -> Result<u64> {
         self.settle();
-        let target = match to {
-            SeekFrom::Start(n) => n,
-            _ => unreachable!("seek targets are resolved to absolute positions"),
-        };
         let pos = self.tell();
         let ahead = self.pending.len() as u64;
         if target >= pos && target - pos <= ahead {
@@ -357,6 +366,9 @@ fn find(hay: &[u8], delim: &[u8]) -> Option<usize> {
 #[pyclass(frozen, module = "fsfast._core")]
 pub struct RustReader {
     state: OwnedMutex<Option<ReaderState>>,
+    /// Where the next operation begins, if somebody sought since the last
+    /// one ([`NOWHERE`] if not); see the module docs.
+    sought: AtomicU64,
     info: FileInfo,
     path: String,
     size: u64,
@@ -382,6 +394,7 @@ impl RustReader {
             size: reader.size(),
             cache_mode: reader.cache_mode(),
             state: OwnedMutex::new(Some(ReaderState::new(reader, cfg))),
+            sought: AtomicU64::new(NOWHERE),
             info,
             path,
             backend,
@@ -407,52 +420,78 @@ impl RustReader {
         Ok(st)
     }
 
-    /// [`RustReader::open_state`] for a detached caller holding the state
+    /// Where an operation that uses the position has to begin, if not where
+    /// the last one ended. Taken before the interpreter is released for the
+    /// first time, so that it is the target of this thread's `seek`.
+    fn start(&self) -> PyResult<Option<u64>> {
+        self.check_reentry()?;
+        let sought = self.sought.swap(NOWHERE, Ordering::Relaxed);
+        Ok((sought != NOWHERE).then_some(sought))
+    }
+
+    /// The open reader state, at `start` if given.
+    fn state_at<'a>(
+        &self,
+        g: &'a mut Option<ReaderState>,
+        start: Option<u64>,
+    ) -> Result<&'a mut ReaderState> {
+        let st = self.open_state(g)?;
+        if let Some(start) = start {
+            st.seek(start)?;
+        }
+        Ok(st)
+    }
+
+    /// [`RustReader::state_at`] for a detached caller holding the state
     /// lock: inside the fork gate, so that a fork never happens while the
     /// state is half-updated (a forked child takes the lock over from a
     /// parent thread, see [`crate::owned`]). The gate is entered after the
     /// lock: a thread waiting in the gate for a pending fork must not block
     /// the lock holder's next poll, which needs the gate too.
-    fn open_state_gated<'a>(&self, g: &'a mut Option<ReaderState>) -> Result<&'a mut ReaderState> {
+    fn state_at_gated<'a>(
+        &self,
+        g: &'a mut Option<ReaderState>,
+        start: Option<u64>,
+    ) -> Result<&'a mut ReaderState> {
         let _gate = crate::gate::enter();
-        self.open_state(g)
+        self.state_at(g, start)
     }
 
-    /// Run the cheap synchronous `f` on the open reader state: inline when
+    /// Run the cheap synchronous `f` on the reader state, at `start`: inline when
     /// the state is free (no detach), otherwise after waiting for it with
     /// the interpreter released.
-    fn with_state<T, F>(&self, py: Python<'_>, f: F) -> PyResult<T>
+    fn with_state<T, F>(&self, py: Python<'_>, start: Option<u64>, f: F) -> PyResult<T>
     where
         T: Send,
         F: FnOnce(&mut ReaderState) -> Result<T> + Send,
     {
         // `try_lock` never blocks while attached (see the module docs).
         if let Some(mut g) = self.state.try_lock() {
-            return raise(py, self.open_state(&mut g).and_then(f));
+            return raise(py, self.state_at(&mut g, start).and_then(f));
         }
         self.check_reentry()?;
         let r = py.detach(|| {
             let mut g = self.state.lock();
-            // State changes run in the fork gate (see `open_state_gated`).
+            // State changes run in the fork gate (see `state_at_gated`).
             let _gate = crate::gate::enter();
-            self.open_state(&mut g).and_then(f)
+            self.state_at(&mut g, start).and_then(f)
         });
         raise(py, r)
     }
 
-    /// Drive an async operation on the reader state. When the state is free
+    /// Drive an async operation on the reader state, at `start`. When the state is free
     /// the future is polled once inline, so operations served from buffered
     /// data (most small reads and lines) cost no detach and no executor;
     /// otherwise it is driven with the interpreter released (Ctrl-C cancels
     /// it and leaves the reader usable).
-    fn run<T, F>(&self, py: Python<'_>, f: F) -> PyResult<T>
+    fn run<T, F>(&self, py: Python<'_>, start: Option<u64>, f: F) -> PyResult<T>
     where
         T: Send,
         F: for<'a> FnOnce(&'a mut ReaderState) -> futures::future::BoxFuture<'a, Result<T>> + Send,
     {
         let slot = runtime();
         if let Some(mut g) = self.state.try_lock() {
-            let st = raise(py, self.open_state(&mut g))?;
+            let st = raise(py, self.state_at(&mut g, start))?;
             let mut fut = f(st);
             if let Poll::Ready(r) = poll_inline(&slot, fut.as_mut()) {
                 return raise(py, r);
@@ -471,7 +510,7 @@ impl RustReader {
         let r: PyResult<Result<T>> = py.detach(|| {
             let mut g = self.state.lock();
             crate::failpoint("py.reader.run.locked");
-            match self.open_state_gated(&mut g) {
+            match self.state_at_gated(&mut g, start) {
                 Ok(st) => drive(&slot, f(st)),
                 Err(e) => Ok(Err(e)),
             }
@@ -481,27 +520,32 @@ impl RustReader {
 
     /// One line (up to `limit` bytes), from buffered data when possible.
     fn line<'py>(&self, py: Python<'py>, limit: Option<usize>) -> PyResult<Bound<'py, PyBytes>> {
+        let start = self.start()?;
         if let Some(mut g) = self.state.try_lock()
-            && let Ok(st) = self.open_state(&mut g)
+            && let Ok(st) = self.state_at(&mut g, start)
             && let Some(line) = st.take_line(b"\n", limit)
         {
             drop(g);
             return self.bytes_out(py, line);
         }
-        let data = self.run(py, move |st| Box::pin(st.read_until(b"\n", limit)))?;
+        let data = self.run(py, start, move |st| Box::pin(st.read_until(b"\n", limit)))?;
         self.bytes_out(py, data)
     }
 
     /// Large read straight into a new `bytes` object (the engine fills it
     /// with parallel ranged reads): no intermediate buffer, one copy.
-    fn read_direct<'py>(&self, py: Python<'py>, len: usize) -> PyResult<Bound<'py, PyBytes>> {
-        self.check_reentry()?;
+    fn read_direct<'py>(
+        &self,
+        py: Python<'py>,
+        start: Option<u64>,
+        len: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
         let (obj, mut buf) = zeroed_bytes(py, len)?;
         let slot = runtime();
         let dst = buf.as_mut_slice();
         let r: PyResult<Result<usize>> = py.detach(|| {
             let mut g = self.state.lock();
-            match self.open_state_gated(&mut g) {
+            match self.state_at_gated(&mut g, start) {
                 Ok(st) => drive(&slot, st.read_into(dst)),
                 Err(e) => Ok(Err(e)),
             }
@@ -551,27 +595,29 @@ impl RustReader {
     #[pyo3(signature = (n=None))]
     fn read<'py>(&self, py: Python<'py>, n: Option<i64>) -> PyResult<Bound<'py, PyBytes>> {
         let n = opt_len(n);
+        // Given to both steps below: another thread may read in between.
+        let start = self.start()?;
         let (pos, size) = if n.is_none() {
             // To the end: a handle that is not pinned to the size seen at
             // open (a local file being appended to) is read to its current
             // end, like a Python file object. A no-op for other handles.
-            self.run(py, |st| {
+            self.run(py, start, |st| {
                 Box::pin(async move {
                     let size = st.reader.refresh_size().await?;
                     Ok((st.tell(), size))
                 })
             })?
         } else {
-            self.with_state(py, |st| Ok((st.tell(), st.reader.size())))?
+            self.with_state(py, start, |st| Ok((st.tell(), st.reader.size())))?
         };
         let avail = size.saturating_sub(pos);
         let len = n.map_or(avail, |n| (n as u64).min(avail));
         if len >= DIRECT_READ_MIN as u64
             && let Ok(len) = usize::try_from(len)
         {
-            return self.read_direct(py, len);
+            return self.read_direct(py, start, len);
         }
-        let data = self.run(py, move |st| Box::pin(st.read(n)))?;
+        let data = self.run(py, start, move |st| Box::pin(st.read(n)))?;
         self.bytes_out(py, data)
     }
 
@@ -597,12 +643,12 @@ impl RustReader {
                 e
             }
         })?;
-        self.check_reentry()?;
+        let start = self.start()?;
         let slot = runtime();
         let dst = target.as_mut_slice();
         let r: PyResult<Result<usize>> = py.detach(|| {
             let mut g = self.state.lock();
-            match self.open_state_gated(&mut g) {
+            match self.state_at_gated(&mut g, start) {
                 Ok(st) => drive(&slot, st.read_into(dst)),
                 Err(e) => Ok(Err(e)),
             }
@@ -642,7 +688,8 @@ impl RustReader {
         }
         let delim = delim.to_vec();
         let limit = opt_len(limit);
-        let data = self.run(py, move |st| {
+        let start = self.start()?;
+        let data = self.run(py, start, move |st| {
             Box::pin(async move { st.read_until(&delim, limit).await })
         })?;
         self.bytes_out(py, data)
@@ -652,26 +699,30 @@ impl RustReader {
     /// the end is allowed; before the start is a `ValueError`.
     #[pyo3(signature = (offset, whence=0))]
     fn seek(&self, py: Python<'_>, offset: i64, whence: i32) -> PyResult<u64> {
-        if whence == 2 {
+        self.check_reentry()?;
+        if let Some(mut g) = self.state.try_lock() {
+            raise(py, self.open_state(&mut g))?;
+        } // else another thread is using or closing it
+        let pos = if whence == 1 { self.tell(py)? } else { 0 };
+        let size = if whence == 2 {
             // Relative to the current end of a handle whose size may have
             // changed since open (local files), like a Python file object.
-            return self.run(py, move |st| {
-                Box::pin(async move {
-                    let size = st.reader.refresh_size().await?;
-                    let to = seek_target(offset, whence, st.tell(), size)?;
-                    st.seek(to)
-                })
-            });
-        }
-        self.with_state(py, move |st| {
-            let to = seek_target(offset, whence, st.tell(), st.reader.size())?;
-            st.seek(to)
-        })
+            self.run(py, None, |st| Box::pin(st.reader.refresh_size()))?
+        } else {
+            self.size
+        };
+        let to = raise(py, seek_target(offset, whence, pos, size))?;
+        // Nothing after this line releases the interpreter.
+        self.sought.store(to, Ordering::Relaxed);
+        Ok(to)
     }
 
     /// Current position.
     fn tell(&self, py: Python<'_>) -> PyResult<u64> {
-        self.with_state(py, |st| Ok(st.tell()))
+        match self.sought.load(Ordering::Relaxed) {
+            NOWHERE => self.with_state(py, None, |st| Ok(st.tell())),
+            sought => Ok(sought),
+        }
     }
 
     /// Read several `(start, end)` byte ranges (end exclusive) without
@@ -682,7 +733,7 @@ impl RustReader {
         py: Python<'py>,
         ranges: Vec<(u64, u64)>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let handle = self.with_state(py, |st| Ok(st.reader.handle().clone()))?;
+        let handle = self.with_state(py, None, |st| Ok(st.reader.handle().clone()))?;
         let ranges: Vec<std::ops::Range<u64>> =
             ranges.into_iter().map(|(s, e)| s..e.max(s)).collect();
         let stats = self.stats.clone();
@@ -701,7 +752,7 @@ impl RustReader {
 
     /// Drop cached and prefetched data (the reader stays usable).
     fn clear_cache(&self, py: Python<'_>) -> PyResult<()> {
-        self.with_state(py, |st| {
+        self.with_state(py, None, |st| {
             st.reader.clear_cache();
             Ok(())
         })
@@ -714,7 +765,7 @@ impl RustReader {
         let slot = runtime();
         let r: PyResult<Result<()>> = py.detach(|| {
             let mut g = self.state.lock();
-            // State changes run in the fork gate (see `open_state_gated`).
+            // State changes run in the fork gate (see `state_at_gated`).
             let taken = {
                 let _gate = crate::gate::enter();
                 g.take()
@@ -730,6 +781,8 @@ impl RustReader {
                 None => Ok(Ok(())),
             }
         });
+        // Also the target of a `seek` made while this was closing.
+        self.sought.store(NOWHERE, Ordering::Relaxed);
         raise(py, r?)
     }
 
@@ -965,7 +1018,7 @@ impl RustWriter {
             let mut g = self.state.lock();
             {
                 // State changes run in the fork gate (see
-                // `RustReader::open_state_gated`).
+                // `RustReader::state_at_gated`).
                 let _gate = crate::gate::enter();
                 g.check_fork();
             }
@@ -1248,7 +1301,7 @@ mod tests {
                         }
                         1 => {
                             let to = rng.below(data.len() as u64 + 1) as usize;
-                            assert_eq!(st.seek(SeekFrom::Start(to as u64)).unwrap(), to as u64);
+                            assert_eq!(st.seek(to as u64).unwrap(), to as u64);
                             pos = to;
                         }
                         k => {

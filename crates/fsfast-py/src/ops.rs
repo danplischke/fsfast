@@ -11,7 +11,6 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::io::SeekFrom;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1474,7 +1473,7 @@ pub(crate) async fn close(fs: Arc<FsInner>) -> Result<PyOut> {
 
 /// Translate Python `seek(offset, whence)` for a reader at `pos` in a file
 /// of `size` bytes (fsspec's messages and errors).
-pub(crate) fn seek_target(offset: i64, whence: i32, pos: u64, size: u64) -> Result<SeekFrom> {
+pub(crate) fn seek_target(offset: i64, whence: i32, pos: u64, size: u64) -> Result<u64> {
     let base: i128 = match whence {
         0 => 0,
         1 => i128::from(pos),
@@ -1489,8 +1488,11 @@ pub(crate) fn seek_target(offset: i64, whence: i32, pos: u64, size: u64) -> Resu
     if new < 0 {
         return Err(invalid("Seek before start of file"));
     }
-    let new = u64::try_from(new).map_err(|_| invalid("seek position out of range"))?;
-    Ok(SeekFrom::Start(new))
+    // The largest value is taken: `file::NOWHERE`.
+    match u64::try_from(new) {
+        Ok(new) if new < u64::MAX => Ok(new),
+        _ => Err(invalid("seek position out of range")),
+    }
 }
 
 #[cfg(test)]
@@ -1776,13 +1778,14 @@ mod tests {
 
     #[test]
     fn seek_targets() {
-        assert_eq!(seek_target(5, 0, 0, 10).unwrap(), SeekFrom::Start(5));
-        assert_eq!(seek_target(-2, 1, 5, 10).unwrap(), SeekFrom::Start(3));
-        assert_eq!(seek_target(-4, 2, 0, 10).unwrap(), SeekFrom::Start(6));
-        assert_eq!(seek_target(5, 2, 0, 10).unwrap(), SeekFrom::Start(15));
+        assert_eq!(seek_target(5, 0, 0, 10).unwrap(), 5);
+        assert_eq!(seek_target(-2, 1, 5, 10).unwrap(), 3);
+        assert_eq!(seek_target(-4, 2, 0, 10).unwrap(), 6);
+        assert_eq!(seek_target(5, 2, 0, 10).unwrap(), 15);
         assert!(seek_target(-1, 0, 0, 10).is_err());
         assert!(seek_target(-11, 2, 0, 10).is_err());
         assert!(seek_target(0, 3, 0, 10).is_err());
+        assert!(seek_target(1, 1, u64::MAX - 1, 10).is_err());
     }
 
     #[cfg(feature = "memory")]

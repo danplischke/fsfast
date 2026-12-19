@@ -5,6 +5,7 @@ from __future__ import annotations
 import multiprocessing as mp
 import os
 import pickle
+import random
 import signal
 import sys
 import threading
@@ -572,3 +573,50 @@ def test_zarr_like_use_from_a_loop_in_another_thread(tmp):
         loop.call_soon_threadsafe(loop.stop)
         thread.join(10)
         loop.close()
+
+
+@pytest.mark.parametrize("cache_type", ["none", "readahead", "blockcache"])
+@pytest.mark.parametrize("how", ["read", "readinto", "readline"])
+def test_a_read_begins_where_its_thread_sought(tmp, cache_type, how):
+    """Programs share one file between threads and rely on ``seek`` and the
+    ``read`` right after it not being interrupted (DuckDB's positional reads
+    do): an fsspec file's ``seek`` only sets a number, so it holds there."""
+    line = 64
+    count = 1 << 17
+    with open(f"{tmp}/shared", "wb") as out:
+        out.write(b"".join(b"%0*d\n" % (line - 1, i) for i in range(count)))
+    f = fsfast.LocalFileSystem().open(f"{tmp}/shared", cache_type=cache_type)
+    wrong: list[tuple[int, int, bytes]] = []
+    errors: list[BaseException] = []
+
+    def worker(seed: int) -> None:
+        rnd = random.Random(seed)
+        try:
+            for _ in range(150):
+                # From a few lines to more than 2 MiB, which takes another
+                # way through the reader.
+                lines = rnd.choice([1, 100, 5000, 40000])
+                first = rnd.randrange(count - lines)
+                size = 1 if how == "readline" else lines
+                buffer = bytearray(size * line)
+                f.seek(first * line)
+                if how == "read":
+                    got = f.read(len(buffer))
+                elif how == "readinto":
+                    got = buffer[: f.readinto(buffer)]
+                else:
+                    got = f.readline()
+                    f.read(lines * line)  # keep the file busy
+                if got[:line] != b"%0*d\n" % (line - 1, first) or len(got) != size * line:
+                    wrong.append((first, len(got), bytes(got[:line])))
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker, args=(k,)) for k in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=120)
+    f.close()
+    assert not errors, errors[:3]
+    assert not wrong, (len(wrong), wrong[:3])
