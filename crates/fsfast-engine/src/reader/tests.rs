@@ -1753,3 +1753,28 @@ async fn the_budget_limits_what_is_fetched_ahead() {
     );
     assert_eq!(m.requests(), 24);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_program_that_reads_concurrently_is_left_alone() {
+    let budget = MemoryBudget::new(64 << 20);
+    let (m, mut r) = jumper(TRIP, &budget);
+    let beside = r.beside().unwrap();
+    // Two threads take turns in the reader's lock: one finds it busy.
+    for pair in columns().chunks(2) {
+        let [(a, a_len), (b, b_len)] = *pair else {
+            unreachable!()
+        };
+        let mut buf = vec![0; b_len];
+        r.seek(SeekFrom::Start(a)).unwrap();
+        let (data, ok) = tokio::join!(r.read(Some(a_len)), beside.read_into(b, &mut buf));
+        assert!(ok.unwrap());
+        assert_eq!(
+            data.unwrap(),
+            m.data().slice(a as usize..a as usize + a_len)
+        );
+        assert_eq!(buf, m.data().slice(b as usize..b as usize + b_len));
+    }
+    r.close().await.unwrap();
+    assert_eq!(m.requests(), 24);
+    assert_eq!(m.max_in_flight(), 2);
+}

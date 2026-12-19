@@ -2,6 +2,7 @@
 //! what [`Jumps`] forecasts.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -49,7 +50,8 @@ impl JumpAhead {
         most: u64,
         stats: Option<&ReadaheadStats>,
     ) -> Option<Bytes> {
-        if self.fastest.is_some_and(|fastest| fastest < WORTHWHILE) {
+        let fast = self.fastest.is_some_and(|fastest| fastest < WORTHWHILE);
+        if fast || ctx.read_beside.load(Ordering::Relaxed) {
             self.clear(stats);
             return None;
         }
