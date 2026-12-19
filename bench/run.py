@@ -80,6 +80,7 @@ IMPLS = [
     "reference",
     "sshfs",
     "obstore",
+    "opendal",
     "mount",
     "fsf",
     "native",
@@ -94,9 +95,9 @@ NEEDS: dict[str, dict[str, str]] = {
     "local": {"reference": "fsspec"},
     "memory": {"reference": "fsspec"},
     "http": {"reference": "aiohttp", "obstore": "obstore"},
-    "s3": {"reference": "s3fs", "obstore": "obstore"},
-    "gcs": {"reference": "gcsfs", "obstore": "obstore"},
-    "azure": {"reference": "adlfs", "obstore": "obstore"},
+    "s3": {"reference": "s3fs", "obstore": "obstore", "opendal": "opendal"},
+    "gcs": {"reference": "gcsfs", "obstore": "obstore", "opendal": "opendal"},
+    "azure": {"reference": "adlfs", "obstore": "obstore", "opendal": "opendal"},
     "s3-public": {"reference": "s3fs", "obstore": "obstore"},
     "gcs-public": {"reference": "gcsfs", "obstore": "obstore"},
     "smb": {"reference": "smbprotocol"},
@@ -241,7 +242,7 @@ def py_versions(python: str) -> dict[str, str | None]:
         "import importlib.metadata as m, json\n"
         "out = {}\n"
         "for p in ['fsfast', 'fsspec', 's3fs', 'gcsfs', 'adlfs', 'smbprotocol', 'paramiko', 'sshfs',\n"
-        "          'obstore', 'pandas', 'pyarrow', 'duckdb', 'dask', 'xarray', 'zarr', 'asyncssh', 'aiohttp', 'aiobotocore', 'botocore', 'azure-storage-blob', 'cryptography']:\n"
+        "          'obstore', 'opendal', 'pandas', 'pyarrow', 'duckdb', 'dask', 'xarray', 'zarr', 'asyncssh', 'aiohttp', 'aiobotocore', 'botocore', 'azure-storage-blob', 'cryptography']:\n"
         "    try: out[p] = m.version(p)\n"
         "    except Exception: out[p] = None\n"
         "print(json.dumps(out))\n"
@@ -1520,7 +1521,7 @@ def sweep(fsf: str | None, target: Target, impls: list[str]) -> list[str]:
     if not fsf or target.name in ("memory", "http", *PUBLIC):
         return left
     for impl in impls:
-        if impl not in ("fsfast", "reference", "sshfs", "obstore"):
+        if impl not in ("fsfast", "reference", "sshfs", "obstore", "opendal"):
             continue
         root, _ = target.py_root(impl)
         url = {

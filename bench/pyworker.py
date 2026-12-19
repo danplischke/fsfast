@@ -69,8 +69,8 @@ def log(msg: str) -> None:
 
 def make_competitor(target: str, impl: str, root: str) -> Any:
     """The fast competitors (``competitors.py``), which are made for one
-    root: obstore for its bucket, a mount for its directory."""
-    from competitors import MountFS, ObstoreFS
+    root: obstore and OpenDAL for a bucket, a mount for its directory."""
+    from competitors import MountFS, ObstoreFS, OpendalFS
 
     if impl == "mount":
         drop = os.environ.get(
@@ -86,7 +86,8 @@ def make_competitor(target: str, impl: str, root: str) -> Any:
             "make_bucket": ref.mkdir,
             "remove_bucket": lambda b: ref.rm(b, recursive=True),
         }
-    return ObstoreFS(
+    cls = OpendalFS if impl == "opendal" else ObstoreFS
+    return cls(
         base,
         root,
         storage_options(target),
@@ -209,7 +210,7 @@ class Worker:
         self.disk_root = Path(disk_root) if disk_root else None
         self.fs = (
             make_competitor(target, impl, root)
-            if impl in ("obstore", "mount")
+            if impl in ("obstore", "opendal", "mount")
             else make_fs(target, impl)
         )
         self.results: list[dict[str, Any]] = []
@@ -855,7 +856,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--impl",
         required=True,
-        choices=["fsfast", "reference", "sshfs", "obstore", "mount"],
+        choices=["fsfast", "reference", "sshfs", "obstore", "opendal", "mount"],
     )
     ap.add_argument("--root", required=True, help="scratch root (created and removed)")
     ap.add_argument("--disk-root", help="http: server directory that serves --root")

@@ -88,7 +88,7 @@ jobs:
       - name: Install fsfast, the references and the competitors
         run: |
           chmod +x dist/fsf
-          python -m pip install -q -r .github/requirements-test.txt obstore==0.12.1 dist/*.whl
+          python -m pip install -q -r .github/requirements-test.txt obstore==0.12.1 opendal==0.48.0 dist/*.whl
           # Built from source: the Go checksum database verifies it.
           go install github.com/peak/s5cmd/v2@v2.3.0
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
@@ -218,7 +218,7 @@ jobs:
       - name: Install fsfast, the references and the competitors
         run: |
           chmod +x dist/fsf
-          python -m pip install -q -r .github/requirements-test.txt obstore==0.12.1 dist/*.whl
+          python -m pip install -q -r .github/requirements-test.txt obstore==0.12.1 opendal==0.48.0 dist/*.whl
       - name: Start test services
         if: matrix.target != 'local' && matrix.target != 'memory'
         run: .github/scripts/ci-services.sh
@@ -229,7 +229,7 @@ jobs:
           status=0
           for w in W1 W2; do
             python bench/run.py --fsf dist/fsf --profile large --targets "$TARGET" -w "$w" --set repeat=3 \
-              --impls fsfast,reference,sshfs,obstore --out bench-results --label "large-$TARGET-$w" || status=1
+              --impls fsfast,reference,sshfs,obstore,opendal --out bench-results --label "large-$TARGET-$w" || status=1
           done
           exit $status
       - name: Summary

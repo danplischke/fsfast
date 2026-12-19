@@ -269,16 +269,19 @@ PY_IMPLS: dict[str, dict[str, str]] = {
         "fsfast": "fsfast.S3FileSystem",
         "reference": "s3fs.S3FileSystem",
         "obstore": "obstore (Rust object_store)",
+        "opendal": "Apache OpenDAL (Python binding)",
     },
     "gcs": {
         "fsfast": "fsfast.GCSFileSystem",
         "reference": "gcsfs.GCSFileSystem",
         "obstore": "obstore (Rust object_store)",
+        "opendal": "Apache OpenDAL (Python binding)",
     },
     "azure": {
         "fsfast": "fsfast.AzureBlobFileSystem",
         "reference": "adlfs.AzureBlobFileSystem",
         "obstore": "obstore (Rust object_store)",
+        "opendal": "Apache OpenDAL (Python binding)",
     },
     "smb": {
         "fsfast": "fsfast.SMBFileSystem",
@@ -297,7 +300,12 @@ PY_IMPLS: dict[str, dict[str, str]] = {
     },
 }
 for _name in PUBLIC:
-    PY_IMPLS[_name] = PY_IMPLS[_name.removesuffix("-public")]
+    # OpenDAL is measured on the buckets we own only.
+    PY_IMPLS[_name] = {
+        k: v
+        for k, v in PY_IMPLS[_name.removesuffix("-public")].items()
+        if k != "opendal"
+    }
 
 
 def smb_share(target: str) -> str:

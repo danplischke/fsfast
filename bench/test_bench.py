@@ -440,3 +440,26 @@ def test_a_run_that_measures_nothing_fails(
         if name.startswith("FSFAST_"):
             monkeypatch.delenv(name)
     assert run.main(["--targets", "s3", "--impls", "reference", "--out", str(tmp_path)])
+
+
+def test_opendal_is_set_up_for_the_emulators_and_left_out_of_public_data() -> None:
+    scheme, cfg = competitors.opendal_config(
+        "s3", "b", {"endpoint_url": "http://h:1", "key": "k", "secret": "s"}, False
+    )
+    assert scheme == "s3" and cfg["endpoint"] == "http://h:1"
+    assert all(isinstance(v, str) for v in cfg.values())
+    conn = "AccountName=a;AccountKey=k==;BlobEndpoint=http://h:2/a;"
+    scheme, cfg = competitors.opendal_config(
+        "azure", "c", {"connection_string": conn}, False
+    )
+    assert (scheme, cfg["account_key"], cfg["endpoint"]) == (
+        "azblob",
+        "k==",
+        "http://h:2/a",
+    )
+    # A real bucket: no login in the settings, OpenDAL finds it itself.
+    assert competitors.opendal_config("gcs", "b", {}, True) == ("gcs", {"bucket": "b"})
+    pkgs = {"fsfast": "1", "opendal": None}
+    assert run.missing_for("s3", "opendal", pkgs) == "opendal is not installed"
+    assert run.missing_for("s3-public", "opendal", pkgs) == ""
+    assert run.missing_for("sftp", "opendal", pkgs) == ""

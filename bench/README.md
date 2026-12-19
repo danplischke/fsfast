@@ -39,11 +39,12 @@ others per workload and marks the cells where it is slower.
 | `fsf` | `fsf bench --json` (crates/fsfast-cli), the Rust engine without Python |
 | `native` | coreutils (local), `smbclient`, OpenSSH `sftp`, `curl` (http) |
 | `obstore` | obstore (the Rust `object_store` crate) for s3, gcs, azure and http reads, through its async API; large reads use the faster of one streamed GET and parallel ranged GETs |
+| `opendal` | Apache OpenDAL's Python binding for s3, gcs and azure: the asynchronous operator for requests that run many at once, the blocking one for file handles and listings; large reads use the faster of one read and OpenDAL's concurrent chunks |
 | `mount` | the Linux kernel's CIFS client for smb, through a thread pool. `FSFAST_BENCH_SMB_MOUNT` and `FSFAST_BENCH_SMB_ENC_MOUNT` name the mount points of the two shares; the page cache is dropped before every iteration (`FSFAST_BENCH_DROP_CACHES`, default: `sudo -n` with `drop_caches`) |
 | `s5cmd` | s5cmd, for s3 |
 | `awscrt` | the AWS CLI with Amazon's CRT client, for s3 (W1 and W2 only) |
 
-`competitors.py` holds `obstore` and `mount`. An implementation that is not
+`competitors.py` holds `obstore`, `opendal` and `mount`. An implementation that is not
 installed is skipped with a message. `--rounds N` lets the implementations
 take turns, so that noise hits all of them alike; use it for every number
 that is quoted. `.github/workflows/bench-competitors.yml` runs the
