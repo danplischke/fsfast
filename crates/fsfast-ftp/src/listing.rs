@@ -2,11 +2,9 @@
 
 use bytes::{Buf, BytesMut};
 use fsfast_core::{Error, FileInfo, ListPage, Result};
-use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
-use tokio::time::timeout;
 
-use crate::control::{Control, Server, io_error};
+use crate::control::{Control, Server, receive};
 use crate::error::{code, is_refusal, reply_error};
 use crate::info::{Listed, from_list, from_mlsd};
 use crate::pool::Lease;
@@ -127,12 +125,8 @@ impl Lister {
                 let page = std::mem::take(&mut self.page);
                 return Ok((Step::More(page), Some(self)));
             }
-            let read = timeout(limit, self.data.read_buf(&mut self.buf)).await;
-            match read {
-                Ok(Ok(0)) => break,
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => return Err(io_error("reading a listing", e)),
-                Err(_) => return Err(Error::timeout("a listing stopped arriving")),
+            if receive("a listing", &mut self.data, &mut self.buf, limit).await? == 0 {
+                break;
             }
         }
         if !self.buf.is_empty() {
@@ -210,7 +204,7 @@ async fn start(
         }
     }
     let argument = (!pattern).then_some(argument);
-    control.transfer(server, verb, argument, 0, None).await
+    control.transfer(server, verb, argument, 0).await
 }
 
 /// Whether `error`, the answer to `MLST` or `MLSD`, says that the server

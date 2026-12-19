@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
 use fsfast_core::{Error, ErrorKind, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
@@ -71,6 +71,13 @@ pub struct Server {
     use_pasv: AtomicBool,
     /// `MLSD` or `MLST` is not implemented although `FEAT` lists it.
     use_list: AtomicBool,
+    /// `SIZE` is not implemented.
+    no_size: AtomicBool,
+    /// `REST` is refused, or accepted and then ignored: every download
+    /// starts at the first byte.
+    no_restart: AtomicBool,
+    /// `REST` was seen to work.
+    restart_proven: AtomicBool,
 }
 
 impl Server {
@@ -81,6 +88,25 @@ impl Server {
 
     pub(crate) fn mlsd_given_up(&self) -> bool {
         self.use_list.load(Ordering::Relaxed)
+    }
+
+    /// Whether downloads can start anywhere, as far as is known.
+    pub(crate) fn can_restart(&self) -> bool {
+        !self.no_restart.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn restart_is_proven(&self) -> bool {
+        self.restart_proven.load(Ordering::Relaxed)
+    }
+
+    /// Remember what a test of `REST` showed.
+    pub(crate) fn set_restart(&self, works: bool) {
+        let fact = if works {
+            &self.restart_proven
+        } else {
+            &self.no_restart
+        };
+        fact.store(true, Ordering::Relaxed);
     }
 }
 
@@ -104,7 +130,7 @@ pub struct Control {
 impl Control {
     /// Connect to `address`, log in and learn what the server can do.
     pub async fn connect(address: SocketAddr, login: &Login, limit: Duration) -> Result<Control> {
-        let stream = open(address, limit, None).await?;
+        let stream = open(address, limit).await?;
         let mut control = Control {
             stream,
             peer: address,
@@ -249,28 +275,54 @@ impl Control {
         verb: &str,
         argument: Option<&[u8]>,
         offset: u64,
-        receive_buffer: Option<u32>,
     ) -> Result<TcpStream> {
-        let (address, extended) = self.passive(server).await?;
+        let to = self.passive(server).await?;
+        self.transfer_to(to, server, verb, argument, offset).await
+    }
+
+    /// The second half of [`Control::transfer`], for callers that decide
+    /// about the offset only when it has to be sent.
+    pub(crate) async fn transfer_to(
+        &mut self,
+        (address, extended): (SocketAddr, bool),
+        server: &Server,
+        verb: &str,
+        argument: Option<&[u8]>,
+        offset: u64,
+    ) -> Result<TcpStream> {
         let limit = self.timeout;
         let data = async {
-            open(address, limit, receive_buffer).await.inspect_err(|_| {
+            open(address, limit).await.inspect_err(|_| {
                 if extended && address.is_ipv4() {
                     server.use_pasv.store(true, Ordering::Relaxed);
                 }
             })
         };
-        let (data, ()) = tokio::try_join!(data, self.start(verb, argument, offset))?;
+        let started = self.start(server, verb, argument, offset);
+        let (data, ()) = tokio::try_join!(data, started)?;
         Ok(data)
     }
 
-    async fn start(&mut self, verb: &str, argument: Option<&[u8]>, offset: u64) -> Result<()> {
+    async fn start(
+        &mut self,
+        server: &Server,
+        verb: &str,
+        argument: Option<&[u8]>,
+        offset: u64,
+    ) -> Result<()> {
         if offset > 0 {
             let restart = self
                 .command("REST", Some(offset.to_string().as_bytes()))
                 .await?;
-            if restart.class() != 3 {
-                return Err(reply_error("REST", &restart));
+            match restart.class() {
+                3 => {}
+                // Not implemented (RFC 3659, 5.3), whatever the code. The
+                // retry starts at the first byte.
+                5 if restart.code() != 530 => {
+                    server.set_restart(false);
+                    return Err(reply_error("REST", &restart).with_retryable(true));
+                }
+                _ => return Err(reply_error("REST", &restart)),
             }
         }
         self.send(verb, argument).await?;
@@ -319,6 +371,57 @@ impl Control {
         Ok(())
     }
 
+    /// The exact number of bytes a download of `path` gives (RFC 3659, 4),
+    /// unless the server will not tell. That says nothing about the file: a
+    /// 550 is also the answer where counting would be too much work.
+    pub(crate) async fn size(&mut self, server: &Server, path: &[u8]) -> Result<Option<u64>> {
+        if server.no_size.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let reply = self.command("SIZE", Some(path)).await?;
+        match reply.class() {
+            2 => match String::from_utf8_lossy(reply.text()).trim().parse() {
+                Ok(size) if reply.code() == 213 => Ok(Some(size)),
+                _ => Err(Error::protocol(format!("SIZE was answered {reply}"))),
+            },
+            5 => {
+                if reply.code() == 502 {
+                    server.no_size.store(true, Ordering::Relaxed);
+                }
+                Ok(None)
+            }
+            _ => Err(reply_error("SIZE", &reply)),
+        }
+    }
+
+    /// Whether a download of `path` from byte `offset` gives any bytes.
+    /// `None` if the server refused to start it there, which costs the
+    /// connection unless `offset` is 0.
+    pub(crate) async fn has_bytes_at(
+        &mut self,
+        server: &Server,
+        path: &[u8],
+        offset: u64,
+    ) -> Result<Option<bool>> {
+        let started = self.transfer(server, "RETR", Some(path), offset);
+        let mut data = match started.await {
+            Ok(data) => data,
+            Err(e) if crate::error::code(&e).is_some() && !e.is_retryable() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut byte = [0; 1];
+        match receive("a file", &mut data, &mut byte.as_mut_slice(), self.timeout).await? {
+            0 => {
+                self.finish("RETR", data).await?;
+                Ok(Some(false))
+            }
+            _ => {
+                self.abort(data).await?;
+                Ok(Some(true))
+            }
+        }
+    }
+
     /// Say goodbye. The reply is not waited for: the connection is closed
     /// either way.
     pub async fn quit(mut self) {
@@ -328,7 +431,7 @@ impl Control {
     /// Where the next data connection goes, and whether `EPSV` said so. The
     /// address is always the control connection's peer (RFC 2428, 3); the
     /// one in a `PASV` reply is often unreachable behind NAT.
-    async fn passive(&mut self, server: &Server) -> Result<(SocketAddr, bool)> {
+    pub(crate) async fn passive(&mut self, server: &Server) -> Result<(SocketAddr, bool)> {
         let mut address = self.peer;
         if !server.use_pasv.load(Ordering::Relaxed) {
             let reply = self.command("EPSV", None).await?;
@@ -443,23 +546,14 @@ impl Control {
     }
 }
 
-/// Open a TCP connection; `receive_buffer` bounds what a server can send
-/// beyond what is read.
-async fn open(
-    address: SocketAddr,
-    limit: Duration,
-    receive_buffer: Option<u32>,
-) -> Result<TcpStream> {
+/// Open a TCP connection.
+async fn open(address: SocketAddr, limit: Duration) -> Result<TcpStream> {
     let connect = async {
         let socket = if address.is_ipv4() {
             TcpSocket::new_v4()?
         } else {
             TcpSocket::new_v6()?
         };
-        if let Some(size) = receive_buffer {
-            // Before connecting: the window scale is fixed by the handshake.
-            socket.set_recv_buffer_size(size)?;
-        }
         socket.set_keepalive(true)?;
         let stream = socket.connect(address).await?;
         stream.set_nodelay(true)?;
@@ -481,6 +575,20 @@ fn sends_type(reply: &Reply) -> bool {
         && text
             .strip_prefix("mlst opts")
             .is_none_or(|facts| facts.split([' ', ';']).any(|f| f == "type"))
+}
+
+/// Read some bytes from a data connection; 0 at the end of the data. `what`
+/// is being transferred.
+pub(crate) async fn receive<B: BufMut + Send>(
+    what: &str,
+    data: &mut TcpStream,
+    into: &mut B,
+    limit: Duration,
+) -> Result<usize> {
+    match timeout(limit, data.read_buf(into)).await {
+        Ok(read) => read.map_err(|e| io_error(&format!("reading {what}"), e)),
+        Err(_) => Err(Error::timeout(format!("{what} stopped arriving"))),
+    }
 }
 
 pub(crate) fn io_error(what: &str, e: std::io::Error) -> Error {

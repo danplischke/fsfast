@@ -36,7 +36,7 @@ async fn read_whole(
     offset: u64,
 ) -> fsfast_core::Result<Vec<u8>> {
     let mut data = control
-        .transfer(server, "RETR", Some(name.as_bytes()), offset, None)
+        .transfer(server, "RETR", Some(name.as_bytes()), offset)
         .await?;
     let mut content = Vec::new();
     data.read_to_end(&mut content).await.unwrap();
@@ -413,7 +413,7 @@ async fn a_transfer_starts_at_an_offset() {
     assert_eq!(fake.take_commands(), ["EPSV", "REST 4321", "RETR f"]);
 }
 
-// spec: none
+// spec: RFC3659:5.3:14
 // A refused transfer leaves the connection usable, unless a restart point
 // may be left on the server (RFC 3659, 5.3).
 #[tokio::test]
@@ -446,7 +446,7 @@ async fn abort_early(early: Early) -> (fsfast_core::Result<()>, Control, Vec<Str
     let mut control = fake.connect_within(Duration::from_secs(2)).await.unwrap();
     fake.take_commands();
     let server = Server::default();
-    let transfer = control.transfer(&server, "RETR", Some(b"big"), 0, Some(65536));
+    let transfer = control.transfer(&server, "RETR", Some(b"big"), 0);
     let mut data: TcpStream = transfer.await.unwrap();
     let mut head = [0; 10];
     data.read_exact(&mut head).await.unwrap();

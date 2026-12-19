@@ -12,7 +12,8 @@ mod common;
 use std::net::SocketAddr;
 
 use common::{PATIENT, pattern};
-use fsfast_core::{ErrorKind, FileSystem};
+use fsfast_core::{ByteRange, ErrorKind, FileSystem, ReadOptions};
+use fsfast_engine::reader::{FileReader, ReaderConfig};
 use fsfast_ftp::control::{Control, Login, Server};
 use fsfast_ftp::proto::Encoding;
 use fsfast_ftp::{FtpConfig, FtpFileSystem};
@@ -77,10 +78,7 @@ async fn transfers_and_early_ends() {
         let name = Some(name.as_bytes());
         let content = pattern(1, 4 << 20);
 
-        let mut data = control
-            .transfer(&server, "STOR", name, 0, None)
-            .await
-            .unwrap();
+        let mut data = control.transfer(&server, "STOR", name, 0).await.unwrap();
         data.write_all(&content).await.unwrap();
         data.shutdown().await.unwrap();
         control.finish("STOR", data).await.unwrap();
@@ -104,7 +102,7 @@ async fn read_back(
     content: &[u8],
 ) -> fsfast_core::Result<()> {
     for offset in [0, content.len() - 1000] {
-        let transfer = control.transfer(server, "RETR", name, offset as u64, None);
+        let transfer = control.transfer(server, "RETR", name, offset as u64);
         let (mut data, mut got) = (transfer.await?, Vec::new());
         data.read_to_end(&mut got).await.unwrap();
         control.finish("RETR", data).await?;
@@ -112,7 +110,7 @@ async fn read_back(
     }
     for round in 0..5 {
         let offset = round * 100_000;
-        let transfer = control.transfer(server, "RETR", name, offset as u64, Some(65536));
+        let transfer = control.transfer(server, "RETR", name, offset as u64);
         let (mut data, mut head) = (transfer.await?, [0; 4096]);
         data.read_exact(&mut head).await.unwrap();
         assert!(head == content[offset..offset + 4096], "round {round}");
@@ -122,6 +120,94 @@ async fn read_back(
         assert_eq!(size.to_string(), format!("213 {}", content.len()));
     }
     Ok(())
+}
+
+// spec: none
+// Files through the filesystem: whole, in ranges, as a stream, with several
+// reads at once, and with other operations in between that need the
+// connection. With one connection and with two.
+#[tokio::test]
+async fn reading_files() {
+    for target in targets().await {
+        let mut control = Control::connect(target.address, &target.login, PATIENT)
+            .await
+            .unwrap();
+        let path = format!("{}/fsfast-live-{}", target.directory, unique());
+        let (server, name) = (Server::default(), Some(path.as_bytes()));
+        let content = pattern(3, 6 << 20);
+        let mut data = control.transfer(&server, "STOR", name, 0).await.unwrap();
+        data.write_all(&content).await.unwrap();
+        data.shutdown().await.unwrap();
+        control.finish("STOR", data).await.unwrap();
+
+        // Collect first, so that the file is deleted whatever happens.
+        let mut results = Vec::new();
+        for connections in [1, 2] {
+            let fs = filesystem(&target, connections);
+            let (path, content) = (path.clone(), content.clone());
+            results.push(tokio::spawn(read_all_ways(fs, path, content)).await);
+        }
+        let mut cleaner = Control::connect(target.address, &target.login, PATIENT)
+            .await
+            .unwrap();
+        let deleted = cleaner.command("DELE", name).await.unwrap();
+        assert_eq!(deleted.class(), 2, "{deleted}");
+        for result in results {
+            result.unwrap_or_else(|e| panic!("{}: {e}", target.address));
+        }
+    }
+}
+
+async fn read_all_ways(fs: FtpFileSystem, path: String, content: Vec<u8>) {
+    let len = content.len();
+    let whole = fs.cat_file(&path, ByteRange::Full).await.unwrap();
+    assert!(whole == content, "whole");
+    let tail = fs.cat_file(&path, ByteRange::Suffix(1001)).await.unwrap();
+    assert!(tail == content[len - 1001..], "tail");
+
+    let options = ReadOptions::default();
+    let handle = fs.open_read(&path, &options).await.unwrap();
+    assert_eq!(handle.size(), len as u64);
+    let offsets = [
+        5_000_000, 17, 2_500_000, 1_000_000, 4_000_001, 17, 3_000_000,
+    ];
+    // One after the other, with something else in between.
+    for at in offsets {
+        let data = handle.read_at(at as u64, 4096).await.unwrap();
+        assert!(data == content[at..at + 4096], "read at {at}");
+        assert!(fs.info(&path).await.unwrap().is_file());
+    }
+    // All at once.
+    let reads = offsets.map(|at| handle.read_at(at as u64, 300_000));
+    for (at, data) in offsets
+        .into_iter()
+        .zip(futures::future::join_all(reads).await)
+    {
+        assert!(
+            data.unwrap() == content[at..at + 300_000],
+            "at once at {at}"
+        );
+    }
+    assert!(handle.read_at(len as u64, 1).await.unwrap().is_empty());
+    let mut reader = FileReader::new(handle, ReaderConfig::default());
+    let mut streamed = Vec::new();
+    while streamed.len() < len {
+        streamed.extend(reader.read(Some(100_000)).await.unwrap());
+    }
+    assert!(streamed == content, "stream");
+    let missing = fs.cat_file(&format!("{path}-none"), ByteRange::Full).await;
+    assert_eq!(missing.unwrap_err().kind(), ErrorKind::NotFound);
+}
+
+fn filesystem(target: &Target, connections: usize) -> FtpFileSystem {
+    FtpFileSystem::new(FtpConfig {
+        host: target.address.ip().to_string(),
+        port: target.address.port(),
+        login: target.login.clone(),
+        timeout: PATIENT,
+        encoding: Encoding::Utf8,
+        connections,
+    })
 }
 
 // spec: none
@@ -149,19 +235,12 @@ async fn byte_255_in_a_name() {
 
 // spec: none
 // The same answers on every server for what exists, what does not, and what
-// is in the way, whatever codes and texts it uses. Two files are stored with
+// is in the way, whatever codes and texts it uses. The files are stored with
 // the control connection, since writing comes later.
 #[tokio::test]
 async fn directories_and_metadata() {
     for target in targets().await {
-        let fs = FtpFileSystem::new(FtpConfig {
-            host: target.address.ip().to_string(),
-            port: target.address.port(),
-            login: target.login.clone(),
-            timeout: PATIENT,
-            encoding: Encoding::Utf8,
-            connections: 2,
-        });
+        let fs = filesystem(&target, 2);
         let root = format!("{}/fsfast-live-{}", target.directory, unique());
         fs.mkdir(&root, false).await.unwrap();
         let mut control = Control::connect(target.address, &target.login, PATIENT)
@@ -172,7 +251,7 @@ async fn directories_and_metadata() {
         for name in files {
             let path = format!("{root}/{name}");
             let server = Server::default();
-            let data = control.transfer(&server, "STOR", Some(path.as_bytes()), 0, None);
+            let data = control.transfer(&server, "STOR", Some(path.as_bytes()), 0);
             let mut data = data.await.unwrap();
             data.write_all(b"abc").await.unwrap();
             data.shutdown().await.unwrap();

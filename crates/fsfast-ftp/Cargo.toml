@@ -22,6 +22,8 @@ zeroize = "1.8"
 [dev-dependencies]
 fsfast-testkit.workspace = true
 proptest = "1.5"
+# The send buffer of an accepted socket, which tokio cannot set.
+socket2 = "0.6"
 
 [lints]
 workspace = true
