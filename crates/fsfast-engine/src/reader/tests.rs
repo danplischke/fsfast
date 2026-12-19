@@ -1153,6 +1153,42 @@ proptest! {
     }
 }
 
+// spec: none
+// Several threads may use one file object: reads beside it go out at once,
+// and leave its position alone.
+#[tokio::test(start_paused = true)]
+async fn reads_beside_a_reader_are_exact_and_concurrent() {
+    let (m, budget) = (mem(50_000, 10, 0), MemoryBudget::new(1 << 20));
+    let mut r = reader(&m, CacheMode::Readahead, &budget);
+    let beside = r.beside().unwrap();
+    let t = tokio::time::Instant::now();
+    let (mut small, mut large) = (vec![0; 700], vec![0; 5_000]);
+    let (a, b, c) = tokio::join!(
+        r.read(Some(10)),
+        beside.read_into(40_000, &mut small),
+        beside.read_into(20_000, &mut large),
+    );
+    assert_eq!(&a.unwrap()[..], &m.data()[..10]);
+    assert!(b.unwrap());
+    assert_eq!(small, m.data()[40_000..40_700]);
+    assert!(c.unwrap());
+    assert_eq!(large, m.data()[20_000..25_000]);
+    // 10 ms a request; the large read is 5 parts, 4 at a time.
+    assert!(t.elapsed() < Duration::from_millis(25), "{:?}", t.elapsed());
+    assert_eq!(r.tell(), 10);
+
+    // A file that shrank is the reader's business.
+    let h = GrowingHandle::new(&pattern(1000));
+    let beside = FileReader::new(h.clone(), ReaderConfig::default()).beside();
+    h.set(&pattern(500));
+    assert!(!beside.unwrap().read_into(400, &mut [0; 200]).await.unwrap());
+
+    // These modes fetch once for everybody.
+    for mode in [CacheMode::Whole, blocks(300, 3, false)] {
+        assert!(reader(&m, mode, &budget).beside().is_none());
+    }
+}
+
 /// A handle over a file that grows (or shrinks) while open, like a local
 /// file being appended to: reads go to the current end of file and
 /// [`ReadHandle::current_size`] reports the current size.

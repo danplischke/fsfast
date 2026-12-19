@@ -15,6 +15,11 @@
 //! operation takes it while still attached and begins there, whatever other
 //! threads do to the state in the meantime.
 //!
+//! A read of known length that follows a `seek` needs nothing from the state
+//! but its cache. If another thread is using the state, it therefore does not
+//! wait but reads beside it ([`RustReader::beside`]): DuckDB asks for the
+//! columns of a Parquet file from all its threads at once, through one file.
+//!
 //! **Fork safety.** An open file's background work (prefetches, writes in
 //! flight) runs on the parent's runtime, which has no threads in a forked
 //! child: awaiting it would hang, and cancelling it could block on a lock
@@ -33,7 +38,7 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
 use fsfast_core::{Error, ErrorKind, FileInfo, Result, WriteHandle};
-use fsfast_engine::{CacheMode, FileReader, OpKind, ReaderConfig, Stats};
+use fsfast_engine::{BesideReader, CacheMode, FileReader, OpKind, ReaderConfig, Stats};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
@@ -369,6 +374,10 @@ pub struct RustReader {
     /// Where the next operation begins, if somebody sought since the last
     /// one ([`NOWHERE`] if not); see the module docs.
     sought: AtomicU64,
+    /// For reads that find the state in use (see the module docs), and the
+    /// [`fork_generation`] they work in: the handle may be bound to the
+    /// runtime of the process that opened it.
+    beside: Option<(BesideReader, u64)>,
     info: FileInfo,
     path: String,
     size: u64,
@@ -393,6 +402,7 @@ impl RustReader {
             knobs,
             size: reader.size(),
             cache_mode: reader.cache_mode(),
+            beside: reader.beside().map(|b| (b, fork_generation())),
             state: OwnedMutex::new(Some(ReaderState::new(reader, cfg))),
             sought: AtomicU64::new(NOWHERE),
             info,
@@ -518,6 +528,53 @@ impl RustReader {
         raise(py, r?)
     }
 
+    /// The reader to use, and where, if the state is busy when `len` bytes
+    /// at `start` are wanted. `None`: wait for the state, because the read
+    /// continues where the last one ended, or reaches the end of the file
+    /// (which may have moved since the file was opened).
+    fn beside(&self, start: Option<u64>, len: usize) -> Option<(&BesideReader, u64)> {
+        let (reader, generation) = self.beside.as_ref()?;
+        let at = start?;
+        let within = at.checked_add(len as u64)? <= self.size;
+        (within && len > 0 && *generation == fork_generation()).then_some((reader, at))
+    }
+
+    /// After a read of `n` bytes at `at` beside the state: the next
+    /// operation goes on at its end, or where it began if it failed, unless
+    /// a thread has sought since. (Not a plain store: this runs without the
+    /// interpreter, maybe between another thread's `seek` and `read`.)
+    fn moved_to(&self, at: u64, n: usize, read: &PyResult<Result<bool>>) {
+        let to = match read {
+            Ok(Ok(_)) => at + n as u64,
+            _ => at,
+        };
+        let _ = self
+            .sought
+            .compare_exchange(NOWHERE, to, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    /// Fill `dst` from `start`, for a detached caller: with the state, or
+    /// beside it when another thread is using it.
+    fn fill(&self, start: Option<u64>, dst: &mut [u8]) -> PyResult<Result<usize>> {
+        let slot = runtime();
+        let free = self.state.try_lock();
+        if free.is_none()
+            && let Some((reader, at)) = self.beside(start, dst.len())
+        {
+            let n = dst.len();
+            let r = drive(&slot, reader.read_into(at, dst));
+            if !matches!(r, Ok(Ok(false))) {
+                self.moved_to(at, n, &r);
+                return Ok(r?.map(|_| n));
+            }
+        }
+        let mut g = free.unwrap_or_else(|| self.state.lock());
+        match self.state_at_gated(&mut g, start) {
+            Ok(st) => drive(&slot, st.read_into(dst)),
+            Err(e) => Ok(Err(e)),
+        }
+    }
+
     /// One line (up to `limit` bytes), from buffered data when possible.
     fn line<'py>(&self, py: Python<'py>, limit: Option<usize>) -> PyResult<Bound<'py, PyBytes>> {
         let start = self.start()?;
@@ -541,16 +598,8 @@ impl RustReader {
         len: usize,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let (obj, mut buf) = zeroed_bytes(py, len)?;
-        let slot = runtime();
         let dst = buf.as_mut_slice();
-        let r: PyResult<Result<usize>> = py.detach(|| {
-            let mut g = self.state.lock();
-            match self.state_at_gated(&mut g, start) {
-                Ok(st) => drive(&slot, st.read_into(dst)),
-                Err(e) => Ok(Err(e)),
-            }
-        });
-        let got = raise(py, r?)?;
+        let got = raise(py, py.detach(|| self.fill(start, dst))?)?;
         self.stats.add_bytes_read(got as u64);
         if got == len {
             return Ok(obj);
@@ -597,7 +646,10 @@ impl RustReader {
         let n = opt_len(n);
         // Given to both steps below: another thread may read in between.
         let start = self.start()?;
-        let (pos, size) = if n.is_none() {
+        let beside = n.and_then(|n| self.beside(start, n));
+        let (pos, size) = if let Some((_, at)) = beside {
+            (at, self.size)
+        } else if n.is_none() {
             // To the end: a handle that is not pinned to the size seen at
             // open (a local file being appended to) is read to its current
             // end, like a Python file object. A no-op for other handles.
@@ -612,7 +664,9 @@ impl RustReader {
         };
         let avail = size.saturating_sub(pos);
         let len = n.map_or(avail, |n| (n as u64).min(avail));
-        if len >= DIRECT_READ_MIN as u64
+        // `read_direct` can read beside a busy state.
+        let busy = beside.is_some() && self.state.try_lock().is_none();
+        if (busy || len >= DIRECT_READ_MIN as u64)
             && let Ok(len) = usize::try_from(len)
         {
             return self.read_direct(py, start, len);
@@ -644,16 +698,8 @@ impl RustReader {
             }
         })?;
         let start = self.start()?;
-        let slot = runtime();
         let dst = target.as_mut_slice();
-        let r: PyResult<Result<usize>> = py.detach(|| {
-            let mut g = self.state.lock();
-            match self.state_at_gated(&mut g, start) {
-                Ok(st) => drive(&slot, st.read_into(dst)),
-                Err(e) => Ok(Err(e)),
-            }
-        });
-        let n = raise(py, r?)?;
+        let n = raise(py, py.detach(|| self.fill(start, dst))?)?;
         target.finish(py, n)?;
         self.stats.add_bytes_read(n as u64);
         Ok(n)
