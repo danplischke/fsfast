@@ -74,8 +74,11 @@ jobs:
           # Other people's data: smaller, and not more often than needed.
           - { name: public, targets: s3-public gcs-public, set: --set size=128M --set small_count=200 }
           - { name: s3-rtt20, targets: s3, net: rtt20-1g }
-          - { name: smb-rtt20, targets: smb, net: rtt20-1g }
-          - { name: sftp-rtt20, targets: sftp, net: rtt20-1g }
+          # Smaller: with the delay, the references need minutes per
+          # iteration at the full size (smbprotocol: 226 s for one listing of
+          # 10,000 entries) and the jobs ran into the time limit.
+          - { name: smb-rtt20, targets: smb, net: rtt20-1g, set: --set size=64M --set small_count=200 --set info_count=200 --set ls_entries=1000 }
+          - { name: sftp-rtt20, targets: sftp, net: rtt20-1g, set: --set size=64M --set small_count=200 --set info_count=200 --set ls_entries=1000 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
