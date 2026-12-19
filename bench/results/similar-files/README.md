@@ -1,7 +1,8 @@
 # Do the reads of one file predict those of a similar one?
 
-Step 0c of `docs/phases/learned-reads-plan.md`, 2026-12-19. **No.** The plan
-asks for at least 80 % of the bytes with at most 20 % fetched in vain.
+2026-12-19. **No.** The question was whether fsfast could remember where a
+program read in one file and fetch the same places of the next one early. We
+asked for at least 80 % of the bytes with at most 20 % fetched in vain.
 
 `layouts.py` writes down where the columns of Parquet files lie, `predict.py`
 guesses each file's reads from those of the file before it, for 24 choices of

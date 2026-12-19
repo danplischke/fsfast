@@ -6,7 +6,7 @@ For every file and the one before it: the pieces a program reads that wants
 some columns, and what each way of guessing would fetch, given the pieces of
 the earlier file, the sizes of both and what was read of this one so far. Prints
 how many of the bytes wanted were guessed and how many bytes were fetched in
-vain, per byte wanted. The plan asks for at least 80 % and at most 20 %.
+vain, per byte wanted. Worth it would be at least 80 % and at most 20 %.
 Standard library only.
 """
 
