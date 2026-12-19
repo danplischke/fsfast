@@ -47,6 +47,7 @@ class _Handler(BaseHTTPRequestHandler):
         with _State.lock:
             _State.in_flight += 1
             _State.max_in_flight = max(_State.max_in_flight, _State.in_flight)
+        last = b""
         try:
             if self.path.startswith("/slow"):
                 time.sleep(0.02)
@@ -66,10 +67,14 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(out)))
             self.end_headers()
             if not head:
-                self.wfile.write(out)
+                # The last byte goes out after the request is counted as
+                # done: the client may send its next one as soon as it has it.
+                last = out[-1:]
+                self.wfile.write(out[:-1])
         finally:
             with _State.lock:
                 _State.in_flight -= 1
+        self.wfile.write(last)
 
     def do_GET(self):  # noqa: N802
         self._serve(False)
