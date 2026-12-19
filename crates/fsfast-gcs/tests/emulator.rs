@@ -13,7 +13,7 @@
 mod common;
 
 use bytes::Bytes;
-use common::{destroy_bucket, endpoint, filesystem, skip, unique_bucket};
+use common::{destroy_bucket, endpoint, filesystem, is_bucket, new_root, skip, unique_bucket};
 use fsfast_core::{
     ByteRange, ErrorKind, FileSystem, FindOptions, ReadOptions, Value, WriteMode, WriteOptions,
 };
@@ -22,8 +22,7 @@ use fsfast_gcs::GCSFileSystem;
 async fn setup(tag: &str, extra: &[(&str, Value)]) -> Option<(GCSFileSystem, String)> {
     let ep = endpoint()?;
     let fs = filesystem(&ep, extra);
-    let b = unique_bucket(tag);
-    fs.mkdir(&b, false).await.unwrap();
+    let b = new_root(&fs, tag).await;
     Some((fs, b))
 }
 
@@ -104,7 +103,8 @@ async fn entries_have_gcsfs_keys() {
     assert!(d.is_dir());
     assert_eq!(d.name, format!("{b}/a"));
     assert_eq!(d.extra["storageClass"], Value::from("DIRECTORY"));
-    assert_eq!(d.extra["bucket"], Value::from(b.as_str()));
+    let (bucket, prefix) = b.split_once('/').unwrap_or((&b, ""));
+    assert_eq!(d.extra["bucket"], Value::from(bucket));
     // A directory marker counts as a directory.
     let m = fs.info(&format!("{b}/marker")).await.unwrap();
     assert!(m.is_dir());
@@ -112,7 +112,9 @@ async fn entries_have_gcsfs_keys() {
     let bi = fs.info(&b).await.unwrap();
     assert!(bi.is_dir());
     assert_eq!(bi.name, b);
-    assert_eq!(bi.extra["kind"], Value::from("storage#bucket"));
+    if is_bucket(&b) {
+        assert_eq!(bi.extra["kind"], Value::from("storage#bucket"));
+    }
 
     // ls: directories from prefixes, files with full resources, sorted.
     let ls = fs.ls(&b).await.unwrap();
@@ -173,9 +175,14 @@ async fn entries_have_gcsfs_keys() {
     if !names.contains(&format!("{b}/marker/")) {
         want.retain(|n| *n != format!("{b}/marker/"));
     }
+    if !is_bucket(&b) {
+        // gcsfs reports the directory searched, but never a bucket.
+        want.insert(0, b.clone());
+    }
     assert_eq!(names, want);
-    let ab = &all[1];
-    assert_eq!(ab.extra["Key"], Value::from("a/b"));
+    let ab = all.iter().find(|e| e.name == format!("{b}/a/b")).unwrap();
+    let key = format!("{prefix}/a/b");
+    assert_eq!(ab.extra["Key"], Value::from(key.trim_start_matches('/')));
     assert_eq!(ab.extra["StorageClass"], Value::from("DIRECTORY"));
     assert_eq!(ab.extra["Size"], Value::Int(0));
     let depth1 = fs
@@ -189,14 +196,15 @@ async fn entries_have_gcsfs_keys() {
         .await
         .unwrap();
     let names: Vec<_> = depth1.iter().map(|e| e.name.clone()).collect();
-    assert_eq!(
-        names,
-        vec![
-            format!("{b}/a"),
-            format!("{b}/marker"),
-            format!("{b}/top.bin")
-        ]
-    );
+    let mut want = vec![
+        format!("{b}/a"),
+        format!("{b}/marker"),
+        format!("{b}/top.bin"),
+    ];
+    if !is_bucket(&b) {
+        want.insert(0, b.clone());
+    }
+    assert_eq!(names, want);
     assert_eq!(
         fs.find(
             &b,
@@ -212,14 +220,16 @@ async fn entries_have_gcsfs_keys() {
     );
 
     // ls("") lists buckets as "bucket/".
-    let roots = fs.ls("").await.unwrap();
-    assert!(
-        roots
-            .iter()
-            .any(|e| e.name == format!("{b}/") && e.is_dir()),
-        "{roots:?}"
-    );
-    assert!(fs.buckets().await.unwrap().contains(&b));
+    if is_bucket(&b) {
+        let roots = fs.ls("").await.unwrap();
+        assert!(
+            roots
+                .iter()
+                .any(|e| e.name == format!("{b}/") && e.is_dir()),
+            "{roots:?}"
+        );
+        assert!(fs.buckets().await.unwrap().contains(&b));
+    }
 
     for missing in [
         format!("{b}/nope"),
@@ -247,6 +257,10 @@ async fn buckets_and_directories_behave_like_gcsfs() {
     let Some((fs, b)) = setup("dirs", &[]).await else {
         return skip("buckets_and_directories_behave_like_gcsfs");
     };
+    if !is_bucket(&b) {
+        eprintln!("skipping buckets_and_directories_behave_like_gcsfs: it makes buckets");
+        return;
+    }
     assert_eq!(
         fs.mkdir(&b, false).await.unwrap_err().kind(),
         ErrorKind::AlreadyExists
@@ -524,8 +538,7 @@ async fn copies_moves_and_compose() {
         Bytes::from_static(b"AAA")
     );
     // Across buckets.
-    let b2 = unique_bucket("cp2");
-    fs.mkdir(&b2, false).await.unwrap();
+    let b2 = new_root(&fs, "cp2").await;
     fs.cp_file(&format!("{b}/a"), &format!("{b2}/x"))
         .await
         .unwrap();
@@ -633,11 +646,13 @@ async fn odd_object_names_round_trip() {
     for n in names {
         fs.rm_file(&format!("{b}/{n}")).await.unwrap();
     }
-    assert_eq!(
-        fs.info(&format!("{b}/.")).await.unwrap_err().kind(),
-        ErrorKind::InvalidInput,
-        "'.' cannot be addressed"
-    );
+    // GCS has no object whose whole name is "."; below a prefix it may exist.
+    let dot = if is_bucket(&b) {
+        ErrorKind::InvalidInput
+    } else {
+        ErrorKind::NotFound
+    };
+    assert_eq!(fs.info(&format!("{b}/.")).await.unwrap_err().kind(), dot);
     destroy_bucket(&fs, &b).await;
 }
 

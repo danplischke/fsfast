@@ -1,5 +1,7 @@
 //! Integration tests against the local RustFS S3 server, including the
-//! fsfast-testkit conformance suite in a fresh bucket.
+//! fsfast-testkit conformance suite in a fresh bucket. With
+//! `FSFAST_TEST_S3_BUCKET` set, the same tests run in that bucket of the
+//! real S3 (`docs/dev/real-cloud-tests.md`).
 //!
 //! Gated on `FSFAST_TEST_S3_ENDPOINT`, `FSFAST_TEST_S3_KEY` and
 //! `FSFAST_TEST_S3_SECRET` (`eval "$(scripts/test-services.sh env)"`).
@@ -9,7 +11,7 @@ mod common;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use common::{destroy_bucket, filesystem, s3_env, skip, unique_bucket};
+use common::{destroy_bucket, filesystem, is_bucket, new_root, s3_env, skip};
 use fsfast_core::{
     ByteRange, ErrorKind, FileSystem, FindOptions, ReadOptions, Value, WriteMode, WriteOptions,
 };
@@ -21,8 +23,7 @@ async fn conformance_suite() {
         return skip("conformance_suite");
     };
     let fs = filesystem(&env, &[]);
-    let bucket = unique_bucket("conf");
-    fs.mkdir(&bucket, true).await.unwrap();
+    let bucket = new_root(&fs, &env, "conf").await;
     let dynfs: Arc<dyn FileSystem> = Arc::new(fs.clone());
     let report = assert_suite(
         dynfs,
@@ -40,19 +41,20 @@ async fn s3fs_directory_semantics() {
         return skip("s3fs_directory_semantics");
     };
     let fs = filesystem(&env, &[]);
-    let b = unique_bucket("dirs");
-    fs.mkdir(&b, true).await.unwrap();
+    let b = new_root(&fs, &env, "dirs").await;
     // mkdir of an existing bucket fails; below a bucket it is a no-op.
-    assert_eq!(
-        fs.mkdir(&b, true).await.unwrap_err().kind(),
-        ErrorKind::AlreadyExists
-    );
+    if is_bucket(&b) {
+        assert_eq!(
+            fs.mkdir(&b, true).await.unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        fs.makedirs(&b, true).await.unwrap();
+        assert_eq!(
+            fs.makedirs(&b, false).await.unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+    }
     fs.mkdir(&format!("{b}/x/y"), true).await.unwrap();
-    fs.makedirs(&b, true).await.unwrap();
-    assert_eq!(
-        fs.makedirs(&b, false).await.unwrap_err().kind(),
-        ErrorKind::AlreadyExists
-    );
 
     let w = WriteOptions::default();
     for (k, v) in [
@@ -85,7 +87,9 @@ async fn s3fs_directory_semantics() {
     assert!(e.is_dir());
     let bi = fs.info(&b).await.unwrap();
     assert!(bi.is_dir());
-    assert_eq!(bi.extra["VersionId"], Value::Null);
+    if is_bucket(&b) {
+        assert_eq!(bi.extra["VersionId"], Value::Null);
+    }
     assert_eq!(
         fs.info(&format!("{b}/nope")).await.unwrap_err().kind(),
         ErrorKind::NotFound
@@ -120,8 +124,10 @@ async fn s3fs_directory_semantics() {
         fs.ls(&format!("{b}/nope")).await.unwrap_err().kind(),
         ErrorKind::NotFound
     );
-    let buckets = names(fs.ls("").await.unwrap());
-    assert!(buckets.contains(&b));
+    if is_bucket(&b) {
+        let buckets = names(fs.ls("").await.unwrap());
+        assert!(buckets.contains(&b));
+    }
 
     let all = names(fs.find(&b, &FindOptions::default()).await.unwrap());
     assert_eq!(
@@ -144,18 +150,20 @@ async fn s3fs_directory_semantics() {
         .await
         .unwrap(),
     );
-    assert_eq!(
-        withdirs,
-        vec![
-            format!("{b}/a"),
-            format!("{b}/a/b"),
-            format!("{b}/a/b/c.txt"),
-            format!("{b}/a/x.txt"),
-            format!("{b}/emptydir"),
-            format!("{b}/emptydir/"),
-            format!("{b}/top.txt")
-        ]
-    );
+    let mut want = vec![
+        format!("{b}/a"),
+        format!("{b}/a/b"),
+        format!("{b}/a/b/c.txt"),
+        format!("{b}/a/x.txt"),
+        format!("{b}/emptydir"),
+        format!("{b}/emptydir/"),
+        format!("{b}/top.txt"),
+    ];
+    if !is_bucket(&b) {
+        // s3fs reports the directory searched, but never a bucket.
+        want.insert(0, b.clone());
+    }
+    assert_eq!(withdirs, want);
     let depth1 = names(
         fs.find(
             &b,
@@ -182,10 +190,12 @@ async fn s3fs_directory_semantics() {
     assert!(!fs.exists("fsfast-no-such-bucket-zz").await.unwrap());
 
     // rmdir: non-empty bucket, then emulated directory, then empty bucket.
-    assert_eq!(
-        fs.rmdir(&b).await.unwrap_err().kind(),
-        ErrorKind::DirectoryNotEmpty
-    );
+    if is_bucket(&b) {
+        assert_eq!(
+            fs.rmdir(&b).await.unwrap_err().kind(),
+            ErrorKind::DirectoryNotEmpty
+        );
+    }
     assert_eq!(
         fs.rmdir(&format!("{b}/a")).await.unwrap_err().kind(),
         ErrorKind::AlreadyExists
@@ -208,8 +218,7 @@ async fn reads_writes_and_copies() {
             ("copy_part_size", Value::Int(5 << 20)),
         ],
     );
-    let b = unique_bucket("rw");
-    fs.mkdir(&b, true).await.unwrap();
+    let b = new_root(&fs, &env, "rw").await;
     let big: Bytes = (0..(13u32 << 20))
         .map(|i| (i % 251) as u8)
         .collect::<Vec<_>>()
@@ -361,8 +370,7 @@ async fn copy_parts_are_pinned_to_the_source_version() {
         return skip("copy_parts_are_pinned_to_the_source_version");
     };
     let fs = filesystem(&env, &[]);
-    let b = unique_bucket("pin");
-    fs.mkdir(&b, true).await.unwrap();
+    let b = new_root(&fs, &env, "pin").await;
     let p = format!("{b}/obj");
     let w = WriteOptions::default();
     fs.pipe_file(&p, Bytes::from(vec![b'A'; 6 << 20]), &w)
