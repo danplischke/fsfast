@@ -434,6 +434,8 @@ async fn matches_fsspec() {
         );
         move || {
             Command::new(python)
+                // Names outside ASCII: Windows' default encoding is not UTF-8.
+                .args(["-X", "utf8"])
                 .arg(&script)
                 .arg(&input)
                 .arg(&output)

@@ -574,8 +574,19 @@ async fn write_modes_and_abort() {
             .await
             .unwrap_err()
             .kind(),
-        ErrorKind::AlreadyExists
+        // As Python's `open(directory, "xb")`.
+        if cfg!(windows) {
+            ErrorKind::PermissionDenied
+        } else {
+            ErrorKind::AlreadyExists
+        }
     );
+    // `pipe_file(mode="create")` finds the directory first, on every system.
+    let e = fs_
+        .pipe_file(&root, Bytes::from_static(b"x"), &wo(WriteMode::CreateNew))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::AlreadyExists);
     assert_eq!(
         fs_.open_write(&root, &WriteOptions::default())
             .await
@@ -873,6 +884,15 @@ async fn copy_move_put_get() {
     let e = fs_.mv_file(&format!("{root}/p"), &moved).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::AlreadyExists);
     assert_eq!(fs::read(&moved).unwrap(), data);
+    // Nor can anything move below one.
+    for src in ["p", "p/q/copy"] {
+        let e = fs_
+            .mv_file(&format!("{root}/{src}"), &format!("{moved}/child"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), THROUGH_A_FILE, "{src}");
+    }
+    assert!(Path::new(&format!("{root}/p/q/copy")).is_file());
     fs_.mv_file(&format!("{root}/p"), &format!("{root}/p2"))
         .await
         .unwrap();

@@ -4,6 +4,7 @@ Workflows live in `.github/workflows/`:
 
 * `ci.yml`: every push to `main`, every pull request, and manual runs.
 * `bench.yml`: nightly macro benchmarks, and manual runs with a choice of profile.
+* `windows-quick.yml`: the tests of one crate on Windows, started by hand.
 
 Helper files:
 
@@ -74,12 +75,13 @@ as a failed job without failing the workflow: that is the signal to bump.
 | linux-x86_64 | ubuntu-latest | x86_64, manylinux_2_28 | built in maturin-action's manylinux container |
 | linux-aarch64 | ubuntu-24.04-arm | aarch64, manylinux_2_28 | GitHub's native arm64 runner, so the wheel is tested on the machine that built it (no QEMU) |
 | macos-universal2 | macos-latest (arm64) | universal2-apple-darwin | one wheel for arm64 and x86_64; tested on arm64 |
-| windows-x64 | windows-latest | x64 | **best effort**: `continue-on-error`, so a failure is shown but does not fail the workflow |
+| windows-x64 | windows-latest | x64 | a failure fails the workflow, as on the other systems |
 
-Why Windows is best effort:
+What is special about Windows:
 
 * `aws-lc-sys` (rustls and russh go through aws-lc-rs) needs CMake and NASM there. The `prebuilt-nasm` feature, enabled through fsfast-gcs, covers NASM.
-* Only fsfast-local has Windows path handling with tests. SMB, SFTP and the object stores are platform-neutral Rust, but nothing has run them on Windows.
+* The service-backed tests (SMB, SFTP, the object stores) run on Linux only. On Windows and macOS `os-tests` runs all tests that need no service, with the comparisons against the installed reference implementations.
+* `scripts/gate.sh` checks the crates without C dependencies for Windows (`cargo check`, tests included) when a rustup toolchain has the target `x86_64-pc-windows-msvc`, and says so when it skips that.
 * Parts of `tests/python` assume POSIX (fork, FIFOs, `SIGALRM`); those tests are skipped where the feature does not exist (`hasattr(os, "fork")`, `hasattr(signal, "setitimer")`, ...). The async completion queue needs `loop.add_reader`, which the Proactor loop lacks: async calls fall back to `pyo3-async-runtimes` there.
 * fsfast-local mirrors what CPython itself returns on Windows, because fsspec's local filesystem is a thin layer over it: `info(path)` reads `ino`/`nlink` from the file (`os.stat`) while `ls`/`find` entries report 0 for both (`DirEntry.stat()` has neither), a symlink's mode keeps a directory's execute bits (`0o120777`), `destination` keeps the `\\?\` prefix of `os.readlink`, opening a directory as a file is `PermissionError` (Errno 13), and removing a directory symlink works (`os.remove`). Python tests that check a POSIX-only value branch on `os.name` (the stripped `C:/...` spelling of error filenames, `os.linesep` in text mode, names NTFS cannot store).
 * Unix-only Rust code is behind `cfg(unix)` with a Windows counterpart (local positional reads, `touch`, ssh-agent over the OpenSSH named pipe, Win32 error codes passed to Python as `OSError`'s `winerror`). Check it without a Windows machine with `cargo clippy -p fsfast-py --features extension-module --target x86_64-pc-windows-msvc -- -D warnings` (rustup target `x86_64-pc-windows-msvc`). The aws-lc C build cannot cross-compile from Linux; for a `check`/`clippy`, point `CC_x86_64_pc_windows_msvc` and `AR_x86_64_pc_windows_msvc` at stub scripts that just create their output files.
@@ -154,6 +156,16 @@ The benchmark workflow runs nightly and on demand. It takes two inputs: a profil
 4. Uploads the JSON as an artifact.
 
 Shared runners are noisy, so the comparison step is `continue-on-error`. It reports regressions without failing the workflow. docs/PLAN.md §8.3 asks for a hard gate on dedicated runners. To get one, point `runs-on` at a self-hosted runner and drop `continue-on-error`.
+
+## windows-quick.yml
+
+Runs the tests of one crate, or those whose name contains `filter`, on a Windows runner. Use it to try a change on real Windows without waiting for all of CI:
+
+```bash
+gh workflow run windows-quick.yml --ref <branch> -f crate=fsfast-local -f filter=rename
+```
+
+It fails when no test ran. It reads the build cache of `os-tests` and does not write it. A pull request that changes the workflow file runs it for `fsfast-local`. Microsoft's Windows container images are no alternative on macOS or Linux: they need a Windows host.
 
 ## The fsf CLI in CI
 

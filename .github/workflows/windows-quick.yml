@@ -1,0 +1,72 @@
+# The tests of one crate on Windows, without the rest of CI: for trying a
+# change on the real system (docs/dev/ci.md, "windows-quick.yml").
+#
+#   gh workflow run windows-quick.yml --ref <branch> -f crate=fsfast-local -f filter=rename
+name: Windows quick test
+
+on:
+  workflow_dispatch:
+    inputs:
+      crate:
+        description: Crate to test
+        required: true
+        default: fsfast-local
+      filter:
+        description: Only tests whose name contains this (empty = all)
+        required: false
+        default: ""
+  # A change of this file tries it out, with the defaults below.
+  pull_request:
+    paths: [.github/workflows/windows-quick.yml]
+
+run-name: Windows quick test (${{ inputs.crate || 'fsfast-local' }} ${{ inputs.filter }})
+
+permissions:
+  contents: read
+
+# The same as in ci.yml: the build cache depends on them.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  RUST_BACKTRACE: "1"
+
+jobs:
+  test:
+    name: one crate on Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: The pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: os-tests-windows-latest
+          save-if: false
+      - name: Python with the reference implementations
+        run: |
+          python -m pip install -r .github/requirements-test.txt
+          python -c 'import sys; print(f"PYO3_PYTHON={sys.executable}\nFSFAST_TEST_FSSPEC_PYTHON={sys.executable}")' >> "$GITHUB_ENV"
+      - name: cargo test
+        # Inputs only through the environment, never pasted into the script.
+        env:
+          CRATE: ${{ inputs.crate || 'fsfast-local' }}
+          FILTER: ${{ inputs.filter }}
+        run: |
+          set -o pipefail
+          args=(-p "$CRATE" --locked --no-fail-fast)
+          if [ -n "$FILTER" ]; then args+=(-- "$FILTER"); fi
+          cargo test "${args[@]}" 2>&1 | tee test.log
+          # A mistyped filter must not look like a success.
+          if ! grep -qE '^running [1-9]' test.log; then
+            echo "::error::no test ran"
+            exit 1
+          fi

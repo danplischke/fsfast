@@ -90,9 +90,8 @@ fn is_fifo(_m: &Metadata) -> bool {
 /// Open `dst` for writing in `mode` (`wb`: create or truncate, `xb`: create
 /// exclusively with `O_EXCL`, `ab`: create or append).
 ///
-/// Windows refuses `xb` on an existing directory with "access denied". That
-/// is reported as `AlreadyExists`, as on POSIX: it is what the caller of an
-/// exclusive creation asks about.
+/// An existing directory fails as in Python's `open()`: on Windows with
+/// "access denied" in every mode, `xb` included.
 pub(crate) fn open_for_write(dst: &Path, mode: WriteMode) -> io::Result<File> {
     let mut oo = OpenOptions::new();
     match mode {
@@ -100,17 +99,24 @@ pub(crate) fn open_for_write(dst: &Path, mode: WriteMode) -> io::Result<File> {
         WriteMode::CreateNew => oo.write(true).create_new(true),
         WriteMode::Append => oo.append(true).create(true),
     };
-    match oo.open(dst) {
-        Err(e)
-            if cfg!(windows)
-                && mode == WriteMode::CreateNew
-                && e.kind() == io::ErrorKind::PermissionDenied
-                && fs::symlink_metadata(dst).is_ok() =>
+    oo.open(dst)
+}
+
+/// [`open_for_write`] for operations that write a whole file (`pipe_file`,
+/// copies). fsspec's `pipe_file(mode="create")` asks whether the path exists
+/// before it opens it, so a directory is `AlreadyExists` on Windows too.
+pub(crate) fn open_for_whole_write(dst: &Path, mode: WriteMode) -> io::Result<File> {
+    open_for_write(dst, mode).map_err(|e| {
+        if cfg!(windows)
+            && mode == WriteMode::CreateNew
+            && e.kind() == io::ErrorKind::PermissionDenied
+            && fs::symlink_metadata(dst).is_ok()
         {
-            Err(io::Error::from(io::ErrorKind::AlreadyExists))
+            io::Error::from(io::ErrorKind::AlreadyExists)
+        } else {
+            e
         }
-        r => r,
-    }
+    })
 }
 
 /// `shutil.copyfile(src, dst)`: copy the content only (the destination gets
@@ -147,7 +153,7 @@ pub(crate) fn copy_file(src: &Path, dst: &Path, mode: WriteMode) -> io::Result<u
             )));
         }
     }
-    let mut writer = open_for_write(dst, mode)?;
+    let mut writer = open_for_whole_write(dst, mode)?;
     let original_len = if mode == WriteMode::Append {
         writer.metadata()?.len()
     } else {
@@ -442,6 +448,14 @@ pub(crate) fn rename_or_move(src: &Path, dst: &Path) -> io::Result<()> {
         {
             Err(dir_onto_file(dst))
         }
+        // Moving something below a file. The code Windows reports for that has
+        // no kind of its own; shutil.move's fallback (`os.mkdir` or `open` of
+        // the destination), whose error fsspec users see, fails with
+        // ERROR_PATH_NOT_FOUND.
+        #[cfg(windows)]
+        Err(_) if dst.parent().is_some_and(|p| p.is_file()) => Err(io::Error::from_raw_os_error(
+            windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND as i32,
+        )),
         r => r,
     }
 }

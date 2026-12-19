@@ -81,6 +81,10 @@ for line in open(sys.argv[2], encoding="utf-8"):
             # fsspec's pipe_file(mode="create") is a non-atomic exists() check
             # plus "wb" (it writes through a dangling symlink); fsfast's
             # CreateNew is atomic O_EXCL, which is fsspec's open(path, "xb").
+            # On a directory the two differ on Windows: PermissionError from
+            # open, FileExistsError from pipe_file.
+            if os.path.isdir(a[0]):
+                fs.pipe_file(a[0], b"y", mode="create")
             with fs.open(a[0], "xb") as fh:
                 fh.write(b"y")
             r = "ok"
@@ -401,6 +405,23 @@ fn build_tree(root: &Path) {
         symlink("a/b", root.join("dlink")).unwrap();
         symlink(root.join("gone"), root.join("broken")).unwrap();
     }
+    // NTFS updates a directory's times in the listing of its parent lazily,
+    // when a handle to the directory is closed. Setting them through a handle
+    // gets that done now, not between the listings that are compared.
+    #[cfg(windows)]
+    for dir in ["a/b/c", "a/b", "a", "empty"] {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(root.join(dir))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+    }
 }
 
 const NAMES: &[&str] = &[
@@ -509,6 +530,8 @@ fn run_python(python: &str, root: &Path, ops: &[String], exact: bool) -> Vec<Str
     std::fs::write(&script, SCRIPT).unwrap();
     std::fs::write(&ops_file, ops.join("\n") + "\n").unwrap();
     let out = Command::new(python)
+        // Names outside ASCII: Windows' default encoding is not UTF-8.
+        .args(["-X", "utf8"])
         .arg("-I")
         .arg(&script)
         .arg(root.to_str().unwrap())
@@ -530,7 +553,8 @@ fn run_python(python: &str, root: &Path, ops: &[String], exact: bool) -> Vec<Str
     lines
 }
 
-fn report(name: &str, ops: &[String], expected: &[String], got: &[String]) {
+/// The differences between the two results, empty if there are none.
+fn report(name: &str, ops: &[String], expected: &[String], got: &[String]) -> String {
     let mut msg = String::new();
     // The operations leading up to the first difference (state drifts show
     // up later than the operation that caused them).
@@ -544,16 +568,18 @@ fn report(name: &str, ops: &[String], expected: &[String], got: &[String]) {
     for ((op, want), have) in ops.iter().zip(expected).zip(got) {
         if want != have {
             count += 1;
-            if count <= 10 {
+            if count <= 40 {
                 let _ = writeln!(msg, "  op:     {op:?}\n  fsspec: {want}\n  fsfast: {have}");
             }
         }
     }
-    assert!(
-        count == 0,
+    if count == 0 {
+        return String::new();
+    }
+    format!(
         "{name}: {count} of {} results differ from fsspec:\n{msg}",
         ops.len()
-    );
+    )
 }
 
 fn python() -> Option<String> {
@@ -583,7 +609,8 @@ async fn read_only_results_are_identical_to_fsspec() {
     for op in &ops {
         got.push(run_rust(&fs, &root, true, op).await);
     }
-    report("read-only", &ops, &expected, &got);
+    let diff = report("read-only", &ops, &expected, &got);
+    assert!(diff.is_empty(), "{diff}");
 }
 
 #[tokio::test]
@@ -594,6 +621,8 @@ async fn random_mutations_behave_like_fsspec() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8);
+    // All seeds run before the test fails: one run shows every difference.
+    let mut diffs = String::new();
     for seed in 1..=seeds {
         let (dpy, drs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         build_tree(dpy.path());
@@ -606,6 +635,7 @@ async fn random_mutations_behave_like_fsspec() {
         for op in &ops {
             got.push(run_rust(&fs, &root, false, op).await);
         }
-        report(&format!("seed {seed}"), &ops, &expected, &got);
+        diffs += &report(&format!("seed {seed}"), &ops, &expected, &got);
     }
+    assert!(diffs.is_empty(), "{diffs}");
 }
