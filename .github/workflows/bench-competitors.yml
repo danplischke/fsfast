@@ -19,6 +19,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: bench-competitors-${{ github.ref }}
@@ -31,34 +32,7 @@ env:
   PROFILE: ${{ inputs.profile || 'default' }}
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: bench
-      - name: Build fsf and the Python package (release)
-        run: |
-          cargo build --release --locked -p fsfast-cli
-          python -m pip install -q maturin==1.16.0
-          maturin build --release --locked -m crates/fsfast-py/Cargo.toml -i python --compatibility linux -o dist
-          cp target/release/fsf dist/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bench-build
-          path: dist/
-
-  # pandas, pyarrow, DuckDB, dask and xarray on top of the filesystems.
   programs:
-    needs: build
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -66,8 +40,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: time, target: s3, net: rtt20-1g, args: --rounds 10 --programs pandas --impls "fsfast,native" }
-          - { name: record, target: s3, net: rtt20-1g, args: --record bench-results }
+          - { name: time-pandas, target: s3, net: rtt20-1g, args: "--rounds 10 --programs pandas --impls fsfast,native" }
+          - { name: time-duckdb, target: s3, net: rtt20-1g, args: "--rounds 10 --programs DuckDB --impls fsfast,native" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -77,6 +51,8 @@ jobs:
         with:
           name: bench-build
           path: dist
+          run-id: 50515159929
+          github-token: ${{ github.token }}
       - name: Install fsfast, the references and the programs
         run: |
           python -m pip install -q -r .github/requirements-test.txt -r bench/requirements-programs.txt dist/*.whl
@@ -111,20 +87,3 @@ jobs:
           path: bench-results/
 
 
-  layouts:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - run: |
-          python -m pip install -q pyarrow==26.0.1 numpy==2.5.5
-          mkdir bench-results
-          python bench/results/learned-reads/layouts.py made bench-results/made.json
-          python bench/results/learned-reads/predict.py bench-results/made.json | tee -a "$GITHUB_STEP_SUMMARY" bench-results/predict.md
-      - uses: actions/upload-artifact@v4
-        with:
-          name: layouts
-          path: bench-results/
