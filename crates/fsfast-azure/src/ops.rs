@@ -787,6 +787,9 @@ impl AzureBlobFileSystem {
         if s.container == d.container && s.blob == d.blob && s.version_id == d.version_id {
             return Ok(());
         }
+        // Before anything is copied: deleting the source would be refused.
+        crate::client::check_kept_name(&self.sh.client.blob_url(s.container, s.blob))
+            .map_err(|e| e.with_path(s.full()))?;
         if self.sh.cfg.hns && !s.blob.is_empty() && !d.blob.is_empty() && s.version_id.is_none() {
             let req = self.dfs_rename_request(&s, &d)?;
             match self.sh.client.send_headers(req).await {

@@ -102,7 +102,13 @@ impl Client {
         };
         let parsed = Url::parse(&full)
             .map_err(|e| Error::invalid_input(format!("invalid URL {full:?}: {e}")))?;
-        check_url_path(url, &parsed).map_err(|e| {
+        let mut checked = check_url_path(url, &parsed);
+        // Reads of such a name work as in adlfs: the service finds the blob
+        // it stored when the same name was written.
+        if !matches!(method, Method::GET | Method::HEAD) {
+            checked = checked.and_then(|()| check_kept_name(url));
+        }
+        checked.map_err(|e| {
             let rel = url.strip_prefix(self.endpoint.as_str()).unwrap_or(url);
             e.with_path(crate::path::unquote(rel.trim_start_matches('/')).into_owned())
         })?;
@@ -188,6 +194,22 @@ pub(crate) fn check_url_path(url: &str, parsed: &Url) -> Result<()> {
     )))
 }
 
+/// Fail for a name the service would change. It drops dots at the end of
+/// every path segment (`report.` is stored as `report`, `v1./a` as `v1/a`)
+/// and turns `\\` into `/`, however they are escaped, so writing or deleting
+/// such a name would hit another blob. (Azurite keeps the dots.)
+pub(crate) fn check_kept_name(url: &str) -> Result<()> {
+    let raw = raw_path(url);
+    if !raw.contains("%5C") && raw.split('/').all(|s| !s.ends_with('.')) {
+        return Ok(());
+    }
+    Err(Error::invalid_input(format!(
+        "Azure would store this under another name (it drops '.' at the end of a path segment \
+         and turns '\\' into '/'): {}",
+        crate::path::unquote(raw)
+    )))
+}
+
 /// [`check_url_path`] for a URL that is not sent as the request target
 /// (a copy source).
 pub(crate) fn check_url(url: &str) -> Result<()> {
@@ -246,6 +268,18 @@ mod tests {
         ] {
             let e = check_url(bad).unwrap_err();
             assert_eq!(e.kind(), fsfast_core::ErrorKind::InvalidInput, "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_the_service_changes_are_detected() {
+        for ok in ["a", ".a", "a.b/..c", "a//b"] {
+            let url = format!("http://h.:1/acct/c/{}", quote(ok, true));
+            check_kept_name(&url).unwrap();
+        }
+        for bad in ["a.", "a..", "a./b", "a/...", "a\\b"] {
+            let url = format!("http://h/acct/c/{}", quote(bad, true));
+            assert!(check_kept_name(&url).is_err(), "{bad}");
         }
     }
 }

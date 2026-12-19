@@ -71,7 +71,7 @@ async fn dot_segments_are_rejected() {
         assert_eq!(e.kind(), ErrorKind::InvalidInput, "{name}: {e}");
     }
     // Dots inside names are fine.
-    for name in ["dots..", "..x", "a/.hidden", "a/...", "b./c"] {
+    for name in ["..x", "a/.hidden", "b.b/c"] {
         let p = format!("{c}/{name}");
         fs.pipe_file(&p, Bytes::from_static(b"ok"), &WriteOptions::default())
             .await
@@ -80,7 +80,46 @@ async fn dot_segments_are_rejected() {
     }
     let all = fs.find(&c, &FindOptions::default()).await.unwrap();
     let names: Vec<_> = all.iter().map(|i| i.name.as_str()).collect();
-    assert_eq!(names.len(), 5, "nothing written elsewhere: {names:?}");
+    assert_eq!(names.len(), 3, "nothing written elsewhere: {names:?}");
+    destroy_container(&fs, &c).await;
+}
+
+/// The service stores `report.` as `report` and `v1./a` as `v1/a`, and turns
+/// `\\` into `/` (seen on the real service; Azurite keeps the dots): what
+/// would change or delete the other blob fails instead.
+// spec: none
+// Observed on Azure Blob Storage, 2026-12-19 (docs/dev/real-cloud-tests.md).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn names_the_service_would_change_are_not_written() {
+    let (_cs, fs, c) = setup!("kept");
+    let w = WriteOptions::default();
+    let invalid = |r: fsfast_core::Result<()>, what: &str| {
+        assert_eq!(r.unwrap_err().kind(), ErrorKind::InvalidInput, "{what}");
+    };
+    for (name, hit) in [("report.", "report"), ("v1./a", "v1/a"), ("b\\c", "b/c")] {
+        let (p, hit) = (format!("{c}/{name}"), format!("{c}/{hit}"));
+        fs.pipe_file(&hit, Bytes::from_static(b"keep"), &w)
+            .await
+            .unwrap();
+        invalid(
+            fs.pipe_file(&p, Bytes::from_static(b"x"), &w)
+                .await
+                .map(drop),
+            name,
+        );
+        invalid(fs.cp_file(&hit, &p).await, name);
+        invalid(fs.mv_file(&hit, &p).await, name);
+        invalid(fs.mv_file(&p, &format!("{c}/moved")).await, name);
+        invalid(fs.rm_file(&p).await, name);
+        assert_eq!(fs.cat_file(&hit, ByteRange::Full).await.unwrap(), "keep");
+    }
+    // Other names in the same call are still deleted.
+    let both = [format!("{c}/report"), format!("{c}/v1./a")];
+    let mut r = fs.rm_files(&both).await;
+    invalid(r.remove(1), "v1./a in a batch");
+    r.remove(0).unwrap();
+    let left = fs.find(&c, &FindOptions::default()).await.unwrap();
+    assert_eq!(left.len(), 2, "{left:?}");
     destroy_container(&fs, &c).await;
 }
 
