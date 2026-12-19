@@ -227,11 +227,11 @@ fn compression_size_guard() {
     kani::cover!(chained);
 }
 
-/// V-KANI-SMB-001: the up-front output reservation in `decompress` never
-/// exceeds the announced size, and unless a payload is Pattern_V1 (whose
-/// output is its repetition count) it never exceeds the bytes actually on
-/// the wire, for any `OriginalCompressedSegmentSize` (fully symbolic: the
-/// reservation is computed without allocating, so no size bound is needed).
+/// V-KANI-SMB-001: `decompress` reserves memory only when the sizes agree:
+/// then it is the announced size, within the frame limit, and unless a
+/// payload is Pattern_V1 (whose output is its repetition count) no more than
+/// the bytes actually on the wire, for any `OriginalCompressedSegmentSize`
+/// (fully symbolic: the size is checked without allocating).
 #[kani::proof]
 #[kani::unwind(4)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
@@ -259,8 +259,11 @@ fn compression_reservation_bounded() {
             compressed: super::any_bytes::<8>(),
         }
     };
-    let cap = t.initial_capacity();
-    assert!(cap <= size as usize);
+    let checked = t.checked_size();
+    kani::cover!(checked.is_err());
+    kani::cover!(checked.is_ok());
+    let Ok(cap) = checked else { return };
+    assert!(cap == size as usize && cap <= MAX_TRANSPORT_FRAME_LEN);
     let (has_pattern, wire_len) = match &t {
         CompressionTransform::Chained { payloads, .. } => (
             payloads
@@ -281,5 +284,5 @@ fn compression_reservation_bounded() {
     if !has_pattern {
         assert!(cap <= wire_len);
     }
-    kani::cover!(size as usize > MAX_TRANSPORT_FRAME_LEN && cap < 16);
+    kani::cover!(has_pattern && cap > wire_len);
 }

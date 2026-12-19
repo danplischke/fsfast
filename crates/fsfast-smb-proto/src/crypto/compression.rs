@@ -59,6 +59,36 @@ fn has_original_size(alg: CompressionAlgorithm) -> bool {
     )
 }
 
+/// The pattern byte and the repetition count of a `Pattern_V1` payload.
+fn pattern_v1(data: &[u8]) -> Result<(u8, usize)> {
+    let mut r = Reader::new(data, "Pattern_V1 payload");
+    let pattern = r.u8()?;
+    r.skip(3)?;
+    Ok((pattern, r.u32()? as usize))
+}
+
+/// How many bytes a payload decompresses to.
+fn produced(alg: CompressionAlgorithm, data: &[u8]) -> Result<usize> {
+    match alg {
+        CompressionAlgorithm::NONE => Ok(data.len()),
+        CompressionAlgorithm::PATTERN_V1 => Ok(pattern_v1(data)?.1),
+        _ => Err(ProtoError::Unsupported(
+            "SMB compression algorithm (MS-XCA) not implemented",
+        )),
+    }
+}
+
+/// Decompress one payload that [`produced`] has accepted.
+fn append(alg: CompressionAlgorithm, data: &[u8], out: &mut BytesMut) -> Result<()> {
+    if alg == CompressionAlgorithm::PATTERN_V1 {
+        let (pattern, repetitions) = pattern_v1(data)?;
+        out.put_bytes(pattern, repetitions);
+    } else {
+        out.put_slice(data);
+    }
+    Ok(())
+}
+
 impl CompressionTransform {
     /// Parse a frame that starts with `0xFC 'SMB'`.
     pub fn parse(frame: &Bytes) -> Result<Self> {
@@ -128,23 +158,20 @@ impl CompressionTransform {
         }
     }
 
-    /// Bytes to reserve up front for the decompressed output: the announced
-    /// size, capped by what the payloads can produce (their length for
-    /// `NONE` and unsupported algorithms, the repetition count for
-    /// `Pattern_V1`). A valid message still gets exactly one allocation of
-    /// the full size, while a tiny frame announcing a huge size cannot make
-    /// the client reserve memory it never fills (V-KANI-SMB-001).
-    pub(crate) fn initial_capacity(&self) -> usize {
-        fn produced(alg: CompressionAlgorithm, data: &[u8]) -> usize {
-            if alg == CompressionAlgorithm::PATTERN_V1 {
-                // Malformed payloads fail in `decompress`; count nothing.
-                data.get(4..8)
-                    .map_or(0, |r| u32::from_le_bytes([r[0], r[1], r[2], r[3]]) as usize)
-            } else {
-                data.len()
-            }
+    /// The size of the decompressed output, checked without allocating: what
+    /// the payloads produce must add up to the announced size. A frame whose
+    /// sizes disagree is refused here, so a tiny one cannot make the client
+    /// reserve or fill memory for nothing (V-KANI-SMB-001, F-fuzz-007).
+    pub(crate) fn checked_size(&self) -> Result<usize> {
+        const W: &str = "compressed message";
+        let size = self.original_size() as usize;
+        if size > crate::framing::MAX_TRANSPORT_FRAME_LEN {
+            return Err(ProtoError::malformed(
+                W,
+                "decompressed size exceeds the frame limit",
+            ));
         }
-        let bound = match self {
+        let total = match self {
             CompressionTransform::Unchained {
                 algorithm,
                 uncompressed,
@@ -152,56 +179,28 @@ impl CompressionTransform {
                 ..
             } => uncompressed
                 .len()
-                .saturating_add(produced(*algorithm, compressed)),
+                .saturating_add(produced(*algorithm, compressed)?),
             CompressionTransform::Chained { payloads, .. } => {
-                payloads.iter().fold(0usize, |acc, p| {
-                    acc.saturating_add(produced(p.algorithm, &p.data))
-                })
+                let mut total = 0usize;
+                for p in payloads {
+                    total = total.saturating_add(produced(p.algorithm, &p.data)?);
+                }
+                total
             }
         };
-        (self.original_size() as usize).min(bound)
+        if total != size {
+            return Err(ProtoError::malformed(
+                W,
+                "decompressed size does not match the header",
+            ));
+        }
+        Ok(size)
     }
 
     /// Decompress into a new buffer. Supports `NONE` and `Pattern_V1`;
     /// other algorithms fail with [`ProtoError::Unsupported`].
     pub fn decompress(&self) -> Result<BytesMut> {
-        const W: &str = "compressed message";
-        let size = self.original_size() as usize;
-        // Bound the allocation by the protocol's frame limit.
-        if size > crate::framing::MAX_TRANSPORT_FRAME_LEN {
-            return Err(ProtoError::malformed(
-                W,
-                "decompressed size exceeds the frame limit",
-            ));
-        }
-        let mut out = BytesMut::with_capacity(self.initial_capacity());
-        let append = |alg: CompressionAlgorithm, data: &[u8], out: &mut BytesMut| -> Result<()> {
-            match alg {
-                CompressionAlgorithm::NONE => out.put_slice(data),
-                CompressionAlgorithm::PATTERN_V1 => {
-                    let mut r = Reader::new(data, "Pattern_V1 payload");
-                    let pattern = r.u8()?;
-                    r.skip(3)?;
-                    let reps = r.u32()? as usize;
-                    if out.len().saturating_add(reps) > size {
-                        return Err(ProtoError::malformed(
-                            W,
-                            "pattern exceeds the original size",
-                        ));
-                    }
-                    out.put_bytes(pattern, reps);
-                }
-                _ => {
-                    return Err(ProtoError::Unsupported(
-                        "SMB compression algorithm (MS-XCA) not implemented",
-                    ));
-                }
-            }
-            if out.len() > size {
-                return Err(ProtoError::malformed(W, "data exceeds the original size"));
-            }
-            Ok(())
-        };
+        let mut out = BytesMut::with_capacity(self.checked_size()?);
         match self {
             CompressionTransform::Unchained {
                 algorithm,
@@ -209,7 +208,7 @@ impl CompressionTransform {
                 compressed,
                 ..
             } => {
-                append(CompressionAlgorithm::NONE, uncompressed, &mut out)?;
+                out.put_slice(uncompressed);
                 append(*algorithm, compressed, &mut out)?;
             }
             CompressionTransform::Chained { payloads, .. } => {
@@ -217,12 +216,6 @@ impl CompressionTransform {
                     append(p.algorithm, &p.data, &mut out)?;
                 }
             }
-        }
-        if out.len() != size {
-            return Err(ProtoError::malformed(
-                W,
-                "decompressed size does not match the header",
-            ));
         }
         Ok(out)
     }
@@ -398,7 +391,7 @@ mod tests {
         unchained.encode(&mut frame).unwrap();
         assert_eq!(frame.len(), 24);
         let t = CompressionTransform::parse(&frame.freeze()).unwrap();
-        assert!(t.initial_capacity() <= 8, "{}", t.initial_capacity());
+        assert!(t.checked_size().is_err());
         assert!(t.decompress().is_err());
 
         // Chained NONE payloads: bounded by their total length.
@@ -411,7 +404,7 @@ mod tests {
                 data: Bytes::from_static(b"xyz"),
             }],
         };
-        assert!(chained.initial_capacity() <= 3);
+        assert!(chained.checked_size().is_err());
         assert!(chained.decompress().is_err());
 
         // Valid messages still reserve exactly once: a pattern expanding to
@@ -433,7 +426,19 @@ mod tests {
                 },
             ],
         };
-        assert_eq!(pattern.initial_capacity(), 1002);
+        assert_eq!(pattern.checked_size(), Ok(1002));
         assert_eq!(pattern.decompress().unwrap().len(), 1002);
+
+        // F-fuzz-007: patterns longer and shorter than the announced size.
+        for repetitions in [u32::MAX, size - 1] {
+            let t = CompressionTransform::Unchained {
+                original_compressed_segment_size: size,
+                algorithm: CompressionAlgorithm::PATTERN_V1,
+                uncompressed: Bytes::new(),
+                compressed: pattern_v1_payload(1, repetitions),
+            };
+            assert!(t.checked_size().is_err());
+            assert!(t.decompress().is_err());
+        }
     }
 }
