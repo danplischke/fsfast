@@ -237,7 +237,7 @@ class FsfastFile(io.RawIOBase):
         """The file's info dict (observed at open in read mode)."""
         if self._details is None:
             if self._reader is not None:
-                self._details = self._reader.info()
+                self._details = self.fs._fix(self._reader.info())
             else:
                 self._details = self.fs.info(self.path)
         return self._details

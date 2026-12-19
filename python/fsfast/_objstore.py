@@ -144,11 +144,6 @@ class ObjectStoreFileSystem(FsfastFileSystem):
             len(out) == 1 and out[0]["type"] != "directory" and out[0]["name"].rstrip("/") == path
         )
 
-    def _fix(self, entry: dict[str, Any]) -> dict[str, Any]:
-        """Adjust one info dict from Rust to the reference's exact value
-        types (hook; identity by default)."""
-        return entry
-
     def _fix_all(self, entries: Any) -> Any:
         if type(self)._fix is ObjectStoreFileSystem._fix:
             return entries

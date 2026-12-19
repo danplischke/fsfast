@@ -382,6 +382,11 @@ class FsfastFileSystem(AsyncFileSystem):
     # ------------------------------------------------------------------
     # metadata
 
+    def _fix(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """Adjust one info dict from Rust to the reference's exact value
+        types (hook; identity by default)."""
+        return entry
+
     def info(self, path: Any, **kwargs: Any) -> dict[str, Any]:
         return self._rfs.info(self._strip(path))
 
