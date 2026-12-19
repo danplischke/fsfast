@@ -102,7 +102,9 @@ jobs:
           bin=$(cargo test -p fsfast-chaos --test chaos --locked --no-run --message-format=json |
             jq -r 'select(.reason == "compiler-artifact" and .target.name == "chaos" and .executable != null) | .executable')
           test -x "$bin"
-          sudo -E "$bin" "chaos_${{ matrix.backend }}" --exact --nocapture 2>&1 | tee chaos.log
+          # sudo drops the environment, and not every sudo has -E.
+          mapfile -t vars < <(env | grep -E '^(FSFAST_[A-Z0-9_]+|GITHUB_[A-Z_]+|PATH|HOME|CARGO_HOME|RUST_BACKTRACE|NO_PROXY|no_proxy)=')
+          sudo env "${vars[@]}" "$bin" "chaos_${{ matrix.backend }}" --exact --nocapture 2>&1 | tee chaos.log
           status=${PIPESTATUS[0]}
           {
             echo "### chaos ${{ matrix.backend }}"
