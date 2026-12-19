@@ -17,6 +17,7 @@ http.read_range.small.requests	1	requests	read_range of 990 bytes: one GET, no H
 http.open_read.known.requests	0	requests	open_read with ReadOptions::known carrying a strong ETag (fsfast-http tests/http.rs)
 http.read_range.full.wire_bytes_per_1000	1000	bytes per 1000 delivered	bytes asked for in Range headers when reading a whole 3 MiB file in 256 KiB parts (fsfast-http tests/http.rs)
 engine.read_parallel_into.native_8x1mib.allocations	27	allocations	read_parallel_into of 8 parts of 1 MiB, 4 at a time, through a handle that fills caller memory: 3 per part (the part's future, the handle's boxed future, its queue node) plus 3 (fsfast-engine tests/alloc_ledger.rs)
+engine.reader.2_columns_of_12_groups.requests	24	requests	24 reads that jump in a pattern, 20 of them fetched ahead: one request a read, none in vain (fsfast-engine src/reader/tests.rs)
 local.read_at_into.small.pool_dispatches	0	thread hops	read_at_into of 4 KiB polled with inline blocking allowed: one pread into the destination on the calling thread (fsfast-local tests/inline_blocking.rs)
 ftp.connect.plain.commands	4	commands	a new control connection, plain FTP: USER PASS FEAT TYPE (fsfast-ftp tests/control.rs)
 ftp.connect.plain.opts_mlst.commands	5	commands	the same on a server that withholds type, size or modify from MLSD: one OPTS MLST more (fsfast-ftp tests/control.rs)

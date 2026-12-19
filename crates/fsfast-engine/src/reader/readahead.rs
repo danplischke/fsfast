@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use fsfast_core::Result;
+use tokio::time::Instant;
 
+use super::jumps::JumpAhead;
 use super::{Ctx, Fetch};
 use crate::sm::readahead::{RaWindow, WindowSet, plan_chunk};
 use crate::tune::signals::ReadaheadStats;
@@ -20,6 +22,8 @@ pub(super) struct Readahead {
     /// Window size, end of the previous read and bytes consumed since the
     /// window grew (`sm/readahead.rs`).
     win: RaWindow,
+    /// Requests ahead of reads that jump.
+    jumps: JumpAhead,
     /// Counters for `stats()["readahead"]` (observation only).
     stats: Option<Arc<ReadaheadStats>>,
 }
@@ -29,6 +33,7 @@ impl Readahead {
         Readahead {
             chunks: VecDeque::new(),
             win: RaWindow::new(min_window, max_window),
+            jumps: JumpAhead::default(),
             stats: None,
         }
     }
@@ -45,6 +50,7 @@ impl Readahead {
 
     pub(super) fn clear(&mut self) {
         self.chunks.clear();
+        self.jumps.clear(self.stats.as_deref());
     }
 
     /// Drop every chunk; the bytes beyond `consumed` (the end of the last
@@ -107,6 +113,11 @@ impl Readahead {
         if let Some(st) = &self.stats {
             st.add_miss();
         }
+        self.miss(pos, n);
+    }
+
+    /// The read at `pos` is not in the chunks.
+    fn miss(&mut self, pos: u64, n: usize) {
         self.drop_chunks();
         let set = self.win.on_miss(pos, n);
         self.note_set(set);
@@ -115,6 +126,22 @@ impl Readahead {
         {
             tracing::trace!(pos, window = s.to, "readahead: sequential access detected");
         }
+    }
+
+    /// The data of a read that jumps to `pos`, if it was fetched ahead.
+    async fn jump(&mut self, ctx: &Ctx, pos: u64, n: usize) -> Option<Bytes> {
+        let sequential = self.covers(pos) || self.win.last_end() == Some(pos);
+        if sequential || !JumpAhead::applies(ctx, n) {
+            return None;
+        }
+        let most = self.win.max_window();
+        let stats = self.stats.as_deref();
+        let data = self.jumps.read(ctx, pos, n, most, stats).await?;
+        if let Some(stats) = stats {
+            stats.add_hit();
+        }
+        self.miss(pos, n);
+        Some(data)
     }
 
     /// Extend the pipeline from its end (or `from` if empty): chunks below
@@ -204,6 +231,13 @@ impl Readahead {
         Ok(done)
     }
 
+    /// A direct fetch of `n` bytes that began at `begin` is done.
+    fn fetched(&mut self, ctx: &Ctx, n: usize, begin: Instant) {
+        if JumpAhead::applies(ctx, n) {
+            self.jumps.took(begin.elapsed());
+        }
+    }
+
     async fn fill(&mut self, ctx: &Ctx, pos: u64, dst: &mut [u8]) -> Result<()> {
         let mut done = 0;
         loop {
@@ -217,13 +251,21 @@ impl Readahead {
             if self.win.window() == 0 || ctx.is_large(rest.len()) {
                 // Random access, or too large to be worth staging: fetch
                 // directly (in parallel parts when large).
-                return ctx.fetch_into(cursor, rest).await;
+                let (n, begin) = (rest.len(), Instant::now());
+                ctx.fetch_into(cursor, rest).await?;
+                self.fetched(ctx, n, begin);
+                return Ok(());
             }
             self.issue(ctx, cursor, cursor + rest.len() as u64);
         }
     }
 
     pub(super) async fn read_into(&mut self, ctx: &Ctx, pos: u64, dst: &mut [u8]) -> Result<()> {
+        if let Some(data) = self.jump(ctx, pos, dst.len()).await {
+            dst.copy_from_slice(&data);
+            self.after_read(ctx, pos + dst.len() as u64, dst.len() as u64);
+            return Ok(());
+        }
         self.observe(pos, dst.len());
         if let Err(e) = self.fill(ctx, pos, dst).await {
             self.chunks.clear();
@@ -247,11 +289,17 @@ impl Readahead {
     }
 
     async fn read_bytes_inner(&mut self, ctx: &Ctx, pos: u64, n: usize) -> Result<Bytes> {
+        if let Some(data) = self.jump(ctx, pos, n).await {
+            return Ok(data);
+        }
         self.observe(pos, n);
         if self.chunks.is_empty() {
             if self.win.window() == 0 || ctx.is_large(n) {
                 // Direct fetch; the backend's buffer is returned as-is.
-                return ctx.fetch(pos, n).await;
+                let begin = Instant::now();
+                let data = ctx.fetch(pos, n).await?;
+                self.fetched(ctx, n, begin);
+                return Ok(data);
             }
             self.issue(ctx, pos, pos + n as u64);
         }

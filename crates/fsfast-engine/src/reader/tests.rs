@@ -1607,3 +1607,149 @@ proptest! {
         prop_assert_eq!(&without.1, &unset.1);
     }
 }
+
+// ---- reads that jump in a pattern -----------------------------------------
+
+const KIB: usize = 1 << 10;
+
+/// A table of 12 groups of rows: two columns of 20 KiB, the second one 70 KiB
+/// after the first, every 200 KiB; the sizes differ a little. (A first read at
+/// 0 would count as sequential.)
+fn columns() -> Vec<(u64, usize)> {
+    let piece = |n: usize| {
+        let wobble = (n * 37) % 100;
+        let start = 5 * KIB + n / 2 * 200 * KIB + n % 2 * 70 * KIB + wobble;
+        (start as u64, 20 * KIB + wobble)
+    };
+    (0..24).map(piece).collect()
+}
+
+fn jumper(latency: Duration, budget: &MemoryBudget) -> (Arc<MemReadHandle>, FileReader) {
+    let m = MemReadHandle::new(pattern(2400 * KIB)).with_latency(latency, Duration::ZERO);
+    let m = Arc::new(m);
+    let cfg = ReaderConfig {
+        request_size: Some(64 * KIB),
+        concurrency: Some(8),
+        budget: Some(budget.clone()),
+        ..ReaderConfig::default()
+    };
+    let r = FileReader::new(m.clone(), cfg);
+    (m, r)
+}
+
+async fn read_all(r: &mut FileReader, m: &MemReadHandle, reads: &[(u64, usize)]) {
+    for (n, &(start, len)) in reads.iter().enumerate() {
+        r.seek(SeekFrom::Start(start)).unwrap();
+        let data = if n % 2 == 0 {
+            r.read(Some(len)).await.unwrap()
+        } else {
+            let mut buf = vec![0; len];
+            assert_eq!(r.read_into(&mut buf).await.unwrap(), len);
+            buf.into()
+        };
+        let start = start as usize;
+        assert_eq!(data, m.data().slice(start..start + len), "read {n}");
+    }
+}
+
+const TRIP: Duration = Duration::from_millis(30);
+
+#[tokio::test(start_paused = true)]
+async fn columns_are_fetched_ahead() {
+    let budget = MemoryBudget::new(64 << 20);
+    let (m, mut r) = jumper(TRIP, &budget);
+    let stats = Arc::new(crate::tune::signals::ReadaheadStats::default());
+    r.set_readahead_stats(stats.clone());
+    let begin = tokio::time::Instant::now();
+    read_all(&mut r, &m, &columns()).await;
+    // Four reads one after another, then the other 20 in a few round trips.
+    let trips = begin.elapsed().as_millis() / TRIP.as_millis();
+    assert!(trips <= 8, "{trips} round trips");
+    // Nothing is fetched twice or in vain.
+    fsfast_testkit::ledger::gate(
+        "engine.reader.2_columns_of_12_groups.requests",
+        m.requests(),
+    );
+    let stats = stats.snapshot();
+    assert_eq!((stats.hits, stats.misses), (20, 4));
+    assert_eq!(stats.bytes_wasted, 0);
+    r.close().await.unwrap();
+    settle().await;
+    assert_eq!(budget.in_use(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_columns_may_come_in_any_order() {
+    let budget = MemoryBudget::new(64 << 20);
+    for seed in 0..50 {
+        let (m, mut r) = jumper(TRIP, &budget);
+        let mut reads = columns();
+        // As threads take turns: every read up to four places off.
+        let mut rng = fastrand::Rng::with_seed(seed);
+        for n in 0..reads.len() {
+            let other = (n + rng.usize(0..4)).min(reads.len() - 1);
+            reads.swap(n, other);
+        }
+        read_all(&mut r, &m, &reads).await;
+        assert!(m.requests() <= 2 * 24, "{} requests", m.requests());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fast_reads_are_not_fetched_ahead() {
+    let budget = MemoryBudget::new(64 << 20);
+    let (m, mut r) = jumper(Duration::ZERO, &budget);
+    read_all(&mut r, &m, &columns()).await;
+    assert_eq!((m.requests(), m.max_in_flight()), (24, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn scattered_reads_are_not_fetched_ahead() {
+    let budget = MemoryBudget::new(64 << 20);
+    let (m, mut r) = jumper(TRIP, &budget);
+    let mut rng = fastrand::Rng::with_seed(1);
+    let reads: Vec<_> = (0..500)
+        .map(|_| (rng.u64(0..2300 * KIB as u64), 20 * KIB))
+        .collect();
+    read_all(&mut r, &m, &reads).await;
+    // Chance may look like a pattern in a file this small, but not often.
+    assert!(m.requests() <= 520, "{} requests", m.requests());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pattern_that_ends_costs_little() {
+    let budget = MemoryBudget::new(64 << 20);
+    let (m, mut r) = jumper(TRIP, &budget);
+    let mut reads = columns();
+    reads.truncate(4);
+    for n in [3, 9, 5, 11, 7] {
+        reads.push((n * 200 * KIB as u64 + 130 * KIB as u64, 20 * KIB));
+    }
+    read_all(&mut r, &m, &reads).await;
+    settle().await;
+    assert_eq!(budget.in_use(), 0);
+    assert_eq!(m.requests(), 9 + 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_ahead_is_not_the_callers() {
+    let budget = MemoryBudget::new(64 << 20);
+    let (m, mut r) = jumper(TRIP, &budget);
+    // The margin tells what is fetched ahead.
+    m.set_fault(|req| (req.len > 21 * KIB).then(|| Error::connection("gone")));
+    read_all(&mut r, &m, &columns()).await;
+    assert!(m.requests() > 24);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_budget_limits_what_is_fetched_ahead() {
+    let budget = MemoryBudget::new(64 * KIB);
+    let (m, mut r) = jumper(TRIP, &budget);
+    read_all(&mut r, &m, &columns()).await;
+    assert!(
+        (2..=3).contains(&m.max_in_flight()),
+        "{}",
+        m.max_in_flight()
+    );
+    assert_eq!(m.requests(), 24);
+}

@@ -20,6 +20,12 @@
 //! half window consumed, up to `max_readahead`. A random seek cancels all
 //! prefetches and resets the window.
 //!
+//! **Jumps** (also in readahead mode): reads that jump through the file in a
+//! repeating pattern, like those of a few columns of a table, are recognised
+//! after two rounds, and the next pieces are fetched at the same time
+//! (`sm/jumps.rs`). Only where a read takes a millisecond or more, within
+//! the same limits as readahead, and not any more after wrong guesses.
+//!
 //! In every mode, a read of at least twice the request size that is not
 //! already buffered is fetched with [`read_parallel`](crate::read_parallel)
 //! straight into the destination.
@@ -35,6 +41,7 @@
 //! a single copy. `read_into` copies once into the caller's buffer.
 
 mod blocks;
+mod jumps;
 mod readahead;
 
 use std::io::SeekFrom;
