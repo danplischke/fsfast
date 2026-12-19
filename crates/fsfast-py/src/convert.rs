@@ -335,8 +335,35 @@ fn alloc_bytes(py: Python<'_>, len: usize) -> PyResult<(Bound<'_, PyBytes>, usiz
         let ptr = ffi::PyBytes_FromStringAndSize(std::ptr::null(), len as ffi::Py_ssize_t);
         let obj = Bound::from_owned_ptr_or_err(py, ptr)?.cast_into_unchecked::<PyBytes>();
         let buf = ffi::PyBytes_AsString(obj.as_ptr()) as usize;
+        #[cfg(target_os = "linux")]
+        advise_huge_pages(buf, len);
         Ok((obj, buf))
     }
+}
+
+/// Buffers of at least this size are put on huge pages (NumPy's limit).
+#[cfg(target_os = "linux")]
+const HUGE_PAGES_MIN: usize = 4 << 20;
+
+/// Ask for 2 MiB pages for a new buffer that is about to be filled.
+///
+/// The first write to every page of fresh memory is a page fault. With the
+/// usual 4 KiB pages that takes longer than receiving the data does from a
+/// fast server. Most Linux systems give huge pages only to those who ask
+/// (`madvise` in `/sys/kernel/mm/transparent_hugepage/enabled`). Other
+/// systems have no such request, or (macOS) larger pages to begin with.
+#[cfg(target_os = "linux")]
+fn advise_huge_pages(buf: usize, len: usize) {
+    if len < HUGE_PAGES_MIN {
+        return;
+    }
+    const HUGE_PAGE: usize = 2 << 20;
+    let start = buf.next_multiple_of(HUGE_PAGE);
+    let end = (buf + len) / HUGE_PAGE * HUGE_PAGE;
+    // SAFETY: the pages lie within the new object's buffer, and the advice
+    // does not change what they contain. It may fail (a kernel without huge
+    // pages), which changes nothing.
+    unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_HUGEPAGE) };
 }
 
 /// A new Python `bytes` holding a copy of `data`.

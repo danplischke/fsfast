@@ -26,13 +26,16 @@ use fsfast_core::{
 use fsfast_engine::tune::pins::{Knob as TKnob, KnobSource, KnobState};
 use fsfast_engine::tune::signals::{CoalescingStats, OpenSources, ReadaheadStats};
 use fsfast_engine::{CacheMode, FileReader, OpKind, ReaderConfig, Stats};
+use futures::future::{AbortHandle, abortable, try_join};
 use futures::stream::{self, FuturesOrdered, StreamExt};
+use pyo3::PyResult;
 
 use crate::errors::invalid;
 use crate::file::{RustReader, RustWriter};
 use crate::knobs::{ReadKnobs, WriteKnobs};
 use crate::out::{Item, PyOut};
 use crate::registry::{AnyFs, Backend, BackendTune};
+use crate::runtime::{RuntimeSlot, drive};
 use fsfast_core::OptionReader;
 use fsfast_engine::tune::hints::LiveKnobs;
 use fsfast_engine::tune::options::{AutotuneEnv, AutotuneOptions};
@@ -594,28 +597,85 @@ impl DirectCat {
     /// Fill `dst` (exactly `len` bytes): copy `head`, read the rest with
     /// parallel ranged reads through the handle, close it. Returns the
     /// number of bytes filled (less than `len` if the file shrank).
-    pub(crate) async fn fill(self, dst: &mut [u8]) -> Result<usize> {
-        let h = self.head.len().min(dst.len());
-        dst[..h].copy_from_slice(&self.head[..h]);
-        let fs = self.fs.clone();
-        let read = async {
-            fsfast_engine::read_parallel_into(
-                &self.handle,
-                self.offset + h as u64,
-                &mut dst[h..],
-                self.part,
-                self.conc,
-                None,
-            )
-            .await
-        };
-        let got = fs.stats.measure(OpKind::Read, read).await;
+    ///
+    /// For the sync `cat_file`, whose (detached) thread waits for the result.
+    pub(crate) fn fill(self, slot: &RuntimeSlot, dst: &mut [u8]) -> PyResult<Result<usize>> {
+        let (head, rest) = dst.split_at_mut(self.head.len().min(dst.len()));
+        head.copy_from_slice(&self.head[..head.len()]);
+        let (head, offset) = (head.len(), self.offset + head.len() as u64);
+
+        // The copy out of the receive buffers is done by the thread that
+        // reads, and a single one does not keep up with a fast server. A
+        // second one brings nearly all there is to gain (see
+        // "Large downloads" in docs/BENCHMARKS.md). On a slow network it waits.
+        let (mine, helpers) = (self.conc.div_ceil(2), self.conc / 2);
+        let one_thread = !self.handle.fills_caller_buffers()
+            || helpers == 0
+            || rest.len() <= self.part
+            || std::thread::available_parallelism().is_ok_and(|n| n.get() == 1);
+        if one_thread {
+            let (handle, part, conc) = (&self.handle, self.part, self.conc);
+            let read = fsfast_engine::read_parallel_into(handle, offset, rest, part, conc, None);
+            return drive(slot, self.finish(head, read));
+        }
+
+        // `len` is within the handle's size, as `PartsInto` requires.
+        let n = rest.len();
+        let parts = fsfast_engine::PartsInto::new(&self.handle, offset, rest, self.part);
+        let (help, stop) = abortable(parts.run(helpers));
+        let (done, helped) = tokio::sync::oneshot::channel();
+        let depth = crate::gate::depth();
+        std::thread::scope(|s| {
+            // Without a helper (no more threads) this thread reads it all.
+            let _ = std::thread::Builder::new().spawn_scoped(s, move || {
+                let help = || drive(slot, help);
+                let _ = done.send(crate::gate::with_inherited_depth(depth, help));
+            });
+            let helped = async {
+                match helped.await {
+                    Ok(Ok(Ok(result))) => result,
+                    // It never ran, and has taken no part.
+                    Err(_) => Ok(()),
+                    // Parts that it took may be missing.
+                    Ok(_) => Err(Error::new(
+                        ErrorKind::Other,
+                        "a thread of the read was interrupted",
+                    )),
+                }
+            };
+            // The first error of either thread ends the read, and so does a
+            // signal, which drops it. Then the helper must not finish its
+            // parts first, because leaving the scope waits for it.
+            let stop = StopHelper(stop);
+            let read = async {
+                let _stop = stop;
+                try_join(parts.run(mine), helped).await?;
+                Ok(n)
+            };
+            drive(slot, self.finish(head, read))
+        })
+    }
+
+    /// Count the bytes of `read` and close the handle.
+    async fn finish(
+        &self,
+        head: usize,
+        read: impl Future<Output = Result<usize>>,
+    ) -> Result<usize> {
+        let got = self.fs.stats.measure(OpKind::Read, read).await;
         let closed = self.handle.close().await;
-        let got = got?;
+        let total = head + got?;
         closed?;
-        let total = h + got;
-        fs.stats.add_bytes_read(total as u64);
+        self.fs.stats.add_bytes_read(total as u64);
         Ok(total)
+    }
+}
+
+struct StopHelper(AbortHandle);
+
+impl Drop for StopHelper {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

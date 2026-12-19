@@ -29,7 +29,9 @@
 //! part still in flight.
 
 use std::future::Future;
+use std::iter::Enumerate;
 use std::ops::Range;
+use std::slice::ChunksMut;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -37,6 +39,7 @@ use fsfast_core::{Error, ErrorKind, ReadHandle, Result};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
+use parking_lot::Mutex;
 use tokio::task::JoinSet;
 
 use crate::budget::{BudgetGuard, MemoryBudget};
@@ -171,25 +174,15 @@ pub(crate) async fn read_parallel_into_within(
         // in between. `dst` is only borrowed, which rules out spawned tasks
         // (an aborted task may still be running when this future is
         // dropped); the parts are instead polled concurrently on this task.
-        // That costs no parallelism that matters: the per-byte work left on
-        // this task is the backend's copy from its receive buffer, which the
-        // spawned variant below does here as well (its `place` step).
+        // What is left to do per byte is the backend's copy from its receive
+        // buffer. A caller that has threads to spare for it uses
+        // `PartsInto` itself.
         //
         // No memory budget: the parts hold no memory besides `dst`, which
         // the caller already owns.
-        let mut parts = dst[..n].chunks_mut(part_size).enumerate();
-        let mut inflight = FuturesUnordered::new();
-        let concurrency = concurrency.max(1);
-        loop {
-            while inflight.len() < concurrency {
-                let Some((i, part)) = parts.next() else { break };
-                inflight.push(fill_part(handle, offset + (i * part_size) as u64, part));
-            }
-            match inflight.next().await {
-                Some(res) => res?,
-                None => break,
-            }
-        }
+        PartsInto::new(handle, offset, &mut dst[..n], part_size)
+            .run(concurrency)
+            .await?;
         return Ok(n);
     }
     run_parts(
@@ -209,6 +202,67 @@ pub(crate) async fn read_parallel_into_within(
     )
     .await?;
     Ok(n)
+}
+
+/// A buffer being filled by reads of parts straight into it, for handles
+/// that [fill the caller's buffers](ReadHandle::fills_caller_buffers).
+///
+/// [`PartsInto::run`] may be called from several threads at once, each of
+/// which then takes the next part that nobody has taken. That spreads the
+/// work per byte (the copy out of the receive buffer), which one thread
+/// does at a few GB/s.
+pub struct PartsInto<'a> {
+    handle: &'a Arc<dyn ReadHandle>,
+    offset: u64,
+    part_size: usize,
+    /// What nobody has taken yet; `None` after an error.
+    parts: Mutex<Option<Enumerate<ChunksMut<'a, u8>>>>,
+}
+
+impl<'a> PartsInto<'a> {
+    /// Fill all of `dst` from `offset`, which must not reach past the end of
+    /// the file.
+    pub fn new(
+        handle: &'a Arc<dyn ReadHandle>,
+        offset: u64,
+        dst: &'a mut [u8],
+        part_size: usize,
+    ) -> Self {
+        let part_size = part_size.max(1);
+        PartsInto {
+            handle,
+            offset,
+            part_size,
+            parts: Mutex::new(Some(dst.chunks_mut(part_size).enumerate())),
+        }
+    }
+
+    /// Read parts, `concurrency` at a time, until none is left to take. The
+    /// buffer is full when every call has returned `Ok`.
+    ///
+    /// After an error the other calls finish the parts they have, and take
+    /// no more.
+    pub async fn run(&self, concurrency: usize) -> Result<()> {
+        let mut inflight = FuturesUnordered::new();
+        loop {
+            while inflight.len() < concurrency.max(1) {
+                let next = self.parts.lock().as_mut().and_then(Iterator::next);
+                let Some((i, part)) = next else {
+                    break;
+                };
+                let offset = self.offset + (i * self.part_size) as u64;
+                inflight.push(fill_part(self.handle, offset, part));
+            }
+            match inflight.next().await {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    *self.parts.lock() = None;
+                    return Err(e);
+                }
+                None => return Ok(()),
+            }
+        }
+    }
 }
 
 /// One part of a native [`read_parallel_into`]: fill `part` from `offset`.
@@ -432,6 +486,38 @@ mod tests {
             10
         );
         assert_eq!(&small, &m.data()[..10]);
+    }
+
+    /// Every part is read once, however many threads take them, and nobody
+    /// takes more after an error.
+    #[test]
+    fn a_buffer_is_filled_by_several_threads() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for fail_at in [None, Some(40_000)] {
+            let m = Arc::new(MemReadHandle::new(pattern(100_000)));
+            m.set_fault(move |r| {
+                (Some(r.offset) == fail_at).then(|| Error::new(ErrorKind::PermissionDenied, "no"))
+            });
+            let h: Arc<dyn ReadHandle> = m.clone();
+            let mut buf = vec![0u8; 90_000];
+            let parts = PartsInto::new(&h, 10_000, &mut buf, 1_000);
+            let results: Vec<Result<()>> = std::thread::scope(|s| {
+                let threads: Vec<_> = (0..3)
+                    .map(|_| s.spawn(|| rt.block_on(parts.run(2))))
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let errors = results.iter().filter(|r| r.is_err()).count();
+            if fail_at.is_none() {
+                assert_eq!((errors, m.requests()), (0, 90));
+                assert_eq!(&buf[..], &m.data()[10_000..]);
+            } else {
+                assert_eq!(errors, 1);
+                // 30 parts before it, itself, and at most what was taken
+                // before the error was seen.
+                assert!(m.requests() < 90, "{} requests", m.requests());
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
