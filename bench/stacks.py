@@ -171,6 +171,10 @@ class Access:
             import fsfast
 
             fsfast.install()
+            if os.environ.get("FSFAST_UNLOCKED"):
+                import fsfast_arrow
+
+                fsfast_arrow.install()
         if impl in ("fsfast", "reference"):
             self.fs = self.make_fs()
         elif impl == "native" and target != "s3":
