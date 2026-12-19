@@ -5,7 +5,8 @@
 program decides itself how it reads: many small reads one after another hide
 a fast engine. Each program runs on
 
-* ``fsfast`` and ``reference`` (the fsspec implementation it replaces),
+* ``fsfast`` and ``reference`` (the fsspec implementation it replaces), both
+  with their defaults (fsfast reuses a file's details for one second),
 * ``native``: the program's own reader for S3 (pyarrow's C++ filesystem,
   DuckDB's httpfs, zarr's obstore store),
 * ``local``: the same files on the local disk. That is the part of the time
@@ -133,6 +134,9 @@ class Access:
     def make_fs(self, **more: Any) -> Any:
         from pyworker import make_fs
 
+        if self.impl == "fsfast":
+            # The default, which make_fs turns off.
+            more = {"info_expiry_time": 1, **more}
         return make_fs(self.target, self.impl, more)
 
     def arrow_fs(self) -> Any:

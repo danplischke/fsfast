@@ -65,6 +65,8 @@ Result with a release build of the extension (`maturin develop --release`): 674 
   - `find` fills the cache with the listings it implies.
   - Every mutating method invalidates the paths it touched and their ancestors.
   - http caches only when `use_listings_cache=True`, as fsspec's does.
+  - A file in a cached listing is opened from its entry, without a request, as s3fs and gcsfs do (not with `version_aware`). Its reads are pinned to the version in the entry, so a file that somebody else has replaced since raises `PreconditionFailed` at the first read (s3fs: `FileExpired`); the next open asks again.
+  - `info_expiry_time=<seconds>` is fsfast's own option, 1 by default: an answer to `info` (also through `exists`, `size`, `isfile`, `open`, ...) is reused for that long; 0 turns it off, and so does `use_listings_cache=False` unless the option is given. The references ask the server every time. A change made by somebody else may go unnoticed for that time; own changes are seen at once, and a missing file is asked for every time.
 - **Transactions** (`autocommit=False`) on object stores and http go to a local temporary file, which is uploaded at commit. Nothing is visible before the commit. SMB and SFTP write to the reference's temporary path (`temppath`) and rename it at commit.
 - **Backend-specific methods.** They go through `RustFileSystem.call(method, args)` and `call_async`, which `crates/fsfast-py/src/ext.rs` dispatches per backend:
   - SMB `connect`/`connection_info`;

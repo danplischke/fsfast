@@ -382,6 +382,11 @@ class FsfastFileSystem(AsyncFileSystem):
     # ------------------------------------------------------------------
     # metadata
 
+    def _fix(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """Adjust one info dict from Rust to the reference's exact value
+        types (hook; identity by default)."""
+        return entry
+
     def info(self, path: Any, **kwargs: Any) -> dict[str, Any]:
         return self._rfs.info(self._strip(path))
 
@@ -1303,6 +1308,18 @@ class FsfastFileSystem(AsyncFileSystem):
 
     async def _sign(self, path: Any, expiration: int = 100, **kwargs: Any) -> str:
         return await self._rfs.sign_async(self._strip(path), float(expiration))
+
+    def _known_details(self, path: str) -> dict[str, Any] | None:
+        """Details of the file ``path`` that are good enough to open it
+        without asking the server, or ``None`` (object stores only)."""
+        return None
+
+    def _asking(self) -> Any:
+        """Called before ``path`` is opened with a request; the result is
+        ``asked`` of :meth:`_opened`."""
+
+    def _opened(self, asked: Any, path: str, reader: Any) -> None:
+        """Called after ``path`` was opened for reading with a request."""
 
     def invalidate_cache(self, path: Any = None) -> None:
         self._rfs.invalidate_cache(None if path is None else self._strip(path))

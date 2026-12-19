@@ -27,6 +27,8 @@ from typing import TYPE_CHECKING, Any
 from fsspec.spec import reopen
 from fsspec.utils import tokenize
 
+from ._core import PreconditionFailed
+
 if TYPE_CHECKING:  # pragma: no cover
     from ._base import FsfastFileSystem
 
@@ -161,6 +163,9 @@ class FsfastFile(io.RawIOBase):
         # ``rust_fs``: a client carrying per-call request options (http).
         rfs = fs._rfs if rust_fs is None else rust_fs
         if mode == "rb":
+            # A version of this call's own: ask the server.
+            known = fs._known_details(path) if version is None else None
+            asked = fs._asking()
             self._reader = rfs.open_read(
                 path,
                 cache_type=cache_type,
@@ -177,8 +182,13 @@ class FsfastFile(io.RawIOBase):
                     "request_size": fallback_opts.get("request_size"),
                     "concurrency": fallback_opts.get("concurrency"),
                 },
+                known=None if known is None else (known["size"], fs._version_key, known[fs._version_key]),
             )
             self.size = self._reader.size
+            if known is not None:
+                self._details = known
+            elif version is None:
+                fs._opened(asked, path, self._reader)
         else:
             if not autocommit and mode == "wb":
                 if fs._spool_transactions:
@@ -229,7 +239,7 @@ class FsfastFile(io.RawIOBase):
         """The file's info dict (observed at open in read mode)."""
         if self._details is None:
             if self._reader is not None:
-                self._details = self._reader.info()
+                self._details = self.fs._fix(self._reader.info())
             else:
                 self._details = self.fs.info(self.path)
         return self._details
@@ -343,7 +353,11 @@ class FsfastFile(io.RawIOBase):
             raise ValueError("read length must be non-negative or -1")
         if self._py_cache is not None:
             return self._cached_read(length)
-        return reader.read(length if length > 0 else None)
+        try:
+            return reader.read(length if length > 0 else None)
+        except PreconditionFailed:
+            self.fs.invalidate_cache(self.path)
+            raise
 
     def read1(self, size: int = -1) -> bytes:
         """Same as :meth:`read`: the Rust reader has no partial-read mode."""
@@ -361,7 +375,11 @@ class FsfastFile(io.RawIOBase):
             data = self._cached_read(len(view))
             view[: len(data)] = data
             return len(data)
-        return reader.readinto(b)
+        try:
+            return reader.readinto(b)
+        except PreconditionFailed:
+            self.fs.invalidate_cache(self.path)
+            raise
 
     def readinto1(self, b: Any) -> int:  # type: ignore[override]
         """Same as :meth:`readinto`."""
@@ -372,7 +390,11 @@ class FsfastFile(io.RawIOBase):
         size = -1 if size is None else int(size)
         if size == 0:
             return b""
-        return reader.readline(size if size > 0 else None)
+        try:
+            return reader.readline(size if size > 0 else None)
+        except PreconditionFailed:
+            self.fs.invalidate_cache(self.path)
+            raise
 
     def readuntil(self, char: bytes = b"\n", blocks: int | None = None) -> bytes:
         """Read up to and including the first occurrence of ``char``."""
