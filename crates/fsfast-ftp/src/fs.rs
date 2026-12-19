@@ -1,0 +1,594 @@
+//! [`FtpFileSystem`].
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use fsfast_core::{
+    Capabilities, Error, ErrorKind, FileInfo, FileSystem, ListPage, Options, ReadHandle,
+    ReadOptions, Result, WriteHandle, WriteOptions, path as paths,
+};
+use fsfast_engine::retry::{RetryPolicy, retry};
+use futures::StreamExt;
+use futures::stream::{self, BoxStream};
+
+use crate::error::{code, is_refusal, reply_error, resolved, stated_kind};
+use crate::info::from_facts;
+use crate::listing::{End, Lister, Step, is_missing_command, is_pattern};
+use crate::options::FtpConfig;
+use crate::pool::Pool;
+use crate::proto::{Encoding, Listing, MlsxEntry, Reply};
+
+/// An FTP server as a filesystem. Paths are absolute, `/` is the root the
+/// server shows.
+///
+/// So far it lists, creates, renames and deletes; reading and writing files
+/// come with the next steps of the plan.
+#[derive(Debug)]
+pub struct FtpFileSystem {
+    pool: Arc<Pool>,
+    encoding: Encoding,
+    retry: RetryPolicy,
+}
+
+impl FtpFileSystem {
+    /// Read the options ([`FtpConfig`]). Nothing is sent before the first
+    /// operation.
+    pub fn from_options(options: Options) -> Result<FtpFileSystem> {
+        Ok(FtpFileSystem::new(FtpConfig::from_options(options)?))
+    }
+
+    /// A filesystem with typed options.
+    pub fn new(config: FtpConfig) -> FtpFileSystem {
+        FtpFileSystem {
+            encoding: config.encoding,
+            pool: Pool::new(config),
+            retry: RetryPolicy::default(),
+        }
+    }
+
+    /// Send a command that changes something and expect `class`. A refusal
+    /// is an error with the reply's code.
+    ///
+    /// A 4yz means that nothing was done, so the command is sent again. A
+    /// lost reply is not followed by a second attempt: the first may have
+    /// been carried out, and the second would then report a wrong error.
+    async fn change(&self, verb: &str, path: &str) -> Result<()> {
+        let argument = self.encoding.encode(path)?;
+        retry(&self.retry, || async {
+            let mut lease = self.pool.get().await?;
+            let sent = lease.control.command(verb, Some(&argument)).await;
+            lease.give_back();
+            let reply = sent.map_err(|e| e.with_retryable(false))?;
+            match reply.class() {
+                2 => Ok(()),
+                _ => Err(refusal(verb, &reply)),
+            }
+        })
+        .await
+        .map_err(|e| e.with_path(path))
+    }
+
+    /// What is at `path`, if anything.
+    async fn find_out(&self, path: &str) -> Result<Option<FileInfo>> {
+        match self.info(path).await {
+            Ok(info) => Ok(Some(info)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `info` on a server that only has `LIST`: the entry in the listing of
+    /// the parent, as in the reference. `LIST` of the path itself would not
+    /// tell a file from a directory.
+    async fn info_from_parent(&self, path: &str) -> Result<FileInfo> {
+        let parent = paths::parent(path);
+        let mut lister = match self.start(&parent).await? {
+            Ok(lister) => Some(lister),
+            Err(end) => return self.info_if_hidden(path, end).await,
+        };
+        while let Some(current) = lister.take() {
+            let (step, rest) = current.step().await?;
+            let (page, end) = match step {
+                Step::More(page) | Step::End(End::Directory(page)) => (page, None),
+                // `LIST` of a file names the file itself, which would then
+                // be found inside of itself.
+                Step::End(End::Single(_))
+                    if paths::basename(&parent) == paths::basename(path)
+                        && !self.can_enter(&parent).await? =>
+                {
+                    return Err(Error::not_found(path));
+                }
+                Step::End(End::Single(info)) => (vec![info], None),
+                Step::End(end) => (Vec::new(), Some(end)),
+            };
+            if let Some(info) = page.into_iter().find(|info| info.name == path) {
+                // The rest of the listing is of no use; its connection ends
+                // with it unless it was the last page.
+                return Ok(info);
+            }
+            if let Some(end) = end {
+                return self.info_if_hidden(path, end).await;
+            }
+            lister = rest;
+        }
+        self.info_if_hidden(path, End::Nothing(None)).await
+    }
+
+    /// `path` is not in the listing of its parent. `LIST` leaves out names
+    /// that start with a dot, so those are asked for by name.
+    async fn info_if_hidden(&self, path: &str, end: End) -> Result<FileInfo> {
+        if let End::Nothing(Some(e)) = end {
+            match stated_kind(&e) {
+                Some(ErrorKind::PermissionDenied) => {
+                    return Err(resolved(e, ErrorKind::PermissionDenied, path));
+                }
+                // Busy: that says nothing about the path.
+                None if code(&e) == Some(450) => return Err(e.with_path(path)),
+                _ => {}
+            }
+        }
+        if !paths::basename(path).starts_with('.') {
+            return Err(Error::not_found(path));
+        }
+        let argument = self.encoding.encode(path)?;
+        let mut lease = self.pool.get().await?;
+        let size = lease.control.command("SIZE", Some(&argument)).await?;
+        let text = String::from_utf8_lossy(size.text()).trim().parse();
+        lease.give_back();
+        if let (213, Ok(size)) = (size.code(), text) {
+            return Ok(FileInfo::file(path, size));
+        }
+        match self.can_enter(path).await? {
+            true => Ok(FileInfo::directory(path)),
+            false => Err(Error::not_found(path)),
+        }
+    }
+
+    async fn info_once(&self, path: &str) -> Result<FileInfo> {
+        let mut lease = self.pool.get().await?;
+        if *lease.control.listing() != Listing::List && !self.pool.server.mlsd_given_up() {
+            let argument = self.encoding.encode(path)?;
+            let reply = lease.control.command("MLST", Some(&argument)).await?;
+            if reply.class() == 2 {
+                lease.give_back();
+                // Entry lines start with a space. Of several entries for
+                // one path the first counts.
+                let mut lines = reply.inner_lines().iter();
+                let line = lines.find_map(|line| line.strip_prefix(b" "));
+                let entry = line.map(MlsxEntry::parse).transpose()?;
+                let last = |path: &[u8]| path.rsplit(|&b| b == b'/').next().map(<[u8]>::to_vec);
+                return match entry {
+                    // Of a pattern the answer may be about another file, or
+                    // a "250" with an error inside.
+                    entry
+                        if is_pattern(path)
+                            && entry.as_ref().and_then(|e| last(e.name)) != last(&argument) =>
+                    {
+                        self.info_from_parent(path).await
+                    }
+                    Some(entry) => Ok(from_facts(path.to_owned(), &entry)),
+                    None => Err(Error::protocol(format!(
+                        "MLST was answered without an entry: {reply}"
+                    ))
+                    .with_path(path)),
+                };
+            }
+            let error = refusal("MLST", &reply);
+            let missing = is_missing_command(&mut lease.control, &error).await?;
+            if !missing {
+                lease.give_back();
+                return Err(match stated_kind(&error) {
+                    Some(kind) => resolved(error, kind, path),
+                    // RFC 3659, 7.2.1 has the same 550 for a missing name
+                    // and for one that may not be seen.
+                    None if code(&error) == Some(550) => resolved(error, ErrorKind::NotFound, path),
+                    None => error.with_path(path),
+                });
+            }
+            self.pool.server.give_up_mlsd();
+        }
+        lease.give_back();
+        self.info_from_parent(path).await
+    }
+
+    async fn start(&self, path: &str) -> Result<std::result::Result<Lister, End>> {
+        Lister::start(self.pool.get().await?, path, self.encoding).await
+    }
+
+    /// The next page of a listing and what is left of it. `lister` is `None`
+    /// at the start.
+    async fn next_page(
+        &self,
+        path: &str,
+        lister: Option<Lister>,
+    ) -> Result<(ListPage, Option<Lister>)> {
+        let lister = match lister {
+            Some(lister) => Ok(lister),
+            None => self.start(path).await?,
+        };
+        let end = match lister {
+            Ok(lister) => match lister.step().await? {
+                (Step::More(page), rest) => return Ok((page, rest)),
+                (Step::End(end), _) => end,
+            },
+            Err(end) => end,
+        };
+        let page = match end {
+            End::Directory(page) => page,
+            End::Single(entry) => self.resolve_single(path, entry).await?,
+            End::Nothing(error) => self.resolve_nothing(path, error).await?,
+        };
+        Ok((page, None))
+    }
+
+    /// `LIST` gave one line that is not a directory. If it has the name of
+    /// `path` itself, `path` is probably that file.
+    async fn resolve_single(&self, path: &str, entry: FileInfo) -> Result<ListPage> {
+        if paths::basename(&entry.name) == paths::basename(path) && !self.can_enter(path).await? {
+            let mut file = entry;
+            file.name = path.to_owned();
+            return Ok(vec![file]);
+        }
+        Ok(vec![entry])
+    }
+
+    /// An empty listing: some servers send one for a file or a missing path
+    /// (vsftpd does both).
+    async fn resolve_nothing(&self, path: &str, error: Option<Error>) -> Result<ListPage> {
+        if let Some(e) = &error
+            && stated_kind(e) == Some(ErrorKind::NotFound)
+        {
+            return Err(Error::not_found(path));
+        }
+        let info = if path == "/" {
+            FileInfo::directory(path)
+        } else {
+            self.info_once(path).await?
+        };
+        match error {
+            _ if !info.is_dir() => Ok(vec![info]),
+            None => Ok(Vec::new()),
+            // It is there, it is a directory, and it was refused.
+            Some(e) if is_refusal(&e) => {
+                let kind = stated_kind(&e).unwrap_or(ErrorKind::PermissionDenied);
+                Err(resolved(e, kind, path))
+            }
+            Some(e) => Err(e),
+        }
+    }
+
+    /// Whether `path` is a directory, asked with `CWD`.
+    async fn can_enter(&self, path: &str) -> Result<bool> {
+        let argument = self.encoding.encode(path)?;
+        let mut lease = self.pool.get().await?;
+        let reply = lease.control.command("CWD", Some(&argument)).await?;
+        lease.give_back();
+        match reply.class() {
+            2 => Ok(true),
+            5 => Ok(false),
+            _ => Err(reply_error("CWD", &reply)),
+        }
+    }
+
+    /// Why `MKD path` was refused with `error`.
+    async fn why_not_made(&self, path: &str, error: Error) -> Error {
+        if !is_refusal(&error) {
+            return error;
+        }
+        if let Some(kind) = stated_kind(&error) {
+            return resolved(error, kind, path);
+        }
+        let kind = match self.find_out(path).await {
+            Ok(Some(_)) => ErrorKind::AlreadyExists,
+            Ok(None) => match self.find_out(&paths::parent(path)).await {
+                Ok(None) => ErrorKind::NotFound,
+                Ok(Some(parent)) if !parent.is_dir() => ErrorKind::NotADirectory,
+                Ok(Some(_)) => ErrorKind::PermissionDenied,
+                Err(_) => return error,
+            },
+            // The refusal says more than a failure to look into it.
+            Err(_) => return error,
+        };
+        resolved(error, kind, path)
+    }
+
+    /// Why a command on an existing `path` was refused with `error`, where
+    /// `kind` tells from what is there.
+    async fn why_refused(
+        &self,
+        path: &str,
+        error: Error,
+        kind: impl FnOnce(&FileInfo) -> ErrorKind,
+    ) -> Error {
+        if !is_refusal(&error) {
+            return error;
+        }
+        if let Some(kind) = stated_kind(&error) {
+            return resolved(error, kind, path);
+        }
+        match self.find_out(path).await {
+            Ok(Some(info)) => resolved(error, kind(&info), path),
+            Ok(None) => resolved(error, ErrorKind::NotFound, path),
+            Err(_) => error,
+        }
+    }
+
+    /// `RNFR` and `RNTO`, which must follow each other on one connection.
+    /// The outer error is about `from` or the connection; the inner one is
+    /// the refusal of `to`.
+    async fn rename(&self, from: &str, to: &str) -> Result<Result<()>> {
+        let source = self.encoding.encode(from)?;
+        let target = self.encoding.encode(to)?;
+        retry(&self.retry, || async {
+            let mut lease = self.pool.get().await?;
+            let reply = lease.control.command("RNFR", Some(&source)).await?;
+            if reply.class() != 3 {
+                lease.give_back();
+                return Err(refusal("RNFR", &reply));
+            }
+            let sent = lease.control.command("RNTO", Some(&target)).await;
+            lease.give_back();
+            let reply = sent.map_err(|e| e.with_retryable(false))?;
+            if reply.class() == 2 {
+                return Ok(Ok(()));
+            }
+            let error = refusal("RNTO", &reply);
+            match error.is_retryable() {
+                true => Err(error),
+                false => Ok(Err(error)),
+            }
+        })
+        .await
+    }
+
+    /// Rename `src` onto the existing file `dst` on a server that refused to.
+    /// The refusal may have had another reason, so `dst` is set aside and not
+    /// deleted before the rename has worked.
+    async fn replace(&self, src: &str, dst: &str) -> Result<()> {
+        let tag = fsfast_core::entropy::u64_in(0..=u64::MAX);
+        let name = paths::basename(dst);
+        let aside = paths::join(
+            &paths::parent(dst),
+            &format!(".{name}.{tag:016x}.fsfast-tmp"),
+        );
+        let moved = self.rename(dst, &aside).await.flatten();
+        moved.map_err(|e| e.with_path(dst))?;
+        if let Err(e) = self.rename(src, dst).await.flatten() {
+            return Err(match self.rename(&aside, dst).await.flatten() {
+                Ok(()) => e.with_path(dst),
+                Err(_) => Error::new(
+                    e.kind(),
+                    format!("{}; the file that was there is now {aside}", e.message()),
+                )
+                .with_path(dst),
+            });
+        }
+        if let Err(e) = self.change("DELE", &aside).await {
+            // The rename is done, so this is not a failure of it.
+            tracing::warn!(path = aside, error = %e, "could not delete the replaced file");
+        }
+        Ok(())
+    }
+}
+
+/// The error for `reply`, which will not change by asking again if it states
+/// its reason: ProFTPD has a 450 with "No such file or directory".
+fn refusal(verb: &str, reply: &Reply) -> Error {
+    let error = reply_error(verb, reply);
+    match stated_kind(&error) {
+        Some(_) => error.with_retryable(false),
+        None => error,
+    }
+}
+
+/// `path` in the form that is sent: absolute, without a trailing or double
+/// slash. `.` and `..` have no defined meaning in FTP (RFC 3659, 6.2.1), and
+/// what a server makes of them would not agree with the parent computed
+/// here.
+fn normal(path: &str) -> Result<String> {
+    let path = paths::normalize(&format!("/{path}"));
+    if path.split('/').any(|part| matches!(part, "." | "..")) {
+        return Err(
+            Error::invalid_input("FTP paths cannot contain `.` or `..` as a component")
+                .with_path(path),
+        );
+    }
+    if path.contains(['\r', '\n', '\0']) {
+        // Found out here, it does not cost a connection.
+        return Err(
+            Error::invalid_input("FTP cannot carry CR, LF or NUL in a path").with_path(path),
+        );
+    }
+    Ok(path)
+}
+
+#[async_trait]
+impl FileSystem for FtpFileSystem {
+    fn protocols(&self) -> &'static [&'static str] {
+        &["ftp"]
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            hierarchical: true,
+            ..Capabilities::default()
+        }
+    }
+
+    async fn info(&self, path: &str) -> Result<FileInfo> {
+        let path = normal(path)?;
+        if path == "/" {
+            return Ok(FileInfo::directory(path));
+        }
+        retry(&self.retry, || self.info_once(&path))
+            .await
+            .map_err(|e| e.with_path(path))
+    }
+
+    async fn ls(&self, path: &str) -> Result<Vec<FileInfo>> {
+        let path = normal(path)?;
+        retry(&self.retry, || async {
+            let (mut entries, mut rest) = self.next_page(&path, None).await?;
+            while rest.is_some() {
+                let (page, next) = self.next_page(&path, rest).await?;
+                entries.extend(page);
+                rest = next;
+            }
+            Ok(entries)
+        })
+        .await
+        .map_err(|e| e.with_path(path))
+    }
+
+    /// Entries as they arrive, a thousand at a time. A failure is retried
+    /// until the first page is out.
+    fn ls_pages<'a>(&'a self, path: &'a str) -> BoxStream<'a, Result<ListPage>> {
+        // `Some(None)` before the first page, `None` after the last.
+        stream::unfold(
+            Some(None),
+            move |state: Option<Option<Lister>>| async move {
+                let next = match state? {
+                    Some(lister) => self.next_page(path, Some(lister)).await,
+                    None => match normal(path) {
+                        Ok(path) => retry(&self.retry, || self.next_page(&path, None)).await,
+                        Err(e) => Err(e),
+                    },
+                };
+                Some(match next {
+                    Ok((page, rest)) => (Ok(page), rest.map(Some)),
+                    Err(e) => (Err(e.with_path(path)), None),
+                })
+            },
+        )
+        .boxed()
+    }
+
+    async fn open_read(&self, _: &str, _: &ReadOptions) -> Result<Arc<dyn ReadHandle>> {
+        Err(Error::unsupported("reading files over FTP (not yet)"))
+    }
+
+    async fn open_write(&self, _: &str, _: &WriteOptions) -> Result<Box<dyn WriteHandle>> {
+        Err(Error::unsupported("writing files over FTP (not yet)"))
+    }
+
+    async fn rm_file(&self, path: &str) -> Result<()> {
+        let path = normal(path)?;
+        match self.change("DELE", &path).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(self
+                .why_refused(&path, e, |info| match info.is_dir() {
+                    true => ErrorKind::IsADirectory,
+                    false => ErrorKind::PermissionDenied,
+                })
+                .await),
+        }
+    }
+
+    async fn mkdir(&self, path: &str, create_parents: bool) -> Result<()> {
+        let path = normal(path)?;
+        if path == "/" {
+            return Err(Error::already_exists(path));
+        }
+        // The directory itself first: usually its parent is there.
+        let Err(mut error) = self.change("MKD", &path).await else {
+            return Ok(());
+        };
+        // Then upwards to the first that can be made, and down again. An
+        // ancestor that exists is never looked at, only found in the way.
+        let mut missing: Vec<String> = Vec::new();
+        let mut ancestor = paths::parent(&path);
+        while create_parents
+            && ancestor != "/"
+            && is_refusal(&error)
+            && !matches!(
+                stated_kind(&error),
+                Some(ErrorKind::AlreadyExists | ErrorKind::NotADirectory)
+            )
+        {
+            match self.change("MKD", &ancestor).await {
+                Ok(_) => {
+                    for directory in missing.iter().rev() {
+                        // Someone else may have made it meanwhile; what
+                        // counts is the last one.
+                        let _ = self.change("MKD", directory).await;
+                    }
+                    match self.change("MKD", &path).await {
+                        Ok(_) => return Ok(()),
+                        Err(e) => error = e,
+                    }
+                    break;
+                }
+                // An ancestor that exists ends the search.
+                Err(e) if !is_refusal(&e) => return Err(e),
+                Err(e) if stated_kind(&e) == Some(ErrorKind::AlreadyExists) => break,
+                Err(_) => {}
+            }
+            let above = paths::parent(&ancestor);
+            missing.push(std::mem::replace(&mut ancestor, above));
+        }
+        Err(self.why_not_made(&path, error).await)
+    }
+
+    async fn rmdir(&self, path: &str) -> Result<()> {
+        let path = normal(path)?;
+        let Err(error) = self.change("RMD", &path).await else {
+            return Ok(());
+        };
+        let error = self
+            .why_refused(&path, error, |info| match info.is_dir() {
+                true => ErrorKind::DirectoryNotEmpty,
+                false => ErrorKind::NotADirectory,
+            })
+            .await;
+        // Not empty is a guess until something is seen in it.
+        if error.kind() == ErrorKind::DirectoryNotEmpty
+            && stated_kind(&error).is_none()
+            && self.ls(&path).await.is_ok_and(|entries| entries.is_empty())
+        {
+            return Err(error.with_kind(ErrorKind::PermissionDenied));
+        }
+        Err(error)
+    }
+
+    async fn mv_file(&self, src: &str, dst: &str) -> Result<()> {
+        let (src, dst) = (normal(src)?, normal(dst)?);
+        if src == dst {
+            return Ok(());
+        }
+        let error = match self.rename(&src, &dst).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => e,
+            Err(e) => {
+                let e = e.with_path(&src);
+                return Err(self
+                    .why_refused(&src, e, |_| ErrorKind::PermissionDenied)
+                    .await);
+            }
+        };
+        if !is_refusal(&error) {
+            return Err(error.with_path(dst));
+        }
+        match self.find_out(&dst).await {
+            Ok(Some(target)) if target.is_dir() => {
+                Err(resolved(error, ErrorKind::IsADirectory, &dst))
+            }
+            // Some servers do not replace files. Only for a file, which is
+            // what this call is about: a directory must not cost a file.
+            Ok(Some(_)) if matches!(self.find_out(&src).await, Ok(Some(i)) if i.is_file()) => {
+                self.replace(&src, &dst).await
+            }
+            Ok(Some(_)) => Err(resolved(error, ErrorKind::AlreadyExists, &dst)),
+            Ok(None) => Err(match self.find_out(&paths::parent(&dst)).await {
+                Ok(None) => resolved(error, ErrorKind::NotFound, &dst),
+                Ok(Some(_)) => resolved(error, ErrorKind::PermissionDenied, &dst),
+                Err(_) => error.with_path(dst),
+            }),
+            Err(_) => Err(error.with_path(dst)),
+        }
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.pool.close_idle().await;
+        Ok(())
+    }
+}

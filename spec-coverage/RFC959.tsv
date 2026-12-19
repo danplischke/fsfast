@@ -1,7 +1,7 @@
 # id	quote	status	note
-RFC959:3.1.1.1:1	This is the default type and must be accepted by all FTP implementations.	planned	step 3: listings. LIST is sent in TYPE A without probing for it; a new connection is in this type until TYPE I is sent.
-RFC959:3.1.1.1:2	the <CRLF> sequence should be used where necessary to denote the end of a line of text	planned	step 3: listings. LIST output is split into lines at CRLF.
-RFC959:3.1.1.1:3	data must be interpreted as 8-bit bytes	planned	step 3: listings. Listing bytes are decoded with the encoding option; the high bit is kept.
+RFC959:3.1.1.1:1	This is the default type and must be accepted by all FTP implementations.	tested	LIST is sent in TYPE A without probing for it; a new connection is in this type until TYPE I is sent.
+RFC959:3.1.1.1:2	the <CRLF> sequence should be used where necessary to denote the end of a line of text	tested	LIST output is split into lines at CRLF.
+RFC959:3.1.1.1:3	data must be interpreted as 8-bit bytes	tested	Listing bytes are decoded with the encoding option; the high bit is kept.
 RFC959:3.1.1.3:1	The data are sent as contiguous bits which, for transfer, are packed into the 8-bit transfer bytes.	planned	step 4: reads; step 5: writes. Files are transferred in TYPE I and the bytes are passed on unchanged.
 RFC959:3.1.1.3:2	The receiving site must store the data as contiguous bits.	planned	step 4: reads. The client as receiver delivers exactly the bytes of the data connection.
 RFC959:3.1.1.3:3	This padding, which must be all zeros, may occur only at the end of the file	not-applicable	storage padding on record-oriented server systems; the client neither adds nor strips padding.
@@ -31,7 +31,7 @@ RFC959:3.3:7	The second is to use another transfer mode.	not-applicable	block an
 RFC959:3.3:8	The stream transfer mode is inherently unreliable, since one can not determine if the connection closed prematurely or not.	planned	step 4: reads. A data close counts as end of file only with the 226/250 reply, and with the byte count where the size is known.
 RFC959:3.4:1	There are three modes: one which formats the data and allows for restart procedures; one which also compresses the data for efficient transfer; and one which passes the data with little or no processing.	not-applicable	only the last (stream) is used; block and compressed mode, 3.4.2 and 3.4.3, are out of scope (plan section 2).
 RFC959:3.4:2	All data transfers must be completed with an end-of-file (EOF) which may be explicitly stated or implied by the closing of the data connection.	planned	step 4: reads; step 5: writes. Stream mode with file structure: the close is the EOF.
-RFC959:3.4:3	End-of-line in an ASCII or EBCDIC file with no record structure should be indicated by <CRLF> or <NL>, respectively.	planned	step 3: listings. Applies to LIST output in TYPE A only; files are never transferred in ASCII.
+RFC959:3.4:3	End-of-line in an ASCII or EBCDIC file with no record structure should be indicated by <CRLF> or <NL>, respectively.	tested	Applies to LIST output in TYPE A only; files are never transferred in ASCII.
 RFC959:3.4.1:1	The data is transmitted as a stream of bytes.	planned	step 4: reads; step 5: writes.
 RFC959:3.4.1:2	In a record structured file EOR and EOF will each be indicated by a two-byte control code.	not-applicable	record structure is out of scope (plan section 2); with file structure a 0xFF byte is data and is not escaped.
 RFC959:3.4.1:3	If the structure is a file structure, the EOF is indicated by the sending host closing the data connection and all bytes are data bytes.	planned	step 4: reads; step 5: writes. Includes 0xFF bytes, which pass unchanged in both directions.
@@ -48,8 +48,8 @@ RFC959:4.1.1:7	It is therefore the responsibility of the user-FTP process to hid
 RFC959:4.1.1:8	The argument field is a Telnet string identifying the user's account.	tested	Login with the acct option.
 RFC959:4.1.1:9	when account information is required for login, the response to a successful PASSword command is reply code 332	tested	332 with acct set sends ACCT; without it the login fails with PermissionDenied.
 RFC959:4.1.1:10	if account information is NOT required for login, the reply to a successful PASSword command is 230	tested	ACCT is not sent after 230 even when acct is set.
-RFC959:4.1.1:11	the server should return a 332 or 532 reply depending on whether it stores (pending receipt of the ACCounT command) or discards the command, respectively	planned	step 3: error mapping. 532 is PermissionDenied (plan 6.8); ACCT is sent during login only, so a 332 to a later command is an error too.
-RFC959:4.1.1:12	This command allows the user to work with a different directory or dataset for file storage or retrieval without altering his login or accounting information.	planned	step 3: listings. CWD is sent only as an existence probe on error paths (plan 6.5, 6.8); all paths are absolute.
+RFC959:4.1.1:11	the server should return a 332 or 532 reply depending on whether it stores (pending receipt of the ACCounT command) or discards the command, respectively	tested	532 is PermissionDenied (plan 6.8); ACCT is sent during login only, so a 332 to a later command is an error too.
+RFC959:4.1.1:12	This command allows the user to work with a different directory or dataset for file storage or retrieval without altering his login or accounting information.	tested	CWD is sent as an existence probe, and before listing a directory whose name could be taken for a pattern. No command depends on the working directory otherwise.
 RFC959:4.1.1:13	The reply codes shall be identical to the reply codes of CWD.	not-applicable	CDUP is never sent.
 RFC959:4.1.1:14	This command allows the user to mount a different file system data structure without altering his login or accounting information.	not-applicable	SMNT is never sent.
 RFC959:4.1.1:15	All parameters are reset to the default settings and the control connection is left open.	not-applicable	REIN is never sent; a connection that cannot be reused is closed.
@@ -58,7 +58,7 @@ RFC959:4.1.1:17	If file transfer is in progress, the connection will remain open
 RFC959:4.1.1:18	then the REIN command should be used instead of QUIT	not-applicable	REIN is never sent; one user per connection.
 RFC959:4.1.1:19	An unexpected close on the control connection will cause the server to take the effective action of an abort (ABOR) and a logout (QUIT).	planned	step 6: pool. Relied on when a connection with an owed reply is discarded (plan 6.2).
 RFC959:4.1.2:1	the commands specifying data transfer parameters are required only if the default parameter values are to be changed	tested	Only TYPE and PASV are sent; STRU and MODE never.
-RFC959:4.1.2:2	The default value is the last specified value	planned	step 3: TYPE I is sent once per connection and holds until changed; TYPE A around LIST is undone at once (plan 6.5).
+RFC959:4.1.2:2	The default value is the last specified value	tested	TYPE I is sent once per connection and holds until changed; TYPE A around LIST is undone at once (plan 6.5).
 RFC959:4.1.2:3	The commands may be in any order except that they must precede the FTP service request.	planned	step 4: reads. TYPE and PASV/EPSV come before REST and the transfer command.
 RFC959:4.1.2:4	The argument is a HOST-PORT specification for the data port to be used in data connection.	not-applicable	PORT is never sent: active mode is out of scope (plan section 2).
 RFC959:4.1.2:5	This address information is broken into 8-bit fields and the value of each field is transmitted as a decimal number (in character string representation).	tested	Stated for PORT, used to decode the 227 reply: port = p1 * 256 + p2.
@@ -67,7 +67,7 @@ RFC959:4.1.2:7	This command requests the server-DTP to "listen" on a data port (
 RFC959:4.1.2:8	The response to this command includes the host and port address this server is listening on.	deviation	The port is used, the host is not: servers behind NAT announce an address that cannot be reached, and ftplib ignores it as well (ftplib.py:324-334). Test: pasv_is_the_fallback_and_is_remembered.
 RFC959:4.1.2:9	The first parameter is denoted by a single Telnet character	tested	TYPE I and TYPE A, without a second parameter.
 RFC959:4.1.2:10	The parameters are separated by a <SP> (Space, ASCII code 32).	not-applicable	a second TYPE parameter (format, byte size) is never sent.
-RFC959:4.1.2:11	A - ASCII	planned	step 3: listings. TYPE A before LIST.
+RFC959:4.1.2:11	A - ASCII	tested	TYPE A before LIST.
 RFC959:4.1.2:12	I - Image	tested	TYPE I after login and after every LIST.
 RFC959:4.1.2:13	L <byte size> - Local byte Byte size	not-applicable	TYPE L and TYPE E are out of scope (plan section 2).
 RFC959:4.1.2:14	The default representation type is ASCII Non-print.	tested	A new connection is not usable for files until TYPE I was answered 200.
@@ -76,8 +76,8 @@ RFC959:4.1.2:16	R - Record structure	not-applicable	STRU is never sent: record a
 RFC959:4.1.2:17	The default structure is File.	tested	Relied on; STRU is never sent.
 RFC959:4.1.2:18	B - Block	not-applicable	MODE is never sent: block and compressed mode are out of scope (plan section 2).
 RFC959:4.1.2:19	The default transfer mode is Stream.	tested	Relied on; MODE is never sent.
-RFC959:4.1.3:1	The syntax of pathnames must conform to server site conventions (with standard defaults applicable), and the language conventions of the control connection.	planned	step 3: command encoder. Absolute /-separated paths in the encoding option; other path syntaxes are out of scope (plan section 2).
-RFC959:4.1.3:2	a "rename from" command must be followed by a "rename to" command	planned	step 3: mv_file. RNFR and RNTO are consecutive on one connection.
+RFC959:4.1.3:1	The syntax of pathnames must conform to server site conventions (with standard defaults applicable), and the language conventions of the control connection.	tested	Command encoder. Absolute /-separated paths in the encoding option; other path syntaxes are out of scope (plan section 2).
+RFC959:4.1.3:2	a "rename from" command must be followed by a "rename to" command	tested	RNFR and RNTO are consecutive on one connection.
 RFC959:4.1.3:3	the restart command must be followed by the interrupted service command (e.g., STOR or RETR)	planned	step 4: reads. REST then RETR, nothing between them.
 RFC959:4.1.3:4	shall always be sent over the data connection, except for certain informative replies	planned	step 4: reads. File and listing bytes are read from the data connection only.
 RFC959:4.1.3:5	This command causes the server-DTP to transfer a copy of the file, specified in the pathname, to the server- or user-DTP at the other end of the data connection.	planned	step 4: reads. RETR.
@@ -92,9 +92,9 @@ RFC959:4.1.3:13	This command shall be followed by a STORe or APPEnd command.	not
 RFC959:4.1.3:14	The argument field represents the server marker at which file transfer is to be restarted.	planned	step 4: reads. In stream mode the marker is a decimal byte offset (RFC 3659 section 5).
 RFC959:4.1.3:15	This command does not cause file transfer but skips over the file to the specified data checkpoint.	planned	step 4: reads. REST is answered 350 and opens no data connection.
 RFC959:4.1.3:16	This command shall be immediately followed by the appropriate FTP service command which shall cause file transfer to resume.	planned	step 4: reads. REST then RETR.
-RFC959:4.1.3:17	This command specifies the old pathname of the file which is to be renamed.	planned	step 3: mv_file.
-RFC959:4.1.3:18	This command must be immediately followed by a "rename to" command specifying the new file pathname.	planned	step 3: mv_file. After a 350, RNTO is the next command.
-RFC959:4.1.3:19	This command specifies the new pathname of the file specified in the immediately preceding "rename from" command.	planned	step 3: mv_file.
+RFC959:4.1.3:17	This command specifies the old pathname of the file which is to be renamed.	tested	
+RFC959:4.1.3:18	This command must be immediately followed by a "rename to" command specifying the new file pathname.	tested	After a 350, RNTO is the next command.
+RFC959:4.1.3:19	This command specifies the new pathname of the file specified in the immediately preceding "rename from" command.	tested	
 RFC959:4.1.3:20	This command tells the server to abort the previous FTP service command and any associated transfer of data.	tested	ABOR is the second variant of ending a transfer early (plan 6.2).
 RFC959:4.1.3:21	The abort command may require "special action", as discussed in the Section on FTP Commands, to force recognition by the server.	not-applicable	ABOR is sent in-band without Telnet IP and Synch (plan section 9, no urgent data); a server that does not see it is handled by discarding the connection.
 RFC959:4.1.3:22	No action is to be taken if the previous command has been completed (including data transfer).	tested	An ABOR that arrives after the transfer ended is answered by one reply and changes nothing.
@@ -102,18 +102,18 @@ RFC959:4.1.3:23	The control connection is not to be closed by the server, but th
 RFC959:4.1.3:24	In the first case, the server closes the data connection (if it is open) and responds with a 226 reply, indicating that the abort command was successfully processed.	tested	Reply accounting after ABOR, transfer already complete.
 RFC959:4.1.3:25	returning a 426 reply to indicate that the service request terminated abnormally	tested	Reply accounting after ABOR: the transfer's final reply is 426.
 RFC959:4.1.3:26	The server then sends a 226 reply, indicating that the abort command was successfully processed.	tested	Reply accounting after ABOR: two replies are owed and are attributed by count (plan 6.2).
-RFC959:4.1.3:27	This command causes the file specified in the pathname to be deleted at the server site.	planned	step 3: rm_file.
+RFC959:4.1.3:27	This command causes the file specified in the pathname to be deleted at the server site.	tested	
 RFC959:4.1.3:28	it should be provided by the user-FTP process	not-applicable	a confirmation prompt is for interactive clients; a library deletes what it is asked to.
-RFC959:4.1.3:29	This command causes the directory specified in the pathname to be removed as a directory (if the pathname is absolute) or as a subdirectory of the current working directory (if the pathname is relative).	planned	step 3: rmdir. The path is always absolute.
-RFC959:4.1.3:30	This command causes the directory specified in the pathname to be created as a directory (if the pathname is absolute) or as a subdirectory of the current working directory (if the pathname is relative).	planned	step 3: mkdir. The path is always absolute.
+RFC959:4.1.3:29	This command causes the directory specified in the pathname to be removed as a directory (if the pathname is absolute) or as a subdirectory of the current working directory (if the pathname is relative).	tested	The path is always absolute.
+RFC959:4.1.3:30	This command causes the directory specified in the pathname to be created as a directory (if the pathname is absolute) or as a subdirectory of the current working directory (if the pathname is relative).	tested	The path is always absolute.
 RFC959:4.1.3:31	This command causes the name of the current working directory to be returned in the reply.	not-applicable	PWD is never sent: paths are absolute and the working directory is not used.
-RFC959:4.1.3:32	This command causes a list to be sent from the server to the passive DTP.	planned	step 3: listings. LIST is the fallback when MLSD is missing.
-RFC959:4.1.3:33	If the pathname specifies a directory or other group of files, the server should transfer a list of files in the specified directory.	planned	step 3: listings. ls of a directory.
-RFC959:4.1.3:34	If the pathname specifies a file then the server should send current information on the file.	planned	step 3: listings. A LIST that returns the one line of a file is an ls of a file.
+RFC959:4.1.3:32	This command causes a list to be sent from the server to the passive DTP.	tested	LIST is the fallback when MLSD is missing.
+RFC959:4.1.3:33	If the pathname specifies a directory or other group of files, the server should transfer a list of files in the specified directory.	tested	Ls of a directory.
+RFC959:4.1.3:34	If the pathname specifies a file then the server should send current information on the file.	tested	A LIST that returns the one line of a file is an ls of a file.
 RFC959:4.1.3:35	A null argument implies the user's current working or default directory.	not-applicable	LIST is always sent with an absolute path.
-RFC959:4.1.3:36	The data transfer is over the data connection in type ASCII or type EBCDIC.	planned	step 3: listings.
-RFC959:4.1.3:37	The user must ensure that the TYPE is appropriately ASCII or EBCDIC	planned	step 3: listings. TYPE A before LIST, TYPE I after (plan 6.5).
-RFC959:4.1.3:38	this information may be hard to use automatically in a program	planned	step 3: listings. Only the Unix format is parsed, as in the reference; lines with fewer than nine fields are skipped.
+RFC959:4.1.3:36	The data transfer is over the data connection in type ASCII or type EBCDIC.	tested	
+RFC959:4.1.3:37	The user must ensure that the TYPE is appropriately ASCII or EBCDIC	tested	TYPE A before LIST, TYPE I after (plan 6.5).
+RFC959:4.1.3:38	this information may be hard to use automatically in a program	tested	Only the Unix format is parsed, as in the reference; lines with fewer than nine fields are skipped.
 RFC959:4.1.3:39	This command causes a directory listing to be sent from server to user site.	not-applicable	NLST is never sent: names without types are of no use to ls.
 RFC959:4.1.3:40	This command is used by the server to provide services specific to his system	not-applicable	SITE is never sent (SITE CPFR/CPTO are out of scope, plan section 2).
 RFC959:4.1.3:41	This command is used to find out the type of operating system at the server.	not-applicable	SYST is never sent; the listing format is not chosen by system name.
@@ -129,7 +129,7 @@ RFC959:4.1.3:50	1. User system inserts the Telnet "Interrupt Process" (IP) signa
 RFC959:4.1.3:51	2. User system sends the Telnet "Synch" signal.	not-applicable	needs TCP urgent data, which the client does not send (plan section 9).
 RFC959:4.1.3:52	4. Server PI, after receiving "IP", scans the Telnet stream for EXACTLY ONE FTP command.	not-applicable	server requirement about a signal the client does not send.
 RFC959:4.2:1	Every command must generate at least one reply, although there may be more than one	tested	Reply accounting. The count of owed replies is the basis of plan 6.2; no order between commands is assumed.
-RFC959:4.2:2	A failure at any point in the sequence necessitates the repetition of the entire sequence from the beginning.	planned	step 3: login; step 3: mv_file. A failed RNTO is retried from RNFR.
+RFC959:4.2:2	A failure at any point in the sequence necessitates the repetition of the entire sequence from the beginning.	tested	mv_file: after a 450 to RNTO the next attempt starts at RNFR.
 RFC959:4.2:3	An FTP reply consists of a three digit number (transmitted as three alphanumeric characters) followed by some text.	tested	Reply decoder. Anything else is Protocol.
 RFC959:4.2:4	will not need to examine the text and may either discard it or pass it on to the user	tested	Decisions are taken on the code; the text goes into the error message. Exception: the 550 refinement by known texts (plan 6.8, step 3).
 RFC959:4.2:5	A reply is defined to contain the 3-digit code, followed by Space <SP>, followed by one line of text (where some maximum line length has been specified), and terminated by the Telnet end-of-line code.	tested	Reply decoder. The decoder sets its own bound on line length; an overlong line is a bounded Protocol error.
@@ -148,21 +148,21 @@ RFC959:4.2:17	The user should send another command specifying this information.	
 RFC959:4.2:18	The command was not accepted and the requested action did not take place, but the error condition is temporary and the action may be requested again.	planned	step 6: retries. 421, 425, 426 and 450 are retried (plan 6.8).
 RFC959:4.2:19	The user should return to the beginning of the command sequence, if any.	planned	step 6: retries. A retry restarts at PASV/EPSV, REST or RNFR, not in the middle of a sequence.
 RFC959:4.2:20	the intent is that the user-process is encouraged to try again	planned	step 6: retries. Not every 4yz is retried: 451 and 452 are not (plan 6.8); this is encouragement, not a requirement.
-RFC959:4.2:21	The command was not accepted and the requested action did not take place.	planned	step 3: error mapping. 5yz is a failure of the operation.
+RFC959:4.2:21	The command was not accepted and the requested action did not take place.	tested	5yz is a failure of the operation.
 RFC959:4.2:22	The User-process is discouraged from repeating the exact request (in the same sequence).	planned	step 6: retries. No 5yz is retried; a feature fallback (EPSV to PASV, MLSD to LIST) is a different request.
-RFC959:4.2:23	x0z Syntax - These replies refer to syntax errors, syntactically correct commands that don't fit any functional category, unimplemented or superfluous commands.	planned	step 3: error mapping. 500/501/503 Protocol, 502/504 Unsupported (plan 6.8).
+RFC959:4.2:23	x0z Syntax - These replies refer to syntax errors, syntactically correct commands that don't fit any functional category, unimplemented or superfluous commands.	tested	500/501/503 Protocol, 502/504 Unsupported (plan 6.8).
 RFC959:4.2:24	x1z Information - These are replies to requests for information, such as status or help.	not-applicable	STAT and HELP are never sent; 211 for FEAT and 213 for SIZE/MDTM are rows of RFC 2389 and RFC 3659.
-RFC959:4.2:25	x2z Connections - Replies referring to the control and data connections.	planned	step 3: error mapping. 421, 425, 426 are ConnectionFailed (plan 6.8).
-RFC959:4.2:26	x3z Authentication and accounting - Replies for the login process and accounting procedures.	planned	step 3: error mapping. 530 and 532 are PermissionDenied (plan 6.8).
+RFC959:4.2:25	x2z Connections - Replies referring to the control and data connections.	tested	421, 425, 426 are ConnectionFailed (plan 6.8).
+RFC959:4.2:26	x3z Authentication and accounting - Replies for the login process and accounting procedures.	tested	530 and 532 are PermissionDenied (plan 6.8).
 RFC959:4.2:27	x4z Unspecified as yet.	not-applicable	no code of this group is defined here.
-RFC959:4.2:28	x5z File system - These replies indicate the status of the Server file system vis-a-vis the requested transfer or other file system action.	planned	step 3: error mapping. 450, 451, 452, 550 to 553 (plan 6.8).
+RFC959:4.2:28	x5z File system - These replies indicate the status of the Server file system vis-a-vis the requested transfer or other file system action.	tested	450, 451, 452, 550 to 553 (plan 6.8).
 RFC959:4.2:29	The reply codes, on the other hand, must strictly follow the specifications in the last section	not-applicable	server requirement; the client classifies a code it does not know by its first digit.
 RFC959:4.2:30	whose successful execution does not offer the user-process any new information will cause a 200 reply to be returned	tested	TYPE and NOOP succeed with 200 (any 2yz is accepted).
 RFC959:4.2:31	A 202 reply is used in this case	tested	202 is success, e.g. to PASS or ACCT on a server that needs neither.
-RFC959:4.2:32	If, on the other hand, the command requests a non-site-specific action and is unimplemented, the response is 502.	planned	step 3: error mapping. 502 is Unsupported, or starts the feature fallback.
-RFC959:4.2:33	A refinement of that is the 504 reply for a command that is implemented, but that requests an unimplemented parameter.	planned	step 3: error mapping. 504 is Unsupported (e.g. TYPE I refused).
+RFC959:4.2:32	If, on the other hand, the command requests a non-site-specific action and is unimplemented, the response is 502.	tested	502 is Unsupported, or starts the feature fallback.
+RFC959:4.2:33	A refinement of that is the 504 reply for a command that is implemented, but that requests an unimplemented parameter.	tested	504 is Unsupported (e.g. TYPE I refused).
 RFC959:4.2.1:1	This may be a reply to any command if the service knows it must shut down.	planned	step 6: pool. 421 to any command, also unasked on an idle connection: the connection is replaced and an idempotent command retried.
-RFC959:4.2.1:2	This may include errors such as command line too long.	planned	step 3: error mapping. 500 to a command the server knows (a long path) is Protocol, not a missing feature.
+RFC959:4.2.1:2	This may include errors such as command line too long.	tested	500 to a command the server knows (a long path) is Protocol, not a missing feature.
 RFC959:4.2.1:3	it must read: MARK yyyy = mmmm	not-applicable	110 restart markers belong to block and compressed mode, out of scope (plan section 2).
 RFC959:4.2.1:4	Requested file action successful (for example, file transfer or file abort).	tested	226 ends a transfer and also answers ABOR; the two are told apart by count (plan 6.2).
 RFC959:4.2.1:5	This reply is useful only to the human user.	not-applicable	HELP is never sent.
@@ -183,28 +183,28 @@ RFC959:4.2.2:14	225 Data connection open; no transfer in progress.	tested	A poss
 RFC959:4.2.2:15	226 Closing data connection.	planned	step 4: reads; step 5: writes. The transfer is complete.
 RFC959:4.2.2:16	227 Entering Passive Mode (h1,h2,h3,h4,p1,p2).	tested	PASV reply decoder. Six numbers; the four of the host are ignored (plan 6.5a).
 RFC959:4.2.2:17	230 User logged in, proceed.	tested	
-RFC959:4.2.2:18	250 Requested file action okay, completed.	planned	step 3: CWD, RNTO, DELE, RMD; also accepted as the end of a transfer.
-RFC959:4.2.2:19	257 "PATHNAME" created.	planned	step 3: mkdir. The reply to MKD; the quoted path is unquoted as in Appendix II.
+RFC959:4.2.2:18	250 Requested file action okay, completed.	tested	CWD, RNTO, DELE, RMD; also accepted as the end of a transfer.
+RFC959:4.2.2:19	257 "PATHNAME" created.	tested	The reply to MKD; the quoted path is unquoted as in Appendix II.
 RFC959:4.2.2:20	331 User name okay, need password.	tested	
 RFC959:4.2.2:21	332 Need account for login.	tested	
-RFC959:4.2.2:22	350 Requested file action pending further information.	planned	step 3: RNFR; step 4: REST.
+RFC959:4.2.2:22	350 Requested file action pending further information.	tested	RNFR and REST.
 RFC959:4.2.2:23	421 Service not available, closing control connection.	planned	step 6: ConnectionFailed, retried; at login with a limit text it lowers the pool ceiling (plan 6.8).
 RFC959:4.2.2:24	425 Can't open data connection.	planned	step 4: ConnectionFailed, retried (plan 6.8).
 RFC959:4.2.2:25	426 Connection closed; transfer aborted.	planned	step 4: ConnectionFailed, retried, reads resume at the delivered offset (plan 6.8); expected after an early close.
-RFC959:4.2.2:26	450 Requested file action not taken.	planned	step 3: error mapping. Io, retried a bounded number of times (plan 6.8).
-RFC959:4.2.2:27	451 Requested action aborted: local error in processing.	planned	step 3: error mapping. Io, not retried (plan 6.8).
+RFC959:4.2.2:26	450 Requested file action not taken.	tested	Io, retried a bounded number of times (plan 6.8).
+RFC959:4.2.2:27	451 Requested action aborted: local error in processing.	tested	Io, retried for listings and metadata (plan 6.8).
 RFC959:4.2.2:28	452 Requested action not taken. Insufficient storage space in system.	planned	step 5: 452 is Io with ENOSPC (plan 6.8).
-RFC959:4.2.2:29	500 Syntax error, command unrecognized.	planned	step 3: error mapping. Protocol, or the feature fallback (plan 6.8).
-RFC959:4.2.2:30	501 Syntax error in parameters or arguments.	planned	step 3: error mapping. Protocol, or the feature fallback (plan 6.8).
-RFC959:4.2.2:31	502 Command not implemented.	planned	step 3: error mapping. Unsupported (plan 6.8).
-RFC959:4.2.2:32	503 Bad sequence of commands.	planned	step 3: error mapping. Protocol (plan 6.8).
-RFC959:4.2.2:33	504 Command not implemented for that parameter.	planned	step 3: error mapping. Unsupported (plan 6.8).
+RFC959:4.2.2:29	500 Syntax error, command unrecognized.	tested	Protocol, or the feature fallback (plan 6.8).
+RFC959:4.2.2:30	501 Syntax error in parameters or arguments.	tested	Protocol, or the feature fallback (plan 6.8).
+RFC959:4.2.2:31	502 Command not implemented.	tested	Unsupported (plan 6.8).
+RFC959:4.2.2:32	503 Bad sequence of commands.	tested	Protocol (plan 6.8).
+RFC959:4.2.2:33	504 Command not implemented for that parameter.	tested	Unsupported (plan 6.8).
 RFC959:4.2.2:34	530 Not logged in.	tested	PermissionDenied (plan 6.8).
-RFC959:4.2.2:35	532 Need account for storing files.	planned	step 3: error mapping. PermissionDenied (plan 6.8).
-RFC959:4.2.2:36	550 Requested action not taken. File unavailable (e.g., file not found, no access).	planned	step 3: error mapping. 550 is resolved by operation, known texts and one probe (plan 6.8).
-RFC959:4.2.2:37	551 Requested action aborted: page type unknown.	planned	step 3: error mapping. Io (plan 6.8); page structure itself is out of scope.
+RFC959:4.2.2:35	532 Need account for storing files.	tested	PermissionDenied (plan 6.8).
+RFC959:4.2.2:36	550 Requested action not taken. File unavailable (e.g., file not found, no access).	tested	550 is resolved by operation, known texts and one probe (plan 6.8).
+RFC959:4.2.2:37	551 Requested action aborted: page type unknown.	tested	Io (plan 6.8); page structure itself is out of scope.
 RFC959:4.2.2:38	552 Requested file action aborted. Exceeded storage allocation (for current directory or dataset).	planned	step 5: 552 is Io with ENOSPC (plan 6.8).
-RFC959:4.2.2:39	553 Requested action not taken. File name not allowed.	planned	step 3: error mapping. 553 is InvalidInput (plan 6.8).
+RFC959:4.2.2:39	553 Requested action not taken. File name not allowed.	tested	553 is InvalidInput (plan 6.8).
 RFC959:5.1:1	COMMANDS - USER, QUIT, PORT, TYPE, MODE, STRU, for the default values RETR, STOR, NOOP.	planned	step 6: conformance on the fake's minimal personality. Every other command has a 500/502 path; PASV is not in the minimum, so such a server ends in Unsupported.
 RFC959:5.1:2	The default values for transfer parameters are: TYPE - ASCII Non-print MODE - Stream STRU - File	tested	The state assumed for a new connection.
 RFC959:5.1:3	All hosts must accept the above as the standard defaults.	tested	MODE and STRU are never sent; TYPE I is sent after login.
@@ -233,7 +233,7 @@ RFC959:5.3:7	If the option is not taken, the appropriate default is implied.	not
 RFC959:5.3.1:1	USER <SP> <username> <CRLF>	tested	
 RFC959:5.3.1:2	PASS <SP> <password> <CRLF>	tested	
 RFC959:5.3.1:3	ACCT <SP> <account-information> <CRLF>	tested	
-RFC959:5.3.1:4	CWD <SP> <pathname> <CRLF>	planned	step 3: the existence probe.
+RFC959:5.3.1:4	CWD <SP> <pathname> <CRLF>	tested	The existence probe.
 RFC959:5.3.1:5	<CRLF> CDUP <CRLF>	not-applicable	CDUP is never sent. (The quote starts at the end of the line before: the tool wants three words.)
 RFC959:5.3.1:6	SMNT <SP> <pathname> <CRLF>	not-applicable	SMNT is never sent.
 RFC959:5.3.1:7	<CRLF> QUIT <CRLF>	planned	step 6: pool. (The quote starts at the end of the line before: the tool wants three words.)
@@ -249,14 +249,14 @@ RFC959:5.3.1:16	<CRLF> STOU <CRLF>	not-applicable	STOU is never sent. (The quote
 RFC959:5.3.1:17	APPE <SP> <pathname> <CRLF>	planned	step 5: writes.
 RFC959:5.3.1:18	ALLO <SP> <decimal-integer> [<SP> R <SP> <decimal-integer>] <CRLF>	not-applicable	ALLO is never sent.
 RFC959:5.3.1:19	REST <SP> <marker> <CRLF>	planned	step 4: reads.
-RFC959:5.3.1:20	RNFR <SP> <pathname> <CRLF>	planned	step 3: mv_file.
-RFC959:5.3.1:21	RNTO <SP> <pathname> <CRLF>	planned	step 3: mv_file.
+RFC959:5.3.1:20	RNFR <SP> <pathname> <CRLF>	tested	
+RFC959:5.3.1:21	RNTO <SP> <pathname> <CRLF>	tested	
 RFC959:5.3.1:22	<CRLF> ABOR <CRLF>	tested	The ABOR variant of plan 6.2. (The quote starts at the end of the line before: the tool wants three words.)
-RFC959:5.3.1:23	DELE <SP> <pathname> <CRLF>	planned	step 3: rm_file.
-RFC959:5.3.1:24	RMD <SP> <pathname> <CRLF>	planned	step 3: rmdir.
-RFC959:5.3.1:25	MKD <SP> <pathname> <CRLF>	planned	step 3: mkdir.
+RFC959:5.3.1:23	DELE <SP> <pathname> <CRLF>	tested	
+RFC959:5.3.1:24	RMD <SP> <pathname> <CRLF>	tested	
+RFC959:5.3.1:25	MKD <SP> <pathname> <CRLF>	tested	
 RFC959:5.3.1:26	<CRLF> PWD <CRLF>	not-applicable	PWD is never sent. (The quote starts at the end of the line before: the tool wants three words.)
-RFC959:5.3.1:27	LIST [<SP> <pathname>] <CRLF>	planned	step 3: listings. Always with a path, never with flags.
+RFC959:5.3.1:27	LIST [<SP> <pathname>] <CRLF>	tested	Never with flags. Without a path only after CWD into a directory whose name could be taken for a pattern (vsftpd lists nothing for x[1]).
 RFC959:5.3.1:28	NLST [<SP> <pathname>] <CRLF>	not-applicable	NLST is never sent.
 RFC959:5.3.1:29	SITE <SP> <string> <CRLF>	not-applicable	SITE is never sent.
 RFC959:5.3.1:30	<CRLF> SYST <CRLF>	not-applicable	SYST is never sent. (The quote starts at the end of the line before: the tool wants three words.)
@@ -293,20 +293,20 @@ RFC959:5.4:9	Connection Establishment 120 220 220 421	tested	421 at connect is C
 RFC959:5.4:10	USER 230 530 500, 501, 421 331, 332	tested	230 to USER logs in without PASS; 332 goes to ACCT.
 RFC959:5.4:11	PASS 230 202 530 500, 501, 503, 421 332	tested	
 RFC959:5.4:12	ACCT 230 202 530 500, 501, 503, 421	tested	
-RFC959:5.4:13	CWD 250 500, 501, 502, 421, 530, 550	planned	step 3: the existence probe. Any 2yz is success: Appendix II's own example answers CWD with 200.
+RFC959:5.4:13	CWD 250 500, 501, 502, 421, 530, 550	tested	The existence probe. Any 2yz is success: Appendix II's own example answers CWD with 200.
 RFC959:5.4:14	QUIT 221 500	planned	step 6: pool. The connection is closed whatever the reply.
 RFC959:5.4:15	PASV 227 500, 501, 502, 421, 530	tested	Passive mode.
 RFC959:5.4:16	TYPE 200 500, 501, 504, 421, 530	tested	TYPE I; step 3: TYPE A.
 RFC959:5.4:17	REST 500, 501, 502, 421, 530 350	planned	step 4: reads. A refused REST starts the fallbacks of plan 6.2.
 RFC959:5.4:18	STOR 125, 150 (110) 226, 250 425, 426, 451, 551, 552 532, 450, 452, 553 500, 501, 421, 530	planned	step 5: writes.
 RFC959:5.4:19	RETR 125, 150 (110) 226, 250 425, 426, 451 450, 550 500, 501, 421, 530	planned	step 4: reads.
-RFC959:5.4:20	LIST 125, 150 226, 250 425, 426, 451 450 500, 501, 502, 421, 530	planned	step 3: listings. 550 is not in this list but servers send it for a missing path; it is handled (plan 6.5).
+RFC959:5.4:20	LIST 125, 150 226, 250 425, 426, 451 450 500, 501, 502, 421, 530	tested	550 is not in this list but servers send it for a missing path; it is handled (plan 6.5).
 RFC959:5.4:21	APPE 125, 150 (110) 226, 250 425, 426, 451, 551, 552 532, 450, 550, 452, 553 500, 501, 502, 421, 530	planned	step 5: writes.
-RFC959:5.4:22	RNFR 450, 550 500, 501, 502, 421, 530 350	planned	step 3: mv_file.
-RFC959:5.4:23	RNTO 250 532, 553 500, 501, 502, 503, 421, 530	planned	step 3: mv_file. A refusal with an existing target starts the DELE fallback (plan 6.6).
-RFC959:5.4:24	DELE 250 450, 550 500, 501, 502, 421, 530	planned	step 3: rm_file.
-RFC959:5.4:25	RMD 250 500, 501, 502, 421, 530, 550	planned	step 3: rmdir.
-RFC959:5.4:26	MKD 257 500, 501, 502, 421, 530, 550	planned	step 3: mkdir.
+RFC959:5.4:22	RNFR 450, 550 500, 501, 502, 421, 530 350	tested	
+RFC959:5.4:23	RNTO 250 532, 553 500, 501, 502, 503, 421, 530	tested	A refusal with an existing target starts the DELE fallback (plan 6.6).
+RFC959:5.4:24	DELE 250 450, 550 500, 501, 502, 421, 530	tested	
+RFC959:5.4:25	RMD 250 500, 501, 502, 421, 530, 550	tested	
+RFC959:5.4:26	MKD 257 500, 501, 502, 421, 530, 550	tested	
 RFC959:5.4:27	ABOR 225, 226 500, 501, 502, 421	tested	The ABOR variant of plan 6.2.
 RFC959:5.4:28	NOOP 200 500 421	planned	step 6: keepalive.
 RFC959:6:1	Only the first digit of the reply codes is used.	tested	The command state machine works on the reply class; the full code only selects the ErrorKind.
@@ -314,16 +314,16 @@ RFC959:6:2	For each command or command sequence there are three possible outcome
 RFC959:6:3	ABOR, ALLO, DELE, CWD, CDUP, SMNT, HELP, MODE, NOOP, PASV, QUIT, SITE, PORT, SYST, STAT, RMD, MKD, PWD, STRU, and TYPE.	tested	For the single-reply commands we send (ABOR, DELE, CWD, NOOP, PASV, QUIT, RMD, MKD, TYPE) a 1yz or 3yz is Protocol.
 RFC959:6:4	APPE, LIST, NLST, REIN, RETR, STOR, and STOU.	planned	step 4: reads; step 5: writes. APPE, LIST, RETR, STOR: an optional 1yz, then one final reply; 3yz is Protocol.
 RFC959:6:5	in the first group the 100 series replies are unexpected and therefore treated as error	tested	Reply accounting.
-RFC959:6:6	perhaps the simplest of these is the rename sequence	planned	step 3: mv_file. RNFR: 3yz goes on to RNTO, 4yz/5yz fails, 1yz/2yz is Protocol; RNTO: 2yz succeeds.
+RFC959:6:6	perhaps the simplest of these is the rename sequence	tested	RNFR: 3yz goes on to RNTO, 4yz/5yz fails, 1yz/2yz is Protocol; RNTO: 2yz succeeds.
 RFC959:6:7	Where "cmd" is APPE, STOR, or RETR.	planned	step 4: reads. REST: 3yz goes on to RETR, 4yz/5yz fails. REST before STOR/APPE is not used (random_write = false).
 RFC959:6:8	The most complicated diagram is for the Login sequence:	tested	USER: 2yz done, 3yz PASS; PASS: 2yz done, 3yz ACCT; ACCT: 2yz done; 1yz anywhere is Protocol.
-RFC959:8:1	This protocol is assigned the service port 21 (25 octal), that is L=21.	planned	step 3: the default of the port option.
-RFC959:8:2	The "pathname" argument should be created (removed) as a subdirectory of the current working directory, unless the "pathname" string contains sufficient information to specify otherwise to the server	planned	step 3: mkdir, rmdir. MKD and RMD always get an absolute path. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)
+RFC959:8:1	This protocol is assigned the service port 21 (25 octal), that is L=21.	tested	The default of the port option.
+RFC959:8:2	The "pathname" argument should be created (removed) as a subdirectory of the current working directory, unless the "pathname" string contains sufficient information to specify otherwise to the server	tested	Mkdir, rmdir. MKD and RMD always get an absolute path. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)
 RFC959:8:3	The reply codes for CDUP be identical to the reply codes of CWD.	not-applicable	CDUP is never sent. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)
-RFC959:8:4	The reply codes for RMD be identical to the reply codes for its file analogue, DELE.	planned	step 3: rmdir. RMD may be answered 450 as well as the codes of its own list in 5.4. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)
-RFC959:8:5	upon successful completion of an MKD command, the server should return a line of the form: 257<space>"<directory-name>"<space><commentary>	planned	step 3: mkdir. 257 decoder; a 2yz to MKD without a quoted name is still success. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)
-RFC959:8:6	embedded double-quotes should be escaped by double-quotes (the "quote-doubling" convention)	planned	step 3: 257 unquoting. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)
-RFC959:8:7	The prior existence of a subdirectory with the same name is an error, and the server must return an "access denied" error reply in that case.	planned	step 3: mkdir. A 5yz to MKD is resolved to AlreadyExists by the probe of plan 6.8; the example's code is 521, real servers send 550. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)
-RFC959:8:8	The failure replies for MKD are analogous to its file creating cousin, STOR.	planned	step 3: mkdir. 452, 552 and 553 to MKD map as for STOR. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)
+RFC959:8:4	The reply codes for RMD be identical to the reply codes for its file analogue, DELE.	tested	RMD may be answered 450 as well as the codes of its own list in 5.4. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)
+RFC959:8:5	upon successful completion of an MKD command, the server should return a line of the form: 257<space>"<directory-name>"<space><commentary>	tested	257 decoder; a 2yz to MKD without a quoted name is still success. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)
+RFC959:8:6	embedded double-quotes should be escaped by double-quotes (the "quote-doubling" convention)	tested	257 unquoting. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)
+RFC959:8:7	The prior existence of a subdirectory with the same name is an error, and the server must return an "access denied" error reply in that case.	tested	A 5yz to MKD is resolved to AlreadyExists by the probe of plan 6.8; the example's code is 521, real servers send 550. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)
+RFC959:8:8	The failure replies for MKD are analogous to its file creating cousin, STOR.	tested	452, 552 and 553 to MKD map as for STOR. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)
 RFC959:8:9	the successful PWD command uses the 257 reply code as well	not-applicable	PWD is never sent. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)
-RFC959:8:10	The 257 reply to the MKD command must always contain the absolute pathname of the created directory.	planned	step 3: mkdir. The name is decoded; mkdir does not depend on it because the path sent is already absolute. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)
+RFC959:8:10	The 257 reply to the MKD command must always contain the absolute pathname of the created directory.	tested	The name is decoded; mkdir does not depend on it because the path sent is already absolute. (APPENDIX II, DIRECTORY COMMANDS; its heading has no section number, so the text counts as section 8.)

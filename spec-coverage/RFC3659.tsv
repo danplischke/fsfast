@@ -1,58 +1,58 @@
 # id	quote	status	note
-RFC3659:2.1:1	SCHAR = RCHAR / "=" ;	planned	step 3: a fact value may contain `=` (`type=OS.unix=symlink`); a fact is split at its first `=`.
+RFC3659:2.1:1	SCHAR = RCHAR / "=" ;	tested	A fact value may contain `=` (`type=OS.unix=symlink`); a fact is split at its first `=`.
 RFC3659:2.2:1	pathname = utf-8-name / raw	tested	A pathname travels as octets in the configured `encoding` (utf-8 default, latin-1).
-RFC3659:2.2:2	it is far more important for the user-PI to be able to retain and retransmit the identical pathname when required	planned	step 3: a name taken from a listing is sent back octet for octet.
+RFC3659:2.2:2	it is far more important for the user-PI to be able to retain and retransmit the identical pathname when required	tested	A name taken from a listing is sent back octet for octet.
 RFC3659:2.2:3	the pathname is terminated by the CRLF that terminates the FTP command, or by the CRLF that ends a reply	tested	Command encoder and reply decoder: the pathname runs to the CRLF.
 RFC3659:2.2:4	Any trailing spaces preceding that CRLF form part of the name.	tested	No trimming of trailing spaces, in commands or in MLSx lines.
 RFC3659:2.2:5	Exactly one space will precede the pathname and serve as a separator from the preceding syntax element.	tested	One SP between the command word and the pathname.
-RFC3659:2.2:6	Any additional spaces form part of the pathname.	planned	step 3: a name with leading spaces survives a listing and a command.
+RFC3659:2.2:6	Any additional spaces form part of the pathname.	tested	A name with leading spaces survives a listing and a command.
 RFC3659:2.2:7	All implementations supporting MLST MUST support [7].	not-applicable	[7] is RFC 2640, out of scope (plan section 2): only its UTF-8 pathnames are used, LANG is never sent.
 RFC3659:2.2:8	pathnames containing the CRLF pair of characters cannot be transmitted over a data connection	tested	CR or LF in a path is InvalidInput before anything is sent (plan 5.2 Paths).
 RFC3659:2.2:9	the Telnet IAC character, if part of a pathname sent over the control connection, MUST be correctly escaped as defined by the Telnet protocol	deviation	0xFF is sent once, not doubled. Evidence: vsftpd 3.0.5 creates a name with two bytes when it is doubled; a single one works there and on ProFTPD 1.3.8c; ftplib does not double either. Tests: byte_255_is_sent_once, byte_255_in_a_name (live).
 RFC3659:2.2:10	Telnet option negotiation MUST NOT be attempted	tested	The client never sends an IAC negotiation sequence.
-RFC3659:2.2.1:1	this specification imposes no syntax upon pathnames	planned	step 3: the client assumes `/`-separated absolute paths whether or not TVFS is announced (plan section 2); names from listings are otherwise opaque.
-RFC3659:2.2.1:2	Server-PIs may restrict the syntax of valid pathnames in their NVFS in any manner appropriate to their implementation or underlying file system.	planned	step 3: a name the server refuses is an error reply mapped by the error table, not rejected locally.
-RFC3659:2.2.2:1	all pathnames are to be treated literally	planned	step 3: arguments of MLST, MLSD, SIZE, MDTM are sent unescaped, glob characters included.
-RFC3659:2.2.2:2	Clients that desire some form of pattern matching functionality must obtain a listing of the relevant directory, or directories, and implement their own file name selection procedures.	planned	step 3: glob is done on the client over `ls`; no pattern is ever sent.
-RFC3659:2.3:1	time-val = 14DIGIT [ "." 1*DIGIT ]	planned	step 3: parser for the 213 reply to MDTM and for the modify fact.
-RFC3659:2.3:2	four digits giving the year, with a range of 1000--9999	planned	step 3: time-val parser, field range.
-RFC3659:2.3:3	two digits giving the month of the year, with a range of 01--12	planned	step 3: time-val parser, field range.
-RFC3659:2.3:4	two digits giving the day of the month, with a range of 01--31	planned	step 3: time-val parser, field range.
-RFC3659:2.3:5	two digits giving the hour of the day, with a range of 00--23	planned	step 3: time-val parser, field range.
-RFC3659:2.3:6	two digits giving minutes past the hour, with a range of 00--59	planned	step 3: time-val parser, field range.
-RFC3659:2.3:7	two digits giving seconds past the minute, with a range of 00--60 (with 60 being used only at a leap second)	planned	step 3: time-val parser: what second 60 becomes is pinned by the test.
-RFC3659:2.3:8	The optional digits, which are preceded by a period, give decimal fractions of a second.	planned	step 3: fraction of any length is parsed into the mtime.
+RFC3659:2.2.1:1	this specification imposes no syntax upon pathnames	tested	The client assumes `/`-separated absolute paths whether or not TVFS is announced (plan section 2); names from listings are otherwise opaque.
+RFC3659:2.2.1:2	Server-PIs may restrict the syntax of valid pathnames in their NVFS in any manner appropriate to their implementation or underlying file system.	tested	A name the server refuses is an error reply mapped by the error table, not rejected locally.
+RFC3659:2.2.2:1	all pathnames are to be treated literally	tested	Arguments of MLST, MLSD, SIZE, MDTM are sent unescaped, glob characters included.
+RFC3659:2.2.2:2	Clients that desire some form of pattern matching functionality must obtain a listing of the relevant directory, or directories, and implement their own file name selection procedures.	tested	Glob is done on the client over `ls`; no pattern is ever sent.
+RFC3659:2.3:1	time-val = 14DIGIT [ "." 1*DIGIT ]	tested	Parser for the 213 reply to MDTM and for the modify fact.
+RFC3659:2.3:2	four digits giving the year, with a range of 1000--9999	tested	Time-val parser, field range.
+RFC3659:2.3:3	two digits giving the month of the year, with a range of 01--12	tested	Time-val parser, field range.
+RFC3659:2.3:4	two digits giving the day of the month, with a range of 01--31	tested	Time-val parser, field range.
+RFC3659:2.3:5	two digits giving the hour of the day, with a range of 00--23	tested	Time-val parser, field range.
+RFC3659:2.3:6	two digits giving minutes past the hour, with a range of 00--59	tested	Time-val parser, field range.
+RFC3659:2.3:7	two digits giving seconds past the minute, with a range of 00--60 (with 60 being used only at a leap second)	tested	Second 60 is the first second of the next minute.
+RFC3659:2.3:8	The optional digits, which are preceded by a period, give decimal fractions of a second.	tested	Fraction of any length is parsed into the mtime.
 RFC3659:2.3:9	implementations MUST NOT add precision to time-vals where that precision does not exist in the underlying value being transmitted	not-applicable	Binds the sender of a time-val; the client sends none (MFMT is deferred, plan section 2).
-RFC3659:2.3:10	the "." MUST NOT appear unless at least one following digit also appears	planned	step 3: time-val parser: a trailing `.` without digits is not a time-val.
-RFC3659:2.3:11	Time values are always represented in UTC (GMT), and in the Gregorian calendar	planned	step 3: mtime is taken as UTC, no local-time conversion.
+RFC3659:2.3:10	the "." MUST NOT appear unless at least one following digit also appears	tested	Time-val parser: a trailing `.` without digits is not a time-val.
+RFC3659:2.3:11	Time values are always represented in UTC (GMT), and in the Gregorian calendar	tested	Mtime is taken as UTC, no local-time conversion.
 RFC3659:2.4:1	error-response = error-code SP *TCHAR CRLF	tested	Reply decoder.
 RFC3659:2.4:2	error-code = ("4" / "5") 2DIGIT	tested	Reply decoder: 4yz and 5yz are errors.
 RFC3659:2.4:3	any reply to any FTP command (including QUIT) may use the multi-line format described in [3]	tested	Reply decoder accepts a multi-line reply to every command.
-RFC3659:3.1:1	mdtm = "MdTm" SP pathname CRLF	planned	step 3: command encoder.
-RFC3659:3.1:2	a 550 reply if the file does not exist, the modification time is unavailable, or some other error has occurred	planned	step 3: a 550 to MDTM alone does not prove the file is missing.
-RFC3659:3.1:3	mdtm-response = "213" SP time-val CRLF / error-response	planned	step 3: 213 parser.
-RFC3659:3.1:4	when there is no error, the format MUST be exactly as specified	planned	step 3: a 213 whose text is not a time-val is a Protocol error.
-RFC3659:3.2:1	either because the pathname identifies no existing entity or because the information is not available for the entity named, then a 550 reply should be sent	planned	step 3: error mapping for MDTM.
-RFC3659:3.2:2	Where the command cannot be correctly parsed, a 500 or 501 reply should be sent	planned	step 3: 500/502 to MDTM: the server has no MDTM; 501: error mapping.
-RFC3659:3.2:3	Various 4xy replies are also possible in appropriate circumstances.	planned	step 3: 4yz to MDTM is a transient error.
+RFC3659:3.1:1	mdtm = "MdTm" SP pathname CRLF	not-applicable	MDTM is not sent: MLST and MLSD give the time, and a server with only LIST would need one more command per file for something the reference does not offer.
+RFC3659:3.1:2	a 550 reply if the file does not exist, the modification time is unavailable, or some other error has occurred	not-applicable	MDTM is not sent: MLST and MLSD give the time, and a server with only LIST would need one more command per file for something the reference does not offer.
+RFC3659:3.1:3	mdtm-response = "213" SP time-val CRLF / error-response	not-applicable	MDTM is not sent: MLST and MLSD give the time, and a server with only LIST would need one more command per file for something the reference does not offer.
+RFC3659:3.1:4	when there is no error, the format MUST be exactly as specified	not-applicable	MDTM is not sent: MLST and MLSD give the time, and a server with only LIST would need one more command per file for something the reference does not offer.
+RFC3659:3.2:1	either because the pathname identifies no existing entity or because the information is not available for the entity named, then a 550 reply should be sent	not-applicable	MDTM is not sent: MLST and MLSD give the time, and a server with only LIST would need one more command per file for something the reference does not offer.
+RFC3659:3.2:2	Where the command cannot be correctly parsed, a 500 or 501 reply should be sent	not-applicable	MDTM is not sent: MLST and MLSD give the time, and a server with only LIST would need one more command per file for something the reference does not offer.
+RFC3659:3.2:3	Various 4xy replies are also possible in appropriate circumstances.	not-applicable	MDTM is not sent: MLST and MLSD give the time, and a server with only LIST would need one more command per file for something the reference does not offer.
 RFC3659:3.3:1	a server-FTP process that supports the MDTM command MUST include a line containing the single word "MDTM"	tested	FEAT parser records MDTM.
 RFC3659:3.3:2	This MAY be sent in upper or lower case or a mixture of both (it is case insensitive)	tested	Feature names compare case-insensitively.
 RFC3659:3.3:3	The one-space indentation of the feature lines is mandatory [6].	tested	FEAT parser, with the RFC 2389 rows.
-RFC3659:4:1	This is the exact number of octets (8 bit bytes) that would be transmitted over the data connection should that file be transmitted.	planned	step 3: SIZE is taken as the byte count of a TYPE I transfer.
-RFC3659:4:2	the result of the SIZE command is dependent on the currently established STRU, MODE, and TYPE parameters	planned	step 3: SIZE is only sent on a connection in TYPE I (never between the TYPE A and TYPE I of a LIST).
+RFC3659:4:1	This is the exact number of octets (8 bit bytes) that would be transmitted over the data connection should that file be transmitted.	planned	step 4: SIZE is taken as the byte count of a TYPE I transfer.
+RFC3659:4:2	the result of the SIZE command is dependent on the currently established STRU, MODE, and TYPE parameters	planned	step 4: SIZE is only sent on a connection in TYPE I (never between the TYPE A and TYPE I of a LIST).
 RFC3659:4:3	Estimates of the file transfer size MUST NOT be returned; only precise information is acceptable.	planned	step 5: server requirement the lost-226 check (`SIZE` equals bytes sent, plan 6.6) relies on.
-RFC3659:4.1:1	size = "Size" SP pathname CRLF	planned	step 3: command encoder.
-RFC3659:4.1:2	size-response = "213" SP 1*DIGIT CRLF / error-response	planned	step 3: 213 parser, value as u64.
-RFC3659:4.1:3	when there is no error, the format MUST be exactly as specified	planned	step 3: a 213 whose text is not digits is a Protocol error.
-RFC3659:4.2:1	because the entity named cannot be transferred in the current MODE and TYPE (or at all), then a 550 reply should be sent	planned	step 3: error mapping for SIZE.
-RFC3659:4.2:2	Where the command cannot be correctly parsed, a 500 or 501 reply should be sent	planned	step 3: 500/502 to SIZE: the server has no SIZE.
-RFC3659:4.2:3	The presence of the 550 error response to a SIZE command MUST NOT be taken by the client as an indication that the file cannot be transferred in the current MODE and TYPE.	planned	step 3: a 550 to SIZE never stops a following RETR and is not NotFound by itself.
-RFC3659:4.2:4	A server may generate this error for other reasons -- for instance if the processing overhead is considered too great.	planned	step 3: a 550 to SIZE means the size is unknown.
-RFC3659:4.2:5	Various 4xy replies are also possible in appropriate circumstances.	planned	step 3: 4yz to SIZE is a transient error.
+RFC3659:4.1:1	size = "Size" SP pathname CRLF	planned	step 4: command encoder.
+RFC3659:4.1:2	size-response = "213" SP 1*DIGIT CRLF / error-response	planned	step 4: 213 parser, value as u64.
+RFC3659:4.1:3	when there is no error, the format MUST be exactly as specified	planned	step 4: a 213 whose text is not digits is a Protocol error.
+RFC3659:4.2:1	because the entity named cannot be transferred in the current MODE and TYPE (or at all), then a 550 reply should be sent	planned	step 4: error mapping for SIZE.
+RFC3659:4.2:2	Where the command cannot be correctly parsed, a 500 or 501 reply should be sent	planned	step 4: 500/502 to SIZE: the server has no SIZE.
+RFC3659:4.2:3	The presence of the 550 error response to a SIZE command MUST NOT be taken by the client as an indication that the file cannot be transferred in the current MODE and TYPE.	planned	step 4: a 550 to SIZE never stops a following RETR and is not NotFound by itself.
+RFC3659:4.2:4	A server may generate this error for other reasons -- for instance if the processing overhead is considered too great.	planned	step 4: a 550 to SIZE means the size is unknown.
+RFC3659:4.2:5	Various 4xy replies are also possible in appropriate circumstances.	planned	step 4: 4yz to SIZE is a transient error.
 RFC3659:4.3:1	a server-FTP process that supports the SIZE command MUST include a line containing the single word "SIZE"	tested	FEAT parser records SIZE.
 RFC3659:4.3:2	This word is case insensitive, and MAY be sent in any mixture of upper or lower case	tested	Feature names compare case-insensitively.
 RFC3659:4.3:3	The one-space indentation of the feature lines is mandatory [6].	tested	FEAT parser, with the RFC 2389 rows.
-RFC3659:4.4:1	user-PIs should not used this command unless this precision is essential	planned	step 3: `info` takes the size from MLST or the listing; SIZE is sent only where there is no MLST and for the lost-226 check.
+RFC3659:4.4:1	user-PIs should not used this command unless this precision is essential	tested	`info` takes the size from MLST or the listing; SIZE is sent only where there is no MLST and for the lost-226 check.
 RFC3659:5.1:1	restart markers can be implied by the octet offset into the data stream	planned	step 4: the REST argument is the byte offset of the read.
 RFC3659:5.1:2	If the data representation TYPE is IMAGE and the STRUcture is File, for many systems the file will be stored exactly in the same format as it is sent across the data connection.	planned	step 4: REST offsets are file offsets only because every transfer is TYPE I, STRU F, MODE S.
 RFC3659:5.1:3	If the user-FTP process is intending to restart a retrieve, it will directly calculate the restart marker and send that information in the RESTart command.	planned	step 4: `REST off` then `RETR`.
@@ -79,93 +79,93 @@ RFC3659:5.4:1	it MUST include, in the response to the FEAT command [6], a line c
 RFC3659:5.4:2	This string is not case sensitive, but it SHOULD be transmitted in upper case.	tested	Compared case-insensitively.
 RFC3659:5.4:3	Where REST is not supported at all or supported only in block or compressed modes, the REST line MUST NOT be included in the FEAT response.	planned	step 4: fake-server personality without `REST STREAM` (plan 5.1); what the client concludes from the missing line is pinned there.
 RFC3659:5.4:4	The one-space indentation of the feature lines is mandatory [6].	tested	FEAT parser, with the RFC 2389 rows.
-RFC3659:6.1:1	no elementary file name shall contain the character "/"	planned	step 3: a child path is the listed directory, `/`, and the entry name.
-RFC3659:6.1:2	a TVFS file name may not be empty	planned	step 3: an MLSD entry with an empty name: handling pinned by the test.
+RFC3659:6.1:1	no elementary file name shall contain the character "/"	tested	A child path is the listed directory, `/`, and the entry name.
+RFC3659:6.1:2	a TVFS file name may not be empty	tested	Such an entry is skipped.
 RFC3659:6.1:3	When transmitted, file name characters are encoded using the UTF-8 encoding [2].	tested	Default `encoding` is utf-8.
-RFC3659:6.2:1	Other TVFS pathnames are constructed by prefixing a pathname by a name of a directory from which the path is valid, and separating the two with the "/" character.	planned	step 3: path join for listing entries.
-RFC3659:6.2:2	A fully qualified pathname is valid to reference the named file or directory from any location (that is, regardless of what the current working directory may be) in the virtual file store.	planned	step 3: every command carries a fully qualified pathname; no operation depends on the working directory.
-RFC3659:6.2:3	the pathname "/" is defined to be a fully qualified pathname referring to the root directory	planned	step 3: the root is sent as `/`.
-RFC3659:6.2:4	It may not be combined with other pathnames using the rules above, as doing so would lead to a pathname containing two consecutive "/" characters	planned	step 3: joining the root and a name gives `/name`, never `//name`.
-RFC3659:6.2.1:1	Clients implementing this specification should not assume any semantics for such names.	planned	step 3: paths are normalised before sending; `//` is never sent.
-RFC3659:6.2.1:2	Such names are also not illegal, but are undefined.	planned	step 3: a trailing `/` is stripped before sending (except the root).
-RFC3659:6.2.1:3	clients should assume that all such names are comprised of characters whose case is significant	planned	step 3: no case folding of names.
-RFC3659:6.2.1:4	There are no defined "magic" names, like ".", ".." or "C:".	planned	step 3: `.` and `..` are never sent; entries so named are dropped from listings (plan section 3).
+RFC3659:6.2:1	Other TVFS pathnames are constructed by prefixing a pathname by a name of a directory from which the path is valid, and separating the two with the "/" character.	tested	Path join for listing entries.
+RFC3659:6.2:2	A fully qualified pathname is valid to reference the named file or directory from any location (that is, regardless of what the current working directory may be) in the virtual file store.	tested	Every command carries a fully qualified pathname; no operation depends on the working directory.
+RFC3659:6.2:3	the pathname "/" is defined to be a fully qualified pathname referring to the root directory	tested	The root is sent as `/`.
+RFC3659:6.2:4	It may not be combined with other pathnames using the rules above, as doing so would lead to a pathname containing two consecutive "/" characters	tested	Joining the root and a name gives `/name`, never `//name`.
+RFC3659:6.2.1:1	Clients implementing this specification should not assume any semantics for such names.	tested	Paths are normalised before sending; `//` is never sent.
+RFC3659:6.2.1:2	Such names are also not illegal, but are undefined.	tested	A trailing `/` is stripped before sending (except the root).
+RFC3659:6.2.1:3	clients should assume that all such names are comprised of characters whose case is significant	tested	No case folding of names.
+RFC3659:6.2.1:4	There are no defined "magic" names, like ".", ".." or "C:".	tested	`.` and `..` are never sent; entries so named are dropped from listings (plan section 3).
 RFC3659:6.3:1	will include a line that begins with the four characters "TVFS" (in any case, or mixture of cases, upper case is not required)	tested	FEAT parser records TVFS; the client does not require it (plan section 2: `/`-separated paths always).
 RFC3659:6.3:2	Clients, however, should be prepared to deal with arbitrary text following the four defined characters, and simply ignore it if unrecognized.	tested	`TVFS anything` is TVFS.
-RFC3659:7:1	MLSD, on the other, lists the contents of a directory if a directory is named, otherwise a 501 reply is returned	planned	step 3: MLSD on a file: the 501 is resolved by one MLST probe (plan 6.5).
-RFC3659:7:2	In either case, if no object is named, the current directory is assumed.	planned	step 3: MLST and MLSD are always sent with a pathname.
+RFC3659:7:1	MLSD, on the other, lists the contents of a directory if a directory is named, otherwise a 501 reply is returned	tested	MLSD on a file: the 501 is resolved by one MLST probe (plan 6.5).
+RFC3659:7:2	In either case, if no object is named, the current directory is assumed.	tested	MLST always has a pathname. MLSD has one unless the name could be taken for a pattern: then CWD goes first and MLSD lists the current directory (a home router answers MLSD of x[1] with the listing of x1).
 RFC3659:7:3	all 256 possible octet values are permitted	tested	The control connection is 8-bit clean in both directions.
-RFC3659:7.1:1	mlst = "MLst" [ SP pathname ] CRLF	planned	step 3: command encoder.
-RFC3659:7.1:2	mlsd = "MLsD" [ SP pathname ] CRLF	planned	step 3: command encoder.
-RFC3659:7.1:3	This argument may be either a directory name or, for MLST only, a file name.	planned	step 3: `info` is MLST on files and directories; `ls` is MLSD.
-RFC3659:7.1:4	Where TVFS is supported, any TVFS relative pathname valid in the current working directory, or any TVFS fully qualified pathname, may be given.	planned	step 3: fully qualified pathnames only.
-RFC3659:7.1:5	otherwise it issues a 501 reply, and does not open a data connection	planned	step 3: after a refused MLSD the passive listener is unused: the connection's data state is reset.
-RFC3659:7.1:6	shall be returned over the control connection, without opening a data connection	planned	step 3: MLST is one command and no EPSV; ledger row for `info`.
-RFC3659:7.1:7	No title, header, or summary, lines, or any other formatting, other than as is specified below, is ever returned in the output of an MLST or MLSD command.	planned	step 3: every line of MLSD data is an entry.
-RFC3659:7.1:8	If the Client-FTP sends an invalid argument, the server-FTP MUST reply with an error code of 501.	planned	step 3: error mapping for 501 to MLST/MLSD.
-RFC3659:7.2:1	mlst-response = control-response / error-response	planned	step 3: MLST reply parser.
-RFC3659:7.2:2	mlsd-response = ( initial-response final-response ) / error-response	planned	step 3: MLSD: 150, data, 226.
-RFC3659:7.2:3	control-response = "250-" [ response-message ] CRLF 1*( SP entry CRLF ) "250" [ SP response-message ] CRLF	planned	step 3: MLST reply parser: entry lines are the lines between first and last that start with SP.
-RFC3659:7.2:4	initial-response = "150" [ SP response-message ] CRLF	planned	step 3: preliminary reply to MLSD.
-RFC3659:7.2:5	final-response = "226" SP response-message CRLF	planned	step 3: a listing is complete only with the 226.
-RFC3659:7.2:6	data-response = *( entry CRLF )	planned	step 3: MLSD data parser; an empty directory is zero entries.
-RFC3659:7.2:7	entry = [ facts ] SP pathname	planned	step 3: entry parser: split at the first SP.
-RFC3659:7.2:8	facts = 1*( fact ";" )	planned	step 3: entry parser.
-RFC3659:7.2:9	fact = factname "=" value	planned	step 3: entry parser.
-RFC3659:7.2:10	factname = "Size" / "Modify" / "Create" / "Type" / "Unique" / "Perm" / "Lang" / "Media-Type" / "CharSet" / os-depend-fact / local-fact	planned	step 3: type, size, modify are interpreted; every fact goes to `extra`.
-RFC3659:7.2:11	os-depend-fact = <IANA assigned OS name> "." token	planned	step 3: `UNIX.mode`, `UNIX.owner` and the like are passed through.
-RFC3659:7.2:12	local-fact = "X." token	planned	step 3: passed through.
-RFC3659:7.2:13	value = *SCHAR	planned	step 3: a value may be empty (`Perm=;`) and may contain `=`.
-RFC3659:7.2:14	In this case, the pathname component of every response MUST be identical.	planned	step 3: an MLST reply with several entries (multiple Type facts): which one `info` returns is pinned by the test.
-RFC3659:7.2:15	Note that for MLST the fact set is preceded by a space.	planned	step 3: the leading SP of an MLST entry line is not part of the facts.
-RFC3659:7.2:16	Exactly one space exists between the set of facts and the pathname.	planned	step 3: entry parser.
-RFC3659:7.2:17	Where no facts are present, there will be exactly two leading spaces before the pathname.	planned	step 3: MLST entry without facts.
-RFC3659:7.2:18	No spaces are permitted in the facts, any other spaces in the response are to be treated as being a part of the pathname.	planned	step 3: everything after the first SP of the entry is the name.
-RFC3659:7.2:19	close that connection, and then send the final-response over the control connection	planned	step 3: end of listing is data EOF and then 226.
-RFC3659:7.2:20	The data connection opened for a MLSD response shall be a connection as if the "TYPE L 8", "MODE S", and "STRU F" commands had been given	planned	step 3: no TYPE command around MLSD (plan 6.5).
-RFC3659:7.2:21	without causing those settings to be altered for future commands	planned	step 3: the connection is still in TYPE I after MLSD.
-RFC3659:7.2:22	Implementations should be prepared to deal with arbitrarily long lines.	planned	step 3: MLSD data lines: the plan bounds over-long lines (5.2 Reply parser); the bound for data lines must be stated and the over-long case pinned.
-RFC3659:7.2:23	Implementations MUST NOT vary the format by, for example, inserting extra spaces for readability, replacing spaces by tabs, including header or title lines, or inserting blank lines	planned	step 3: a line without the SP separator is a Protocol error (plan 5.2).
-RFC3659:7.2:24	Exactly one space is always required after the set of facts (which may be empty).	planned	step 3: MLSD line without facts starts with the SP.
-RFC3659:7.2:25	More spaces may be present on a line if, and only if, the pathname presented contains significant spaces.	planned	step 3: names with leading and inner spaces.
-RFC3659:7.2:26	The set of facts must not contain any spaces anywhere inside it.	planned	step 3: entry parser.
-RFC3659:7.2:27	There is no requirement that the same set of facts be provided for each file, or that the facts presented occur in the same order for each file.	planned	step 3: facts in any order; missing size or modify.
-RFC3659:7.2.1:1	syntax errors can generate 500 or 501 replies	planned	step 3: 500/502 to MLSD despite FEAT switches the pool to LIST (plan 6.5).
-RFC3659:7.2.1:2	Giving a pathname that exists but is not a directory as the argument to a MLSD command generates a 501 reply.	planned	step 3: `ls` of a file.
-RFC3659:7.2.1:3	Giving a name that does not exist, or for which access permission (to obtain directory information as requested) is not granted will elicit a 550 reply.	planned	step 3: 550 does not tell NotFound from PermissionDenied; the probe of plan 6.5 decides.
-RFC3659:7.2.1:4	Other replies (530, 553, 503, 504, and any of the 4xy replies) are also possible in appropriate circumstances.	planned	step 3: error mapping table.
+RFC3659:7.1:1	mlst = "MLst" [ SP pathname ] CRLF	tested	Command encoder.
+RFC3659:7.1:2	mlsd = "MLsD" [ SP pathname ] CRLF	tested	Command encoder.
+RFC3659:7.1:3	This argument may be either a directory name or, for MLST only, a file name.	tested	`info` is MLST on files and directories; `ls` is MLSD.
+RFC3659:7.1:4	Where TVFS is supported, any TVFS relative pathname valid in the current working directory, or any TVFS fully qualified pathname, may be given.	tested	Fully qualified pathnames only.
+RFC3659:7.1:5	otherwise it issues a 501 reply, and does not open a data connection	tested	After a refused MLSD the passive listener is unused: the connection's data state is reset.
+RFC3659:7.1:6	shall be returned over the control connection, without opening a data connection	tested	MLST is one command and no EPSV; ledger row for `info`.
+RFC3659:7.1:7	No title, header, or summary, lines, or any other formatting, other than as is specified below, is ever returned in the output of an MLST or MLSD command.	tested	Every line of MLSD data is an entry.
+RFC3659:7.1:8	If the Client-FTP sends an invalid argument, the server-FTP MUST reply with an error code of 501.	tested	For 501 to MLST/MLSD.
+RFC3659:7.2:1	mlst-response = control-response / error-response	tested	MLST reply parser.
+RFC3659:7.2:2	mlsd-response = ( initial-response final-response ) / error-response	tested	MLSD: 150, data, 226.
+RFC3659:7.2:3	control-response = "250-" [ response-message ] CRLF 1*( SP entry CRLF ) "250" [ SP response-message ] CRLF	tested	MLST reply parser: entry lines are the lines between first and last that start with SP.
+RFC3659:7.2:4	initial-response = "150" [ SP response-message ] CRLF	tested	Preliminary reply to MLSD.
+RFC3659:7.2:5	final-response = "226" SP response-message CRLF	tested	A listing is complete only with the 226.
+RFC3659:7.2:6	data-response = *( entry CRLF )	tested	MLSD data parser; an empty directory is zero entries.
+RFC3659:7.2:7	entry = [ facts ] SP pathname	tested	Entry parser: split at the first SP.
+RFC3659:7.2:8	facts = 1*( fact ";" )	tested	Entry parser.
+RFC3659:7.2:9	fact = factname "=" value	tested	Entry parser.
+RFC3659:7.2:10	factname = "Size" / "Modify" / "Create" / "Type" / "Unique" / "Perm" / "Lang" / "Media-Type" / "CharSet" / os-depend-fact / local-fact	tested	Type, size, modify are interpreted; every fact goes to `extra`.
+RFC3659:7.2:11	os-depend-fact = <IANA assigned OS name> "." token	tested	`UNIX.mode`, `UNIX.owner` and the like are passed through.
+RFC3659:7.2:12	local-fact = "X." token	tested	Passed through.
+RFC3659:7.2:13	value = *SCHAR	tested	A value may be empty (`Perm=;`) and may contain `=`.
+RFC3659:7.2:14	In this case, the pathname component of every response MUST be identical.	tested	The first entry counts.
+RFC3659:7.2:15	Note that for MLST the fact set is preceded by a space.	tested	The leading SP of an MLST entry line is not part of the facts.
+RFC3659:7.2:16	Exactly one space exists between the set of facts and the pathname.	tested	Entry parser.
+RFC3659:7.2:17	Where no facts are present, there will be exactly two leading spaces before the pathname.	tested	MLST entry without facts.
+RFC3659:7.2:18	No spaces are permitted in the facts, any other spaces in the response are to be treated as being a part of the pathname.	tested	Everything after the first SP of the entry is the name.
+RFC3659:7.2:19	close that connection, and then send the final-response over the control connection	tested	End of listing is data EOF and then 226.
+RFC3659:7.2:20	The data connection opened for a MLSD response shall be a connection as if the "TYPE L 8", "MODE S", and "STRU F" commands had been given	tested	No TYPE command around MLSD (plan 6.5).
+RFC3659:7.2:21	without causing those settings to be altered for future commands	tested	The connection is still in TYPE I after MLSD.
+RFC3659:7.2:22	Implementations should be prepared to deal with arbitrarily long lines.	deviation	An entry longer than 1 MiB is an error that names the limit; up to there any length works. Evidence: an endless line would exhaust the memory of the client, and no server can hold such a path. Test: long_lines.
+RFC3659:7.2:23	Implementations MUST NOT vary the format by, for example, inserting extra spaces for readability, replacing spaces by tabs, including header or title lines, or inserting blank lines	tested	A line without the SP separator is a Protocol error (plan 5.2).
+RFC3659:7.2:24	Exactly one space is always required after the set of facts (which may be empty).	tested	MLSD line without facts starts with the SP.
+RFC3659:7.2:25	More spaces may be present on a line if, and only if, the pathname presented contains significant spaces.	tested	Names with leading and inner spaces.
+RFC3659:7.2:26	The set of facts must not contain any spaces anywhere inside it.	tested	Entry parser.
+RFC3659:7.2:27	There is no requirement that the same set of facts be provided for each file, or that the facts presented occur in the same order for each file.	tested	Facts in any order; missing size or modify.
+RFC3659:7.2.1:1	syntax errors can generate 500 or 501 replies	tested	500/502 to MLSD despite FEAT switches the pool to LIST (plan 6.5).
+RFC3659:7.2.1:2	Giving a pathname that exists but is not a directory as the argument to a MLSD command generates a 501 reply.	tested	`ls` of a file.
+RFC3659:7.2.1:3	Giving a name that does not exist, or for which access permission (to obtain directory information as requested) is not granted will elicit a 550 reply.	tested	550 does not tell NotFound from PermissionDenied; the probe of plan 6.5 decides.
+RFC3659:7.2.1:4	Other replies (530, 553, 503, 504, and any of the 4xy replies) are also possible in appropriate circumstances.	tested	Table.
 RFC3659:7.3:1	An FTP implementation supporting the MLSx commands must be 8-bit clean.	tested	No byte of a name is altered on either connection.
 RFC3659:7.3:2	FTP implementations SHOULD use UTF-8 whenever possible to encourage the maximum inter-operability.	tested	Default `encoding` is utf-8.
-RFC3659:7.3:3	Applications are encouraged to treat non-UTF-8 encodings of file names as octet sequences.	planned	step 3: what a listed name that is not valid in `encoding` becomes is pinned by the test.
-RFC3659:7.3.1:1	The file name returned in the MLST response should be the same name as was specified in the MLST command, or, where TVFS is supported, a fully qualified TVFS path naming the same file.	planned	step 3: `info().name` is the path asked for, not the name in the reply.
-RFC3659:7.3.1:2	File names returned in the output from an MLSD command SHOULD be unqualified names within the directory named	planned	step 3: entry names are joined to the listed directory.
-RFC3659:7.3.1:3	the directory named in the MLSD command SHOULD NOT appear as a component of the file names returned	planned	step 3: an entry name that is a qualified path: handling pinned by the test.
-RFC3659:7.3.1:4	it MAY return in the MLSD response, an entry whose type is "cdir"	planned	step 3: cdir entries are dropped.
-RFC3659:7.3.1:5	Where more than one name exists, multiple of these entries may be returned.	planned	step 3: several cdir entries are all dropped.
-RFC3659:7.3.1:6	it is not required to be the first entry returned, and may occur anywhere within the listing	planned	step 3: cdir in the middle of a listing.
-RFC3659:7.4:1	The facts are a series of keyword=value pairs each followed by semi-colon (";") characters.	planned	step 3: facts are split at `;`.
-RFC3659:7.4:2	An individual fact may not contain a semi-colon in its name or value.	planned	step 3: so splitting at `;` is exact; a `;` in the file name is after the SP.
-RFC3659:7.4:3	The complete series of facts may not contain the space character.	planned	step 3: so the first SP ends the facts.
-RFC3659:7.5:1	Fact names are case-insensitive.	planned	step 3: fact names are lower-cased.
-RFC3659:7.5:2	UNIX.mode -- Unix file modes (permissions)	planned	step 3: OS facts are passed through under their lower-cased name.
-RFC3659:7.5:3	All such keywords MUST begin with the two character sequence "x.".	planned	step 3: local facts are passed through.
-RFC3659:7.5:4	As type names are case independent, "x." and "X." are equivalent.	planned	step 3: lower-cased like every fact name.
-RFC3659:7.5.1:1	type-val = "File" / "cdir" / "pdir" / "dir" / os-type	planned	step 3: dir is a directory, cdir and pdir are dropped, everything else is a file with the raw value in `extra` (plan 6.5).
-RFC3659:7.5.1:2	The value of the type fact (the "type-val") is a case independent string.	planned	step 3: `Type=DIR`, `type=Cdir`.
-RFC3659:7.5.1.1:1	The presence of the type=file fact indicates the listed entry is a file containing non-system data.	planned	step 3: file entries.
-RFC3659:7.5.1.2:1	The type=cdir fact indicates the listed entry contains a pathname of the directory whose contents are listed.	planned	step 3: dropped from `ls`.
-RFC3659:7.5.1.2:2	It may appear at any point of the listing, it is not restricted to appearing at the start, though frequently may do so, and may occur multiple times.	planned	step 3: dropped wherever it is.
-RFC3659:7.5.1.2:3	It MUST NOT be included if the type fact is not included	planned	step 3: an entry without a type fact is a real entry and is kept.
-RFC3659:7.5.1.3:1	If present, the type=dir entry gives the name of a directory.	planned	step 3: directory entries.
-RFC3659:7.5.1.4:1	the type=pdir entry represents a pathname of the parent directory of the listed directory	planned	step 3: dropped from `ls`.
-RFC3659:7.5.1.4:2	User-FTP processes should note not all responses will include this information, and that some systems may provide multiple type=pdir responses.	planned	step 3: none, one or several pdir entries.
-RFC3659:7.5.1.5:1	os-type = "OS." os-name "=" os-kind	planned	step 3: `type=OS.unix=symlink` is a file; the raw value stays in `extra`.
-RFC3659:7.5.1.5:2	The os-name and os-kind strings in an os-type are case independent.	planned	step 3: the value is passed through as sent; only file/dir/cdir/pdir are compared.
-RFC3659:7.5.1.6:1	multiple entries should be returned, each with its own "Type" fact of the appropriate type, and each containing the same pathname	planned	step 3: two entries with one name in a listing: what `ls` returns is pinned by the test.
+RFC3659:7.3:3	Applications are encouraged to treat non-UTF-8 encodings of file names as octet sequences.	deviation	A name that is not valid in the encoding option fails the listing, and the message names encoding="latin-1", with which every name works as its octets. Evidence: names are text in fsspec; ftplib decodes strictly and fails as well (ftplib.py:161, 460). Test: names_that_are_not_utf_8.
+RFC3659:7.3.1:1	The file name returned in the MLST response should be the same name as was specified in the MLST command, or, where TVFS is supported, a fully qualified TVFS path naming the same file.	tested	`info().name` is the path asked for, not the name in the reply.
+RFC3659:7.3.1:2	File names returned in the output from an MLSD command SHOULD be unqualified names within the directory named	tested	Entry names are joined to the listed directory.
+RFC3659:7.3.1:3	the directory named in the MLSD command SHOULD NOT appear as a component of the file names returned	tested	A path inside of the listed directory is reduced to its last part; any other is skipped, so that a server cannot direct a recursive download elsewhere.
+RFC3659:7.3.1:4	it MAY return in the MLSD response, an entry whose type is "cdir"	tested	Cdir entries are dropped.
+RFC3659:7.3.1:5	Where more than one name exists, multiple of these entries may be returned.	tested	Several cdir entries are all dropped.
+RFC3659:7.3.1:6	it is not required to be the first entry returned, and may occur anywhere within the listing	tested	Cdir in the middle of a listing.
+RFC3659:7.4:1	The facts are a series of keyword=value pairs each followed by semi-colon (";") characters.	tested	Facts are split at `;`.
+RFC3659:7.4:2	An individual fact may not contain a semi-colon in its name or value.	tested	So splitting at `;` is exact; a `;` in the file name is after the SP.
+RFC3659:7.4:3	The complete series of facts may not contain the space character.	tested	So the first SP ends the facts.
+RFC3659:7.5:1	Fact names are case-insensitive.	tested	Fact names are lower-cased.
+RFC3659:7.5:2	UNIX.mode -- Unix file modes (permissions)	tested	OS facts are passed through under their lower-cased name.
+RFC3659:7.5:3	All such keywords MUST begin with the two character sequence "x.".	tested	Local facts are passed through.
+RFC3659:7.5:4	As type names are case independent, "x." and "X." are equivalent.	tested	Lower-cased like every fact name.
+RFC3659:7.5.1:1	type-val = "File" / "cdir" / "pdir" / "dir" / os-type	tested	dir is a directory, cdir and pdir are dropped from listings, any other type is neither file nor directory, with the server's word in extra["type"].
+RFC3659:7.5.1:2	The value of the type fact (the "type-val") is a case independent string.	tested	`Type=DIR`, `type=Cdir`.
+RFC3659:7.5.1.1:1	The presence of the type=file fact indicates the listed entry is a file containing non-system data.	tested	File entries.
+RFC3659:7.5.1.2:1	The type=cdir fact indicates the listed entry contains a pathname of the directory whose contents are listed.	tested	Dropped from `ls`.
+RFC3659:7.5.1.2:2	It may appear at any point of the listing, it is not restricted to appearing at the start, though frequently may do so, and may occur multiple times.	tested	Dropped wherever it is.
+RFC3659:7.5.1.2:3	It MUST NOT be included if the type fact is not included	tested	An entry without a type fact is a real entry and is kept.
+RFC3659:7.5.1.3:1	If present, the type=dir entry gives the name of a directory.	tested	Directory entries.
+RFC3659:7.5.1.4:1	the type=pdir entry represents a pathname of the parent directory of the listed directory	tested	Dropped from `ls`.
+RFC3659:7.5.1.4:2	User-FTP processes should note not all responses will include this information, and that some systems may provide multiple type=pdir responses.	tested	None, one or several pdir entries.
+RFC3659:7.5.1.5:1	os-type = "OS." os-name "=" os-kind	tested	Neither file nor directory; the server's word stays in extra["type"], as in the reference.
+RFC3659:7.5.1.5:2	The os-name and os-kind strings in an os-type are case independent.	tested	The value is passed through as sent; only file/dir/cdir/pdir are compared.
+RFC3659:7.5.1.6:1	multiple entries should be returned, each with its own "Type" fact of the appropriate type, and each containing the same pathname	tested	ls returns both.
 RFC3659:7.5.2:1	unique-fact = "Unique" "=" token	not-applicable	Passed through in `extra`, not interpreted.
-RFC3659:7.5.2:2	The value of the unique fact (the token) should be considered an opaque string for comparison purposes, and is a case dependent value.	planned	step 3: fact values keep their case when passed through (only names are lower-cased).
+RFC3659:7.5.2:2	The value of the unique fact (the token) should be considered an opaque string for comparison purposes, and is a case dependent value.	tested	Fact values keep their case when passed through (only names are lower-cased).
 RFC3659:7.5.2:3	The only conclusion that should be drawn is that if two different names each have the same value for the unique fact, they refer to the same underlying object.	not-applicable	The client draws no conclusion from the unique fact.
-RFC3659:7.5.3:1	modify-fact = "Modify" "=" time-val	planned	step 3: `FileInfo.mtime`, with and without fraction.
+RFC3659:7.5.3:1	modify-fact = "Modify" "=" time-val	tested	`FileInfo.mtime`, with and without fraction.
 RFC3659:7.5.3:2	User-PIs should not assume that a different modify fact value indicates that the file contents are necessarily different than when last retrieved.	not-applicable	The client never compares modify values (`pinned_reads = false`, plan 6.2).
 RFC3659:7.5.4:1	create-fact = "Create" "=" time-val	not-applicable	Passed through as text in `extra`, not interpreted.
 RFC3659:7.5.5:1	perm-fact = "Perm" "=" *pvals	not-applicable	Passed through in `extra`, not interpreted; an empty value is legal.
@@ -174,29 +174,29 @@ RFC3659:7.5.5:3	The indicators are case independent, "d" and "D" are the same in
 RFC3659:7.5.5:4	The permissions are a guide only.	not-applicable	The client does not consult perm before a command; the server's reply decides.
 RFC3659:7.5.6:1	lang-fact = "Lang" "=" token	not-applicable	Passed through in `extra`, not interpreted.
 RFC3659:7.5.6:2	Server-FTP implementations MUST NOT guess language values.	not-applicable	Server only.
-RFC3659:7.5.7:1	size-fact = "Size" "=" 1*DIGIT	planned	step 3: `FileInfo.size` for type file; 0 for everything else (plan 6.5).
-RFC3659:7.5.7:2	The size fact applies to non-directory file types	planned	step 3: a directory entry has size 0 whatever the fact says.
+RFC3659:7.5.7:1	size-fact = "Size" "=" 1*DIGIT	tested	`FileInfo.size` for type file; 0 for everything else (plan 6.5).
+RFC3659:7.5.7:2	The size fact applies to non-directory file types	tested	A directory entry has size 0 whatever the fact says.
 RFC3659:7.5.7:3	Client-FTP implementations must understand this size may not be precise and may change between the time of a MLST and RETR operation.	planned	step 4: a stream shorter or longer than the size fact: the plan's shrunk-file and completeness rules (5.2, 6.2) are checked against this sentence.
 RFC3659:7.5.7:4	Clients that need highly accurate size information for some particular reason should use the SIZE command as defined in section 4.	planned	step 4: the plan takes the reader's size from MLST and answers reads past it locally (6.2); this sentence says that number is approximate. Reported to the plan owner.
 RFC3659:7.5.8:1	media-type = "Media-Type" "=" <per IANA guidelines>	not-applicable	Passed through in `extra`, not interpreted.
 RFC3659:7.5.8:2	Server-FTP implementations MUST NOT guess media type values.	not-applicable	Server only.
 RFC3659:7.5.9:1	charset-type = "Charset" "=" token	not-applicable	Passed through in `extra`; names are decoded with the `encoding` option, not per entry.
-RFC3659:7.5.9:2	The default character set is UTF-8 unless specified otherwise.	planned	step 3: default `encoding` is utf-8.
-RFC3659:7.5.10:1	Servers are not required to support any particular set of the available facts.	planned	step 3: entries without size, modify or type are accepted.
+RFC3659:7.5.9:2	The default character set is UTF-8 unless specified otherwise.	tested	Default `encoding` is utf-8.
+RFC3659:7.5.10:1	Servers are not required to support any particular set of the available facts.	tested	Entries without size, modify or type are accepted.
 RFC3659:7.5.10:2	servers SHOULD, if conceivably possible, support at least the type, perm, size, unique, and modify facts	not-applicable	Server only.
-RFC3659:7.6.1:1	It must be encoded as a "token" as defined in section 2.1 however.	planned	step 3: the value of an OS fact is passed through unchanged.
-RFC3659:7.6.2:1	user-PIs should be hesitant about making any use of any information in a locally defined fact	planned	step 3: `X.` facts are passed through and never interpreted.
-RFC3659:7.6.2:2	Local fact names all begin with the sequence "X.".	planned	step 3: passed through under the lower-cased name.
-RFC3659:7.8:1	a server-FTP process that supports MLST, and MLSD, plus internationalization of pathnames, MUST indicate that this support exists	planned	step 3: no MLST line in FEAT: the client uses LIST.
+RFC3659:7.6.1:1	It must be encoded as a "token" as defined in section 2.1 however.	tested	The value of an OS fact is passed through unchanged.
+RFC3659:7.6.2:1	user-PIs should be hesitant about making any use of any information in a locally defined fact	tested	`X.` facts are passed through and never interpreted.
+RFC3659:7.6.2:2	Local fact names all begin with the sequence "X.".	tested	Passed through under the lower-cased name.
+RFC3659:7.8:1	a server-FTP process that supports MLST, and MLSD, plus internationalization of pathnames, MUST indicate that this support exists	tested	No MLST line in FEAT: the client uses LIST.
 RFC3659:7.8:2	mlst-feat = SP "MLST" [SP factlist] CRLF	tested	FEAT parser.
 RFC3659:7.8:3	factlist = 1*( factname ["*"] ";" )	tested	FEAT parser keeps the fact list and the asterisks.
 RFC3659:7.8:4	The initial space shown in the mlst-feat response is that required by the FEAT command, two spaces are not permitted.	tested	FEAT parser, with the RFC 2389 rows.
-RFC3659:7.8:5	If no factlist is given, then the server-FTP process is indicating that it supports MLST, but implements no facts.	planned	step 3: such a server gives names without type: whether the client then prefers LIST is pinned by the test.
+RFC3659:7.8:5	If no factlist is given, then the server-FTP process is indicating that it supports MLST, but implements no facts.	tested	Such a server is listed with LIST, which tells files from directories.
 RFC3659:7.8:6	Where the optional asterisk appears after a factname, that fact will be included in MLST format responses	tested	When `type`, `size` or `modify` is offered without an asterisk the client sends `OPTS MLST` (plan 6.5); otherwise it takes the default facts.
-RFC3659:7.8:7	The presence of the MLST feature indicates that both MLST and MLSD are supported.	planned	step 3: MLSD is used when FEAT has an MLST line (plan 6.5).
+RFC3659:7.8:7	The presence of the MLST feature indicates that both MLST and MLSD are supported.	tested	MLSD is used when FEAT has an MLST line (plan 6.5).
 RFC3659:7.9:1	mlst-opts = "OPTS" SP "MLST" [ SP 1*( factname ";" ) ]	tested	`OPTS MLST` is sent once per control connection when the server withholds type, size or modify (plan 6.5).
-RFC3659:7.9:2	In this case, and in any other case where no facts are included in the result, the space that separates the fact names and their values from the file name is still required.	planned	step 3: parser rule for entries without facts; same as RFC3659:7.2 rows.
+RFC3659:7.9:2	In this case, and in any other case where no facts are included in the result, the space that separates the fact names and their values from the file name is still required.	tested	Parser rule for entries without facts; same as RFC3659:7.2 rows.
 RFC3659:7.9:3	clients should use particular caution before requesting any facts not in that set	not-applicable	The client requests no facts; it takes the server's default set.
-RFC3659:7.9.1:1	mlst-opt-resp = "MLST OPTS" [ SP 1*( factname ";" ) ]	planned	step 3: the reply to the `OPTS MLST` above; the facts it lists are the ones relied on.
+RFC3659:7.9.1:1	mlst-opt-resp = "MLST OPTS" [ SP 1*( factname ";" ) ]	tested	The reply to the `OPTS MLST` above; the facts it lists are the ones relied on.
 RFC3659:8:1	the support of MLST requires support for arbitrary character sets wherever file names and directory names are allowed	tested	Every command uses one encoder, which leaves the bytes of a name unchanged.
 RFC3659:8:2	The arguments to all of these commands should be processed the same way that MLST commands and responses are processed with respect to handling embedded spaces, CRs and NULs.	tested	One pathname encoder for all commands: spaces kept, CR or LF refused (plan 5.2 Paths); NUL handling pinned there.

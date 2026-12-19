@@ -32,5 +32,52 @@ pub(crate) fn reply_error(verb: &str, reply: &Reply) -> Error {
     }
 }
 
+/// The reply code an error carries, if it comes from a reply.
+pub(crate) fn code(error: &Error) -> Option<u16> {
+    error.details().iter().find_map(|detail| match detail {
+        Detail::Code(code) => code.parse().ok(),
+        _ => None,
+    })
+}
+
+/// The server refused the operation for a reason its code does not tell:
+/// 550 means that a file is missing as well as that access is denied. The
+/// other codes are those seen in place of a 550: 521 to `MKD`, 450 to `LIST`
+/// and `RMD`, 553 for a name.
+pub(crate) fn is_refusal(error: &Error) -> bool {
+    matches!(code(error), Some(450 | 521 | 550 | 553))
+}
+
+/// The reason at the end of the reply, where it is the text of a Unix error
+/// (`550 /a/b: No such file or directory`), which saves asking.
+pub(crate) fn stated_kind(error: &Error) -> Option<ErrorKind> {
+    const TEXTS: [(&str, ErrorKind); 6] = [
+        (": no such file or directory", ErrorKind::NotFound),
+        (": file exists", ErrorKind::AlreadyExists),
+        (": not a directory", ErrorKind::NotADirectory),
+        (": is a directory", ErrorKind::IsADirectory),
+        (": directory not empty", ErrorKind::DirectoryNotEmpty),
+        (": permission denied", ErrorKind::PermissionDenied),
+    ];
+    if !is_refusal(error) {
+        return None;
+    }
+    let message = error.message().to_ascii_lowercase();
+    let text = TEXTS.iter().find(|(text, _)| message.ends_with(text))?;
+    Some(text.1)
+}
+
+/// `error` with the reason found for it. Final: asking again will not change
+/// it. `PermissionDenied` is what is left when nothing else explains the
+/// refusal, so it does not replace what a 450 (busy, worth another try) or a
+/// 553 (bad name) says.
+pub(crate) fn resolved(error: Error, kind: ErrorKind, path: &str) -> Error {
+    let says_more = matches!(code(&error), Some(450 | 553)) && stated_kind(&error).is_none();
+    if kind == ErrorKind::PermissionDenied && says_more {
+        return error.with_path(path);
+    }
+    error.with_kind(kind).with_retryable(false).with_path(path)
+}
+
 /// `ENOSPC` is 28 on Linux, macOS and in the Windows C runtime.
 const ENOSPC: i32 = 28;

@@ -12,7 +12,10 @@ mod common;
 use std::net::SocketAddr;
 
 use common::{PATIENT, pattern};
+use fsfast_core::{ErrorKind, FileSystem};
 use fsfast_ftp::control::{Control, Login, Server};
+use fsfast_ftp::proto::Encoding;
+use fsfast_ftp::{FtpConfig, FtpFileSystem};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Target {
@@ -142,4 +145,110 @@ async fn byte_255_in_a_name() {
         let removed = control.command("RMD", Some(&name)).await.unwrap();
         assert_eq!(removed.class(), 2, "{removed}");
     }
+}
+
+// spec: none
+// The same answers on every server for what exists, what does not, and what
+// is in the way, whatever codes and texts it uses. Two files are stored with
+// the control connection, since writing comes later.
+#[tokio::test]
+async fn directories_and_metadata() {
+    for target in targets().await {
+        let fs = FtpFileSystem::new(FtpConfig {
+            host: target.address.ip().to_string(),
+            port: target.address.port(),
+            login: target.login.clone(),
+            timeout: PATIENT,
+            encoding: Encoding::Utf8,
+            connections: 2,
+        });
+        let root = format!("{}/fsfast-live-{}", target.directory, unique());
+        fs.mkdir(&root, false).await.unwrap();
+        let mut control = Control::connect(target.address, &target.login, PATIENT)
+            .await
+            .unwrap();
+        let files = ["f", " sp [1] ä", "d[1]/inner"];
+        fs.mkdir(&format!("{root}/d[1]"), false).await.unwrap();
+        for name in files {
+            let path = format!("{root}/{name}");
+            let server = Server::default();
+            let data = control.transfer(&server, "STOR", Some(path.as_bytes()), 0, None);
+            let mut data = data.await.unwrap();
+            data.write_all(b"abc").await.unwrap();
+            data.shutdown().await.unwrap();
+            control.finish("STOR", data).await.unwrap();
+        }
+        // Collect first, so that everything is deleted whatever happens.
+        let result = tokio::spawn({
+            let root = root.clone();
+            async move {
+                check(&fs, &root).await;
+                fs
+            }
+        })
+        .await;
+        for name in ["f", " sp [1] ä", "d[1]/inner", "g"] {
+            let path = format!("{root}/{name}");
+            control
+                .command("DELE", Some(path.as_bytes()))
+                .await
+                .unwrap();
+        }
+        for name in ["/d[1]", "/p/q", "/p", ""] {
+            let path = format!("{root}{name}");
+            control.command("RMD", Some(path.as_bytes())).await.unwrap();
+        }
+        let fs = result.unwrap_or_else(|e| panic!("{}: {e}", target.address));
+        assert!(!fs.exists(&root).await.unwrap(), "left behind: {root}");
+    }
+}
+
+async fn check(fs: &FtpFileSystem, root: &str) {
+    let at = |name: &str| format!("{root}/{name}");
+    let names = |entries: Vec<fsfast_core::FileInfo>| {
+        let mut names: Vec<_> = entries.into_iter().map(|e| e.name).collect();
+        names.sort_unstable();
+        names
+    };
+    let listed = fs.ls(root).await.unwrap();
+    for entry in &listed {
+        assert_eq!(fs.info(&entry.name).await.unwrap(), *entry);
+    }
+    assert_eq!(names(listed), [at(" sp [1] ä"), at("d[1]"), at("f")]);
+    assert_eq!(names(fs.ls(&at("d[1]")).await.unwrap()), [at("d[1]/inner")]);
+    for file in ["f", " sp [1] ä"] {
+        let info = fs.info(&at(file)).await.unwrap();
+        assert!(info.is_file() && info.size == 3, "{info:?}");
+        assert_eq!(fs.ls(&at(file)).await.unwrap(), [info]);
+    }
+    assert!(!fs.exists(&at("f/f")).await.unwrap());
+
+    fs.mkdir(&at("p/q"), true).await.unwrap();
+    assert_eq!(fs.ls(&at("p/q")).await.unwrap(), []);
+    fs.mv_file(&at("f"), &at("g")).await.unwrap();
+    fs.mv_file(&at("g"), &at(" sp [1] ä")).await.unwrap();
+    fs.mv_file(&at(" sp [1] ä"), &at("f")).await.unwrap();
+
+    use ErrorKind::*;
+    for (what, result, expected) in [
+        ("ls", fs.ls(&at("none")).await.map(drop), NotFound),
+        ("info", fs.info(&at("none")).await.map(drop), NotFound),
+        ("mkdir", fs.mkdir(&at("p"), true).await, AlreadyExists),
+        ("mkdir file", fs.mkdir(&at("f"), false).await, AlreadyExists),
+        ("mkdir deep", fs.mkdir(&at("x/y"), false).await, NotFound),
+        ("rmdir", fs.rmdir(&at("none")).await, NotFound),
+        ("rmdir file", fs.rmdir(&at("f")).await, NotADirectory),
+        ("rmdir full", fs.rmdir(&at("p")).await, DirectoryNotEmpty),
+        ("rmdir [1]", fs.rmdir(&at("d[1]")).await, DirectoryNotEmpty),
+        ("rm", fs.rm_file(&at("none")).await, NotFound),
+        ("rm dir", fs.rm_file(&at("p")).await, IsADirectory),
+        ("mv", fs.mv_file(&at("none"), &at("y")).await, NotFound),
+        ("mv deep", fs.mv_file(&at("f"), &at("x/y")).await, NotFound),
+        ("mv dir", fs.mv_file(&at("f"), &at("p")).await, IsADirectory),
+    ] {
+        assert_eq!(result.unwrap_err().kind(), expected, "{what}");
+    }
+    fs.rmdir(&at("p/q")).await.unwrap();
+    fs.rmdir(&at("p")).await.unwrap();
+    assert!(fs.info(&at("f")).await.unwrap().is_file());
 }

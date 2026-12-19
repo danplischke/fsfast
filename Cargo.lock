@@ -1125,9 +1125,13 @@ dependencies = [
 name = "fsfast-ftp"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "fsfast-core",
+ "fsfast-engine",
  "fsfast-testkit",
+ "futures",
+ "parking_lot",
  "proptest",
  "tokio",
  "tracing",

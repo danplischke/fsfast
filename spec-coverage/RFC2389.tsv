@@ -16,8 +16,8 @@ RFC2389:3.2:10	Each extension supported must be listed on a separate line	tested
 RFC2389:3.2:11	The feature-label and feature-parms are nominally case sensitive	tested	The labels we look up (MLST, SIZE, MDTM, REST, EPSV, AUTH, PBSZ, PROT, UTF8) are defined case-independently and are compared without regard to case.
 RFC2389:3.2:12	support for the FEAT command is indicated by return of a reply other than a 500 or 502 reply	tested	Any 211 marks FEAT as supported.
 RFC2389:3.2:13	The order in which the features are returned is of no importance	tested	Lookup by label, order ignored.
-RFC2389:3.2:14	it can assume that the only extensions the server supports are those that are listed in the FEAT response	planned	step 3: listings and metadata; with a 211 listing, a feature that is absent (MLST) is not tried.
+RFC2389:3.2:14	it can assume that the only extensions the server supports are those that are listed in the FEAT response	tested	With a 211 listing, a feature that is absent (MLST) is not tried.
 RFC2389:3.2:15	an error response to the FEAT command does not necessarily imply that those extensions are not supported	tested	An error reply leaves every extension unknown, not refused.
-RFC2389:3.2:16	User-PIs should test for such extensions individually if an error response has been received to the FEAT command.	planned	step 3: listings and metadata; without FEAT, MLSD, SIZE and MDTM are tried once and the outcome is remembered.
+RFC2389:3.2:16	User-PIs should test for such extensions individually if an error response has been received to the FEAT command.	tested	Without FEAT, MLSD, SIZE and MDTM are tried once and the outcome is remembered.
 RFC2389:4:1	The OPTS command MUST be implemented whenever the FEAT command is implemented.	tested	`OPTS MLST` is sent once per control connection when the server withholds type, size or modify (plan 6.5); this row is why a server with FEAT can be expected to accept it.
 RFC2389:4:2	opts = opts-cmd SP command-name	tested	`OPTS MLST` is sent once per control connection when the server withholds type, size or modify (plan 6.5); MLST is the only command name sent.

@@ -6,7 +6,8 @@
 use bytes::BytesMut;
 use fsfast_core::ErrorKind;
 use fsfast_ftp::proto::{
-    Encoding, Features, Listing, Reply, ReplyDecoder, encode, parse_epsv, parse_pasv,
+    Encoding, Features, ListEntry, Listing, MlsxEntry, Reply, ReplyDecoder, encode, parse_epsv,
+    parse_pasv, parse_time,
 };
 use proptest::prelude::*;
 
@@ -128,6 +129,11 @@ proptest! {
         let _ = decode_in(&raw, step);
         let _ = parse_epsv(&raw);
         let _ = parse_pasv(&raw);
+        let _ = ListEntry::parse(&raw);
+        let _ = parse_time(&String::from_utf8_lossy(&raw));
+        if let Ok(entry) = MlsxEntry::parse(&raw) {
+            let _ = entry.facts().count();
+        }
         let mut feat = b"211-x\r\n".to_vec();
         feat.extend_from_slice(&raw);
         feat.extend_from_slice(b"\r\n211 x\r\n");
@@ -298,7 +304,7 @@ fn features_are_read() {
     assert!(features("211 no features\r\n").get("NO").is_none());
 }
 
-// spec: RFC3659:7.8:2, RFC3659:7.8:3, RFC3659:7.8:4, RFC3659:7.8:6
+// spec: RFC3659:7.8:2, RFC3659:7.8:3, RFC3659:7.8:4, RFC3659:7.8:5, RFC3659:7.8:6
 // RFC 3659, 7.8: the facts with an asterisk are sent by default, the others
 // only after `OPTS MLST`, which replaces the selection.
 #[test]
@@ -313,4 +319,128 @@ fn the_way_to_list_follows_from_the_facts() {
     for line in [" SIZE", " MLST", " MLST size*;modify*;", "  MLST type*;"] {
         assert_eq!(listing(line), Listing::List, "{line}");
     }
+}
+
+// spec: RFC3659:7.2:7, RFC3659:7.2:8, RFC3659:7.2:9, RFC3659:7.2:13
+// spec: RFC3659:7.2:16, RFC3659:7.2:18, RFC3659:7.2:23, RFC3659:7.2:24
+// spec: RFC3659:7.2:25, RFC3659:7.2:26, RFC3659:7.4:1, RFC3659:7.4:2
+// spec: RFC3659:7.4:3, RFC3659:7.9:2, RFC3659:2.1:1, RFC3659:2.2:6
+// RFC 3659, 7.2: `fact=value;` any number of times, one space, and the rest
+// is the name, whatever it holds.
+#[test]
+fn mlsd_entries() {
+    let parse = |line: &'static str| {
+        let entry = MlsxEntry::parse(line.as_bytes()).unwrap();
+        let facts: Vec<_> = entry.facts().map(|(k, v)| format!("{k}:{v}")).collect();
+        (facts.join(","), std::str::from_utf8(entry.name).unwrap())
+    };
+    for (line, facts, name) in [
+        ("Type=file;Size=3; a", "type:file,size:3", "a"),
+        ("size=3;type=file;   a b ", "size:3,type:file", "  a b "),
+        (" no facts", "", "no facts"),
+        ("type=file; a;size=9; b", "type:file", "a;size=9; b"),
+        ("type=OS.unix=symlink; l", "type:OS.unix=symlink", "l"),
+        ("perm=;type=dir; d", "perm:,type:dir", "d"),
+        ("type=dir; ", "type:dir", ""),
+    ] {
+        assert_eq!(parse(line), (facts.to_owned(), name), "{line}");
+    }
+    for line in ["", "type=file;name", "type=file;\tname"] {
+        let error = MlsxEntry::parse(line.as_bytes()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Protocol, "{line:?}");
+    }
+}
+
+// spec: RFC3659:2.3:1, RFC3659:2.3:2, RFC3659:2.3:3, RFC3659:2.3:4
+// spec: RFC3659:2.3:5, RFC3659:2.3:6, RFC3659:2.3:7, RFC3659:2.3:8
+// spec: RFC3659:2.3:10, RFC3659:2.3:11, RFC3659:7.5.3:1
+// RFC 3659, 2.3: 14 digits and an optional fraction, in UTC. The expected
+// seconds are from `date -u`.
+#[test]
+fn times() {
+    let seconds = |text| {
+        let time = parse_time(text)?;
+        Some(match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => after.as_secs_f64(),
+            Err(before) => -before.duration().as_secs_f64(),
+        })
+    };
+    for (text, expected) in [
+        ("19700101000000", 0.0),
+        ("20261218214908", 1_797_630_548.0),
+        ("20000229235959", 951_868_799.0),
+        ("20000301000000", 951_868_800.0),
+        ("19691231235959", -1.0),
+        ("20261218214908.25", 1_797_630_548.25),
+        ("20261218214908.2500000000001", 1_797_630_548.25),
+        // The leap second is the first second of the next minute.
+        ("20161231235960", 1_483_228_800.0),
+    ] {
+        assert_eq!(seconds(text), Some(expected), "{text}");
+    }
+    assert!(parse_time("99991231235959").is_some() || cfg!(windows));
+    for text in [
+        "",
+        "20261218",
+        "202612182149081",
+        "20261218214908.",
+        "20261218214908.x",
+        "+0261218214908",
+        "09991231235959",
+        "20260018214908",
+        "20261318214908",
+        "20261200214908",
+        "20261232214908",
+        "20260229000000",
+        "19000229000000",
+        "20261218244908",
+        "20261218216008",
+        "20261218214961",
+        // A well-known mistake of the year 2000.
+        "191001218214908",
+    ] {
+        assert_eq!(parse_time(text), None, "{text:?}");
+    }
+}
+
+// spec: RFC959:4.1.3:38
+// RFC 959, 4.1.3 leaves the format open. This is that of `ls -l`, with the
+// fields of fsspec's `_mlsd2` (`ftp.py:402-442`).
+#[test]
+fn list_entries() {
+    let line = b"-rw-r--r--    1 1000     users           3 Dec 18 21:49  sp [1] -> x ";
+    let entry = ListEntry::parse(line).unwrap();
+    assert_eq!(entry.mode, b"-rw-r--r--");
+    assert_eq!((entry.owner, entry.group), (&b"1000"[..], &b"users"[..]));
+    assert_eq!(entry.size, 3);
+    assert_eq!(entry.modify, [&b"Dec"[..], b"18", b"21:49"]);
+    assert_eq!(entry.name, b" sp [1] -> x ");
+
+    let name = |line: &'static str| ListEntry::parse(line.as_bytes()).map(|e| e.name);
+    let link = "lrwxrwxrwx 1 a b 4 Jan  1  2020 l -> t -> u";
+    assert_eq!(name(link), Some(&b"l"[..]));
+    let device = "crw-rw-rw- 1 root root 1, 3 Jan  1  2020 null";
+    assert_eq!(name(device), Some(&b"null"[..]));
+    for line in [
+        "",
+        "total 12",
+        "-rw-r--r-- 1 a b 3 Dec 18 21:49",
+        "-rw-r--r-- 1 a b 3 Dec 18 21:49 ",
+        "ls: cannot open directory /a: Permission denied, try later",
+        "12-18-26  09:49PM       <DIR>          inetpub",
+    ] {
+        assert_eq!(name(line), None, "{line:?}");
+    }
+}
+
+// spec: RFC3659:7.5.9:2, RFC959:3.1.1.1:3
+// RFC 3659, 7.5.9: UTF-8 unless told otherwise.
+#[test]
+fn names_are_decoded() {
+    assert_eq!(Encoding::Utf8.decode("ä€".as_bytes()).unwrap(), "ä€");
+    let error = Encoding::Utf8.decode(b"a\xe4").unwrap_err();
+    assert!(error.message().contains("latin-1"), "{error}");
+    let every: Vec<u8> = (0..=255).collect();
+    let text = Encoding::Latin1.decode(&every).unwrap();
+    assert_eq!(Encoding::Latin1.encode(&text).unwrap(), every);
 }
