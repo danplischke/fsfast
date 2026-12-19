@@ -345,22 +345,26 @@ async fn a_saturated_server_walks_the_limit_below_the_startup_peak() {
                 && d.to < d.from
         })
     };
+    let peak = |t: &fsfast_engine::tune::host::HostTuner| {
+        t.decisions()
+            .iter()
+            .filter(|d| d.knob == Knob::EndpointConcurrency)
+            .map(|d| d.to.max(d.from))
+            .max()
+    };
+    // The requests of a wave go on after the cut, and a probe upwards may
+    // just be trying the old limit again, so look after every wave.
+    let settled = || gradient_cut(&t) && Some(c.host_limit(&url) as u64) < peak(&t);
     let deadline = Instant::now() + Duration::from_secs(40);
-    while Instant::now() < deadline && !gradient_cut(&t) {
+    while Instant::now() < deadline && !settled() {
         waves(&c, addr, "/inflate", 1, 150).await;
     }
     assert!(gradient_cut(&t), "no downward probe: {:?}", t.decisions());
-    let peak = t
-        .decisions()
-        .iter()
-        .filter(|d| d.knob == Knob::EndpointConcurrency)
-        .map(|d| d.to.max(d.from))
-        .max()
-        .unwrap();
     assert!(
-        (c.host_limit(&url) as u64) < peak,
-        "limit {} below its peak {peak}",
-        c.host_limit(&url)
+        settled(),
+        "limit {} not below its peak {:?}",
+        c.host_limit(&url),
+        peak(&t)
     );
 }
 
