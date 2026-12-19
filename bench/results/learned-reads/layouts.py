@@ -3,8 +3,7 @@
     python layouts.py made OUT.json            # families of made-up files
     python layouts.py urls OUT.json NAME URL…  # footers of files on the web
 
-``urls`` reads only the end of each file. Needs pyarrow (and fsfast for
-``urls``). The output is ``{family: [{name, size, footer, groups: [[[column,
+``urls`` reads only the end of each file. Needs pyarrow. The output is ``{family: [{name, size, footer, groups: [[[column,
 offset, length], …], …]}, …]}``, files in the order of their dates.
 """
 
@@ -13,6 +12,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -76,13 +76,27 @@ def made() -> dict[str, list[dict[str, Any]]]:
 
 
 def urls(family: str, names: list[str]) -> dict[str, list[dict[str, Any]]]:
-    import fsfast
-
-    fs, files = fsfast.HTTPFileSystem(), []
+    files, moved = [], 0
     for url in names:
-        with fs.open(url) as f:
-            files.append(layout(url.rsplit("/", 1)[-1], pq.read_metadata(f), f.size))
+        end, size = tail(url, 8)
+        if end[4:] != b"PAR1":
+            raise SystemExit(f"{url} is not a Parquet file")
+        footer, _ = tail(url, int.from_bytes(end[:4], "little") + 8)
+        moved += len(end) + len(footer)
+        # A file of only a footer is enough to read the metadata.
+        meta = pq.read_metadata(io.BytesIO(b"PAR1" + footer))
+        files.append(layout(url.rsplit("/", 1)[-1], meta, size))
+    print(f"{moved:,} bytes read")
     return {family: files}
+
+
+def tail(url: str, n: int) -> tuple[bytes, int]:
+    """The last ``n`` bytes of a file on the web, and its size."""
+    request = urllib.request.Request(url, headers={"Range": f"bytes=-{n}"})
+    with urllib.request.urlopen(request, timeout=60) as answer:
+        if answer.status != 206:
+            raise SystemExit(f"{url}: no partial reads, status {answer.status}")
+        return answer.read(), int(answer.headers["Content-Range"].rsplit("/", 1)[1])
 
 
 if __name__ == "__main__":
