@@ -79,6 +79,7 @@ class GCSFileSystem(ObjectStoreFileSystem):
     protocol = ("gs", "gcs")
     root_marker = ""
     _rust_protocol = "gs"
+    _version_key = "generation"
 
     def __init__(
         self,

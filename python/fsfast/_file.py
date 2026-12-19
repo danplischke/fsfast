@@ -161,6 +161,9 @@ class FsfastFile(io.RawIOBase):
         # ``rust_fs``: a client carrying per-call request options (http).
         rfs = fs._rfs if rust_fs is None else rust_fs
         if mode == "rb":
+            # A version of this call's own: ask the server.
+            known = fs._known_details(path) if version is None else None
+            asked = fs._asking()
             self._reader = rfs.open_read(
                 path,
                 cache_type=cache_type,
@@ -177,8 +180,13 @@ class FsfastFile(io.RawIOBase):
                     "request_size": fallback_opts.get("request_size"),
                     "concurrency": fallback_opts.get("concurrency"),
                 },
+                known=None if known is None else (known["size"], fs._version_key, known[fs._version_key]),
             )
             self.size = self._reader.size
+            if known is not None:
+                self._details = known
+            elif version is None:
+                fs._opened(asked, path, self._reader)
         else:
             if not autocommit and mode == "wb":
                 if fs._spool_transactions:

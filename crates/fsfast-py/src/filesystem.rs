@@ -393,7 +393,7 @@ impl RustFileSystem {
     /// `defaults` under the same name (`max_blocks` for fsspec's
     /// `maxblocks`), so the reader can report which values were explicit
     /// (`RustReader.knobs`). The effective values are the same either way.
-    #[pyo3(signature = (path, cache_type=None, block_size=None, max_blocks=None, request_size=None, concurrency=None, version=None, extra=None, *, defaults=None))]
+    #[pyo3(signature = (path, cache_type=None, block_size=None, max_blocks=None, request_size=None, concurrency=None, version=None, extra=None, *, defaults=None, known=None))]
     #[allow(clippy::too_many_arguments)]
     fn open_read<'py>(
         &self,
@@ -407,6 +407,7 @@ impl RustFileSystem {
         version: Option<String>,
         extra: Option<&Bound<'py, PyDict>>,
         defaults: Option<&Bound<'py, PyDict>>,
+        known: Option<(u64, String, String)>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let o = OpenReadOptions {
             knobs: ReadKnobs::from_py(
@@ -419,6 +420,7 @@ impl RustFileSystem {
             )?,
             version,
             extra: options_from_py(extra)?,
+            known,
         };
         self.sync_one(py, ops::open_read(self.fs(), path, o))
     }
@@ -450,6 +452,7 @@ impl RustFileSystem {
             )?,
             version,
             extra: options_from_py(extra)?,
+            known: None,
         };
         self.spawn(py, ops::open_read(self.fs(), path, o))
     }

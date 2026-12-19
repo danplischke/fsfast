@@ -6,6 +6,8 @@ program decides itself how it reads: many small reads one after another hide
 a fast engine. Each program runs on
 
 * ``fsfast`` and ``reference`` (the fsspec implementation it replaces),
+* ``fsfast-1s``: fsfast with ``info_expiry_time=1``, which reuses a file's
+  details for one second (s3, gcs and azure),
 * ``native``: the program's own reader for S3 (pyarrow's C++ filesystem,
   DuckDB's httpfs, zarr's obstore store),
 * ``local``: the same files on the local disk. That is the part of the time
@@ -38,7 +40,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from benchcfg import peak_rss_mib, real_root, storage_options
 
-IMPLS = ["fsfast", "reference", "native", "local"]
+IMPLS = ["fsfast", "fsfast-1s", "reference", "native", "local"]
 URL_SCHEME = {"s3": "s3", "gcs": "gs", "azure": "abfs"}
 
 #: rows and row-group size of the wide file, rows per file of the partitioned
@@ -114,8 +116,10 @@ class Access:
     on a service and a directory for ``local``."""
 
     def __init__(self, impl: str, target: str, base: str) -> None:
+        self.more = {"info_expiry_time": 1} if impl == "fsfast-1s" else {}
+        impl = impl.removesuffix("-1s")
         self.impl, self.target, self.base = impl, target, base
-        self.opts = {} if impl == "local" else storage_options(target)
+        self.opts = {} if impl == "local" else {**storage_options(target), **self.more}
         self.fs: Any = None
         # Opened by the untimed first run and kept, like ``fs``: what is
         # timed is the program, not the setup of its client.
@@ -133,7 +137,7 @@ class Access:
     def make_fs(self, **more: Any) -> Any:
         from pyworker import make_fs
 
-        return make_fs(self.target, self.impl, more)
+        return make_fs(self.target, self.impl, {**self.more, **more})
 
     def arrow_fs(self) -> Any:
         """The filesystem for pandas and pyarrow."""
@@ -385,7 +389,7 @@ def report(results: dict[str, dict[str, dict[str, Any]]], impls: list[str]) -> s
         others = {
             i: m
             for i in impls
-            if i not in ("fsfast", "local") and (m := med(p, i)) is not None
+            if i not in ("fsfast", "fsfast-1s", "local") and (m := med(p, i)) is not None
         }
         mine, best, verdict = med(p, "fsfast"), "", ""
         if others:
@@ -397,8 +401,8 @@ def report(results: dict[str, dict[str, dict[str, Any]]], impls: list[str]) -> s
         lines.append(f"| {p} | {cells} | {best} | {verdict} |")
     lines += [
         (
-            "\nStorage is fsfast's time on top of `local`. Requests and bytes are those "
-            "of one run; peak memory includes the program itself.\n"
+            "\nStorage is fsfast's time on top of `local`. Requests (`fsfast`, then "
+            "`fsfast-1s`) and bytes are those of one run; peak memory includes the program itself.\n"
         ),
         "| program | storage s | requests | MB received | peak MiB: "
         + ", ".join(impls)
@@ -413,7 +417,9 @@ def report(results: dict[str, dict[str, dict[str, Any]]], impls: list[str]) -> s
         peaks = ", ".join(
             f"{results[p].get(i, {}).get('peak_rss_mib', 0):.0f}" for i in impls
         )
-        lines.append(f"| {p} | {extra} | {r.get('requests', '')} | {mb} | {peaks} |")
+        asked = [results[p].get(i, {}).get("requests") for i in ("fsfast", "fsfast-1s")]
+        requests = ", ".join(str(n) for n in asked if n is not None)
+        lines.append(f"| {p} | {extra} | {requests} | {mb} | {peaks} |")
     for p, by in results.items():
         for i, r in by.items():
             if r.get("error"):
