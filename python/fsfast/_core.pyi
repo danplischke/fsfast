@@ -184,6 +184,7 @@ class RustFileSystem:
         extra: dict[str, Any] | None = None,
         *,
         defaults: dict[str, Any] | None = None,
+        known: tuple[int, str, str] | None = None,
     ) -> RustReader: ...
     def open_read_async(
         self,
