@@ -10,7 +10,7 @@ Builds on PR #37 (a file's details are remembered for a second) and PR #39
 
 ## 1. Goal
 
-A program that reads a file the way it, or a similar file, was read before gets
+A program that reads a file the way the same file was read before gets
 its data without waiting for a round trip per read. fsfast remembers **which
 parts** were read, never the data, and requests the remaining parts early.
 
@@ -60,7 +60,7 @@ details 21 ms + footer 22 ms + two columns 60 ms + the other 18 MB at 1 Gbit/s
 
 | Needs its own section here and a new approval | Why |
 |---|---|
-| Similar files | Only if step 0 shows that they predict each other |
+| Similar files | **Dropped, 2026-12-19.** On twelve monthly files of public taxi data the best guess found 47 % of the bytes and fetched 77 % in vain; the gate is 80 % and 20 % (`bench/results/learned-reads/README.md`, comes with the pull request of step 0) |
 | Memory on disk, for the next process | A store with safe files does not exist yet (the autotuner's is planned in `docs/PLAN.md` 4.9, not built, and needs additions to `localio`). Build it once, for both |
 
 | Out of scope | Reason |
@@ -200,7 +200,7 @@ The tables say which of our runs is a first and which a second one.
 |---|---|---|
 | 0a | Record the six programs again on main with PR #37 and #39. Add an **irregular** program: columns of very different sizes, and row groups picked by a filter | |
 | 0b | The modes in `bench/stacks.py` (as far as they exist), ten rounds | |
-| 0c | Study of similar files: files of different sizes and contents, at least one public data set. How many bytes does one file's recording predict for the next? | |
+| 0c | Study of similar files: files of different sizes and contents, at least one public data set. How many bytes does one file's recording predict for the next? | Done: similar files are dropped (section 3) |
 | 0d | Report to the owner | **Step 1** only if the regular or the irregular program is more than 10 % behind the strongest competitor. **Similar files** only if at least 80 % of the bytes are predicted with at most 20 % waste |
 | 1 | Memory in the process | The goals of section 8 |
 
