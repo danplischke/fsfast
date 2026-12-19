@@ -177,8 +177,10 @@ jobs:
             # DuckDB downloads its S3 reader once; the shaped network has no way out.
             python -c 'import duckdb; duckdb.execute("INSTALL httpfs")'
             scripts/test-services.sh start proxy
-            sudo -E env "PATH=$PATH" "$(command -v python)" bench/netem/netem.py exec "$NET" -- \
-              env "HOME=$HOME" "$(command -v python)" "${args[@]}"
+            # sudo drops the environment, and not every sudo has -E.
+            mapfile -t vars < <(env | grep -E '^(FSFAST_[A-Z0-9_]+|PATH|HOME|LD_LIBRARY_PATH|NO_PROXY|no_proxy)=')
+            sudo env "${vars[@]}" "$(command -v python)" bench/netem/netem.py exec "$NET" -- \
+              "$(command -v python)" "${args[@]}"
           else
             python "${args[@]}"
           fi
