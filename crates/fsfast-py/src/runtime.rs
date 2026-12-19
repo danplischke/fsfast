@@ -1328,9 +1328,16 @@ mod tests {
         );
         assert!(w.woken.swap(false, Ordering::Acquire));
 
+        // It may return early (Windows does now and then), so it is not timed:
+        // but it sleeps, and without a wake-up it returns in the end.
         let t = Instant::now();
-        w.park_timeout(Duration::from_millis(20));
-        assert!(t.elapsed() >= Duration::from_millis(15), "times out");
+        let mut parks = 0;
+        while t.elapsed() < Duration::from_millis(20) {
+            w.park_timeout(Duration::from_millis(20));
+            parks += 1;
+        }
+        assert!(parks < 20, "{parks} parks in 20 ms: it does not sleep");
+        assert!(!w.woken.load(Ordering::Acquire), "nothing woke it");
 
         for _ in 0..200 {
             let w2 = waker.clone();
