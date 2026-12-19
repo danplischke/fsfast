@@ -16,12 +16,14 @@ the references do.
 A file whose directory listing is cached is opened from its listing entry,
 without a request, as s3fs and gcsfs do. Its reads are pinned to the version
 in that entry: if somebody else has replaced the file since, the first read
-raises ``PreconditionFailed`` (s3fs: ``FileExpired``).
+raises ``PreconditionFailed`` (s3fs: ``FileExpired``), and the next open asks
+again.
 
 Programs also ask for one file's details several times in a row (DuckDB: ten
 requests to open a Parquet file three times). The references send each of
-those requests, because the file may have changed in between. With
-``info_expiry_time=<seconds>`` an answer is reused for that long.
+those requests, because the file may have changed in between. Here an answer
+is reused for ``info_expiry_time`` seconds, one by default, so a change made by
+somebody else may go unnoticed for that long; 0 asks every time.
 """
 
 from __future__ import annotations
@@ -115,10 +117,10 @@ class ObjectStoreFileSystem(FsfastFileSystem):
     #: Most answers kept for ``info_expiry_time``.
     _MAX_RECENT = 10_000
 
-    def __init__(self, *args: Any, info_expiry_time: float | None = None, **kwargs: Any) -> None:
-        if info_expiry_time is not None and info_expiry_time < 0:
+    def __init__(self, *args: Any, info_expiry_time: float = 1, **kwargs: Any) -> None:
+        if info_expiry_time < 0:
             raise ValueError("info_expiry_time must not be negative")
-        self.info_expiry_time = info_expiry_time or 0
+        self.info_expiry_time = info_expiry_time
         #: ``{path: (time, info)}``: answers of the last ``info_expiry_time``
         #: seconds. Every invalidation replaces the dict, so an answer that
         #: was on its way during a write lands in the old one.

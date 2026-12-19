@@ -115,7 +115,7 @@ def test_a_listed_file_that_was_replaced_is_not_mixed_up(store: Any) -> None:
     store.other.pipe(path, b"new content")
     with fs.open(path) as f, pytest.raises(fsfast.PreconditionFailed):
         f.read()
-    fs.invalidate_cache()
+    # The next open asks again.
     with fs.open(path) as f:
         assert f.read() == b"new content"
 
@@ -133,10 +133,10 @@ def test_a_file_newer_than_the_listing_opens(store: Any) -> None:
 
 # spec: none
 # What the references do without a listing: every question is a request.
-def test_without_the_option_every_answer_is_fresh(store: Any) -> None:
+def test_with_no_time_every_answer_is_fresh(store: Any) -> None:
     path = f"{store.root}/a"
     store.other.pipe(path, DATA)
-    fs = store.fs()
+    fs = store.fs(info_expiry_time=0)
     assert fs.size(path) == len(DATA)
     store.other.pipe(path, b"new")
     assert fs.size(path) == 3
@@ -158,7 +158,8 @@ def _like_duckdb(fs: Any, path: str) -> None:
 def test_answers_are_reused_for_the_time_given(store: Any) -> None:
     path = f"{store.root}/a"
     store.other.pipe(path, DATA)
-    fs = store.fs()
+    assert store.fs().info_expiry_time == 1
+    fs = store.fs(info_expiry_time=0)
     store.requests()
     _like_duckdb(fs, path)
     asked = store.requests()
@@ -190,6 +191,23 @@ def test_answers_expire(store: Any) -> None:
     store.other.pipe(path, b"new")
     time.sleep(0.25)
     assert fs.size(path) == 3
+
+
+# spec: none
+# A file replaced within that time raises like one replaced since a listing,
+# but only once: the next open asks.
+@pytest.mark.parametrize("read", ["read", "readinto", "readline"])
+def test_a_remembered_file_that_was_replaced_opens_again(store: Any, read: str) -> None:
+    path = f"{store.root}/a"
+    store.other.pipe(path, DATA)
+    fs = store.fs(info_expiry_time=30)
+    assert fs.size(path) == len(DATA)
+    store.other.pipe(path, b"new")
+    args = [bytearray(3)] if read == "readinto" else []
+    with fs.open(path) as f, pytest.raises(fsfast.PreconditionFailed):
+        getattr(f, read)(*args)
+    with fs.open(path) as f:
+        assert f.read() == b"new"
 
 
 # spec: none

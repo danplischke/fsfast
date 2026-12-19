@@ -57,7 +57,6 @@ def test_report() -> None:
     results = {
         "p": {
             "fsfast": mine,
-            "fsfast-1s": {"times_s": [0.8], "requests": 2},
             "reference": {"times_s": [4.0]},
             "native": {"times_s": [1.0]},
             "local": {"times_s": [0.5]},
@@ -65,11 +64,11 @@ def test_report() -> None:
         "q": {"fsfast": mine, "reference": {"times_s": [1.0], "error": "boom"}},
     }
     text = stacks.report(results, stacks.IMPLS)
-    # The local disk is the floor, not a competitor, and neither is fsfast.
-    assert "| p | 2.000 | 0.800 | 4.000 | 1.000 | 0.500 | native | 0.50x (slower) |" in text
-    assert "| p | 1.500 | 9, 2 | 5.0 |" in text
+    # The local disk is the floor, not a competitor.
+    assert "| p | 2.000 | 4.000 | 1.000 | 0.500 | native | 0.50x (slower) |" in text
+    assert "| p | 1.500 | 9 | 5.0 |" in text
     # An implementation that failed is reported, not beaten.
-    assert "| q | 2.000 | n/a | error | n/a | n/a |  |  |" in text
+    assert "| q | 2.000 | error | n/a | n/a |  |  |" in text
     assert "q, reference: boom" in text
 
 
@@ -121,9 +120,8 @@ def test_main_writes_the_results_before_the_cleanup(
     monkeypatch.setattr(stacks, "run_child", child)
     args = ["--rounds", "2", "--out", str(tmp_path)]
     assert stacks.main(args) == 0
-    there = ["fsfast", "fsfast-1s", "reference", "local"]
-    assert order == there + there[::-1]
+    assert order == ["fsfast", "reference", "local", "local", "reference", "fsfast"]
     [md] = tmp_path.glob("*.md")
-    assert "| p | 1.000 | 1.000 | 1.000 | n/a | 1.000 | reference | 1.00x |" in md.read_text()
+    assert "| p | 1.000 | 1.000 | n/a | 1.000 | reference | 1.00x |" in md.read_text()
     monkeypatch.setattr(stacks, "run_child", lambda *_: {"error": "boom"})
     assert stacks.main(args) == 1

@@ -27,6 +27,8 @@ from typing import TYPE_CHECKING, Any
 from fsspec.spec import reopen
 from fsspec.utils import tokenize
 
+from ._core import PreconditionFailed
+
 if TYPE_CHECKING:  # pragma: no cover
     from ._base import FsfastFileSystem
 
@@ -351,7 +353,11 @@ class FsfastFile(io.RawIOBase):
             raise ValueError("read length must be non-negative or -1")
         if self._py_cache is not None:
             return self._cached_read(length)
-        return reader.read(length if length > 0 else None)
+        try:
+            return reader.read(length if length > 0 else None)
+        except PreconditionFailed:
+            self.fs.invalidate_cache(self.path)
+            raise
 
     def read1(self, size: int = -1) -> bytes:
         """Same as :meth:`read`: the Rust reader has no partial-read mode."""
@@ -369,7 +375,11 @@ class FsfastFile(io.RawIOBase):
             data = self._cached_read(len(view))
             view[: len(data)] = data
             return len(data)
-        return reader.readinto(b)
+        try:
+            return reader.readinto(b)
+        except PreconditionFailed:
+            self.fs.invalidate_cache(self.path)
+            raise
 
     def readinto1(self, b: Any) -> int:  # type: ignore[override]
         """Same as :meth:`readinto`."""
@@ -380,7 +390,11 @@ class FsfastFile(io.RawIOBase):
         size = -1 if size is None else int(size)
         if size == 0:
             return b""
-        return reader.readline(size if size > 0 else None)
+        try:
+            return reader.readline(size if size > 0 else None)
+        except PreconditionFailed:
+            self.fs.invalidate_cache(self.path)
+            raise
 
     def readuntil(self, char: bytes = b"\n", blocks: int | None = None) -> bytes:
         """Read up to and including the first occurrence of ``char``."""
