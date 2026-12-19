@@ -116,6 +116,19 @@ impl RequestBody {
         }
     }
 
+    /// The same body for a server that does not redirect uploads: never sent
+    /// as one reusable buffer, so its progress is always visible and a
+    /// server that stops answering is noticed after the read timeout,
+    /// without the allowance for the body's size (128 s more for 8 MiB). A
+    /// 307 or 308 is returned to the caller.
+    #[must_use]
+    pub fn without_redirects(self) -> Self {
+        match self {
+            RequestBody::Bytes(b) => RequestBody::Chunks([b].into()),
+            other => other,
+        }
+    }
+
     /// A one-shot body from a stream of buffers.
     pub fn stream<S>(stream: S, len: Option<u64>) -> Self
     where

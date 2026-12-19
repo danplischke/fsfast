@@ -414,6 +414,29 @@ async fn black_hole_server() -> SocketAddr {
     addr
 }
 
+/// A body that must not wait for a redirect is watched even where the client
+/// follows redirects: one sent as a reusable buffer would get 128 s here.
+#[tokio::test]
+async fn a_body_without_redirects_gets_no_allowance_for_its_size() {
+    let addr = black_hole_server().await;
+    let c = HttpClient::new(HttpConfig {
+        read_timeout: Some(Duration::from_millis(500)),
+        max_retries: 1,
+        ..HttpConfig::default()
+    })
+    .unwrap();
+    let body = fsfast_http_transport::RequestBody::from(vec![1u8; 8 << 20]);
+    let put = Request::put(&format!("http://{addr}/x")).unwrap();
+    let sent = c.send(put.body(body.without_redirects()));
+    let e = tokio::time::timeout(Duration::from_secs(20), sent)
+        .await
+        .expect("the timeout applies")
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Timeout, "{e:?}");
+    // Replayable: it was sent twice.
+    assert_eq!(c.stats().snapshot().retries, 1);
+}
+
 /// A streamed body whose producer is slow (an `open_write` fed by a slow
 /// computation), sent to a server that takes it all and never answers: the
 /// read timeout runs from the last byte. The time hyper spent waiting for

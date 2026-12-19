@@ -411,7 +411,7 @@ impl GCSFileSystem {
                 &meta.query("multipart", key),
             )?
             .header(CONTENT_TYPE, ctype)
-            .body(RequestBody::chunks(parts))
+            .body(RequestBody::chunks(parts).without_redirects())
         } else {
             let ctype = HeaderValue::try_from(meta.content_type.as_str()).map_err(|_| {
                 Error::invalid_input(format!("invalid content type {:?}", meta.content_type))
@@ -422,7 +422,7 @@ impl GCSFileSystem {
                 &meta.query("media", key),
             )?
             .header(CONTENT_TYPE, ctype)
-            .body(RequestBody::chunks(data))
+            .body(RequestBody::chunks(data).without_redirects())
         };
         // gcsfs retries uploads; resending the same object is harmless,
         // except create-only (`ifGenerationMatch=0`): applied before its
@@ -514,7 +514,7 @@ impl GCSFileSystem {
             // gcsfs sends the content type with every chunk (emulators take
             // it from there).
             .header(CONTENT_TYPE, ctype)
-            .body(RequestBody::chunks(chunks))
+            .body(RequestBody::chunks(chunks).without_redirects())
             // `upload_span` owns the retries: after a failure it asks GCS
             // what was persisted instead of re-sending blindly.
             .retry_safe(false)
