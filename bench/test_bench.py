@@ -375,7 +375,10 @@ def test_which_competitors_run(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_real_service_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert run.PY_IMPLS["s3-public"] is run.PY_IMPLS["s3"]
+    # Public data is read by the same programs, except OpenDAL, which is
+    # only set up for the emulators.
+    private = {k: v for k, v in run.PY_IMPLS["s3"].items() if k != "opendal"}
+    assert run.PY_IMPLS["s3-public"] == private
     monkeypatch.setenv("FSFAST_BENCH_S3_ROOT", "my-bucket/bench/")
     monkeypatch.setenv("FSFAST_BENCH_S3_OPTIONS", '{"client_kwargs": {}}')
     # The emulator's address is not used, and nothing but the prefix is ours.
