@@ -306,6 +306,36 @@ async fn directory_markers() {
     destroy_container(&fs, &c).await;
 }
 
+// spec: none
+// Azurite takes our batches: counted, because files are deleted one by one
+// without a word where it does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_files_are_deleted_in_batches() {
+    let (_cs, fs, c) = setup!("batch");
+    let w = WriteOptions::default();
+    let mut paths: Vec<String> = (0..298).map(|i| format!("{c}/d/{i}")).collect();
+    paths.push(format!("{c}/d/a b+c%20ü"));
+    let writes = paths
+        .iter()
+        .map(|p| fs.pipe_file(p, Bytes::from_static(b"x"), &w));
+    for written in futures::future::join_all(writes).await {
+        written.unwrap();
+    }
+    paths.push(format!("{c}/d/gone"));
+    let before = fs.stats().snapshot().requests;
+    let results = fs.rm_files(&paths).await;
+    let requests = fs.stats().snapshot().requests - before;
+    let (gone, deleted) = results.split_last().unwrap();
+    for (path, result) in paths.iter().zip(deleted) {
+        assert!(result.is_ok(), "{path}: {result:?}");
+    }
+    assert_eq!(gone.as_ref().unwrap_err().kind(), ErrorKind::NotFound);
+    assert_eq!(requests, 2, "300 files are two batches");
+    let left = fs.find(&c, &FindOptions::default()).await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    destroy_container(&fs, &c).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn containers_mkdir_rmdir() {
     let Some(cs) = connection_string() else {

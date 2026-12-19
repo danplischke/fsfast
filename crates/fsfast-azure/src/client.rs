@@ -2,6 +2,7 @@
 //! server-side `timeout`, and one retry with a fresh token after a 401.
 
 use std::future::Future;
+use std::sync::atomic::AtomicBool;
 
 use fsfast_core::{Error, Result};
 use fsfast_http_transport::{HttpClient, Method, Request, Response, Url};
@@ -64,6 +65,8 @@ pub struct Client {
     pub cred: Credential,
     /// Server-side operation timeout (adlfs `timeout`), seconds.
     pub server_timeout: Option<u64>,
+    /// The service refused a batch: blobs are deleted one by one.
+    pub no_batch: AtomicBool,
 }
 
 impl Client {

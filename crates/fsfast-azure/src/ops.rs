@@ -581,8 +581,8 @@ impl AzureBlobFileSystem {
             })
     }
 
-    /// adlfs `_rm_files`: files (and markers of empty directories)
-    /// concurrently, then markers of non-empty directories deepest first.
+    /// adlfs `_rm_files`: files (and markers of empty directories) in
+    /// batches ([`crate::batch`]), then markers of non-empty directories deepest first.
     pub(crate) async fn rm_files_impl(&self, paths: &[String]) -> Vec<Result<()>> {
         let names: Vec<String> = paths
             .iter()
@@ -602,18 +602,12 @@ impl AzureBlobFileSystem {
                     .is_some_and(|m| m.starts_with(below.as_str()))
             })
             .collect();
-        let conc = self.sh.cfg.max_concurrency.max(1);
         let mut out: Vec<Option<Result<()>>> = (0..paths.len()).map(|_| None).collect();
-        let mut futs = Vec::new();
-        for (i, n) in names.iter().enumerate() {
-            if !markers.contains(n.as_str()) {
-                let p = paths[i].as_str();
-                futs.push(async move { (i, self.rm_file_impl(p).await) });
-            }
-        }
-        let first: Vec<(usize, Result<()>)> =
-            stream::iter(futs).buffer_unordered(conc).collect().await;
-        for (i, r) in first {
+        let first: Vec<usize> = (0..names.len())
+            .filter(|&i| !markers.contains(names[i].as_str()))
+            .collect();
+        let files: Vec<&str> = first.iter().map(|&i| paths[i].as_str()).collect();
+        for (i, r) in first.into_iter().zip(self.delete_files(&files).await) {
             out[i] = Some(r);
         }
         let mut later: Vec<usize> = (0..names.len())
