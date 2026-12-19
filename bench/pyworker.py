@@ -44,6 +44,7 @@ from benchcfg import (
     WORKLOADS,
     Params,
     mount_var,
+    peak_rss_mib,
     pick_large,
     real_root,
     smb_share,
@@ -897,9 +898,7 @@ def main(argv: list[str] | None = None) -> int:
         w.cleanup()
     doc["results"] = w.results
     doc["wall_s"] = round(time.monotonic() - t0, 3)
-    doc["max_rss_mib"] = round(
-        resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1
-    )
+    doc["max_rss_mib"] = peak_rss_mib()
     print(json.dumps(doc))
     return 0
 

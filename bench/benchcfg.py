@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import os
+import resource
+import sys
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
@@ -168,6 +170,20 @@ PUBLIC: dict[str, tuple[str, str, str, dict[str, Any]]] = {
 PUBLIC_SMALL = 1 * MiB
 #: What can be measured by reading.
 PUBLIC_WORKLOADS = ["W1", "W3", "W5", "W6"]
+
+
+def peak_rss_mib() -> float:
+    """Highest memory use of this process so far."""
+    status = "/proc/self/status"
+    if os.path.exists(status):
+        # getrusage would report the parent's peak when that is higher: it
+        # survives the exec.
+        with open(status) as f:
+            hwm = next(line for line in f if line.startswith("VmHWM:"))
+        return round(int(hwm.split()[1]) / 1024, 1)
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # macOS reports bytes, Linux KiB.
+    return round(peak / (1 << 20 if sys.platform == "darwin" else 1 << 10), 1)
 
 
 def mount_var(target: str) -> str:
