@@ -32,6 +32,7 @@
 //! deletes through the DFS endpoint are not implemented.
 
 pub mod auth;
+mod batch;
 pub mod client;
 pub mod connstr;
 pub mod error;
@@ -254,6 +255,7 @@ impl AzureBlobFileSystem {
             endpoint: cfg.active_endpoint()?,
             cred,
             server_timeout: cfg.server_timeout,
+            no_batch: false.into(),
         };
         let hints = TunedHints::new(IoHints {
             request_size: cfg.request_size,

@@ -10,6 +10,7 @@ gcs.read_range.small.requests	1	requests	read_range of 990 bytes: one media GET,
 gcs.open_read.known.requests	0	requests	open_read with ReadOptions::known from a read_range (fsfast-gcs tests/mock.rs)
 gcs.read_range.5mib_in_1mib_parts.requests	6	requests	read_range of a whole 5 MiB + 7 byte object with request_size 1 MiB (fsfast-gcs tests/mock.rs)
 azure.read_range.small.requests	1	requests	read_range of 990 bytes: one Get Blob, no Get Blob Properties (fsfast-azure tests/mock.rs)
+azure.rm_files.1000.requests	4	requests	rm_files of 1000 blobs of one container: four Blob Batch requests (fsfast-azure tests/batch.rs)
 azure.open_read.known.requests	0	requests	open_read with ReadOptions::known from a read_range (fsfast-azure tests/mock.rs)
 azure.read_range.5mib_in_1mib_parts.requests	6	requests	read_range of a whole 5 MiB + 7 byte blob with request_size 1 MiB (fsfast-azure tests/mock.rs)
 http.read_range.small.requests	1	requests	read_range of 990 bytes: one GET, no HEAD (fsfast-http tests/http.rs)

@@ -99,6 +99,28 @@ fn fs_with(mock: &Mock, extra: &[(&str, Value)], env: &[(&str, String)]) -> Azur
     AzureBlobFileSystem::from_options_with_env(o, &move |k| env.get(k).cloned()).unwrap()
 }
 
+// spec: none
+// Every part of a batch needs a token. One that cannot be had is asked for
+// once, and not for each of the files.
+#[tokio::test]
+async fn a_batch_without_a_token_asks_for_it_once() {
+    let (mock, _) = server(&[], 3600).await;
+    let options = [
+        ("client_id", "cid".into()),
+        ("client_secret", "wrong".into()),
+        ("tenant_id", "tid".into()),
+    ];
+    let fs = fs_with(&mock, &options, &[("AZURE_AUTHORITY_HOST", mock.url())]);
+    let paths: Vec<String> = (0..50).map(|i| format!("c/{i}")).collect();
+    let results = fs.rm_files(&paths).await;
+    for (path, result) in paths.iter().zip(&results) {
+        let e = result.as_ref().unwrap_err();
+        assert!(e.to_string().contains("AADSTS7000215"), "{e}");
+        assert_eq!(e.path(), Some(path.as_str()));
+    }
+    assert_eq!(mock.seen().len(), 1);
+}
+
 #[tokio::test]
 async fn client_secret_tokens_are_cached_and_refreshed_after_401() {
     let (mock, fetched) = server(&["tok-1"], 3600).await;

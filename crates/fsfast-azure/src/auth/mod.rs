@@ -113,14 +113,20 @@ impl Credential {
 
     /// Authorize `req`, whose body is `content_length` bytes.
     pub async fn authorize(&self, req: &mut Request, content_length: u64) -> Result<Used> {
-        let h = req.headers_mut();
-        h.insert(
+        req.headers_mut().insert(
             HeaderName::from_static("x-ms-version"),
             HeaderValue::from_static(API_VERSION),
         );
+        self.sign(req, content_length).await
+    }
+
+    /// [`Credential::authorize`] without the version. The parts of a batch
+    /// have none, because the batch's applies.
+    pub(crate) async fn sign(&self, req: &mut Request, content_length: u64) -> Result<Used> {
         let date = HeaderValue::from_str(&rfc1123(SystemTime::now()))
             .expect("an HTTP date is a valid header value");
-        h.insert(HeaderName::from_static("x-ms-date"), date);
+        req.headers_mut()
+            .insert(HeaderName::from_static("x-ms-date"), date);
         match self {
             Credential::Anonymous => Ok(Used::Static),
             Credential::Sas(token) => {

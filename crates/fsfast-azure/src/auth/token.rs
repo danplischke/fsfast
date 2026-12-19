@@ -592,7 +592,7 @@ pub struct TokenCache {
 }
 
 /// A copy of `e` for another caller (`Error` is not `Clone`).
-fn copy_error(e: &Error) -> Error {
+pub(crate) fn copy_error(e: &Error) -> Error {
     let mut c = Error::new(e.kind(), e.message()).with_retryable(e.is_retryable());
     if let Some(p) = e.path() {
         c = c.with_path(p);
