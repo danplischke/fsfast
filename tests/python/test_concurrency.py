@@ -525,11 +525,12 @@ def test_large_buffer_arguments_are_copied_without_the_gil(isolated_memory_fs):
         return max(gaps)
 
     # A copy that holds the GIL stalls the spinner for the whole copy on every
-    # attempt; a one-off scheduler or page-fault hiccup does not repeat. With
-    # a short copy (fast machines, ~30 ms) a single hiccup can reach 60% of
-    # it, so take the best of up to three attempts.
+    # attempt; a scheduler or page-fault hiccup does not. With a short copy
+    # (fast machines, ~30 ms) a single hiccup can reach 60% of it, and on a
+    # busy macOS runner three in a row did, so one good attempt of many is
+    # enough.
     stalls = []
-    for _ in range(3):
+    for _ in range(20):
         stalls.append(longest_stall())
         if stalls[-1] < copy_time * 0.6:
             break
