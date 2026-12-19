@@ -61,16 +61,26 @@ pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
-/// Whether two metadata records describe the same file (`os.path.samestat`).
+/// Whether `src`, open as `file`, and `dst` are the same file
+/// (`os.path.samefile`, following symlinks).
 #[cfg(unix)]
-fn same_file(a: &Metadata, b: &Metadata, _pa: &Path, _pb: &Path) -> bool {
+fn same_file(file: &File, _src: &Path, dst: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    a.dev() == b.dev() && a.ino() == b.ino()
+    match (file.metadata(), fs::metadata(dst)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
 }
 
+/// The same on Windows, by file id: hard links of one file have different
+/// paths. Where the ids prove nothing, the paths decide.
 #[cfg(windows)]
-fn same_file(_a: &Metadata, _b: &Metadata, pa: &Path, pb: &Path) -> bool {
-    match (fs::canonicalize(pa), fs::canonicalize(pb)) {
+fn same_file(file: &File, src: &Path, dst: &Path) -> bool {
+    let ids = crate::stat::file_ids(file).zip(crate::stat::file_ids_at(dst, true));
+    if ids.is_some_and(|((a, _), (b, _))| a.same_file(b)) {
+        return true;
+    }
+    match (fs::canonicalize(src), fs::canonicalize(dst)) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
     }
@@ -134,12 +144,11 @@ pub(crate) fn open_for_whole_write(dst: &Path, mode: WriteMode) -> io::Result<Fi
 /// length.
 pub(crate) fn copy_file(src: &Path, dst: &Path, mode: WriteMode) -> io::Result<u64> {
     let mut reader = File::open(src)?;
-    let src_meta = reader.metadata()?;
-    if src_meta.is_dir() {
+    if reader.metadata()?.is_dir() {
         return Err(io::Error::from(io::ErrorKind::IsADirectory));
     }
     if let Ok(dst_meta) = fs::metadata(dst) {
-        if same_file(&src_meta, &dst_meta, src, dst) {
+        if same_file(&reader, src, dst) {
             return Err(io::Error::other(format!(
                 "{:?} and {:?} are the same file",
                 src.display().to_string(),
@@ -259,14 +268,23 @@ fn copy_times(src_meta: &Metadata, dst: &File) -> io::Result<()> {
     dst.set_times(times)
 }
 
+/// Create `to` as the same link as `from`, whose own type is `kind`.
 #[cfg(unix)]
-fn symlink(target: &Path, link: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
+fn copy_link(from: &Path, _kind: fs::FileType, to: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(fs::read_link(from)?, to)
 }
 
+/// The same on Windows, where a link to a directory is of another kind than
+/// one to a file. The link itself says which, also when it dangles.
 #[cfg(windows)]
-fn symlink(target: &Path, link: &Path) -> io::Result<()> {
-    std::os::windows::fs::symlink_file(target, link)
+fn copy_link(from: &Path, kind: fs::FileType, to: &Path) -> io::Result<()> {
+    use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+    let target = fs::read_link(from)?;
+    if kind.is_symlink_dir() {
+        symlink_dir(target, to)
+    } else {
+        symlink_file(target, to)
+    }
 }
 
 /// `shutil.copytree(src, dst, symlinks=True, copy_function=copy2)`.
@@ -279,7 +297,7 @@ fn copytree(src: &Path, dst: &Path) -> io::Result<()> {
         let to = dst.join(entry.file_name());
         let ft = entry.file_type()?;
         if ft.is_symlink() {
-            symlink(&fs::read_link(&from)?, &to)?;
+            copy_link(&from, ft, &to)?;
         } else if ft.is_dir() {
             copytree(&from, &to)?;
         } else {
@@ -309,15 +327,22 @@ fn temp_sibling(dst: &Path) -> PathBuf {
     ))
 }
 
-/// Move across filesystems (the fallback of `shutil.move`), keeping
-/// `rename(2)` semantics for the destination: the source is copied to a
-/// temporary sibling of `dst` and renamed over it, so an existing file (or
-/// symlink) is replaced atomically and never written through; an existing
-/// empty directory is replaced by a directory; a file never replaces a
-/// directory (`IsADirectory`); a directory never replaces a file
-/// (`AlreadyExists`, see [`dir_onto_file`]) or a non-empty directory
-/// (`DirectoryNotEmpty`). The source is removed only once the copy is in
-/// place.
+/// Move across filesystems (the fallback of `shutil.move`), with the rules of
+/// `rename(2)` for the destination but not all of its guarantees: the source
+/// is copied to a temporary sibling of `dst` and renamed over it, so an
+/// existing file (or symlink) is replaced atomically and never written
+/// through; an existing empty directory is replaced by a directory; a file
+/// never replaces a directory (`IsADirectory`); a directory never replaces a
+/// file (`AlreadyExists`, see [`dir_onto_file`]) or a non-empty directory
+/// (`DirectoryNotEmpty`).
+///
+/// What can be seen of the steps:
+/// - an existing empty directory is removed just before the final rename. In
+///   between, or if that rename fails, nothing is at `dst`;
+/// - the source is removed last. If that fails, the complete copy is at
+///   `dst`, and what could not be removed is left at `src`.
+///
+/// No failure leaves the data in neither place.
 pub(crate) fn move_across_devices(src: &Path, dst: &Path) -> io::Result<()> {
     let src_meta = fs::symlink_metadata(src)?;
     let dst_meta = fs::symlink_metadata(dst).ok();
@@ -349,7 +374,7 @@ pub(crate) fn move_across_devices(src: &Path, dst: &Path) -> io::Result<()> {
             // rename onto an existing directory).
             fs::remove_dir(dst)?;
         }
-        if let Err(e) = fs::rename(&tmp, dst) {
+        if let Err(e) = rename(&tmp, dst) {
             let _ = fs::remove_dir_all(&tmp);
             return Err(e);
         }
@@ -360,7 +385,7 @@ pub(crate) fn move_across_devices(src: &Path, dst: &Path) -> io::Result<()> {
         return Err(io::Error::from(io::ErrorKind::IsADirectory));
     }
     let copied = if src_meta.file_type().is_symlink() {
-        fs::read_link(src).and_then(|target| symlink(&target, &tmp))
+        copy_link(src, src_meta.file_type(), &tmp)
     } else {
         copy2(src, &tmp)
     };
@@ -389,6 +414,80 @@ fn dir_onto_file(dst: &Path) -> io::Error {
     )
 }
 
+#[cfg(unix)]
+fn rename(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::rename(src, dst)
+}
+
+/// `fs::rename` with the results of POSIX: on Windows it replaces a file with
+/// a directory, and refuses the opposite with "access denied".
+///
+/// A directory is first moved without permission to replace anything, so a
+/// file that appears at `dst` in the last moment is safe too. Only where
+/// Windows refuses that does `fs::rename` decide: for a directory at `dst`,
+/// and for "access denied", which it can work around.
+#[cfg(windows)]
+fn rename(src: &Path, dst: &Path) -> io::Result<()> {
+    let is_dir = |p: &Path| fs::symlink_metadata(p).map(|m| m.is_dir());
+    let src_is_dir = is_dir(src);
+    if let Ok(true) = src_is_dir {
+        match move_no_replace(src, dst) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                ) => {}
+            done => return done,
+        }
+        if let Ok(false) = is_dir(dst) {
+            return Err(dir_onto_file(dst));
+        }
+    } else if let (Ok(false), Ok(true)) = (src_is_dir, is_dir(dst)) {
+        return Err(io::Error::from(io::ErrorKind::IsADirectory));
+    }
+    fs::rename(src, dst)
+}
+
+/// `MoveFileExW` without flags: fails if `dst` exists in any form.
+#[cfg(windows)]
+fn move_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let (src, dst) = (wide(src)?, wide(dst)?);
+    // SAFETY: both are NUL-terminated and live until the call returns.
+    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A path for a direct system call: absolute, NUL-terminated and with the
+/// prefix that lifts the limit of 260 characters.
+#[cfg(windows)]
+fn wide(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let absolute = std::path::absolute(path)?;
+    let units: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    let is = |prefix: &str| {
+        units
+            .iter()
+            .copied()
+            .take(prefix.len())
+            .eq(prefix.encode_utf16())
+    };
+    let (prefix, rest) = if is(r"\\?\") || is(r"\\.\") {
+        ("", 0)
+    } else if is(r"\\") {
+        (r"\\?\UNC\", 2)
+    } else {
+        (r"\\?\", 0)
+    };
+    Ok(prefix
+        .encode_utf16()
+        .chain(units.into_iter().skip(rest))
+        .chain([0])
+        .collect())
+}
+
 /// `rename(2)`, falling back to copy + delete when source and destination are
 /// on different filesystems (`EXDEV`), like `shutil.move`.
 ///
@@ -397,22 +496,8 @@ fn dir_onto_file(dst: &Path) -> io::Error {
 /// directory moved to a destination whose parents are missing succeeds
 /// (`copytree` creates them), and a directory moved onto a file is
 /// `AlreadyExists`.
-///
-/// On Windows, `std::fs::rename` replaces a file with a directory, and
-/// refuses the opposite with "access denied". Both are checked before, for
-/// the same results as on POSIX.
 pub(crate) fn rename_or_move(src: &Path, dst: &Path) -> io::Result<()> {
-    if cfg!(windows)
-        && let Ok(to) = fs::symlink_metadata(dst)
-        && let Ok(from) = fs::symlink_metadata(src)
-    {
-        match (from.is_dir(), to.is_dir()) {
-            (true, false) => return Err(dir_onto_file(dst)),
-            (false, true) => return Err(io::Error::from(io::ErrorKind::IsADirectory)),
-            _ => {}
-        }
-    }
-    match fs::rename(src, dst) {
+    match rename(src, dst) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
             tracing::debug!(src = %src.display(), dst = %dst.display(), "cross-device move: copying");
             move_across_devices(src, dst)
@@ -569,6 +654,109 @@ mod tests {
         );
         copy_file(&f, &g, WriteMode::Append).unwrap();
         assert_eq!(fs::read(&g).unwrap(), b"preciousprecious");
+    }
+
+    /// A hard link is the same file under another path: truncating it as the
+    /// destination would empty the source.
+    #[test]
+    fn copying_onto_a_hard_link_keeps_the_content() {
+        let t = tempfile::tempdir().unwrap();
+        let (f, link) = (t.path().join("f"), t.path().join("link"));
+        fs::write(&f, b"precious").unwrap();
+        fs::hard_link(&f, &link).unwrap();
+        for mode in [WriteMode::Overwrite, WriteMode::Append] {
+            let e = copy_file(&f, &link, mode).unwrap_err();
+            assert!(e.to_string().contains("same file"), "{e}");
+            assert_eq!(fs::read(&f).unwrap(), b"precious");
+        }
+        // Equal content is not the same file.
+        let copy = t.path().join("copy");
+        fs::write(&copy, b"precious").unwrap();
+        copy_file(&f, &copy, WriteMode::Overwrite).unwrap();
+    }
+
+    #[test]
+    fn a_file_id_counts_only_within_its_volume() {
+        use crate::stat::FileId;
+        let a = FileId { volume: 1, ino: 7 };
+        assert!(a.same_file(a));
+        assert!(!a.same_file(FileId { volume: 2, ino: 7 }));
+        assert!(!a.same_file(FileId { volume: 1, ino: 8 }));
+        // A filesystem without ids: they prove nothing.
+        let none = FileId { volume: 1, ino: 0 };
+        assert!(!none.same_file(none));
+    }
+
+    /// Moving a link keeps its kind, alone and inside a directory, also when
+    /// its target does not exist.
+    #[cfg(windows)]
+    #[test]
+    fn a_moved_link_to_a_directory_stays_one() {
+        use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::create_dir(root.join("tree")).unwrap();
+        // CI may create links; elsewhere it needs a privilege.
+        if let Err(e) = symlink_dir(root.join("target"), root.join("tree/dir")) {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "{e}");
+            eprintln!("skipping: cannot create links: {e}");
+            return;
+        }
+        symlink_dir(root.join("missing"), root.join("tree/dangling")).unwrap();
+        symlink_file(root.join("missing"), root.join("tree/file")).unwrap();
+        let kind = |p: &str| fs::symlink_metadata(root.join(p)).unwrap().file_type();
+        move_across_devices(&root.join("tree"), &root.join("moved")).unwrap();
+        assert!(kind("moved/dir").is_symlink_dir());
+        assert!(kind("moved/dangling").is_symlink_dir());
+        assert!(kind("moved/file").is_symlink_file());
+        move_across_devices(&root.join("moved/dir"), &root.join("alone")).unwrap();
+        assert!(kind("alone").is_symlink_dir());
+        assert!(fs::read_dir(root.join("alone")).unwrap().next().is_none());
+        assert!(root.join("target").is_dir());
+    }
+
+    /// The system call itself refuses any destination that exists, so there is
+    /// no moment in which a new file there could be replaced.
+    #[cfg(windows)]
+    #[test]
+    fn moving_without_replacing_refuses_whatever_is_there() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        fs::create_dir_all(root.join("dir/sub")).unwrap();
+        fs::write(root.join("file"), b"keep").unwrap();
+        fs::create_dir(root.join("empty")).unwrap();
+        for dst in ["file", "empty"] {
+            let e = move_no_replace(&root.join("dir"), &root.join(dst)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{dst}: {e}");
+        }
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"keep");
+        assert!(root.join("dir/sub").is_dir());
+    }
+
+    /// Moves of directories: the case of a name only, onto an empty
+    /// directory, and to a path beyond the 260 characters of old Windows calls.
+    #[test]
+    fn directories_move_like_rename() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        fs::create_dir_all(root.join("dir/sub")).unwrap();
+        rename_or_move(&root.join("dir"), &root.join("Dir")).unwrap();
+        let names = |p: &Path| -> Vec<_> {
+            fs::read_dir(p)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect()
+        };
+        assert_eq!(names(root), ["Dir"]);
+        fs::create_dir(root.join("empty")).unwrap();
+        rename_or_move(&root.join("Dir"), &root.join("empty")).unwrap();
+        assert_eq!(names(root), ["empty"]);
+        let deep = root.join("a".repeat(150)).join("b".repeat(150));
+        fs::create_dir_all(&deep).unwrap();
+        rename_or_move(&root.join("empty"), &deep.join("to")).unwrap();
+        rename_or_move(&deep.join("to"), &root.join("back")).unwrap();
+        assert!(root.join("back/sub").is_dir());
     }
 
     #[cfg(unix)]

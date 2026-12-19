@@ -173,13 +173,31 @@ pub(crate) fn stat_of(meta: &Metadata) -> Stat {
     }
 }
 
-/// `st_ino` and `st_nlink` of an open file, as CPython's `os.stat` /
+/// Which file it is: an id means something only within its volume.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileId {
+    pub(crate) volume: u64,
+    /// `st_ino`; 0 if the filesystem has no ids.
+    pub(crate) ino: u128,
+}
+
+#[cfg(any(windows, test))]
+impl FileId {
+    /// Whether the ids prove that both are the same file. Different ids do
+    /// not prove the opposite: some network filesystems make up new ones.
+    pub(crate) fn same_file(self, other: FileId) -> bool {
+        self.ino != 0 && self == other
+    }
+}
+
+/// `st_ino` (with its volume) and `st_nlink` of an open file, as CPython's `os.stat` /
 /// `os.fstat` report them on Windows (`_Py_attribute_data_to_stat`): the
 /// full 128-bit file id (`FileIdInfo`, `st_ino | st_ino_high << 64`),
 /// falling back to the 64-bit file index when the id is zero, and
 /// `nNumberOfLinks`. `None` if the handle cannot be queried.
 #[cfg(windows)]
-pub(crate) fn file_ids(file: &File) -> Option<(u128, u64)> {
+pub(crate) fn file_ids(file: &File) -> Option<(FileId, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
@@ -204,28 +222,47 @@ pub(crate) fn file_ids(file: &File) -> Option<(u128, u64)> {
         );
         (ok != 0).then_some(info)
     };
-    let mut ino = id.map_or(0, |i| u128::from_le_bytes(i.FileId.Identifier));
-    if ino == 0 {
-        ino = (u128::from(by_handle.nFileIndexHigh) << 32) | u128::from(by_handle.nFileIndexLow);
+    let mut id = id.map_or(FileId { volume: 0, ino: 0 }, |i| FileId {
+        volume: i.VolumeSerialNumber,
+        ino: u128::from_le_bytes(i.FileId.Identifier),
+    });
+    if id.ino == 0 {
+        id = FileId {
+            volume: u64::from(by_handle.dwVolumeSerialNumber),
+            ino: (u128::from(by_handle.nFileIndexHigh) << 32) | u128::from(by_handle.nFileIndexLow),
+        };
     }
-    Some((ino, u64::from(by_handle.nNumberOfLinks)))
+    Some((id, u64::from(by_handle.nNumberOfLinks)))
 }
 
-/// Fill in `st_ino`/`st_nlink` for `os.stat(path)` (following symlinks).
-/// Opening with no access rights and backup semantics works for files and
-/// directories alike and is not blocked by other processes' share modes,
-/// like CPython's own `os.stat`. If the path cannot be opened CPython falls
+/// [`file_ids`] of a path, following symlinks or not. Opening with no access
+/// rights and backup semantics works for files and directories alike and is
+/// not blocked by other processes' share modes, like CPython's own `os.stat`.
+#[cfg(windows)]
+pub(crate) fn file_ids_at(path: &Path, follow: bool) -> Option<(FileId, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let flags = if follow {
+        FILE_FLAG_BACKUP_SEMANTICS
+    } else {
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    };
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(flags)
+        .open(path);
+    file_ids(&file.ok()?)
+}
+
+/// Fill in `st_ino`/`st_nlink` for `os.stat(path)` (following symlinks). If
+/// the path cannot be opened CPython falls
 /// back to the directory entry, whose ids are 0 (left as they are).
 #[cfg(windows)]
 fn with_file_ids(mut st: Stat, path: &Path) -> Stat {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    let opened = fs::OpenOptions::new()
-        .access_mode(0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path);
-    if let Some((ino, nlink)) = opened.ok().as_ref().and_then(file_ids) {
-        st.ino = ino;
+    if let Some((id, nlink)) = file_ids_at(path, true) {
+        st.ino = id.ino;
         st.nlink = nlink;
     }
     st
@@ -249,8 +286,8 @@ fn stat_file(meta: &Metadata, file: &File) -> Stat {
     #[cfg(windows)]
     {
         let mut st = stat_of(meta);
-        if let Some((ino, nlink)) = file_ids(file) {
-            st.ino = ino;
+        if let Some((id, nlink)) = file_ids(file) {
+            st.ino = id.ino;
             st.nlink = nlink;
         }
         st

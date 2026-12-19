@@ -292,30 +292,34 @@ mod tests {
         let _s = SERIAL.lock().unwrap();
         let start = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
-        let (s2, r2) = (start.clone(), release.clone());
+        let finished = Arc::new(AtomicBool::new(false));
+        let (s2, r2, f2) = (start.clone(), release.clone(), finished.clone());
         // A poll in progress on another thread.
         let poller = std::thread::spawn(move || {
             let _g = enter();
             s2.wait();
             r2.wait();
+            // Time for a fork that does not wait to get ahead.
             std::thread::sleep(Duration::from_millis(50));
+            f2.store(true, Ordering::SeqCst);
         });
         start.wait();
-        let closer = std::thread::spawn(|| {
-            let t = Instant::now();
+        let closer = std::thread::spawn(move || {
             close_for_fork();
-            let waited = t.elapsed();
+            // The order is checked and not the time waited: on a busy
+            // machine this thread may start late.
+            assert!(finished.load(Ordering::SeqCst), "did not wait for the poll");
             // While closed, nothing new starts (on this or other threads).
             assert!(try_enter().is_none());
             assert!(std::thread::spawn(|| try_enter().is_none()).join().unwrap());
             reopen_after_fork();
-            waited
         });
-        std::thread::sleep(Duration::from_millis(20));
+        while !CLOSED.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
         release.wait();
-        let waited = closer.join().unwrap();
+        closer.join().unwrap();
         poller.join().unwrap();
-        assert!(waited >= Duration::from_millis(40), "{waited:?}");
         // Reopened: entering works again.
         drop(try_enter().expect("gate reopened"));
     }
@@ -324,14 +328,16 @@ mod tests {
     fn waiting_entries_proceed_after_the_fork() {
         let _s = SERIAL.lock().unwrap();
         close_for_fork();
-        let waiter = std::thread::spawn(|| {
-            let t = Instant::now();
+        let reopened = Arc::new(AtomicBool::new(false));
+        let r2 = reopened.clone();
+        let waiter = std::thread::spawn(move || {
             let _g = enter();
-            t.elapsed()
+            r2.load(Ordering::SeqCst)
         });
         std::thread::sleep(Duration::from_millis(30));
+        reopened.store(true, Ordering::SeqCst);
         reopen_after_fork();
-        assert!(waiter.join().unwrap() >= Duration::from_millis(20));
+        assert!(waiter.join().unwrap(), "entered while the fork was pending");
     }
 
     #[test]

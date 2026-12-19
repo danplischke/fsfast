@@ -1270,11 +1270,15 @@ async fn cat_file_reads_a_fifo_as_a_stream() {
     assert_eq!(got.len(), payload.len());
     assert_eq!(&got[..], &payload[..]);
     // A range starting at 0 reads a prefix.
+    // These writers return the open pipe, so it stays open until the read is
+    // done: on macOS a reader that wakes up after the last writer has closed
+    // goes on waiting in `open`.
     let writer = {
         let fifo = fifo.clone();
         std::thread::spawn(move || {
             let mut f = fs::OpenOptions::new().write(true).open(&fifo).unwrap();
             let _ = f.write_all(b"hello world");
+            f
         })
     };
     let got = fs
@@ -1289,6 +1293,7 @@ async fn cat_file_reads_a_fifo_as_a_stream() {
         std::thread::spawn(move || {
             let mut f = fs::OpenOptions::new().write(true).open(&fifo).unwrap();
             let _ = f.write_all(b"x");
+            f
         })
     };
     let e = fs
