@@ -132,6 +132,7 @@ class ObstoreFS:
         self.store = obstore_store(target, self.bucket, opts, real)
         self._parallel: bool | None = None
         self.large_read_method: str | None = None
+        self.large_write_method = WHOLE if target == "gcs" and not real else None
 
     def key(self, path: str) -> str:
         assert path == self.bucket or path.startswith(self.bucket + "/"), path
@@ -206,6 +207,10 @@ class ObstoreFS:
     def open(self, path: str, mode: str) -> Any:
         key = self.key(path)
         if mode == "wb":
+            if self.large_write_method:
+                return _Whole(
+                    partial(self.obs.put, self.store, key, use_multipart=False)
+                )
             return self.obs.open_writer(
                 self.store, key, buffer_size=PART, max_concurrency=PARTS_IN_FLIGHT
             )
@@ -364,6 +369,7 @@ class OpendalFS:
         self._one_by_one = False
         self._parallel: bool | None = None
         self.large_read_method: str | None = None
+        self.large_write_method = WHOLE if target == "gcs" and not real else None
 
     def key(self, path: str) -> str:
         assert path == self.bucket or path.startswith(self.bucket + "/"), path
@@ -402,6 +408,8 @@ class OpendalFS:
     def open(self, path: str, mode: str) -> Any:
         key = self.key(path)
         if mode == "wb":
+            if self.large_write_method:
+                return _Whole(partial(self.op.write, key))
             return _Handle(
                 self.op.open(key, "wb", chunk=PART, concurrent=PARTS_IN_FLIGHT)
             )
@@ -503,6 +511,26 @@ class OpendalFS:
             self._delete(keys)
         if path == self.bucket and self.remove_bucket:
             self.remove_bucket(path)
+
+
+#: fake-gcs-server has no multipart upload in the XML API ("invalid
+#: uploadType"), which is how obstore and OpenDAL upload in parts. Against
+#: the emulator they send an object in one request, and the result says so.
+WHOLE = "one request for the whole object (the emulator has no multipart upload)"
+
+
+class _Whole:
+    """A file for writing that sends everything in one request on close."""
+
+    def __init__(self, put: Callable[[bytes], Any]) -> None:
+        self.put, self.parts = put, []
+        self.write = self.parts.append
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.put(b"".join(self.parts))
 
 
 class _Handle:

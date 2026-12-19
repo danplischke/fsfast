@@ -453,7 +453,7 @@ class Worker:
             def body(it: int) -> None:
                 self.write_large_timed(self.path(rel(it)), size)
 
-            method = None
+            method = getattr(self.fs, "large_write_method", None)
 
         def verify(it: int, _out: Any) -> None:
             if it == 0:

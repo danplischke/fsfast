@@ -466,3 +466,14 @@ def test_opendal_is_set_up_for_the_emulators_and_left_out_of_public_data() -> No
     assert run.missing_for("s3", "opendal", pkgs) == "opendal is not installed"
     assert run.missing_for("s3-public", "opendal", pkgs) == ""
     assert run.missing_for("sftp", "opendal", pkgs) == ""
+
+
+# Against the GCS emulator, which has no multipart
+# upload, a competitor sends the object in one request on close.
+def test_a_whole_upload_is_one_request_with_every_byte() -> None:
+    sent: list[bytes] = []
+    with competitors._Whole(sent.append) as f:
+        f.write(b"ab")
+        f.write(b"cd")
+    assert sent == [b"abcd"]
+
