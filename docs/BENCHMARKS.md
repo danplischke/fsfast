@@ -10,6 +10,12 @@ emulators. [Network emulation profiles](#network-emulation-profiles-benchnetem)
 describes how to run the same benchmarks at 20 and 80 ms RTT with a
 bandwidth cap.
 
+**These tables compare with the references, not with the fastest
+alternative.** The comparison with obstore, s5cmd, the AWS CRT client and the
+kernel's SMB client is in the harness since 2026-12-19
+([bench/README.md](../bench/README.md)); until its results are recorded
+here, nothing on this page supports "fastest".
+
 ## Summary
 
 The table shows fsfast's median speedup over the reference implementation

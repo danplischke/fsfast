@@ -1,0 +1,382 @@
+"""The strongest competitors, behind the calls ``pyworker.py`` times.
+
+The reference implementations are what fsfast replaces; the classes here are
+what fsfast has to beat. Each one is used the way somebody who knows it well
+would use it, not through a slow compatibility layer:
+
+* ``ObstoreFS``: obstore (the Rust ``object_store`` crate in Python) through
+  its asynchronous API, with bounded concurrency. A large object is read
+  both as one streamed GET and as parallel ranged GETs; the faster one is
+  used for the timed iterations and named in the result's ``method``.
+* ``MountFS``: a mount of the kernel's own client (CIFS for SMB), read and
+  written with plain system calls from a thread pool.
+
+Only what the workloads call is implemented.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import subprocess
+import time
+from collections.abc import Awaitable, Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from pathlib import Path
+from typing import Any, Self
+
+#: Operations in flight, the same as fsf's (``Params.concurrency``).
+CONCURRENCY = 32
+#: Part size and parts in flight of a parallel read.
+PART = 8 << 20
+PARTS_IN_FLIGHT = 16
+
+
+def split_ranges(size: int, part: int = PART) -> list[tuple[int, int]]:
+    """``[(start, end))`` pieces that cover ``size`` bytes."""
+    return [(s, min(s + part, size)) for s in range(0, size, part)]
+
+
+def obstore_store(target: str, bucket: str, opts: dict[str, Any], real: bool) -> Any:
+    """The obstore store of one bucket. ``opts`` are the target's fsspec
+    ``storage_options`` (an emulator's address and test login); for a real
+    service obstore finds the credentials itself, from the environment."""
+    from obstore import store
+
+    if target == "http":
+        return store.HTTPStore.from_url(bucket, client_options={"allow_http": True})
+    if target == "s3":
+        if real:
+            kw: dict[str, Any] = {}
+            if opts.get("anon"):
+                kw["skip_signature"] = True
+            region = (opts.get("client_kwargs") or {}).get("region_name")
+            if region:
+                kw["region"] = region
+            return store.S3Store(bucket, **kw)
+        return store.S3Store(
+            bucket,
+            endpoint=opts["endpoint_url"],
+            access_key_id=opts["key"],
+            secret_access_key=opts["secret"],
+            region="us-east-1",
+            virtual_hosted_style_request=False,
+            client_options={"allow_http": True},
+        )
+    if target == "gcs":
+        if real:
+            return store.GCSStore(
+                bucket,
+                **({"skip_signature": True} if opts.get("token") == "anon" else {}),
+            )
+        # object_store takes another endpoint for GCS only through the
+        # service account document; this one needs no signature.
+        import json
+
+        key = json.dumps(
+            {
+                "gcs_base_url": opts["endpoint_url"],
+                "disable_oauth": True,
+                "client_email": "",
+                "private_key": "",
+                "private_key_id": "",
+            }
+        )
+        return store.GCSStore(
+            bucket, service_account_key=key, client_options={"allow_http": True}
+        )
+    if target == "azure":
+        if real:
+            return store.AzureStore(bucket, account_name=opts["account_name"])
+        parts = dict(
+            p.split("=", 1) for p in opts["connection_string"].split(";") if "=" in p
+        )
+        return store.AzureStore(
+            bucket,
+            account_name=parts["AccountName"],
+            account_key=parts["AccountKey"],
+            endpoint=parts["BlobEndpoint"],
+            client_options={"allow_http": True},
+        )
+    raise ValueError(target)
+
+
+class ObstoreFS:
+    """obstore for one bucket; paths are ``bucket/key`` (or a URL for http)."""
+
+    def __init__(
+        self,
+        target: str,
+        root: str,
+        opts: dict[str, Any],
+        real: bool,
+        make_bucket: Callable[[str], None] | None = None,
+        remove_bucket: Callable[[str], None] | None = None,
+    ) -> None:
+        import obstore
+
+        self.obs = obstore
+        self.make_bucket, self.remove_bucket = make_bucket, remove_bucket
+        # http: the store is the benchmark directory; otherwise the bucket.
+        self.bucket = root if target == "http" else root.split("/", 1)[0]
+        self.store = obstore_store(target, self.bucket, opts, real)
+        self._parallel: bool | None = None
+        self.large_read_method: str | None = None
+
+    def key(self, path: str) -> str:
+        assert path == self.bucket or path.startswith(self.bucket + "/"), path
+        return path[len(self.bucket) + 1 :]
+
+    def gather(self, jobs: Iterable[Callable[[], Awaitable[Any]]], limit: int) -> list:
+        """Run the jobs with at most ``limit`` in flight, in order."""
+
+        async def main() -> list:
+            sem = asyncio.Semaphore(limit)
+
+            async def one(job: Callable[[], Awaitable[Any]]) -> Any:
+                async with sem:
+                    return await job()
+
+            return await asyncio.gather(*(one(j) for j in jobs))
+
+        return asyncio.run(main())
+
+    # -- buckets ------------------------------------------------------------
+
+    def mkdir(self, root: str) -> None:
+        # obstore cannot create buckets: the harness does it with the
+        # reference implementation (setup, untimed).
+        if self.make_bucket:
+            self.make_bucket(root)
+
+    def invalidate_cache(self) -> None:
+        """obstore caches nothing."""
+
+    # -- large objects ------------------------------------------------------
+
+    def read_streamed(self, key: str) -> bytes:
+        return self.obs.get(self.store, key).bytes()
+
+    def read_parallel(self, key: str) -> bytearray:
+        size = self.obs.head(self.store, key)["size"]
+        out = bytearray(size)
+
+        def part(start: int, end: int) -> Callable[[], Awaitable[None]]:
+            async def job() -> None:
+                out[start:end] = memoryview(
+                    await self.obs.get_range_async(
+                        self.store, key, start=start, end=end
+                    )
+                )
+
+            return job
+
+        self.gather([part(s, e) for s, e in split_ranges(size)], PARTS_IN_FLIGHT)
+        return out
+
+    def cat_file(self, path: str) -> Any:
+        """The first call tries both ways and keeps the faster one; it falls
+        into the untimed warm-up."""
+        key = self.key(path)
+        if self._parallel is None:
+            self.read_streamed(key)  # connections and server caches are warm
+            t0 = time.perf_counter()
+            self.read_streamed(key)
+            t1 = time.perf_counter()
+            data = self.read_parallel(key)
+            self._parallel = time.perf_counter() - t1 < t1 - t0
+            self.large_read_method = (
+                f"parallel ranged GETs ({PART >> 20} MiB x {PARTS_IN_FLIGHT})"
+                if self._parallel
+                else "one streamed GET"
+            )
+            return data
+        return self.read_parallel(key) if self._parallel else self.read_streamed(key)
+
+    def open(self, path: str, mode: str) -> Any:
+        key = self.key(path)
+        if mode == "wb":
+            return self.obs.open_writer(
+                self.store, key, buffer_size=PART, max_concurrency=PARTS_IN_FLIGHT
+            )
+        return _Reader(self.obs.open_reader(self.store, key, buffer_size=PART))
+
+    # -- many objects -------------------------------------------------------
+
+    def cat(self, paths: list[str]) -> dict[str, Any]:
+        async def read(key: str) -> Any:
+            return await (await self.obs.get_async(self.store, key)).bytes_async()
+
+        got = self.gather([partial(read, self.key(p)) for p in paths], CONCURRENCY)
+        return dict(zip(paths, got))
+
+    def pipe(self, data: dict[str, bytes]) -> None:
+        put = partial(self.obs.put_async, self.store)
+        self.gather(
+            [partial(put, self.key(p), v) for p, v in data.items()], CONCURRENCY
+        )
+
+    def cat_ranges(self, paths: list[str], starts: list[int], ends: list[int]) -> Any:
+        assert len(set(paths)) == 1
+        # get_ranges merges neighbouring ranges (1 MiB gap by default).
+        return self.obs.get_ranges(
+            self.store, self.key(paths[0]), starts=starts, ends=ends
+        )
+
+    def copy(self, srcs: list[str], dsts: list[str]) -> None:
+        copy = partial(self.obs.copy_async, self.store)
+        self.gather(
+            [partial(copy, self.key(s), self.key(d)) for s, d in zip(srcs, dsts)],
+            CONCURRENCY,
+        )
+
+    # -- metadata -----------------------------------------------------------
+
+    def info(self, path: str) -> dict[str, Any]:
+        meta = self.obs.head(self.store, self.key(path))
+        return {"name": path, "size": meta["size"], "type": "file"}
+
+    def exists(self, path: str) -> bool:
+        return bool(self.find(path))
+
+    def ls(self, path: str, detail: bool = True) -> list[dict[str, Any]]:
+        res = self.obs.list_with_delimiter(self.store, self.key(path))
+        dirs = [
+            {"name": f"{self.bucket}/{d}", "size": 0, "type": "directory"}
+            for d in res["common_prefixes"]
+        ]
+        return dirs + [self._entry(m) for m in res["objects"]]
+
+    def find(self, path: str, detail: bool = False) -> Any:
+        metas = self.obs.list(self.store, self.key(path), chunk_size=1000).collect()
+        if detail:
+            return {e["name"]: e for e in map(self._entry, metas)}
+        return [f"{self.bucket}/{m['path']}" for m in metas]
+
+    def _entry(self, m: Any) -> dict[str, Any]:
+        return {"name": f"{self.bucket}/{m['path']}", "size": m["size"], "type": "file"}
+
+    # -- removal ------------------------------------------------------------
+
+    def rm_file(self, path: str) -> None:
+        self.obs.delete(self.store, self.key(path))
+
+    def rm(self, path: str | list[str], recursive: bool = False) -> None:
+        if isinstance(path, list):
+            self.obs.delete(self.store, [self.key(p) for p in path])
+            return
+        keys = [self.key(p) for p in self.find(path)]
+        if keys:
+            self.obs.delete(self.store, keys)
+        if path == self.bucket and self.remove_bucket:
+            self.remove_bucket(path)
+
+
+class _Reader:
+    """``with`` and ``bytes`` on top of obstore's readable file."""
+
+    def __init__(self, f: Any) -> None:
+        self.f = f
+
+    def read(self, n: int) -> Any:
+        return self.f.read(n)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.f.close()
+
+
+class MountFS:
+    """A kernel mount. ``drop`` is the command that empties the page cache:
+    without it every read after the first is served from memory, which
+    measures nothing."""
+
+    def __init__(self, mount: str, drop: list[str]) -> None:
+        self.mount, self.drop = Path(mount), drop
+        self.pool = ThreadPoolExecutor(CONCURRENCY)
+
+    def p(self, path: str) -> str:
+        return str(self.mount / path.lstrip("/"))
+
+    def invalidate_cache(self) -> None:
+        subprocess.run(self.drop, check=True, capture_output=True, timeout=60)
+
+    def makedirs(self, path: str, exist_ok: bool = False) -> None:
+        os.makedirs(self.p(path), exist_ok=exist_ok)
+
+    def open(self, path: str, mode: str) -> Any:
+        return open(self.p(path), mode, buffering=0)
+
+    def cat_file(self, path: str) -> bytes:
+        return Path(self.p(path)).read_bytes()
+
+    def cat(self, paths: list[str]) -> dict[str, bytes]:
+        return dict(zip(paths, self.pool.map(self.cat_file, paths)))
+
+    def pipe_file(self, path: str, data: bytes) -> None:
+        Path(self.p(path)).write_bytes(data)
+
+    def pipe(self, data: dict[str, bytes]) -> None:
+        list(self.pool.map(lambda kv: self.pipe_file(*kv), data.items()))
+
+    def cat_ranges(self, paths: list[str], starts: list[int], ends: list[int]) -> Any:
+        fd = os.open(self.p(paths[0]), os.O_RDONLY)
+        try:
+            return list(
+                self.pool.map(lambda s, e: os.pread(fd, e - s, s), starts, ends)
+            )
+        finally:
+            os.close(fd)
+
+    def copy_one(self, src: str, dst: str) -> None:
+        """``copy_file_range`` lets CIFS copy on the server."""
+        if not hasattr(os, "copy_file_range"):
+            shutil.copyfile(self.p(src), self.p(dst))
+            return
+        with open(self.p(src), "rb") as s, open(self.p(dst), "wb") as d:
+            while os.copy_file_range(s.fileno(), d.fileno(), 1 << 30):
+                pass
+
+    def copy(self, srcs: list[str], dsts: list[str]) -> None:
+        list(self.pool.map(self.copy_one, srcs, dsts))
+
+    def info(self, path: str) -> dict[str, Any]:
+        st = os.stat(self.p(path))
+        kind = "directory" if os.path.isdir(self.p(path)) else "file"
+        return {"name": path, "size": st.st_size, "type": kind}
+
+    def exists(self, path: str) -> bool:
+        return os.path.exists(self.p(path))
+
+    def ls(self, path: str, detail: bool = True) -> list[dict[str, Any]]:
+        with os.scandir(self.p(path)) as it:
+            return [
+                {
+                    "name": f"{path}/{e.name}",
+                    "size": e.stat().st_size,
+                    "type": "directory" if e.is_dir() else "file",
+                }
+                for e in it
+            ]
+
+    def find(self, path: str, detail: bool = False) -> Any:
+        out: dict[str, dict[str, Any]] = {}
+        for e in self.ls(path):
+            if e["type"] == "directory":
+                out.update(self.find(e["name"], detail=True))
+            else:
+                out[e["name"]] = e
+        return out if detail else list(out)
+
+    def rm_file(self, path: str) -> None:
+        os.unlink(self.p(path))
+
+    def rm(self, path: str | list[str], recursive: bool = False) -> None:
+        if isinstance(path, list):
+            list(self.pool.map(self.rm_file, path))
+        else:
+            shutil.rmtree(self.p(path))

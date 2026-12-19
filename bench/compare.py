@@ -59,10 +59,13 @@ def load(path: Path) -> dict[str, Any]:
 
 
 def net_profile(doc: dict[str, Any]) -> str | None:
-    """Name of the bench/netem network profile a document was measured
-    under (``bench/run.py --net-profile``), or None for plain loopback."""
-    net = (doc.get("meta") or {}).get("net_profile") or {}
-    return (net.get("profile") or {}).get("name")
+    """The network a document was measured on: the name of its bench/netem
+    profile (``bench/run.py --net-profile``), the real services it used with
+    where they ran, or None for plain loopback."""
+    meta = doc.get("meta") or {}
+    if real := meta.get("real_services"):
+        return f"real {','.join(real)} from {meta.get('location') or 'unknown'}"
+    return ((meta.get("net_profile") or {}).get("profile") or {}).get("name")
 
 
 def main(argv: list[str] | None = None) -> int:
