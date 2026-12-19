@@ -259,9 +259,11 @@ jobs:
           bin=$(cargo test -p fsfast-sftp --test key_auth --locked --no-run --message-format=json |
             jq -r 'select(.reason == "compiler-artifact" and .target.name == "key_auth" and .executable != null) | .executable')
           test -x "$bin"
-          sudo -E "$bin" --nocapture 2>&1 | tee key_auth.log
+          # sudo drops the environment, and not every sudo has -E.
+          mapfile -t vars < <(env | grep -E '^(FSFAST_[A-Z0-9_]+|GITHUB_[A-Z_]+|PATH|HOME|CARGO_HOME|RUST_BACKTRACE|NO_PROXY|no_proxy)=')
+          sudo env "${vars[@]}" "$bin" --nocapture 2>&1 | tee key_auth.log
           test "${PIPESTATUS[0]}" -eq 0
-          if grep -q "skipping key auth test" key_auth.log; then
+          if grep -qE "skipping (key auth|live SFTP) test" key_auth.log; then
             echo "::error::the SFTP key auth tests were skipped"
             exit 1
           fi

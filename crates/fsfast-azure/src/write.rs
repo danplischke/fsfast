@@ -45,10 +45,10 @@ use fsfast_core::{
 };
 use fsfast_engine::stats::OpKind;
 use fsfast_engine::{PartSink, PartUploader, UploadConfig, UploadResult};
-use fsfast_http_transport::Method;
 use fsfast_http_transport::header::{
     CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, IF_MATCH, IF_NONE_MATCH,
 };
+use fsfast_http_transport::{Method, RequestBody};
 use futures::{StreamExt, stream};
 
 use crate::client::Query;
@@ -304,7 +304,7 @@ impl Target {
             .request(Method::PUT, &self.url(), &Query::new())?
             .op(OpKind::Write)
             .path(self.path.clone())
-            .body(data);
+            .body(RequestBody::from(data).without_redirects());
         let h = req.headers_mut();
         h.extend(hdr.headers.clone());
         h.insert(
@@ -337,7 +337,7 @@ impl Target {
             .request(Method::PUT, &self.url(), &q)?
             .op(OpKind::Write)
             .path(self.path.clone())
-            .body(data);
+            .body(RequestBody::from(data).without_redirects());
         let retry = self.replace_other_types.then(|| req.clone());
         match self.sh.client.send_headers(req).await {
             Ok(_) => Ok(()),
@@ -495,7 +495,7 @@ impl Target {
                 HeaderName::from_static("x-ms-blob-condition-appendpos"),
                 HeaderValue::from(pos),
             )
-            .body(data)
+            .body(RequestBody::from(data).without_redirects())
             // A retry after a lost response fails the append-position
             // condition; that case is recognised below.
             .retry_safe(true);

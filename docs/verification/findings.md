@@ -299,6 +299,8 @@ allocation/canonicality observations and verification gaps.
   get one exact allocation; the 24-byte frame announcing 16 MiB now
   reserves 8 bytes and fails with "decompressed size does not match the
   header".
+  Since F-fuzz-007 (docs/dst/findings.md) `checked_size` takes its place: a
+  frame whose sizes disagree is refused before anything is reserved.
   - Test: `crypto::compression::tests::decompress_reservation_bounded_by_input`
     (failed before the fix with `16777215`, the full reservation; passes
     after).

@@ -196,18 +196,17 @@ fn compression_decompress_chained() {
     compression_decompress_with(true);
 }
 
-/// The 16 MiB guard in `decompress`: an `OriginalCompressedSegmentSize`
-/// above `MAX_TRANSPORT_FRAME_LEN` is rejected before anything is
-/// allocated, for both frame forms.
+/// The 16 MiB guard: an `OriginalCompressedSegmentSize` above
+/// `MAX_TRANSPORT_FRAME_LEN` is rejected, for both frame forms.
 ///
-/// The size is concrete: the smallest rejected value (`MAX + 1`) and the
-/// largest (`u32::MAX`). With a symbolic size, CBMC cannot prune the
-/// infeasible path past the guard and symbolically executed the 16 MiB
-/// allocation and the `put_bytes` loop (timeout at 7 minutes without an
-/// unwind bound, 6.5 GB with one). The guard is a single `>` comparison,
-/// so these two endpoints exercise both of its sides' boundary values;
-/// the accepted side is covered by `compression_decompress_*`. Unwind 6:
-/// the 4-byte protocol id `memcmp` needs 5.
+/// It calls `checked_size`, with which `decompress` begins, and not
+/// `decompress` itself: CBMC does not see that the path past the guard is
+/// infeasible once the error has been returned through a `Result`, executes
+/// the 16 MiB allocation and the `put_bytes` loop symbolically, and runs out
+/// of memory. For the same reason the size is concrete: the smallest
+/// rejected value (`MAX + 1`) and the largest (`u32::MAX`). Any other size
+/// is covered by `compression_reservation_bounded`. Unwind 6: the 4-byte
+/// protocol id `memcmp` needs 5.
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
@@ -222,16 +221,16 @@ fn compression_size_guard() {
         f[10..12].copy_from_slice(&flags.to_le_bytes());
         let t = CompressionTransform::parse(&bytes::Bytes::from_static(Box::leak(Box::new(f))))
             .expect("parses");
-        assert!(t.decompress().is_err());
+        assert!(t.checked_size().is_err());
     }
     kani::cover!(chained);
 }
 
-/// V-KANI-SMB-001: the up-front output reservation in `decompress` never
-/// exceeds the announced size, and unless a payload is Pattern_V1 (whose
-/// output is its repetition count) it never exceeds the bytes actually on
-/// the wire, for any `OriginalCompressedSegmentSize` (fully symbolic: the
-/// reservation is computed without allocating, so no size bound is needed).
+/// V-KANI-SMB-001: `decompress` reserves memory only when the sizes agree:
+/// then it is the announced size, within the frame limit, and unless a
+/// payload is Pattern_V1 (whose output is its repetition count) no more than
+/// the bytes actually on the wire, for any `OriginalCompressedSegmentSize`
+/// (fully symbolic: the size is checked without allocating).
 #[kani::proof]
 #[kani::unwind(4)]
 #[kani::stub(<bytes::Bytes as std::ops::Drop>::drop, crate::kani_proofs::bytes_drop_model)]
@@ -259,8 +258,11 @@ fn compression_reservation_bounded() {
             compressed: super::any_bytes::<8>(),
         }
     };
-    let cap = t.initial_capacity();
-    assert!(cap <= size as usize);
+    let checked = t.checked_size();
+    kani::cover!(checked.is_err());
+    kani::cover!(checked.is_ok());
+    let Ok(cap) = checked else { return };
+    assert!(cap == size as usize && cap <= MAX_TRANSPORT_FRAME_LEN);
     let (has_pattern, wire_len) = match &t {
         CompressionTransform::Chained { payloads, .. } => (
             payloads
@@ -281,5 +283,5 @@ fn compression_reservation_bounded() {
     if !has_pattern {
         assert!(cap <= wire_len);
     }
-    kani::cover!(size as usize > MAX_TRANSPORT_FRAME_LEN && cap < 16);
+    kani::cover!(has_pattern && cap > wire_len);
 }
