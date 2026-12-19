@@ -20,6 +20,13 @@
 //! half window consumed, up to `max_readahead`. A random seek cancels all
 //! prefetches and resets the window.
 //!
+//! **Jumps** (also in readahead mode): reads that jump through the file in a
+//! repeating pattern, like those of a few columns of a table, are recognised
+//! after two rounds, and the next pieces are fetched at the same time
+//! (`sm/jumps.rs`). Only where a read takes a millisecond or more, within
+//! the same limits as readahead, and not any more after wrong guesses or once
+//! several threads read the file at the same time.
+//!
 //! In every mode, a read of at least twice the request size that is not
 //! already buffered is fetched with [`read_parallel`](crate::read_parallel)
 //! straight into the destination.
@@ -35,11 +42,13 @@
 //! a single copy. `read_into` copies once into the caller's buffer.
 
 mod blocks;
+mod jumps;
 mod readahead;
 
 use std::io::SeekFrom;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use fsfast_core::{Error, ErrorKind, ReadHandle, Result};
@@ -187,6 +196,9 @@ struct Ctx {
     request_size: usize,
     concurrency: usize,
     budget: MemoryBudget,
+    /// Whether a [`BesideReader`] was used: then the program asks for several
+    /// pieces at once by itself, and the reader sees only some of them.
+    read_beside: Arc<AtomicBool>,
 }
 
 impl Ctx {
@@ -484,6 +496,7 @@ impl BesideReader {
     /// `false` if the file has shrunk since and ends before that: the
     /// [`FileReader`] finds its new end.
     pub async fn read_into(&self, pos: u64, dst: &mut [u8]) -> Result<bool> {
+        self.0.read_beside.store(true, Ordering::Relaxed);
         match self.0.fetch_into(pos, dst).await {
             Ok(()) => Ok(true),
             Err(e) if is_short_read(&e) => Ok(false),
@@ -547,6 +560,7 @@ impl FileReader {
             request_size,
             concurrency,
             budget: cfg.budget.unwrap_or_else(|| MemoryBudget::global().clone()),
+            read_beside: Arc::default(),
         };
         let state = match cfg.cache {
             CacheMode::None => State::None,

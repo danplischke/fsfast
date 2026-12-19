@@ -10,6 +10,7 @@
 //! | [`budget`] | memory budget accounting, resize and the resize-aware wait ([`crate::budget`]) | yes (atomics, a mutex, `Notify`) | loom (sync paths) + shuttle |
 //! | [`upload`] | part-uploader admission and budget reservation policy ([`crate::upload`]) | no (one owner), but shares a budget | shuttle (protocol skeleton) |
 //! | [`readahead`] | readahead window growth and chunk planning ([`crate::reader`]) | no (one owner) | equivalence proptests |
+//! | [`jumps`] | repeating jumps through a file ([`crate::reader`]) | no (one owner) | unit tests |
 //! | [`backoff`] | retry decision after a failed attempt ([`crate::retry`]) | no (per call) | equivalence proptests |
 //!
 //! The debt accounting of [`crate::elastic`] was already pure (atomics plus
@@ -32,6 +33,7 @@ pub(crate) mod backoff;
 pub(crate) mod budget;
 #[cfg(test)]
 mod equivalence;
+pub(crate) mod jumps;
 pub(crate) mod readahead;
 pub(crate) mod upload;
 pub(crate) mod window;

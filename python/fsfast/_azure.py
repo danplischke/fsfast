@@ -139,6 +139,7 @@ class AzureBlobFileSystem(ObjectStoreFileSystem):
     protocol = ("abfs", "az", "abfss")
     root_marker = ""
     _rm_skips_nonempty_dirs = True
+    _version_key = "etag"
     _rust_protocol = "abfs"
 
     def __init__(

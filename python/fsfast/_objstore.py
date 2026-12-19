@@ -12,6 +12,18 @@ listings.
 
 Every mutating method invalidates the touched paths and their ancestors, as
 the references do.
+
+A file whose directory listing is cached is opened from its listing entry,
+without a request, as s3fs and gcsfs do. Its reads are pinned to the version
+in that entry: if somebody else has replaced the file since, the first read
+raises ``PreconditionFailed`` (s3fs: ``FileExpired``), and the next open asks
+again.
+
+Programs also ask for one file's details several times in a row (DuckDB: ten
+requests to open a Parquet file three times). The references send each of
+those requests, because the file may have changed in between. Here an answer
+is reused for ``info_expiry_time`` seconds, one by default, so a change made by
+somebody else may go unnoticed for that long; 0 asks every time.
 """
 
 from __future__ import annotations
@@ -20,6 +32,7 @@ import errno
 import functools
 import inspect
 import os
+import time
 from collections.abc import Callable
 from glob import has_magic
 from typing import Any
@@ -99,6 +112,21 @@ class ObjectStoreFileSystem(FsfastFileSystem):
     #: ``dir``, which does not exist; s3fs/gcsfs never reach a directory
     #: step because their directories are implicit).
     _rm_skips_nonempty_dirs = False
+    #: The key of an info dict that names the stored version of a file.
+    _version_key = "ETag"
+    #: Most answers kept for ``info_expiry_time``.
+    _MAX_RECENT = 10_000
+
+    def __init__(self, *args: Any, info_expiry_time: float = 1, **kwargs: Any) -> None:
+        if info_expiry_time < 0:
+            raise ValueError("info_expiry_time must not be negative")
+        self.info_expiry_time = info_expiry_time
+        #: ``{path: (time, info)}``: answers of the last ``info_expiry_time``
+        #: seconds. Every invalidation replaces the dict, so an answer that
+        #: was on its way during a write lands in the old one.
+        self._recent: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._fsfast_user_keys -= {"info_expiry_time"}
+        super().__init__(*args, **kwargs)
 
     # ------------------------------------------------------------------
     # cache helpers
@@ -117,11 +145,6 @@ class ObjectStoreFileSystem(FsfastFileSystem):
         return not (
             len(out) == 1 and out[0]["type"] != "directory" and out[0]["name"].rstrip("/") == path
         )
-
-    def _fix(self, entry: dict[str, Any]) -> dict[str, Any]:
-        """Adjust one info dict from Rust to the reference's exact value
-        types (hook; identity by default)."""
-        return entry
 
     def _fix_all(self, entries: Any) -> Any:
         if type(self)._fix is ObjectStoreFileSystem._fix:
@@ -151,6 +174,47 @@ class ObjectStoreFileSystem(FsfastFileSystem):
                 return o
         return self._dir_entry(path)
 
+    def _recent_info(self, path: str) -> dict[str, Any] | None:
+        """The answer to an ``info`` less than ``info_expiry_time`` ago."""
+        at, info = self._recent.get(path, (0.0, None))
+        if info is None or time.monotonic() - at >= self.info_expiry_time:
+            return None
+        return dict(info)
+
+    def _asking(self) -> tuple[dict[str, Any], float]:
+        """Called before a request for details; :meth:`_remember` takes it."""
+        return self._recent, time.monotonic()
+
+    def _remember(self, asked: tuple[dict[str, Any], float], path: str, info: dict[str, Any]) -> None:
+        """Keep the answer to a request for the details of ``path``."""
+        if self.info_expiry_time:
+            recent, at = asked
+            if len(recent) >= self._MAX_RECENT:
+                recent.clear()
+            recent[path] = (at, dict(info))
+
+    def _known_details(self, path: str) -> dict[str, Any] | None:
+        if self.version_aware:
+            # The open reports the version's id, which listings lack (s3fs
+            # asks again too).
+            return None
+        try:
+            info = self._cached_info(path) or self._recent_info(path)
+        except FileNotFoundError:
+            return None  # created by somebody else since the listing?
+        if (
+            info is None
+            or info["type"] != "file"
+            or info["name"] != path
+            or not info.get(self._version_key)
+        ):
+            return None
+        return info
+
+    def _opened(self, asked: Any, path: str, reader: Any) -> None:
+        if self.info_expiry_time:
+            self._remember(asked, path, self._fix(reader.info()))
+
     def _invalidate_paths(self, paths: Any, tree: bool = False) -> None:
         """Invalidate each path (a string, or a list of them, or a list of
         such items) with its ancestors; with ``tree`` also every cached
@@ -174,6 +238,7 @@ class ObjectStoreFileSystem(FsfastFileSystem):
 
     def invalidate_cache(self, path: Any = None) -> None:
         """Drop cached listings: everything, or ``path`` and its ancestors."""
+        self._recent = {}
         if path is None:
             self.dircache.clear()
         else:
@@ -226,18 +291,24 @@ class ObjectStoreFileSystem(FsfastFileSystem):
     def info(self, path: Any, refresh: bool = False, **kwargs: Any) -> dict[str, Any]:
         p = self._listing_key(path)
         if not refresh and p:
-            cached = self._cached_info(p)
+            cached = self._cached_info(p) or self._recent_info(p)
             if cached is not None:
                 return cached
-        return self._fix(self._rfs.info(self._strip(path)))
+        asked = self._asking()
+        info = self._fix(self._rfs.info(self._strip(path)))
+        self._remember(asked, p, info)
+        return info
 
     async def _info(self, path: Any, refresh: bool = False, **kwargs: Any) -> dict[str, Any]:
         p = self._listing_key(path)
         if not refresh and p:
-            cached = self._cached_info(p)
+            cached = self._cached_info(p) or self._recent_info(p)
             if cached is not None:
                 return cached
-        return self._fix(await self._rfs.info_async(self._strip(path)))
+        asked = self._asking()
+        info = self._fix(await self._rfs.info_async(self._strip(path)))
+        self._remember(asked, p, info)
+        return info
 
     def exists(self, path: Any, **kwargs: Any) -> bool:
         try:

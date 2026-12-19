@@ -78,7 +78,6 @@ impl RaWindow {
     }
 
     /// Upper bound of the window.
-    #[cfg(test)]
     pub(crate) fn max_window(&self) -> u64 {
         self.max_window
     }

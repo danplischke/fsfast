@@ -116,6 +116,9 @@ def make_fs(target: str, impl: str, extra: dict[str, Any] | None = None) -> Any:
             "smb-enc": fsfast.SMBFileSystem,
             "sftp": fsfast.SFTPFileSystem,
         }[target]
+        if target in ("s3", "gcs", "azure"):
+            # What is measured are requests, not remembered answers.
+            opts.setdefault("info_expiry_time", 0)
         return cls(skip_instance_cache=True, **opts)
     if impl == "sshfs":
         import sshfs

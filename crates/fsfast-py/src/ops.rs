@@ -19,8 +19,8 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use fsfast_core::{
-    ByteRange, CoalescedRange, DynFileSystem, Error, ErrorKind, FindOptions, Options, RangePolicy,
-    ReadOptions, Result, WriteMode, WriteOptions, plan_ranges,
+    ByteRange, CoalescedRange, DynFileSystem, Error, ErrorKind, FileInfo, FindOptions, Options,
+    RangePolicy, ReadOptions, Result, Value, WriteMode, WriteOptions, plan_ranges,
 };
 use fsfast_engine::tune::pins::{Knob as TKnob, KnobSource, KnobState};
 use fsfast_engine::tune::signals::{CoalescingStats, OpenSources, ReadaheadStats};
@@ -1427,6 +1427,11 @@ pub(crate) struct OpenReadOptions {
     pub version: Option<String>,
     /// Backend-specific read options (`ReadOptions::extra`).
     pub extra: Options,
+    /// What the caller already knows about the file: its size, and the name
+    /// and value of the info key that says which version that is (`ETag`,
+    /// `generation`). It becomes `ReadOptions::known`, so the open needs no
+    /// request where the backend can pin its reads to that version.
+    pub known: Option<(u64, String, String)>,
 }
 
 /// Open a file for reading behind a [`FileReader`].
@@ -1434,10 +1439,17 @@ pub(crate) async fn open_read(fs: Arc<FsInner>, path: String, o: OpenReadOptions
     let k = &o.knobs;
     let cache = CacheMode::from_fsspec(k.cache_type(), k.block_size.get(), k.max_blocks.get())?;
     let b = fs.fs()?;
+    let known = o.known.map(|(size, key, version)| {
+        let mut info = FileInfo::file(path.clone(), size);
+        info.extra.insert(key, Value::Str(version.clone()));
+        info.version = Some(version);
+        info
+    });
     let ropts = ReadOptions {
         block_size: k.request_size.get(),
         version: o.version,
         extra: o.extra,
+        known,
         ..ReadOptions::default()
     };
     let handle = fs
