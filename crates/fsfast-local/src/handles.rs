@@ -340,19 +340,18 @@ pub(crate) fn still_linked_at(file: &File, path: &std::path::Path) -> bool {
 }
 
 /// The same on Windows, by file id. std opens files with
-/// `FILE_SHARE_DELETE`, so others can rename or replace them meanwhile.
+/// `FILE_SHARE_DELETE`, so others can rename or replace them meanwhile. On a
+/// filesystem without ids the answer is no: a partial file left behind is
+/// better than removing one that is not ours.
 #[cfg(windows)]
 pub(crate) fn still_linked_at(file: &File, path: &std::path::Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    };
-    let there = std::fs::OpenOptions::new()
-        .access_mode(0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path);
-    let id = |f: &File| crate::stat::file_ids(f).map(|(ino, _)| ino);
-    there.is_ok_and(|there| id(file).is_some_and(|ino| id(&there) == Some(ino)))
+    match (
+        crate::stat::file_ids(file),
+        crate::stat::file_ids_at(path, false),
+    ) {
+        (Some((a, _)), Some((b, _))) => a.same_file(b),
+        _ => false,
+    }
 }
 
 /// Cut a file opened for appending back to `len`.
