@@ -814,6 +814,9 @@ impl SftpWriteHandle {
                 self.reap_one().await?;
             }
             let len = data.len() as u64;
+            // Before the WRITE is queued, as the TTFB is: a thread that is
+            // preempted in between must not make the latency the shorter one.
+            let sent = std::time::Instant::now();
             let call = self
                 .lease
                 .start_call(&Request::Write {
@@ -825,8 +828,7 @@ impl SftpWriteHandle {
             self.queue.pop_front();
             self.offset += len;
             self.stats.add_bytes_written(len);
-            self.inflight
-                .push_back((call, len, std::time::Instant::now()));
+            self.inflight.push_back((call, len, sent));
         }
         // Collect statuses that are already there without waiting.
         Ok(())

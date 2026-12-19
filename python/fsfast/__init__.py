@@ -26,6 +26,7 @@ Protocols: ``file``/``local``, ``memory``, ``http``/``https``
 
 from __future__ import annotations
 
+import atexit
 import os
 import warnings
 from typing import Any
@@ -35,6 +36,7 @@ import fsspec
 from . import _core
 from ._base import FsfastFileSystem
 from ._core import PreconditionFailed, available_protocols, runtime_info
+from ._exit import wait_for_arrow
 from ._file import FsfastFile
 from ._local import LocalFileSystem
 from ._azure import AzureBlobFileSystem
@@ -46,6 +48,8 @@ from ._sftp import SFTPFileSystem
 from ._smb import SMBFileSystem
 
 __version__: str = _core.__version__
+
+atexit.register(wait_for_arrow)
 
 __all__ = [
     "AzureBlobFileSystem",
