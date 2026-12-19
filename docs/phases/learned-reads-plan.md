@@ -1,6 +1,6 @@
 # Phase plan: learned reads
 
-Status: **reviewed, waiting for the owner's approval.** One independent review
+Status: **step 0 approved on 2026-12-19 and running; the later steps wait for its results.** One independent review
 (16 findings; section 12 says what was done with each). Approval is asked for
 step 0 only: it measures whether the rest is worth building. A change of scope
 goes into this file first.
