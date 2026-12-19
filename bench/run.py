@@ -2221,6 +2221,9 @@ def main(argv: list[str] | None = None) -> int:
         partial.unlink(missing_ok=True)
         print(table)
         log(f"wrote {path} and {path.with_suffix('.md')}")
+    if all("skipped" in r for r in doc["runs"]):
+        log("nothing was measured: every target was skipped")
+        failed = True
     return 1 if failed else 0
 
 
