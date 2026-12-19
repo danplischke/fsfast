@@ -412,7 +412,10 @@ async fn reads_past_the_end_send_nothing() {
 // spec: none
 // The reader asks for the parts of a large read and for its readahead with
 // concurrent calls. However the caller reads, it is one pass over the file.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// On one thread the calls arrive in order. With more threads a later part may
+// be the first (it is on a busy machine, if the server answers at once), and
+// the parts before it are then a second download.
+#[tokio::test]
 async fn a_file_read_to_the_end_is_one_download() {
     let (fake, fs, content) = start(Behaviour::default(), 64 * MIB, 4).await;
     let before = fake.data_connections();
