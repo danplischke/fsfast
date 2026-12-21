@@ -167,8 +167,12 @@ def test_answers_are_reused_for_the_time_given(store: Any) -> None:
     fs = store.fs(info_expiry_time=30)
     store.requests()
     _like_duckdb(fs, path)
+    # Seven questions and three reads without reuse, one question with it.
+    # A question is up to ``n`` requests: GCS sends its second one at the
+    # same time and drops it when the first answers before it left.
     n = store.info_requests
-    assert (asked, store.requests()) == (7 * n + 3, n)
+    assert 7 + 3 <= asked <= 7 * n + 3
+    assert 1 <= store.requests() <= n
     # What the open learned counts too.
     fs.invalidate_cache()
     with fs.open(path) as f:
