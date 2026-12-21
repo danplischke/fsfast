@@ -79,9 +79,7 @@ def store(request: Any) -> Any:
             other=other,
             root=root,
             requests=lambda: len(proxy.take()),
-            # GCS: the file, and at the same time whether a directory of
-            # that name exists.
-            info_requests=2 if request.param == "gcs" else 1,
+            info_requests=1,
         )
     other.invalidate_cache()
     other.rm(root, recursive=True)
