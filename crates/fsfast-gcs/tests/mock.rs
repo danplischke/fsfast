@@ -591,8 +591,11 @@ async fn requester_pays_bills_the_user_project() {
         fs.cat_file("bkt/obj", ByteRange::Full).await.unwrap(),
         Bytes::from_static(b"abc")
     );
+    // A listing is billed too (the mock's is empty, whatever `ls` makes of it).
+    let _ = fs.ls("bkt/dir").await;
     let seen = mock.seen();
     assert!(seen.len() >= 3);
+    assert!(seen.iter().any(|s| s.path == "/storage/v1/b/bkt/o"));
     for s in &seen {
         assert_eq!(s.param("userProject").as_deref(), Some("bill-me"), "{s:?}");
     }
@@ -1178,6 +1181,43 @@ async fn one_object(data: Vec<u8>) -> Mock {
             .body(data[a..=b].to_vec())
     })
     .await
+}
+
+// spec: none
+// gcsfs `_info` asks for the object and lists only when there is none; the
+// counts are the ledger's.
+#[tokio::test]
+async fn info_of_a_file_is_one_request_and_of_a_directory_two() {
+    let mock = Mock::start(|s| {
+        if s.path == "/storage/v1/b/bkt/o/obj" {
+            return Reply::json(200, object("bkt", "obj", 3, 7));
+        }
+        if s.path == "/storage/v1/b/bkt/o" {
+            return Reply::json(
+                200,
+                json!({"kind": "storage#objects", "prefixes": ["dir/sub/"]}),
+            );
+        }
+        Reply::gcs_error(404, "notFound", "Not Found")
+    })
+    .await;
+    let fs = fs_with(&mock.url(), &[("token", Value::from("anon"))], no_gce());
+
+    let i = fs.info("bkt/obj").await.unwrap();
+    assert_eq!((i.name.as_str(), i.size), ("bkt/obj", 3));
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/storage/v1/b/bkt/o/obj");
+    ledger::gate("gcs.info.file.requests", seen.len() as u64);
+
+    let d = fs.info("bkt/dir").await.unwrap();
+    assert_eq!(d.name, "bkt/dir");
+    assert_eq!(d.file_type, fsfast_core::FileType::Directory);
+    let seen: Vec<Seen> = mock.seen().into_iter().skip(1).collect();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].path, "/storage/v1/b/bkt/o/dir");
+    assert_eq!(seen[1].path, "/storage/v1/b/bkt/o");
+    ledger::gate("gcs.info.directory.requests", seen.len() as u64);
 }
 
 fn is_media(s: &Seen) -> bool {
