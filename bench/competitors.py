@@ -8,6 +8,10 @@ would use it, not through a slow compatibility layer:
   its asynchronous API, with bounded concurrency. A large object is read
   both as one streamed GET and as parallel ranged GETs; the faster one is
   used for the timed iterations and named in the result's ``method``.
+* ``OpendalFS``: Apache OpenDAL's Python binding, its asynchronous operator
+  for everything that runs many requests at once and its blocking one for
+  file handles and listings. A large object is read both in one piece and
+  with OpenDAL's own concurrent chunks, and the faster one is kept.
 * ``MountFS``: a mount of the kernel's own client (CIFS for SMB), read and
   written with plain system calls from a thread pool.
 
@@ -128,6 +132,7 @@ class ObstoreFS:
         self.store = obstore_store(target, self.bucket, opts, real)
         self._parallel: bool | None = None
         self.large_read_method: str | None = None
+        self.large_write_method = WHOLE if target == "gcs" and not real else None
 
     def key(self, path: str) -> str:
         assert path == self.bucket or path.startswith(self.bucket + "/"), path
@@ -202,6 +207,10 @@ class ObstoreFS:
     def open(self, path: str, mode: str) -> Any:
         key = self.key(path)
         if mode == "wb":
+            if self.large_write_method:
+                return _Whole(
+                    partial(self.obs.put, self.store, key, use_multipart=False)
+                )
             return self.obs.open_writer(
                 self.store, key, buffer_size=PART, max_concurrency=PARTS_IN_FLIGHT
             )
@@ -276,6 +285,266 @@ class ObstoreFS:
             self.obs.delete(self.store, keys)
         if path == self.bucket and self.remove_bucket:
             self.remove_bucket(path)
+
+
+def opendal_config(
+    target: str, bucket: str, opts: dict[str, Any], real: bool
+) -> tuple[str, dict[str, str]]:
+    """OpenDAL's scheme and settings for one bucket (all values are strings).
+    ``opts`` as for ``obstore_store``; for a real service OpenDAL finds the
+    credentials itself."""
+    if target == "s3":
+        if real:
+            region = (opts.get("client_kwargs") or {}).get("region_name")
+            return "s3", {"bucket": bucket, **({"region": region} if region else {})}
+        return "s3", {
+            "bucket": bucket,
+            "endpoint": opts["endpoint_url"],
+            "access_key_id": opts["key"],
+            "secret_access_key": opts["secret"],
+            "region": "us-east-1",
+            # Not the machine's own AWS settings: path-style is the default.
+            "disable_config_load": "true",
+        }
+    if target == "gcs":
+        if real:
+            return "gcs", {"bucket": bucket}
+        return "gcs", {
+            "bucket": bucket,
+            "endpoint": opts["endpoint_url"],
+            # The emulator takes no login. `allow_anonymous` is the older
+            # name of `skip_signature`; a release knows at least one.
+            "skip_signature": "true",
+            "allow_anonymous": "true",
+            "disable_vm_metadata": "true",
+            "disable_config_load": "true",
+        }
+    if target == "azure":
+        if real:
+            name = opts["account_name"]
+            return "azblob", {
+                "container": bucket,
+                "account_name": name,
+                "endpoint": f"https://{name}.blob.core.windows.net",
+            }
+        parts = dict(
+            p.split("=", 1) for p in opts["connection_string"].split(";") if "=" in p
+        )
+        return "azblob", {
+            "container": bucket,
+            "account_name": parts["AccountName"],
+            "account_key": parts["AccountKey"],
+            "endpoint": parts["BlobEndpoint"],
+        }
+    raise ValueError(target)
+
+
+class OpendalFS:
+    """Apache OpenDAL for one bucket; paths are ``bucket/key``.
+
+    Requests that run many at once go through ``AsyncOperator`` with the
+    same limit as the others; file handles, listings and single requests go
+    through the blocking ``Operator`` (it releases the GIL while it waits).
+    """
+
+    gather = ObstoreFS.gather
+
+    def __init__(
+        self,
+        target: str,
+        root: str,
+        opts: dict[str, Any],
+        real: bool,
+        make_bucket: Callable[[str], None] | None = None,
+        remove_bucket: Callable[[str], None] | None = None,
+    ) -> None:
+        import opendal
+
+        self.make_bucket, self.remove_bucket = make_bucket, remove_bucket
+        self.bucket = root.split("/", 1)[0]
+        scheme, config = opendal_config(target, self.bucket, opts, real)
+        self.aop = opendal.AsyncOperator(scheme, **config)
+        self.op = opendal.Operator(scheme, **config)
+        #: Set once the service has refused a batch delete.
+        self._one_by_one = False
+        self._parallel: bool | None = None
+        self.large_read_method: str | None = None
+        self.large_write_method = WHOLE if target == "gcs" and not real else None
+
+    def key(self, path: str) -> str:
+        assert path == self.bucket or path.startswith(self.bucket + "/"), path
+        return path[len(self.bucket) + 1 :]
+
+    def mkdir(self, root: str) -> None:
+        # OpenDAL does not create buckets: the harness does (setup, untimed).
+        if self.make_bucket:
+            self.make_bucket(root)
+
+    def invalidate_cache(self) -> None:
+        """OpenDAL caches nothing."""
+
+    # -- large objects ------------------------------------------------------
+
+    def cat_file(self, path: str) -> Any:
+        """The first call tries both ways and keeps the faster one; it falls
+        into the untimed warm-up."""
+        key = self.key(path)
+        chunks = {"chunk": PART, "concurrent": PARTS_IN_FLIGHT}
+        if self._parallel is None:
+            self.op.read(key)  # connections and server caches are warm
+            t0 = time.perf_counter()
+            self.op.read(key)
+            t1 = time.perf_counter()
+            data = self.op.read(key, **chunks)
+            self._parallel = time.perf_counter() - t1 < t1 - t0
+            self.large_read_method = (
+                f"concurrent chunks ({PART >> 20} MiB x {PARTS_IN_FLIGHT})"
+                if self._parallel
+                else "one read"
+            )
+            return data
+        return self.op.read(key, **chunks) if self._parallel else self.op.read(key)
+
+    def open(self, path: str, mode: str) -> Any:
+        key = self.key(path)
+        if mode == "wb":
+            if self.large_write_method:
+                return _Whole(partial(self.op.write, key))
+            return _Handle(
+                self.op.open(key, "wb", chunk=PART, concurrent=PARTS_IN_FLIGHT)
+            )
+        return _Handle(self.op.open(key, "rb", chunk=PART))
+
+    # -- many objects -------------------------------------------------------
+
+    def cat(self, paths: list[str]) -> dict[str, Any]:
+        got = self.gather(
+            [partial(self.aop.read, self.key(p)) for p in paths], CONCURRENCY
+        )
+        return dict(zip(paths, got))
+
+    def pipe(self, data: dict[str, bytes]) -> None:
+        self.gather(
+            [partial(self.aop.write, self.key(p), v) for p, v in data.items()],
+            CONCURRENCY,
+        )
+
+    def cat_ranges(self, paths: list[str], starts: list[int], ends: list[int]) -> Any:
+        assert len(set(paths)) == 1
+        key = self.key(paths[0])
+        # OpenDAL's Python binding reads one range per call and does not
+        # merge neighbours.
+        return self.gather(
+            [
+                partial(self.aop.read, key, offset=s, size=e - s)
+                for s, e in zip(starts, ends)
+            ],
+            CONCURRENCY,
+        )
+
+    def copy(self, srcs: list[str], dsts: list[str]) -> None:
+        self.gather(
+            [
+                partial(self.aop.copy, self.key(s), self.key(d))
+                for s, d in zip(srcs, dsts)
+            ],
+            CONCURRENCY,
+        )
+
+    # -- metadata -----------------------------------------------------------
+
+    def info(self, path: str) -> dict[str, Any]:
+        meta = self.op.stat(self.key(path))
+        return {"name": path, "size": meta.content_length, "type": "file"}
+
+    def exists(self, path: str) -> bool:
+        return bool(self.find(path))
+
+    def _entries(self, path: str, recursive: bool) -> list[dict[str, Any]]:
+        prefix = self.key(path).rstrip("/") + "/"
+        out = []
+        for e in self.op.list(prefix, recursive=recursive):
+            if e.path == prefix:
+                continue  # the directory itself
+            is_dir = e.path.endswith("/")
+            out.append(
+                {
+                    "name": f"{self.bucket}/{e.path.rstrip('/')}",
+                    "size": 0 if is_dir else e.metadata.content_length,
+                    "type": "directory" if is_dir else "file",
+                }
+            )
+        return out
+
+    def ls(self, path: str, detail: bool = True) -> list[dict[str, Any]]:
+        return self._entries(path, recursive=False)
+
+    def find(self, path: str, detail: bool = False) -> Any:
+        files = [e for e in self._entries(path, True) if e["type"] == "file"]
+        if detail:
+            return {e["name"]: e for e in files}
+        return [e["name"] for e in files]
+
+    # -- removal ------------------------------------------------------------
+
+    def rm_file(self, path: str) -> None:
+        self.op.delete(self.key(path))
+
+    def _delete(self, keys: list[str]) -> None:
+        if not self._one_by_one:
+            try:
+                # delete_many sends the service's batch request where it has one.
+                self.op.delete_many(keys)
+                return
+            except Exception:  # noqa: BLE001 - whatever the service answers
+                # fake-gcs-server has no batch endpoint: single requests,
+                # as many at once as the others send.
+                self._one_by_one = True
+        self.gather([partial(self.aop.delete, k) for k in keys], CONCURRENCY)
+
+    def rm(self, path: str | list[str], recursive: bool = False) -> None:
+        if isinstance(path, list):
+            self._delete([self.key(p) for p in path])
+            return
+        keys = [self.key(p) for p in self.find(path)]
+        if keys:
+            self._delete(keys)
+        if path == self.bucket and self.remove_bucket:
+            self.remove_bucket(path)
+
+
+#: fake-gcs-server has no multipart upload in the XML API ("invalid
+#: uploadType"), which is how obstore and OpenDAL upload in parts. Against
+#: the emulator they send an object in one request, and the result says so.
+WHOLE = "one request for the whole object (the emulator has no multipart upload)"
+
+
+class _Whole:
+    """A file for writing that sends everything in one request on close."""
+
+    def __init__(self, put: Callable[[bytes], Any]) -> None:
+        self.put, self.parts = put, []
+        self.write = self.parts.append
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.put(b"".join(self.parts))
+
+
+class _Handle:
+    """``with`` on top of OpenDAL's blocking file."""
+
+    def __init__(self, f: Any) -> None:
+        self.f = f
+        self.read, self.write = f.read, f.write
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.f.close()
 
 
 class _Reader:

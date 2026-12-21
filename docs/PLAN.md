@@ -117,7 +117,7 @@ tells us which of these matter most for each backend.
 | **obstore** (Development Seed, Rust `object_store`; ~13M downloads/mo) | Fast, stateless object-store API for S3, GCS and Azure; its fsspec adapter is "best effort" | It shows that Rust only pays off if fsspec's own machinery is bypassed. We aim for full fsspec fidelity and more protocols. It is a benchmark baseline. |
 | **fsspec-rs** (1kbgz, v0.4) | fsspec classes backed by Rust; local + S3 only | Early-stage, narrow scope. Baseline only. |
 | **rfsspec** (Martin Durant, the fsspec author) | Experimental Rust S3/GCS/Azure/HTTP for fsspec | Appears inactive. It confirms that the idea is sound (~4× faster on S3 in its own numbers). |
-| **OpenDAL** (Python bindings) | Broad set of services, its own API | Path-only, object-store-shaped model; no SMB. Not fsspec. |
+| **OpenDAL** (Python bindings) | Broad set of services, its own API; measured next to fsfast on S3, GCS and Azure (`bench/`, `opendal`) | Path-only, object-store-shaped model; no SMB. Its own API first: fsspec only through the separate, experimental `opendalfs` adapter. |
 | **pyarrow.fs** | C++ S3, GCS, Azure and HDFS | Strong baseline for large reads. API built around Arrow, not fsspec. |
 | **hdfs-native** | Pure-Rust HDFS client with an fsspec layer | **We reuse it** as our HDFS backend instead of writing our own. |
 | **smb-rs** (`smb` crate 0.12) | Pure-Rust SMB2/3 client (TCP/NetBIOS/QUIC, NTLM/Kerberos through `sspi`) | We use it as a reference implementation and a differential-interop oracle. We evaluate it in Phase 0 (see §6.5). |
