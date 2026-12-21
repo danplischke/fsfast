@@ -19,8 +19,8 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use fsfast_core::{
-    ByteRange, CoalescedRange, DynFileSystem, Error, ErrorKind, FileInfo, FindOptions, Options,
-    RangePolicy, ReadOptions, Result, Value, WriteMode, WriteOptions, plan_ranges,
+    ByteRange, CoalescedRange, DynFileSystem, Error, ErrorKind, FileInfo, FindOptions, IoHints,
+    Options, RangePolicy, ReadOptions, Result, Value, WriteMode, WriteOptions, plan_ranges,
 };
 use fsfast_engine::tune::pins::{Knob as TKnob, KnobSource, KnobState};
 use fsfast_engine::tune::signals::{CoalescingStats, OpenSources, ReadaheadStats};
@@ -857,6 +857,7 @@ async fn read_group(
     path: &str,
     specs: &[(Option<i64>, Option<i64>)],
     seek_read: bool,
+    share: usize,
 ) -> Result<Vec<Result<Bytes>>> {
     if let [(s, e)] = specs {
         return match cat_one(fs, b, path, *s, *e, seek_read).await {
@@ -894,7 +895,7 @@ async fn read_group(
         .stats
         .measure(
             OpKind::Read,
-            read_ranges_guarded(b, path, &ranges, &fs.coalescing),
+            read_ranges_guarded(b, path, &ranges, &fs.coalescing, share),
         )
         .await?
         .into_iter();
@@ -920,6 +921,21 @@ async fn read_group(
     Ok(out)
 }
 
+/// Requests in flight for the planned reads of one file.
+///
+/// The backend's `max_concurrency` is sized for the parts of one large
+/// transfer (16 x 8 MiB). Small ranges are limited by round trips instead of
+/// bytes: 500 reads of 64 KiB over a 20 ms link took 0.76 s with 16 in
+/// flight where a client with 32 took 0.37 s. So a file gets its `share` of
+/// the batch (what the same number of small files would get), as long as the
+/// bytes in flight stay within what one large transfer holds.
+fn ranges_in_flight(hints: &IoHints, share: usize, largest: u64) -> usize {
+    let per_transfer = hints.max_concurrency.max(1);
+    let budget = (per_transfer as u64).saturating_mul(hints.request_size.max(1) as u64);
+    let by_bytes = usize::try_from(budget / largest.max(1)).unwrap_or(usize::MAX);
+    per_transfer.max(share.min(by_bytes))
+}
+
 /// Alignment of the requests [`read_ranges_guarded`] sends.
 const PAGE: u64 = 4096;
 
@@ -938,6 +954,7 @@ async fn read_ranges_guarded(
     path: &str,
     ranges: &[Range<u64>],
     co: &CoalescingStats,
+    share: usize,
 ) -> Result<Vec<Bytes>> {
     let hints = b.io_hints();
     let open_ended = ranges.iter().any(|r| r.end == u64::MAX);
@@ -971,6 +988,12 @@ async fn read_ranges_guarded(
         planned = plan.len(),
         "cat_ranges: amplification guard split merged reads"
     );
+    let largest = plan
+        .iter()
+        .map(|c| c.range.end - c.range.start)
+        .max()
+        .unwrap_or(0);
+    let in_flight = ranges_in_flight(&hints, share, largest.saturating_add(2 * PAGE));
     let h = b.open_read(path, &ReadOptions::default()).await?;
     let fetched: Vec<Result<(Vec<usize>, u64, Bytes)>> = stream::iter(plan.into_iter().map(
         |CoalescedRange { range: g, members }| {
@@ -989,7 +1012,7 @@ async fn read_ranges_guarded(
             }
         },
     ))
-    .buffer_unordered(hints.max_concurrency.max(1))
+    .buffer_unordered(in_flight)
     .collect()
     .await;
     let closed = h.close().await;
@@ -1044,11 +1067,14 @@ pub(crate) async fn cat_ranges(
         groups[g].1.push(i);
     }
     let conc = concurrency(&b, batch_size, groups.len());
+    // What one file may have in flight when the batch's limit is split
+    // between the files read at the same time.
+    let share = conc / conc.min(groups.len()).max(1);
     let results: Vec<GroupResult> = stream::iter(groups.into_iter().map(|(path, idx)| {
         let (b, fs) = (&b, &fs);
         let specs: Vec<_> = idx.iter().map(|&i| (starts[i], ends[i])).collect();
         async move {
-            let r = read_group(fs, b, &path, &specs, seek_read).await;
+            let r = read_group(fs, b, &path, &specs, seek_read, share).await;
             (idx, r)
         }
     }))
@@ -1858,6 +1884,29 @@ mod tests {
         assert!(seek_target(-11, 2, 0, 10).is_err());
         assert!(seek_target(0, 3, 0, 10).is_err());
         assert!(seek_target(1, 1, u64::MAX - 1, 10).is_err());
+    }
+
+    // spec: none
+    // fsfast's own rule for the ranges of one file; the numbers are the S3
+    // defaults (16 requests of 8 MiB for one transfer).
+    #[test]
+    fn small_ranges_get_the_batch_share_and_large_ones_the_transfer_limit() {
+        let hints = IoHints {
+            request_size: 8 << 20,
+            max_concurrency: 16,
+            ..IoHints::default()
+        };
+        // 64 KiB ranges: round trips are the limit, the whole share is used.
+        assert_eq!(ranges_in_flight(&hints, 128, 64 << 10), 128);
+        // 4 MiB ranges: 128 MiB in flight allow 32 of them.
+        assert_eq!(ranges_in_flight(&hints, 128, 4 << 20), 32);
+        // Ranges as large as a transfer's parts, or larger: as before.
+        assert_eq!(ranges_in_flight(&hints, 128, 8 << 20), 16);
+        assert_eq!(ranges_in_flight(&hints, 128, 32 << 20), 16);
+        // A small share (many files at once, or a backend whose reference
+        // is synchronous) never lowers the limit.
+        assert_eq!(ranges_in_flight(&hints, 1, 64 << 10), 16);
+        assert_eq!(ranges_in_flight(&hints, 1280, 0), 1280);
     }
 
     #[cfg(feature = "memory")]
