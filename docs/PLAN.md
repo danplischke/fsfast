@@ -1490,6 +1490,20 @@ and its maintainers accept upstream work, we contribute upstream instead.
 | Python boundary | Cached `info` < 5 µs; per-call overhead for a small operation < 20 µs plus the network |
 | Autotuner, all backends, W1–W6 at 20/80 ms RTT | ≥ 90% of the best static configuration; lower 90% bound of tuned ÷ defaults ≥ 0.95 in every cell (server-bound cells excluded from "better than defaults"); requests ≤ R_max = defaults × 1.05 (balanced objective, §4.9) |
 
+### 8.5 Where a competitor is ahead
+
+- **pandas reading part of a Parquet file through fsfast: 2.3 to 3.3 times
+  the time of `pyarrow.fs.S3FileSystem`** (emulator with 20 ms of delay,
+  `docs/BENCHMARKS.md`, "Programs that read Parquet"). pyarrow holds a mutex
+  around every read of a Python file object, so the reads go one after
+  another. A prototype without the mutex was level with or ahead of the
+  native client. What closes it, in order of preference: (1) pyarrow lets a
+  Python file opt in to concurrent positional reads (report drafted, issue
+  42); (2) a compiled add-on that hands pyarrow a C++ file, which has to be
+  built against each pyarrow version and system, so it waits until after
+  the first release and until (1) is declined or stalls. Guessing the reads
+  in advance does not work (measured twice, same section).
+
 ---
 
 ## 9. Roadmap

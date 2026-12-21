@@ -923,6 +923,71 @@ The last line remains out of reach for anything that returns the data. Where
 the network is slower than the copying was (about 2 GB/s), the time should
 not change, only the CPU use; that was not measured.
 
+## Programs that read Parquet (2026-12-19)
+
+`bench/stacks.py` runs whole programs against a table on S3: fsfast as the
+filesystem on one side, the program's own S3 client ("native":
+`pyarrow.fs.S3FileSystem` for pandas and pyarrow, DuckDB's `httpfs`) on the
+other. Medians in seconds of 20 runs (10 rounds of 2) on a GitHub runner
+(4 cores of an AMD EPYC 9V45, 15.6 GiB, Linux 7.0, Python 3.13, pandas
+3.1.2, pyarrow 26.0.1, DuckDB 2.0.1). The server is the RustFS emulator
+behind 20 ms of round-trip delay at 1 Gbit/s (`bench/netem` profile
+`rtt20-1g`). This is not a run against AWS: it shows what the requests and
+their order cost, not what a real network does.
+
+The build was `fewer-details` (details of a file remembered for one second)
+plus the forecast of jumping reads that was measured and then dropped; the
+forecast changed no row by more than noise (pandas, 2 of 20 columns: 0.753 s
+with it, 0.752 s without, 20 runs each on another runner).
+
+| program | fsfast | native | fsfast ÷ native |
+|---|---|---|---|
+| DuckDB, aggregate | 0.296 | 0.279 | 1.06 (slower) |
+| pyarrow dataset, filtered | 0.149 | 0.149 | 1.00 |
+| pandas, all 20 columns | 2.007 | 1.904 | 1.05 (slower) |
+| pandas, 2 of 20 columns, 10 row groups | 0.681 | 0.300 | 2.27 (slower) |
+| pandas, 3 of 8 columns, 10 of 24 uneven row groups | 0.695 | 0.211 | 3.29 (slower) |
+
+**fsfast is slower than the native client in the two pandas rows that read
+part of a file, by more than a factor of two.** The cause is in pyarrow, not
+in the requests: `PyReadableFile::ReadAt` holds a mutex per file around
+`seek` and `read`, so a Python file object gets its reads one after another,
+whatever `pre_buffer` and the I/O threads say. Recordings of the reads show
+pandas asking for one piece at a time (21 reads of about 25 ms for the two
+columns), while DuckDB, which does not go through that class, has up to 19
+in flight. Every fsspec filesystem pays this; a file object cannot work
+around it because it never sees the waiting requests.
+
+To size it, a prototype replaced the Python file by a C++
+`RandomAccessFile` that calls fsfast's positional read without the mutex
+(branch `measure-learned-reads`, `bench/unlocked/`; not part of fsfast, and
+it skips the check that the file has not changed). Same runner type, same
+profile, 20 runs:
+
+| program | fsfast, prototype | native | paired ratio |
+|---|---|---|---|
+| pandas, 2 of 20 columns | 0.256 | 0.295 | 0.87 (0.84 to 1.19 per round) |
+| pandas, 3 of 8 columns, uneven row groups | 0.158 | 0.211 | 0.76 (every round won) |
+| pandas, all 20 columns | 1.845 | 1.933 | 0.97 (within noise) |
+| pyarrow dataset, filtered | 0.149 | 0.148 | 1.00 |
+
+So the gap is the mutex, and without it fsfast is level with or ahead of
+pyarrow's own client on this profile. The report for pyarrow with a
+reproducer that needs no network is
+[issue 42](https://github.com/danplischke/fsfast/issues/42); what would
+close the gap is in [PLAN.md](PLAN.md).
+
+Two approaches that were measured and dropped:
+
+* **Forecasting the next read from the jumps seen so far.** pyarrow's
+  threads ask in an order that differs from run to run: a replay of six
+  recorded runs gave 0, 0, 4, 0, 16 and 1 useful forecasts of 20.
+* **Remembering which pieces a file's readers asked for and using that for
+  similar files.** Twelve monthly files of the New York taxi data (50 to
+  64 MB, 3 or 4 row groups): the best rule guessed 47 % of the bytes read
+  and 77 % of what it fetched was wasted, against a gate of 80 % and 20 %
+  (`bench/results/similar-files/`).
+
 ## Method
 
 `bench/run.py` (see [bench/README.md](../bench/README.md)) runs each
