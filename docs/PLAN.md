@@ -1503,6 +1503,23 @@ and its maintainers accept upstream work, we contribute upstream instead.
   built against each pyarrow version and system, so it waits until after
   the first release and until (1) is declined or stalls. Guessing the reads
   in advance does not work (measured twice, same section).
+- **OpenDAL and obstore on the emulators** (`docs/BENCHMARKS.md`, "OpenDAL
+  next to obstore"). Each line names what would close it:
+  - Random reads of one object with 20 ms of delay: 61 to 76 MB/s against
+    84. The limit of requests in flight is no longer the cause. Next: count
+    the connections opened and the round trips per read against `fsf`,
+    which reaches 83 with the same engine.
+  - `info`, listings and small writes on loopback, S3 and Azure, 3 to 23 %:
+    the engine alone is level, so it is the call from Python. Next: profile
+    one `info` call inside the binding (waking the runtime, handing the
+    result back) and compare with obstore's call path.
+  - GCS `info` and listings, 4 to 5 times: cause not known. Next: record
+    the requests OpenDAL and fsfast send to fake-gcs-server for one `info`
+    and one listing, then decide whether the directory probe can be skipped
+    or answered from the object request.
+  - Large uploads on loopback S3, 12 %: next, measure with and without the
+    SHA-256 of the body, which fsfast computes on plain HTTP as botocore
+    does; this is an estimate of the cause, not a measurement.
 
 ---
 

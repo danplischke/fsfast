@@ -78,7 +78,9 @@ jobs:
           # iteration at the full size (smbprotocol: 226 s for one listing of
           # 10,000 entries) and the jobs ran into the time limit.
           - { name: smb-rtt20, targets: smb, net: rtt20-1g, set: --set size=64M --set small_count=200 --set info_count=200 --set ls_entries=1000 }
-          - { name: sftp-rtt20, targets: sftp, net: rtt20-1g, set: --set size=64M --set small_count=200 --set info_count=200 --set ls_entries=1000 }
+          # SFTP also copies fewer files: paramiko needed 278 s per pass over
+          # 64 files of 4 MiB, 43 minutes per round.
+          - { name: sftp-rtt20, targets: sftp, net: rtt20-1g, set: --set size=64M --set small_count=200 --set info_count=200 --set ls_entries=1000 --set copy_count=8 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

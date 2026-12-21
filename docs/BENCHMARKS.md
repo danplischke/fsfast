@@ -988,6 +988,64 @@ Two approaches that were measured and dropped:
   and 77 % of what it fetched was wasted, against a gate of 80 % and 20 %
   (`bench/results/similar-files/`).
 
+## OpenDAL next to obstore (2026-12-19)
+
+`bench/run.py` now runs Apache OpenDAL's Python binding (`opendal` 0.48.0)
+on S3, GCS and Azure, next to obstore, the reference and `fsf`. Medians of
+3 rounds of 2 timed iterations, default profile (256 MiB object, 1,000
+small files of 4 KiB, 500 random reads of 64 KiB), GitHub runner with 4
+cores, emulators on loopback (RustFS, fake-gcs-server, Azurite). Loopback
+measures CPU and request overhead, not a network; the column "20 ms" is the
+S3 emulator behind `bench/netem` profile `rtt20-1g`. None of this is a claim
+about the real services.
+
+fsfast divided by the fastest of obstore and OpenDAL (above 1 is faster):
+
+| workload | S3 | S3, 20 ms | Azure | GCS (OpenDAL only) |
+|---|---|---|---|---|
+| W1 large read (`cat_file`) | 1.47 | 1.01 | 1.28 | 1.77 |
+| W1 large read (`open`) | 1.61 | 1.32 | 1.64 | 1.32 |
+| W2 large write | 0.88 (slower) | 0.95 (slower) | 1.06 | not comparable |
+| W3 small reads | 1.23 | 2.46 | 0.96 (slower) | 1.92 |
+| W4 small writes | 0.82 (slower) | 1.30 | 0.97 (slower) | 1.01 |
+| W5 details (`info`) | 0.86 (slower) | 1.00 | 0.80 (slower) | 0.23 (slower) |
+| W5 listing (`ls`) | 1.05 | 1.04 | 0.80 (slower) | 0.20 (slower) |
+| W5 listing (`find`) | 0.85 (slower) | 0.97 (slower) | 0.77 (slower) | 0.21 (slower) |
+| W6 random reads | 1.43 | 0.48 (slower) | 0.92 (slower) | 1.56 |
+| W7 copy | 0.97 (slower) | 0.97 (slower) | 1.01 | 1.16 |
+| W8 delete | 0.91 (slower) | 0.99 (slower) | 0.95 (slower) | 1.19 |
+
+Peak memory of the process on S3: fsfast 434 MiB, obstore 527, OpenDAL 810,
+s3fs 1,097.
+
+What the table says:
+
+- **Reads are ahead everywhere except random reads with delay.** That one
+  was a limit of 16 requests in flight for the ranges of one file. With the
+  limit lifted (`ranges_in_flight`, merged after this run) the same job
+  measured 61 MB/s in one run and 68 to 76 MB/s in three sweeps with 32 or
+  more in flight, against 41 before, OpenDAL's 84 and `fsf`'s 83. It is
+  still behind; the sweep showed no gain beyond 32 in flight, so the rest
+  is not the limit.
+- **Writes and metadata on loopback are 3 to 23 % behind**, and level or
+  ahead with 20 ms of delay, where the round trip hides CPU time. `fsf`,
+  the same engine without Python, is level with obstore and OpenDAL on S3
+  `info` (3,353 against 3,308 and 2,998 ops/s) and on Azure, so this part
+  is the cost of the call from Python (fsfast 2,849 and 1,843).
+- **GCS metadata: OpenDAL is four to five times faster on the emulator**
+  (`info` 3,540 against 797 ops/s, `ls` 36,865 against 7,543 entries/s).
+  gcsfs and `fsf` are level with fsfast, so the difference is in the
+  requests, not in Python. The cause is not known yet. For `info` fsfast
+  sends two requests (the object, and whether a directory of that name
+  exists) where a client without directories sends one.
+- **Not comparable on GCS:** fake-gcs-server has no multipart upload in the
+  XML API, which is how obstore and OpenDAL upload in parts. OpenDAL sends
+  the 256 MiB object in one request there (232 MB/s against fsfast's
+  resumable upload at 53); obstore still fails at its first upload and has
+  no GCS results.
+- Shared runners are noisy: W4 and W8 on S3 moved by 20 % between two runs
+  of the same commit. Differences under 10 % on loopback are not findings.
+
 ## Method
 
 `bench/run.py` (see [bench/README.md](../bench/README.md)) runs each
