@@ -1,0 +1,23 @@
+[tiers]
+evidence = [["forgecheck", "verify", "RFC9110:14.4:1"]]
+fast = [
+  ["forgecheck", "spec", "check"],
+  ["forgecheck", "lint"],
+  ["forgecheck", "deps", "check"],
+  ["cargo", "fmt", "--all", "--check"],
+]
+commit = [
+  ["forgecheck", "spec", "check"],
+  ["forgecheck", "lint"],
+  ["forgecheck", "deps", "check"],
+  ["scripts/gate.sh", "fsfast-core", "fsfast-memory", "fsfast-local"],
+]
+audit = [["forgecheck", "lint"]]
+
+[lint.unsafe]
+mode = "operations"
+
+[lint.os]
+mode = "modules"
+deny = ["fs", "process"]
+only = ["crates/fsfast-smb-proto"]

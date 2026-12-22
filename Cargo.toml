@@ -27,8 +27,6 @@ members = [
     # Fuzz targets (stable corpus replay); the cargo-fuzz package in fuzz/ is a
     # separate workspace, see docs/dst/fuzzing.md.
     "fuzz/targets",
-    # The specification-coverage gate (CLAUDE.md, "Specification coverage").
-    "tools/spec-coverage",
 ]
 exclude = ["fuzz"]
 

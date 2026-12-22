@@ -184,6 +184,20 @@ fn epsv_replies() {
     }
 }
 
+// spec: none
+// Our own limit: a number in a 229 or 227 reply has at most five digits, so
+// one padded with zeros beyond that is refused although its value would fit.
+#[test]
+fn passive_numbers_have_at_most_five_digits() {
+    assert_eq!(parse_epsv(b"(|||00080|)").unwrap(), 80);
+    let error = parse_epsv(b"(|||000080|)").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Protocol);
+
+    assert_eq!(parse_pasv(b"(127,0,0,1,00019,137)").unwrap(), 5001);
+    let error = parse_pasv(b"(127,0,0,1,000019,137)").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Protocol);
+}
+
 // spec: RFC1123:4.1.2.6:3, RFC1123:4.1.2.6:4, RFC959:5.2:9, RFC959:4.2.2:16
 // spec: RFC959:4.1.2:5, RFC959:4.1.2:6, RFC959:5.3.2:9, RFC959:5.3.2:10
 // RFC 1123, 4.1.2.6: the numbers are searched for, the parentheses may be

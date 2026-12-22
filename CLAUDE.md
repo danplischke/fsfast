@@ -21,9 +21,11 @@ file is the day-to-day contract.
 - `crates/fsfast-py` — PyO3 extension module `fsfast._core`;
   `python/fsfast/` — thin fsspec-compatible Python classes.
 - `scripts/test-services.sh` — local S3 (RustFS container), Samba, sshd.
-- `tools/spec-coverage` + `spec-coverage/` — the specification-coverage gate
-  and its requirement rows; `docs/resource-ledger.tsv` — gated counters;
-  `scripts/gate.sh` — the local gate. See the sections below.
+- `scripts/forgecheck.sh` (pinned [forgecheck](https://github.com/danplischke/forgecheck),
+  configured in `forgecheck.toml`) + `spec-coverage/` — the
+  specification-coverage gate and its requirement rows;
+  `docs/resource-ledger.tsv` — gated counters; `scripts/gate.sh` — the local
+  gate. See the sections below.
 
 ## Backend crate conventions
 - Public type `<Name>FileSystem` implementing `fsfast_core::FileSystem`, with
@@ -92,12 +94,12 @@ file is the day-to-day contract.
 - Only edit files in the crates/directories your task names. Do not create
   files outside them except where the task says so.
 - Edition 2024, `cargo fmt`, clippy clean, `tracing` for logs, doc comments on
-  public items. No `unsafe` outside `fsfast-py` without a `// SAFETY:` comment.
+  public items. No `unsafe` without a `// SAFETY:` comment.
 - Machine: 4 cores, 15 GB RAM. Avoid running more than one heavy build at a time
   from a single task.
 - Before reporting work as done, run `scripts/gate.sh <your crates>`: format
-  check, the specification-coverage check, clippy and the tests of those
-  crates. Report failures with their output; never report "done" on red.
+  check, the specification-coverage check, forgecheck's source lints, clippy
+  and the tests of those crates. Report failures with their output; never report "done" on red.
 
 ## Specification coverage
 Protocol behaviour is implemented against the specification's text, and each
@@ -133,9 +135,9 @@ requirement we implement has a test that exists because of it and cites it.
   `tested` or says why not. Cloud APIs without a frozen specification (S3,
   GCS, Azure) are covered by `// spec: none` tests against the emulators and,
   where behaviour is in doubt, a run against the real service.
-- `cargo run -q -p spec-coverage` (in `scripts/gate.sh`) fails on a rejected
+- `scripts/forgecheck.sh spec check` (in `scripts/gate.sh`) fails on a rejected
   quote, a `tested` row without a test, a tag with an unknown ID, and a tag
-  that is not above a test. Codes `SC001`-`SC013`, `tools/spec-coverage`.
+  that is not above a test. Codes `SC001`-`SC013`, from forgecheck.
 
 ## Resource accounting
 Being the fastest is a property that has to be kept, so the cost of an
