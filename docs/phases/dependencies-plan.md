@@ -200,8 +200,7 @@ section 15.
 ### Open
 
 Nothing is open. The owner approved the plan as a whole on 2026-12-22.
-Before tier 1 starts: the package limits of E2 to E4 are recounted with
-`encoding_rs`, `url` and `idna` kept (D6).
+The package limits of E2 to E4 were recounted for D6 (section 11).
 
 Not Rust crates, and assumed out of scope unless the owner says otherwise:
 the wheel's runtime dependency `fsspec`, the build tool `maturin`, and
@@ -568,8 +567,30 @@ show against each other in the same session if that is larger.
 | E1 | None of the 15 crates of tier 1 is a direct dependency of a non-test crate, except `tokio-util` in `fsfast-http-transport` and any exception granted under D9. Existing tests pass unedited except those named in section 8, item 3. No benchmark of section 8 is slower. |
 | E2 | The same for the 7 crates of tier 2, except `futures` in `fsfast-http-transport`. Existing ledger rows unchanged. At most 302 packages (242 on Linux). |
 | E3 | reqwest, hyper, h2, http and tower are not reachable from a non-test crate (`url` was on this list until D6 of 2026-12-22 kept it for now). At most 229 packages (172 on Linux). Request-count rows unchanged. No HTTP backend is slower, on loopback, under netem and against the real service for S3 and GCS, with HTTP/2 for GCS and Azure. |
-| E4 | With D2 "replace": at most 131 packages (76 on Linux); the full SFTP suite passes against the test sshd and the private sshd. In either case the direct dependencies of the non-test crates are exactly tokio, the four crates of D1, pyo3, the lists of section 3 and D7, any exception under D9, and russh if D2 is "keep". **After D6 of 2026-12-22**, `encoding_rs`, `url` and `idna` (with what they need) are named exceptions too; the package limits of E2 to E4 were computed without them and are recomputed before tier 1 starts (to verify). |
+| E4 | With D2 "replace": at most 131 packages (76 on Linux); the full SFTP suite passes against the test sshd and the private sshd. In either case the direct dependencies of the non-test crates are exactly tokio, the four crates of D1, pyo3, the lists of section 3 and D7, any exception under D9, and russh if D2 is "keep". **After D6 of 2026-12-22**, `encoding_rs`, `url` and `idna` (with what they need) are named exceptions too; the limits of E2 to E4 are replaced by those of "Recount for D6" below. |
 | Stop | A tier that misses its criterion stops and goes back to the owner. Tier 3 stops if, after step 3.3 or 3.4, any HTTP backend is slower and one further round of work does not close it. |
+
+**Recount for D6 (2026-12-22).** `cargo metadata --locked` on the tree of
+that day; closure over normal and build edges of the kept set (tokio, D1,
+pyo3, section 3, D7) with and without `encoding_rs`, `url` and `idna`.
+The kept set alone is 132 packages, 76 on Linux x86-64, 79 on macOS arm64
+and 76 on Windows x86-64. The three crates add 36 (38 on Linux, 37 on
+macOS, 38 on Windows): `encoding_rs` with 5 of its own, and `url`, whose
+`idna` brings the 20-odd ICU data and `zerovec`/`yoke` packages, `serde`
+and a second copy of percent-encoding's job (`form_urlencoded`,
+`percent-encoding`).
+
+| | Old limit (all / Linux) | New limit (all / Linux) | How |
+|---|---|---|---|
+| E2 | 302 / 242 | 308 / 248 | `encoding_rs` and its 5 stay; `url` is still there through reqwest at this tier |
+| E3 | 229 / 172 | 265 / 210 | plus all 36 / 38 |
+| E4 | 131 / 76 | 168 / 114 | the kept set plus 36 / 38 |
+
+The new limits are sums, not a resolved graph: each is measured again
+with `cargo metadata` when its tier ends (to verify). **`url` is the
+expensive one**: about 31 of the 36. Keeping only an `xn--` check of our
+own and refusing non-ASCII hosts would give them back; that was an option
+the owner did not take on 2026-12-22.
 
 ## 12. To verify
 
