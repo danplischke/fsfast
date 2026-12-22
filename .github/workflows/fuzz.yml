@@ -47,6 +47,12 @@ jobs:
             targets: s3_xml azure_xml gcs_json http_links http_headers
           - group: config-cli
             targets: azure_connstr aws_config s3_paths paths cli_args
+          - group: deflate
+            targets: deflate_inflate deflate_zlib deflate_gzip deflate_ssh deflate_roundtrip
+          - group: ssh-keys
+            targets: ssh_private_key ssh_public_key ssh_wire ssh_kex ssh_kex_dh ssh_verify
+          - group: ssh-protocol
+            targets: ssh_transport ssh_transport_packets ssh_auth ssh_channel ssh_agent
     steps:
       - uses: actions/checkout@v4
       # The fuzz package is outside the main workspace and needs nightly

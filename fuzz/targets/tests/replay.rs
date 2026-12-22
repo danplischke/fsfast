@@ -125,6 +125,22 @@ replay_tests!(
     s3_paths,
     paths,
     cli_args,
+    deflate_inflate,
+    deflate_zlib,
+    deflate_gzip,
+    deflate_ssh,
+    deflate_roundtrip,
+    ssh_private_key,
+    ssh_public_key,
+    ssh_wire,
+    ssh_kex,
+    ssh_kex_dh,
+    ssh_transport,
+    ssh_transport_packets,
+    ssh_auth,
+    ssh_channel,
+    ssh_agent,
+    ssh_verify,
 );
 
 /// Every target has a corpus directory with at least one seed, and every

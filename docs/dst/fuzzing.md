@@ -18,7 +18,7 @@ regressions, so a crasher found once is checked on every pull request.
 | `fuzz/regressions/<target>/` | Minimised crashers. `F-fuzz-NNN-*` files are findings in `docs/dst/findings.md`. `oracle-*` files are past oracle false positives and must pass. |
 | `fuzz/regressions/known-failures.txt` | Open findings: `<target>/<file> <finding id>`. The replay test requires these inputs to still fail (so a fix is noticed) and every other input to pass. |
 | `fuzz/run.sh` | Build and run targets for a bounded time each (local and CI). |
-| `.github/workflows/fuzz.yml` | Nightly job: four groups in parallel, a fixed time per target, corpus kept in the Actions cache, crashers uploaded as artifacts. |
+| `.github/workflows/fuzz.yml` | Nightly job: seven groups in parallel, a fixed time per target, corpus kept in the Actions cache, crashers uploaded as artifacts. |
 
 ## Targets
 
@@ -39,13 +39,29 @@ regressions, so a crasher found once is checked on every pull request.
 | `http_links` | `decode_page` (charset from byte 0), fsspec's link regexes, `resolve_links`, `scheme_and_netloc` | Line 1 = page URL, rest = body | Every extracted link is a slice of the page; every resolved child is absolute `http(s)` or below the page URL |
 | `http_headers` | `Content-Range`, the range classifier, `Retry-After`, HTTP dates, `size_from_headers`, strong ETags, the ISO 8601 parsers of S3, Azure and GCS, `redact_url` | Header values | Content-Range re-format round trip; **differential**: the three ISO 8601 parsers agree on the second when two accept; formatter/parser round trips for every second of years 1970..=9999; redaction never keeps the password |
 | `ssh_config` | `resolve_str` (with `Include` lines removed, so the target never reads files), token expansion, `host_matches` | Line 1 = host alias, rest = config | **Differential**: `wildcard_match` against a reference dynamic-programming glob matcher |
-| `known_hosts` | `KnownHosts::parse` (plain, hashed, negated, markers, russh key parsing), `check` with three fixed keys, `algorithms_for` | Line 1 = `host[:port]`, rest = file | |
+| `known_hosts` | `KnownHosts::parse` (plain, hashed, negated, markers, key blobs through `fsfast_ssh::keys::PublicKey`), `check` with three fixed keys, `algorithms_for` | Line 1 = `host[:port]`, rest = file | |
 | `sftp_url` | `strip_protocol`, `get_kwargs_from_urls`, `parent` for `sftp://` and `ssh://` | URL | |
 | `azure_connstr` | Connection strings, SAS detection and normalisation, authority normalisation, `abfs://` path splitting and kwargs | String | `unquote(quote(s)) == s` |
 | `aws_config` | `parse_ini`, `ProfileFiles::from_texts` (profiles, `sso-session`, `services`), nested keys, configured endpoints, `credential_process` splitting | config `\0` credentials | |
 | `s3_paths` | s3fs path splitting (access-point and outposts ARNs), virtual-host checks, addressing names, endpoint URL building for untrusted keys and query values, SigV4 signing and presigning of the result | String | `url_decode_plus(uri_encode(s)) == s` |
 | `paths` | SMB, GCS and core path helpers (`strip_protocol`, `parent`, kwargs, `join`, `ancestors`, dialect names) | String | Ancestors bounded by length |
 | `cli_args` | `fsf` argument parsing (`parse_args`), `parse_location`, `parse_opt`, `auto_value`, `parse_size`, `scheme`, `redact_url` | Arguments separated by NUL | A size that parses re-parses from its decimal form; `redact_url` never keeps the password |
+| `deflate_inflate` | `fsfast_deflate::inflate`, `Inflater` | Bytes 0-1 seed the chunking (0, 0: one piece), byte 2 selects the output limit, rest = raw DEFLATE | Never more than `max_out` per call; one-call and streaming results equal for any chunking of input and output room; errors stick; **differential** against flate2 (miniz_oxide): same accept/reject, same bytes, same end of stream (allow-list: HDIST 31/32) |
+| `deflate_zlib` | `zlib::decompress`, `ZlibDecoder` | as above, zlib stream | as above; trailer is the Adler-32 of the output; flate2 differential |
+| `deflate_gzip` | `gzip::decompress`, `GzipDecoder` (multi-member, header fields, FHCRC) | as above, gzip file | as above; header strings bounded and without NUL; member count and header independent of chunking; differential against flate2's `MultiGzDecoder` |
+| `deflate_ssh` | `ssh::SshDecompressor` | Byte 0 selects the per-packet limit, then packets (16-bit LE length + bytes) | Per-packet limit holds; an error is final; payload and error independent of packet boundaries; equal to what `ZlibDecoder` makes of the concatenation |
+| `deflate_roundtrip` | `Deflater`, `ZlibEncoder`, `GzipEncoder`, `ssh::SshCompressor` at levels 1-9, with fuzzer-chosen pieces and sync flushes | Byte 0 level, 1 container, 2 how the rest is expanded (up to 128 KiB), 3 seed; rest = data | Our decoder returns the data with a limit of exactly its length and refuses one byte less; flate2 returns the data; sync flush marker; nothing after `Finish` |
+| `ssh_private_key` | `keys::PrivateKey::from_bytes` (no passphrase, the test passphrase, a wrong one), `public_key_from_openssh_file`; through them the PEM, base64, DER, PKCS#1/SEC1/PKCS#8 and OpenSSH readers | Key file | A key that loads signs, and the signature verifies with its public key; its blob reads back equal through `from_blob`; the clear-text public key equals the private key's; a passphrase does not change the result of a file that needs none; parsing under 3 s. Key derivations above 4 bcrypt rounds / 16384 PBKDF2 iterations are not run |
+| `ssh_public_key` | `PublicKey::from_blob`, `from_openssh_line`, `keys::verify::verify` with five committed keys | Blob, `.pub` line or signature blob | Blob round trip, blob to line to key; a signature that verifies names the algorithm |
+| `ssh_wire` | `wire::Reader`, `kex::Reply::parse`, `dh::parse_kexdh_reply`, `parse_gex_reply`, `parse_gex_group`, `Group::from_peer`, the encoders of messages 30, 32, 34, `SharedSecret` | Payload | Whatever is read re-encodes to the bytes it was read from (one encoding per mpint); group within the request, odd, `1 < g < p - 1`, validates again |
+| `ssh_kex` | `EcdhClient::finish` (five methods), `MlKem768X25519Client::finish` | Byte 0 = method, rest = reply payload or bare server value | Error of kind `InvalidPeerValue` or a secret of the right encoding and size; two clients agree. A key pair is generated per input (no public fixed-key constructor) |
+| `ssh_kex_dh` | `DhClient::shared_secret`/`finish` for group 14 (fixed exponent) and for a server-sent group (`parse_gex_group`, `from_private_exponent`) | Byte 0 even: reply or bare `f`; odd: 16-bit length, group message, reply | K in range and equal to `bignum::mod_exp(f, x, p)`; `e` equal to `mod_exp(g, x, p)`. Slow: about 20 ms per exponentiation in the instrumented build |
+| `ssh_transport` | `transport::Transport` with the fuzzer as the server, in two modes (the key exchange draws its ephemeral key from aws-lc, so no recorded stream gets past the signature check). **Raw stream**: identification lines, `SSH_MSG_KEXINIT`, negotiation, the reply parsers of all 13 methods. **Scripted server**: the target holds a real server side (ECDH on four curves, Ed25519/ECDSA/RSA host keys from `crates/fsfast-ssh/tests/data/keys`, the six ciphers, four MACs, three compressions, strict or not) and the input says what it does: packets with chosen payloads under the session keys, garbage, flipped bits, `KEXINIT`/reply/`NEWKEYS` in and out of order, tampered replies (wrong signature, other signer, zero value, changed host key), and the caller's `send_payload`, `rekey`, `send_ignore`, `set_authenticated`, `disconnect`, the clock | Byte 0: mode (bit 7) and form; bytes 1-2 seed the chunking; a raw stream, or options, limits and operations (4-bit code, 16-bit length, bytes) | The result does not depend on how the input is chunked (two runs); the receive buffer never offers more than the packet limit; bytes are taken or an event comes, never neither; no amplification of output; after an error every call returns that error and nothing more is written; everything the client writes opens under the session keys on the server side, in the order its caller sent it; payloads come out as sent, with their sequence numbers; every `PING` gets its `PONG`; after `KexDone` both sides hold the same session identifier and algorithms; `NEWKEYS` only after an honest reply; no host key or `KexDone` after a tampered one |
+| `ssh_transport_packets` | `transport::codec::Opener` and `Sealer` with fixed keys: no cipher, AES-GCM (128, 256), ChaCha20-Poly1305, AES-CTR (128, 192, 256) with each of the four MACs | Byte 0 = form and direction, bytes 1-4 sequence number, 5-6 seed; then ciphertext to open, or a payload to seal | Opening at once and as the buffer grows give the same result; `NeedMore` is more than is there and within the limit; whatever opens is byte for byte what the sealer writes for that payload and padding; sealed packets open to their payload, also the second of a stream; one flipped bit never opens |
+| `ssh_auth` | `auth::Authenticator`: every request method, `respond_info`, `abandon_info`, `set_server_sig_algs`, `signature_algorithm`, `SignatureRequest`, `receive` in each state (byte 0 prepares: nothing sent, service requested, ready, after `none`, a key query, a signed request, a password, keyboard-interactive) | Byte 0 = state and whether the transport encrypts; then operations: a server payload or a call of the driver | A model written from the module's documentation: every event only in a state that allows it, `SUCCESS` only as the answer to a request that can succeed (not to a key query, not unasked), a request only when ready and only for a method the server lists, no password or response without encryption, never `ssh-rsa`, limits (64 requests, 64 banners, 16 info rounds, 32 prompts), `PK_OK` matched byte for byte, our signed request verifies, nothing after a protocol error |
+| `ssh_channel` | `channel::Connection`: `open`, `request_subsystem`, `keepalive`, `next_data`, `data_header`, `eof`, `close`, `receive` (all of 80 to 127), with windows and packet sizes from byte 0 (1 byte to 4 GiB) | Byte 0 = sizes; then operations: a server payload, data to send, a size | Windows counted independently from the payloads: we never send more than the server's window, its maximum packet or our limit, and nothing after EOF or close; data beyond our window or packet size is never an event; our window never exceeds the initial one and is given back exactly when half is used; every reply is the one the message asks for; nothing after a protocol error |
+| `ssh_agent` | `agent::reply_len`, `Reply::parse`, `Identities`, `sign_request`, `signature_flags`; a `SIGN_RESPONSE` goes on into `Authenticator::request_publickey` | Byte 0 even: replies with their lengths, read as the driver reads them; odd: flags, key blob and data of a request | Lengths within 256 KiB; identities bounded by the limit and by the reply, re-encode to the reply's bytes, iterator complete; request frames parse back; flags other than 0, 2, 4 refused |
+| `ssh_verify` | `keys::verify::verify` | Algorithm (index or name), key blob, signature, data | A signature that verifies (the seeds are `ssh-keygen`'s and `openssl`'s) no longer does with one bit of it flipped, with other data, or under another algorithm name; error kinds as documented |
 
 Differential oracles against Python references (smbprotocol for SMB
 frames, paramiko and sshfs for ssh_config, fsspec's regexes run by
@@ -69,7 +85,12 @@ next step as a batch replay of the corpus through one Python process.
   re-encodes and decodes to itself; structure-aware targets build values
   and check `decode(encode(v)) == v`.
 * **Differential**: two implementations of the same contract must agree
-  (see the table).
+  (see the table). The DEFLATE decoders are compared with flate2
+  (miniz_oxide), a dependency of the targets package only.
+* **Model**: the state machines of `fsfast-ssh` (`ssh_auth`,
+  `ssh_channel`, `ssh_transport`) run next to a model in the target that
+  is written from their documentation; `ssh_transport`'s is a server that
+  holds the other end of the session.
 * **Hangs**: libFuzzer's `-timeout=10` per input.
 
 ## Running locally
@@ -137,11 +158,13 @@ than aborting for anything under 256 MiB.
 
 * **Every pull request**: `cargo test --workspace` includes
   `fsfast-fuzz-targets`'s replay test (milliseconds per target).
-* **Nightly** (`.github/workflows/fuzz.yml`): four groups (SMB; SFTP and
-  SSH; object stores and HTTP; configuration and CLI) run in parallel,
-  `fuzz/run.sh -t 180 -p 2` each, about 20 minutes of fuzzing per group
-  after the build. The grown corpus is saved in the Actions cache and
-  restored the next night; crashers and logs are uploaded as artifacts and
+* **Nightly** (`.github/workflows/fuzz.yml`): seven groups (SMB; SFTP and
+  SSH configuration; object stores and HTTP; configuration and CLI;
+  DEFLATE; SSH keys and key exchange; the SSH protocol state machines) run
+  in parallel, `fuzz/run.sh -t 180 -p 2` each, 15 to 20 minutes of fuzzing
+  per group after the build. A new target goes into a group in the
+  workflow's matrix, or the nightly job does not run it. The grown corpus
+  is saved in the Actions cache and restored the next night; crashers and logs are uploaded as artifacts and
   turn the job red. A manual run can choose the time per target and a
   subset of targets. The nightly job keeps failing while a known finding
   is rediscovered; that is intended (the finding is open).
@@ -201,3 +224,44 @@ The grown corpora (about 27 k inputs, 110 MB) were not committed. CI
 keeps its own in the Actions cache. `fuzz/corpus/` holds the seeds
 generated from the test vectors.
 
+## Results (DEFLATE and SSH targets, 2026-12-22)
+
+The 16 targets of `fsfast-deflate` and `fsfast-ssh`, built on nightly
+2026-12-07 with the flags of `cargo fuzz build -O` (libFuzzer, no
+sanitizer, debug assertions). One target at a time on a shared machine
+with 4 cores under load (load average 15 to 20), so the execution counts
+are low: the six state machine and codec targets for 300 s each, the
+other ten (their second run) for 120 s each. One run each.
+
+| Target | Time | Execs | cov | Outcome |
+|---|---|---|---|---|
+| `ssh_transport` | 300 s | 47 k | 4246 | clean after one oracle fix (see below) |
+| `ssh_transport_packets` | 300 s | 1.35 M | 478 | clean |
+| `ssh_auth` | 300 s | 205 k | 1197 | clean |
+| `ssh_channel` | 300 s | 660 k | 436 | clean |
+| `ssh_agent` | 300 s | 1.35 M | 526 | clean |
+| `ssh_verify` | 300 s | 1.24 M | 395 | clean |
+| `deflate_inflate` | 120 s | 446 k | 857 | clean |
+| `deflate_zlib` | 120 s | 434 k | 917 | clean |
+| `deflate_gzip` | 120 s | 422 k | 1268 | clean |
+| `deflate_ssh` | 120 s | 410 k | 634 | clean |
+| `deflate_roundtrip` | 120 s | 77 k | 1611 | clean |
+| `ssh_private_key` | 120 s | 468 k | 1936 | clean |
+| `ssh_public_key` | 120 s | 522 k | 512 | clean |
+| `ssh_wire` | 120 s | 490 k | 368 | clean |
+| `ssh_kex` | 120 s | 377 k | 376 | clean |
+| `ssh_kex_dh` | 120 s | 6.0 k | 664 | clean |
+
+No crash, timeout or slow unit in code under test. `ssh_transport` runs
+every input twice through a whole session (a key exchange each, RSA host
+keys among them): about 160 executions per second. `ssh_kex_dh` is slow
+for the reason in the table of targets.
+
+Oracle false positive fixed during triage (not a bug):
+
+- `ssh_transport` (30 s into its first run): a scripted server that sends
+  a packet before its identification line. RFC 4253, 4.2 lets a server
+  send lines before the identification string, so the client reads the
+  packet's bytes as such a line, and the payload the oracle expected is
+  never delivered. The oracle now takes such a script as a raw stream.
+  Input: `fuzz/regressions/ssh_transport/oracle-packet-before-identification`.
