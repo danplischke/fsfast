@@ -1,0 +1,7 @@
+to proxy:
+  "GET http://127.0.0.1:{origin}/a?b HTTP/1.1\r\n"
+  "accept: */*\r\n"
+  "user-agent: fsfast/{version}\r\n"
+  "proxy-authorization: Basic cHJveHk6aHVudGVyMg==\r\n"
+  "host: 127.0.0.1:{origin}\r\n"
+  "\r\n"

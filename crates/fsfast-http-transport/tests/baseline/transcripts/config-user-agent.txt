@@ -1,0 +1,6 @@
+to origin:
+  "GET /a HTTP/1.1\r\n"
+  "accept: */*\r\n"
+  "user-agent: agent/1\r\n"
+  "host: 127.0.0.1:{origin}\r\n"
+  "\r\n"

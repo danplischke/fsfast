@@ -1,0 +1,6 @@
+to origin:
+  "GET /a HTTP/1.1\r\n"
+  "accept: */*\r\n"
+  "user-agent: fsfast/{version}\r\n"
+  "host: [::1]:{origin}\r\n"
+  "\r\n"
