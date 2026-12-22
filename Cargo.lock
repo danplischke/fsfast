@@ -1289,9 +1289,9 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "bytes",
- "flate2",
  "fsfast-azure",
  "fsfast-core",
+ "fsfast-deflate",
  "fsfast-engine",
  "fsfast-gcs",
  "fsfast-http",
