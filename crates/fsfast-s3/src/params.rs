@@ -200,16 +200,22 @@ impl Params {
                 };
                 let text = match (kind, value) {
                     (ParamKind::Timestamp(iso), Value::Time(t)) => {
-                        if iso {
-                            iso8601(*t)
-                        } else {
-                            http_date(*t)?
-                        }
+                        // Both forms have four year digits.
+                        let date = http_date(*t)?;
+                        if iso { iso8601(*t) } else { date }
                     }
                     (ParamKind::Timestamp(iso), Value::Int(_) | Value::Float(_)) => {
-                        let secs = value.as_f64().unwrap_or(0.0).max(0.0);
-                        let t = UNIX_EPOCH + Duration::from_secs_f64(secs);
-                        if iso { iso8601(t) } else { http_date(t)? }
+                        let secs = value.as_f64().unwrap_or(f64::NAN);
+                        let t = Duration::try_from_secs_f64(secs)
+                            .ok()
+                            .and_then(|d| UNIX_EPOCH.checked_add(d))
+                            .ok_or_else(|| {
+                                Error::invalid_input(format!(
+                                    "{name}: {secs} is not a time from 1970 to the year 9999"
+                                ))
+                            })?;
+                        let date = http_date(t)?;
+                        if iso { iso8601(t) } else { date }
                     }
                     (ParamKind::Boolean, Value::Bool(b)) => b.to_string(),
                     (ParamKind::Boolean, Value::Str(s))
@@ -355,6 +361,7 @@ impl Params {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fsfast_core::ErrorKind;
 
     fn map(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
         pairs
@@ -383,6 +390,47 @@ mod tests {
             let mut p = Params::default();
             let r = p.set("Expires", &Value::Int(secs));
             assert_eq!(r.is_ok(), ok, "{secs}: {r:?}");
+        }
+    }
+
+    // spec: none
+    // Ours: a number that is no instant up to the year 9999 is an error, not
+    // a panic and not 1970. Both kinds of timestamp.
+    #[test]
+    fn a_number_that_is_no_date_is_refused() {
+        for name in ["Expires", "ObjectLockRetainUntilDate"] {
+            for value in [
+                Value::Float(1e300),
+                Value::Float(f64::INFINITY),
+                Value::Float(f64::NEG_INFINITY),
+                Value::Float(f64::NAN),
+                Value::Float(-1.0),
+                Value::Int(-1),
+                Value::Int(i64::MAX),
+                // Windows' SystemTime ends long before this.
+                Value::Int(1_000_000_000_000_000),
+            ] {
+                let r = Params::default().set(name, &value);
+                let kind = r.as_ref().map_err(|e| e.kind());
+                assert_eq!(
+                    kind,
+                    Err(ErrorKind::InvalidInput),
+                    "{name} {value:?}: {r:?}"
+                );
+            }
+        }
+    }
+
+    // spec: none
+    // Ours: ISO 8601 as botocore writes it has four year digits too.
+    #[test]
+    fn an_iso_date_after_the_year_9999_is_refused() {
+        let at = |secs| UNIX_EPOCH + Duration::from_secs(secs);
+        for (secs, ok) in [(253_402_300_799u64, true), (253_402_300_800, false)] {
+            for value in [Value::Int(secs as i64), Value::Time(at(secs))] {
+                let r = Params::default().set("ObjectLockRetainUntilDate", &value);
+                assert_eq!(r.is_ok(), ok, "{value:?}: {r:?}");
+            }
         }
     }
 

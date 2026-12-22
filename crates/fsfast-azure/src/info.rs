@@ -536,6 +536,20 @@ mod tests {
         assert_eq!(i.version.as_deref(), Some("2026-01-01T00:00:00.0000000Z"));
     }
 
+    // spec: none
+    // Ours: a listed date that Python's datetime cannot hold (years 1 to
+    // 9999) means no time, and the entry still lists.
+    #[test]
+    fn a_date_outside_python_years_is_no_time() {
+        let doc = br#"<Blob><Name>top</Name><Properties><Creation-Time>Sat, 01 Jan 0000 00:00:00 GMT</Creation-Time><Last-Modified>Fri, 31 Dec 9999 23:59:60 GMT</Last-Modified><Content-Length>1</Content-Length></Properties></Blob>"#;
+        let el = Element::parse(doc).unwrap();
+        let i = BlobProps::from_xml(&el).unwrap().to_info("c", false);
+        assert_eq!(i.name, "c/top");
+        assert_eq!(i.modified, None);
+        assert_eq!(i.extra["last_modified"], Value::Null);
+        assert_eq!(i.extra["creation_time"], Value::Null);
+    }
+
     #[test]
     fn containers() {
         let el = Element::parse(b"<Container><Name>c</Name><Properties><Last-Modified>Wed, 25 Nov 2026 06:34:00 GMT</Last-Modified><Etag>\"0x1\"</Etag></Properties><Metadata/></Container>").unwrap();

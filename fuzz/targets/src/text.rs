@@ -78,17 +78,21 @@ pub fn http_date(data: &[u8]) {
         let Some(t) = parsed else { return 0 };
         assert!(text.is_ascii());
         assert_eq!(asked, text.contains('-'), "only RFC 850 dates need a clock");
-        if asked {
-            // 50 years of at most 366 days, and 100 years in all.
-            const YEAR: Duration = Duration::from_secs(366 * 86_400);
-            assert!(t <= now + 50 * YEAR, "{text} is too far ahead");
-            assert!(t.duration_since(now).is_ok() || now < t + 101 * YEAR);
-        }
         let Some(written) = format_http_date(t) else {
-            // Only the leap second at the end of the year 9999.
-            assert!(text.contains(":60") && text.contains("9999"), "{text}");
-            return 0;
+            panic!("{text} is after the year 9999");
         };
+        let (year, rest) = calendar(&written);
+        assert!(year >= 1, "{text} is before the year 1");
+        if asked {
+            // At most 50 calendar years ahead, and less than 50 behind.
+            let Some(current) = format_http_date(now) else {
+                panic!("the current time has a date");
+            };
+            let (this_year, today) = calendar(&current);
+            let limit = (this_year + 50, today);
+            assert!((year, rest) <= limit, "{text} is too far ahead");
+            assert!((year + 100, rest) > limit, "{text} is too far behind");
+        }
         let again = parse_http_date(&written, || SystemTime::UNIX_EPOCH);
         assert_eq!(again, Some(t), "{text} is {written}");
         if text.len() == written.len() && text.contains(',') && !asked && !text.contains(":60") {
@@ -96,6 +100,16 @@ pub fn http_date(data: &[u8]) {
         }
         0
     });
+}
+
+/// The year of an IMF-fixdate, and the rest in an order that is that of
+/// time: month, day, time of day.
+fn calendar(fixdate: &str) -> (u32, (usize, &str, &str)) {
+    const MONTHS: &str = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    let part = |r| fixdate.get(r).unwrap_or_default();
+    let month = MONTHS.find(part(8..11)).unwrap_or_default();
+    let year = part(12..16).parse().unwrap_or_default();
+    (year, (month, part(5..7), part(17..25)))
 }
 
 /// Valid text of every kind, and the edges the parsers check.
@@ -125,6 +139,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         "Sun Nov  6 08:49:37 1994",
         "Sat, 31 Dec 2016 23:59:60 GMT",
         "Fri, 31 Dec 9999 23:59:60 GMT",
+        "Sat, 01 Jan 0000 00:00:00 GMT",
         "Wed, 31 Dec 1969 23:59:59 GMT",
         "Tue, 29 Feb 2000 00:00:00 GMT",
         "Wednesday, 01-Jan-76 00:00:00 GMT",

@@ -173,16 +173,10 @@ pub fn parse_iso8601(s: &str) -> Option<SystemTime> {
     }
 }
 
-/// Parse an HTTP date (`Last-Modified`, `Expires`) in any of the three forms
+/// Parse an HTTP date (`Last-Modified`) in any of the three forms
 /// of RFC 9110.
 pub fn parse_http_date(s: &str) -> Option<SystemTime> {
     date::parse_http_date(s.trim(), wall_now)
-}
-
-/// Format an HTTP date (RFC 1123, GMT). Empty for a year after 9999, which
-/// has no HTTP date.
-pub fn http_date(t: SystemTime) -> String {
-    date::format_http_date(t).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -227,7 +221,6 @@ mod tests {
         assert!(parse_iso8601("2026-11-24T12:34:56.Z").is_none());
         let h = parse_http_date("Tue, 24 Nov 2026 17:27:28 GMT").unwrap();
         assert_eq!(iso8601(h), "2026-11-24T17:27:28Z");
-        assert_eq!(http_date(h), "Tue, 24 Nov 2026 17:27:28 GMT");
     }
 
     /// F-fuzz-001: a UTC offset whose byte length matches a valid form but

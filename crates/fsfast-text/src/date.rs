@@ -6,6 +6,11 @@ use crate::ascii_string;
 
 const SECS_PER_DAY: i64 = 86_400;
 
+/// 0001-01-01T00:00:00Z to 9999-12-31T23:59:59Z, in seconds since the epoch.
+/// A parsed date outside them is refused: the times go to Python, whose
+/// `datetime` has no others.
+const PARSED_SECS: std::ops::RangeInclusive<i64> = -62_135_596_800..=253_402_300_799;
+
 /// Monday first.
 const DAY_NAMES: [&str; 7] = [
     "Monday",
@@ -32,8 +37,9 @@ const MONTHS: [[u8; 3]; 12] = [
 ///
 /// `now` is asked only for the second form, whose year has two digits: a
 /// date more than 50 years after it is one of the past. `None` for anything
-/// that is no date, and for one the system's [`SystemTime`] cannot hold
-/// (before 1601 on Windows).
+/// that is no date, for an instant outside the years 1 to 9999 (year 0, and
+/// the leap second at the end of 9999), and for one the system's
+/// [`SystemTime`] cannot hold (before 1601 on Windows).
 #[rustfmt::skip] // One line per layout; rustfmt would write one per octet.
 pub fn parse_http_date(text: &str, now: impl FnOnce() -> SystemTime) -> Option<SystemTime> {
     let (weekday, date, seconds) = match *text.as_bytes() {
@@ -81,7 +87,11 @@ pub fn parse_http_date(text: &str, now: impl FnOnce() -> SystemTime) -> Option<S
     if weekday_of(days) != weekday {
         return None;
     }
-    from_unix(days.checked_mul(SECS_PER_DAY)?.checked_add(seconds)?)
+    let secs = days.checked_mul(SECS_PER_DAY)?.checked_add(seconds)?;
+    if !PARSED_SECS.contains(&secs) {
+        return None;
+    }
+    from_unix(secs)
 }
 
 /// Formats an instant as an IMF-fixdate, `Sun, 06 Nov 1994 08:49:37 GMT`,

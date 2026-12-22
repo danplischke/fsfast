@@ -42,7 +42,7 @@ fn the_three_forms_are_the_same_instant() {
     }
 }
 
-// spec: RFC9110:5.6.7:2 RFC9110:5.6.7:6 RFC9110:5.6.7:30 RFC9110:6.6.1:1 RFC9110:6.6.1:2 RFC9110:8.8.2:2
+// spec: RFC9110:5.6.7:2 RFC9110:5.6.7:6 RFC9110:5.6.7:30 RFC9110:6.6.1:2 RFC9110:8.8.2:2
 // RFC 9110, 5.6.7, 6.6.1 and 8.8.2: dates are generated as IMF-fixdate,
 // with the four spaces of its grammar and no others. The examples of the
 // Date and Last-Modified fields.
@@ -83,14 +83,20 @@ fn years_have_four_digits() {
         (-1, "Wed, 31 Dec 1969 23:59:59 GMT"),
         (-2_203_977_600, "Wed, 28 Feb 1900 00:00:00 GMT"),
         (-62_135_596_800, "Mon, 01 Jan 0001 00:00:00 GMT"),
-        // Year 0 of the proleptic calendar is a leap year of 366 days.
-        (-62_167_219_200, "Sat, 01 Jan 0000 00:00:00 GMT"),
     ] {
         // `None` where the system cannot hold the instant (`at`).
         assert_eq!(parse(text), at(secs), "{text}");
         if let Some(t) = at(secs) {
             assert_eq!(format_http_date(t).unwrap(), text);
         }
+    }
+    // Year 0 of the proleptic calendar, a leap year of 366 days, has a text
+    // but is not read (`results_are_within_the_years_1_to_9999`).
+    if let Some(t) = at(-62_167_219_200) {
+        assert_eq!(
+            format_http_date(t).unwrap(),
+            "Sat, 01 Jan 0000 00:00:00 GMT"
+        );
     }
     assert_eq!(format_http_date(at(253_402_300_800).unwrap()), None);
     if let Some(t) = at(-62_167_219_201) {
@@ -102,6 +108,36 @@ fn years_have_four_digits() {
     for year in ["994", "19944", "+994", " 994", "199x", ""] {
         refused(&format!("Sun, 06 Nov {year} 08:49:37 GMT"));
         refused(&format!("Sun Nov  6 08:49:37 {year}"));
+    }
+}
+
+// spec: none
+// Ours: every parsed time reaches Python, whose datetime has the years 1 to
+// 9999, so a date that means an instant outside them is no date.
+#[test]
+fn results_are_within_the_years_1_to_9999() {
+    for text in [
+        "Sat, 01 Jan 0000 00:00:00 GMT",
+        "Sun, 31 Dec 0000 23:59:59 GMT",
+        "Saturday, 01-Jan-00 00:00:00 GMT",
+        // The leap second at the end of 9999 is the first instant of 10000.
+        "Fri, 31 Dec 9999 23:59:60 GMT",
+        "Fri Dec 31 23:59:60 9999",
+    ] {
+        // The current time matters for the two-digit year only: year 0.
+        let t = parse_http_date(text, || at(-62_150_000_000).unwrap_or(UNIX_EPOCH));
+        if text.contains('-') && at(-62_150_000_000).is_none() {
+            continue; // Windows cannot hold such a current time.
+        }
+        assert_eq!(t, None, "{text}");
+    }
+    for (text, secs) in [
+        ("Mon, 01 Jan 0001 00:00:00 GMT", -62_135_596_800),
+        ("Sun, 31 Dec 0000 23:59:60 GMT", -62_135_596_800),
+        ("Fri, 31 Dec 9999 23:59:59 GMT", 253_402_300_799),
+        ("Fri Dec 31 23:59:59 9999", 253_402_300_799),
+    ] {
+        assert_eq!(parse(text), at(secs), "{text}");
     }
 }
 

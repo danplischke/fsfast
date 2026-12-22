@@ -1,4 +1,6 @@
-//! Speed against the replaced crates. Not a gate (timings are noise on a
+//! Speed against the replaced crates, and for base64 also against the SIMD
+//! engine of the `base64` crate, the strongest competitor (its `STANDARD`
+//! engine is scalar). Not a gate (timings are noise on a
 //! shared machine): run it by hand and quote the output with machine, load
 //! and number of runs.
 //!
@@ -17,6 +19,34 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use fsfast_text::{base64 as text64, date, hex as text_hex, percent};
 
 const RUNS: usize = 15;
+
+/// The `base64` crate's engine that picks AVX2 or NEON at run time.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+fn against_simd(name: &str, iters: u32, data: &[u8], text: &str) {
+    let simd = base64::engine::Simd::standard(base64::engine::general_purpose::PAD);
+    compare(
+        &format!("base64 encode {name} vs SIMD"),
+        iters,
+        || drop(black_box(text64::STANDARD.encode(black_box(data)))),
+        || drop(black_box(simd.encode(black_box(data)))),
+    );
+    compare(
+        &format!("base64 decode {name} vs SIMD"),
+        iters,
+        || drop(black_box(text64::STANDARD.decode(black_box(text)))),
+        || drop(black_box(simd.decode(black_box(text)))),
+    );
+}
+
+/// The crate has no SIMD engine for this target.
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+fn against_simd(_: &str, _: u32, _: &[u8], _: &str) {}
 
 /// Alternating runs of the two closures, `iters` calls each; prints the
 /// medians per call.
@@ -75,6 +105,7 @@ fn against_the_replaced_crates() {
             || drop(black_box(text64::STANDARD.decode(black_box(&text)))),
             || drop(black_box(OLD64.decode(black_box(&text)))),
         );
+        against_simd(name, iters, data, &text);
     }
     let digest = &big[..32];
     let digits = hex::encode(digest);

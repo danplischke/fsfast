@@ -149,11 +149,16 @@ fn old_date(text: &str) -> Option<SystemTime> {
 /// * second 60: the old crate refuses it, we give the following instant;
 /// * years before 1970: the old crate refuses them;
 /// * two-digit years: the old crate has a fixed pivot (70 to 99 are 19xx),
-///   we have the 50 years of the RFC. In 2026 that differs for 70 to 76;
+///   we have the 50 years of the RFC. In 2026 that differs for 70 to 76,
+///   where `fifty_year_rule` says what is expected;
 /// * the old crate (1.0.3) does not look at the character between date and
 ///   time of an RFC 850 date; it has to be a space.
 fn same_date(text: &str) {
     let ours = parse_http_date(text.trim(), || UNIX_EPOCH + NOW);
+    if let Some(expected) = fifty_year_rule(text.trim()) {
+        assert_eq!(ours, expected, "{text:?}");
+        return;
+    }
     let old = old_date(text);
     if ours == old {
         return;
@@ -169,13 +174,49 @@ fn same_date(text: &str) {
     }
     if let Some((_, date)) = text.split_once(", ")
         && let [_, _, b'-', _, _, _, b'-', y1, y2, separator, ..] = date.as_bytes()
+        && y1.is_ascii_digit()
+        && y2.is_ascii_digit()
+        && *separator != b' '
+        && ours.is_none()
     {
-        let year = (y1 - b'0') * 10 + (y2 - b'0');
-        if (70..=76).contains(&year) || (*separator != b' ' && ours.is_none()) {
-            return;
-        }
+        return;
     }
     panic!("{text:?}: ours {ours:?}, httpdate {old:?}");
+}
+
+/// What an RFC 850 date of the years 70 to 76 means on 2026-06-01: the year
+/// 20yy up to 1 June 2076 00:00:00, which is 50 years ahead, and 19yy from
+/// then on. The instant is the old crate's reading of the IMF-fixdate of that
+/// year, so the day name has to be that of the year chosen. `None` when
+/// `text` is not such a date.
+fn fifty_year_rule(text: &str) -> Option<Option<SystemTime>> {
+    let (name, rest) = text.split_once(", ")?;
+    if !LONG_DAYS.contains(&name)
+        || rest.len() != 22
+        || !rest.is_ascii()
+        || &rest[2..3] != "-"
+        || &rest[6..7] != "-"
+        || &rest[9..10] != " "
+        || &rest[18..] != " GMT"
+    {
+        return None;
+    }
+    let (day, month, time) = (&rest[..2], &rest[3..6], &rest[10..18]);
+    let year: u32 = rest[7..9].parse().ok()?;
+    if !(70..=76).contains(&year) || !rest[7..9].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let month_number = "JanFebMarAprMayJunJulAugSepOctNovDec".find(month)? / 3 + 1;
+    let ahead = (year, month_number, day, time) > (76, 6, "01", "00:00:00");
+    let century = if ahead { 19 } else { 20 };
+    let leap = time.ends_with(":60");
+    let time = if leap {
+        time.replacen(":60", ":59", 1)
+    } else {
+        time.to_owned()
+    };
+    let fixdate = format!("{}, {day} {month} {century}{year} {time} GMT", &name[..3]);
+    Some(old_date(&fixdate).map(|t| t + Duration::from_secs(u64::from(leap))))
 }
 
 const SHORT_DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];

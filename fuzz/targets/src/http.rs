@@ -161,7 +161,7 @@ pub fn http_headers(data: &[u8]) {
             "{with_frac}"
         );
         assert_eq!(fsfast_azure::time::iso8601(t), iso);
-        let http = fsfast_s3::encode::http_date(t);
+        let http = fsfast_text::date::format_http_date(t).unwrap_or_default();
         assert_eq!(fsfast_s3::encode::parse_http_date(&http), Some(t), "{http}");
         let amz = fsfast_s3::encode::amz_date(t);
         assert_eq!(amz.len(), 16, "{amz}");

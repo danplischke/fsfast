@@ -33,8 +33,11 @@
     channel window buffered per connection.
 - **HTTP dates follow RFC 9110 more closely** (`Last-Modified`,
   `Retry-After`, dates in S3 parameters): dates before 1970 and leap seconds
-  are read, a two-digit year is at most 50 years ahead, and an S3 parameter
-  with a date after the year 9999 is an error instead of a panic.
+  are read, a two-digit year is at most 50 years ahead (so an RFC 850 date
+  whose weekday does not fit the century this gives is refused), a date
+  outside the years 1 to 9999 is no date, and an S3 timestamp parameter that
+  is after the year 9999, or a number that is negative or not finite, is an
+  error instead of a panic, a five-digit year or 1970.
 
 ### Added
 

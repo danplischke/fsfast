@@ -1054,6 +1054,9 @@ planned in the rows of RFC 9110, 5.6.7:
 - Years before 1970 are read and written; reading refused them and writing
   panicked. Writing a year after 9999 also panicked: an S3 parameter with
   such a date is now an error.
+- Reading gives years 1 to 9999 only, as httpdate did at the upper end:
+  year 0 and the leap second that ends 9999 are refused, because the times
+  go to Python.
 - A two-digit year (the obsolete RFC 850 form) follows the 50-year rule of
   the RFC instead of a fixed pivot at 70. In 2026 that changes the years 70
   to 76. `Thursday, 01-Jan-70`, which a server might send for a file
@@ -1072,4 +1075,6 @@ wipes its output, and Azure's own `quote`/`unquote`, which never used the
 crate.
 
 Measured against the old crates: `docs/BENCHMARKS.md`, "Text codecs". Base64
-of 16 and 32 bytes is the only case that is slower, by 2 to 15 ns a call.
+of 16 and 32 bytes is slower, by 6 to 23 ns a call, and decoding 1 MiB
+takes 1.9 times as long as the `base64` crate's SIMD engine, which we did
+not use and never pass inputs of that size.
