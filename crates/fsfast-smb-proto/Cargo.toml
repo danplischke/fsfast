@@ -10,7 +10,6 @@ repository.workspace = true
 [dependencies]
 fsfast-core.workspace = true
 bytes.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
 bitflags = "2.6"
 # Crypto (RustCrypto; AES uses AES-NI / ARMv8 crypto extensions at runtime).
