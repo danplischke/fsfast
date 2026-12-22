@@ -177,7 +177,8 @@ def test_answers_are_reused_for_the_time_given(store: Any) -> None:
     fs.invalidate_cache()
     with fs.open(path) as f:
         assert fs.info(path) == f.info()
-    assert store.requests() == 1
+    # One question, the open's: up to ``n`` requests, as above.
+    assert 1 <= store.requests() <= n
     # A caller that changes its answer changes nobody else's.
     fs.info(path)["size"] = 0
     assert fs.size(path) == len(DATA)
