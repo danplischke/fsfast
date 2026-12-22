@@ -143,7 +143,7 @@ impl Default for SshdOptions {
 /// in `client_key`.
 pub struct Sshd {
     pub port: u16,
-    pub dir: TempDir,
+    pub dir: std::sync::Arc<TempDir>,
     child: Child,
 }
 
@@ -173,62 +173,82 @@ impl Sshd {
         keygen(&client_key, "ed25519", None);
         std::fs::copy(dir.0.join("client_key.pub"), dir.0.join("authorized_keys")).unwrap();
 
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut config = format!(
-            "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nPidFile {}\nUsePAM no\n\
-             StrictModes no\nAuthorizedKeysFile {}\nPubkeyAuthentication yes\n\
-             PasswordAuthentication no\nKbdInteractiveAuthentication no\nLogLevel DEBUG1\n\
-             MaxStartups 100\nSubsystem sftp internal-sftp\n",
-            host_key.display(),
-            dir.0.join("pid").display(),
-            dir.0.join("authorized_keys").display(),
-        );
-        let mut option = |name: &str, value: &Option<String>| {
-            if let Some(value) = value {
-                config.push_str(&format!("{name} {value}\n"));
-            }
-        };
-        option("KexAlgorithms", &options.kex);
-        option("Ciphers", &options.ciphers);
-        option("MACs", &options.macs);
-        option("HostKeyAlgorithms", &options.host_key_algorithms);
-        option("RekeyLimit", &options.rekey_limit.map(str::to_owned));
-        config.push_str(&options.extra);
-        config.push_str(if options.compression {
-            "Compression yes\n"
-        } else {
-            "Compression no\n"
-        });
-        let config_path = dir.0.join("sshd_config");
-        std::fs::write(&config_path, config).unwrap();
-        let log = std::fs::File::create(dir.0.join("sshd.log")).unwrap();
-        let child = Command::new(SSHD)
-            .args(["-D", "-e", "-f"])
-            .arg(&config_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn();
-        let Ok(child) = child else {
-            eprintln!("skipped: {SSHD} could not be started");
-            return None;
-        };
-        let mut sshd = Self { port, dir, child };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return Some(sshd);
-            }
-            if sshd.child.try_wait().unwrap().is_some() || Instant::now() > deadline {
-                eprintln!("skipped: sshd did not start as this user: {}", sshd.log());
+        // The port is free when we ask and is not ours until sshd binds it:
+        // tests run in parallel and Linux hands a just-released port to the
+        // next caller, so two servers can be given the same one. The loser
+        // exits ("Address already in use") while a connection to the port
+        // still succeeds, against the other test's server. So readiness is
+        // this server's own log line, and a server that exits is started
+        // again on another port.
+        let dir = std::sync::Arc::new(dir);
+        for _attempt in 0..8 {
+            let port = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let mut config = format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nPidFile {}\nUsePAM no\n\
+                 StrictModes no\nAuthorizedKeysFile {}\nPubkeyAuthentication yes\n\
+                 PasswordAuthentication no\nKbdInteractiveAuthentication no\nLogLevel DEBUG1\n\
+                 MaxStartups 100\nSubsystem sftp internal-sftp\n",
+                host_key.display(),
+                dir.0.join("pid").display(),
+                dir.0.join("authorized_keys").display(),
+            );
+            let mut option = |name: &str, value: &Option<String>| {
+                if let Some(value) = value {
+                    config.push_str(&format!("{name} {value}\n"));
+                }
+            };
+            option("KexAlgorithms", &options.kex);
+            option("Ciphers", &options.ciphers);
+            option("MACs", &options.macs);
+            option("HostKeyAlgorithms", &options.host_key_algorithms);
+            option("RekeyLimit", &options.rekey_limit.map(str::to_owned));
+            config.push_str(&options.extra);
+            config.push_str(if options.compression {
+                "Compression yes\n"
+            } else {
+                "Compression no\n"
+            });
+            let config_path = dir.0.join("sshd_config");
+            std::fs::write(&config_path, config).unwrap();
+            let log = std::fs::File::create(dir.0.join("sshd.log")).unwrap();
+            let child = Command::new(SSHD)
+                .args(["-D", "-e", "-f"])
+                .arg(&config_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(log)
+                .spawn();
+            let Ok(child) = child else {
+                eprintln!("skipped: {SSHD} could not be started");
                 return None;
+            };
+            let mut sshd = Self {
+                port,
+                dir: dir.clone(),
+                child,
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if sshd.log().contains("Server listening on") {
+                    return Some(sshd);
+                }
+                if sshd.child.try_wait().unwrap().is_some() {
+                    // Lost the port to another server: try the next one.
+                    break;
+                }
+                if Instant::now() > deadline {
+                    eprintln!("skipped: sshd did not start as this user: {}", sshd.log());
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
+        eprintln!("skipped: sshd found no free port in eight attempts");
+        None
     }
 
     pub fn log(&self) -> String {
