@@ -44,6 +44,9 @@ run_one() {
     mkdir -p "$work" "$art" "fuzz/corpus/$t"
     # -rss_limit_mb / -malloc_limit_mb: an attacker-sized allocation is a
     # crash, not a slowdown. -timeout: a single input taking > 10 s is a hang.
+    # -max_len: 16 KiB is enough for every parser; deflate_roundtrip, whose
+    # encoder needs more than 64 KiB to slide its buffer, expands its input
+    # itself (fuzz/targets/src/deflate.rs, `expand`).
     # shellcheck disable=SC2086 # FUZZ_EXTRA_ARGS is a list of flags.
     "$bindir/$t" "$work" "fuzz/corpus/$t" \
         -max_total_time="$secs" -timeout=10 -rss_limit_mb=2048 -malloc_limit_mb=1024 \

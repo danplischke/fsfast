@@ -3,7 +3,9 @@
 //! Supported: `Host` blocks (patterns with `*`/`?` wildcards and `!`
 //! negation, matched case-insensitively against the alias as given),
 //! `Match` with the `all`, `host`, `originalhost`, `user` and `localuser`
-//! criteria (other criteria never match), `Include` (globs in the last path
+//! criteria (`canonical` and `final` are false; a line with any other
+//! criterion, such as `exec` or `tagged`, never matches, also when that
+//! criterion is negated), `Include` (globs in the last path
 //! component, relative to `~/.ssh` or `/etc/ssh`, conditional on the
 //! enclosing block), and the keywords listed on [`HostConfig`]. As in
 //! OpenSSH the first value obtained for a keyword wins, except for
@@ -220,19 +222,26 @@ impl Resolver<'_> {
         out
     }
 
+    /// Whether a `Match` line holds. A criterion that cannot be evaluated
+    /// here (`exec`, which would run a command; `tagged`, `localnetwork`,
+    /// `version`, `command`, `sessiontype`; a name we do not know) makes
+    /// the **whole line** false, negated or not: `Match !exec ...` must
+    /// not turn "cannot tell" into "applies to every host".
     fn match_matches(&self, args: &[String]) -> bool {
         let mut i = 0;
         let mut result = true;
-        while i < args.len() {
-            let (neg, crit) = match args[i].strip_prefix('!') {
+        while let Some(arg) = args.get(i) {
+            let (neg, crit) = match arg.strip_prefix('!') {
                 Some(c) => (true, c.to_ascii_lowercase()),
-                None => (false, args[i].to_ascii_lowercase()),
+                None => (false, arg.to_ascii_lowercase()),
             };
             i += 1;
             let hit = match crit.as_str() {
                 "all" => true,
-                "canonical" | "final" | "localnetwork" => false,
-                "host" | "originalhost" | "user" | "localuser" | "exec" | "tagged" => {
+                // True only in the second pass that OpenSSH makes after
+                // canonicalising the host name, which is not made here.
+                "canonical" | "final" => false,
+                "host" | "originalhost" | "user" | "localuser" => {
                     let Some(arg) = args.get(i) else {
                         return false;
                     };
@@ -253,17 +262,15 @@ impl Resolver<'_> {
                                 .unwrap_or(&self.ctx.local_user);
                             pattern_list_matches(u, &pats, false)
                         }
-                        "localuser" => pattern_list_matches(&self.ctx.local_user, &pats, false),
-                        // `exec` would run a command; `tagged` needs `Tag`.
-                        _ => {
-                            tracing::debug!("ssh config: Match {crit} is not supported");
-                            false
-                        }
+                        _ => pattern_list_matches(&self.ctx.local_user, &pats, false),
                     }
                 }
                 other => {
-                    tracing::debug!("ssh config: unknown Match criterion {other:?}");
-                    false
+                    tracing::debug!(
+                        "ssh config: Match criterion {other:?} is not supported; the Match \
+                         line does not apply"
+                    );
+                    return false;
                 }
             };
             result &= hit != neg;
@@ -571,6 +578,44 @@ Host *
         assert_eq!(resolve_str("ab", text, &c).unwrap().port, Some(2));
         let text = "Match exec \"true\"\n Port 1\nMatch !localuser me\n Port 3\n";
         assert_eq!(resolve_str("h", text, &ctx()).unwrap().port, None);
+    }
+
+    // spec: none
+    // Security review 2026-12-22, finding 10; ssh_config(5), "Match": a
+    // criterion we cannot evaluate (`exec` would run a command, `tagged`
+    // needs `Tag`, a criterion of a newer OpenSSH) makes the whole line
+    // false, negated or not: `Match !exec ...` must not apply its block
+    // to every host.
+    #[test]
+    fn a_match_line_with_a_criterion_that_is_not_supported_never_matches() {
+        for line in [
+            "Match !exec \"false\"",
+            "Match !tagged prod",
+            "Match !localnetwork 10.0.0.0/8",
+            "Match !version OpenSSH_9*",
+            "Match !sessiontype shell",
+            "Match !command *",
+            "Match !frobnicate",
+            "Match all !exec \"false\"",
+            "Match host * !tagged prod",
+            "Match !exec \"false\" host *",
+            "Match exec \"true\"",
+            "Match tagged prod",
+            "Match localnetwork 10.0.0.0/8",
+            "Match frobnicate",
+        ] {
+            let text = format!("{line}\n Port 1\nMatch all\n Port 2\n");
+            assert_eq!(
+                resolve_str("h", &text, &ctx()).unwrap().port,
+                Some(2),
+                "{line}"
+            );
+        }
+        // The criteria that are evaluated keep their negation.
+        let text = "Match !host other\n Port 1\nMatch all\n Port 2\n";
+        assert_eq!(resolve_str("h", text, &ctx()).unwrap().port, Some(1));
+        let text = "Match !canonical !final !localuser you\n Port 1\n";
+        assert_eq!(resolve_str("h", text, &ctx()).unwrap().port, Some(1));
     }
 
     #[test]

@@ -939,8 +939,11 @@ async fn throttle_during_slow_start_turns_growth_additive() {
     assert!(!limiter.in_slow_start(), "the 503 ended slow start");
     let after = c.host_limit(&host);
     // Halved from at most the maximum of 64 (the 503 can come late in a
-    // wave the limit grew through).
-    assert!(after <= 32, "limit {after} after the first 503");
+    // wave the limit grew through), so at most 32; and at most one
+    // additive step on top: the rest of that wave is at most 63
+    // successes, a step from 32 takes 32 of them and the next would
+    // take 33 more.
+    assert!(after <= 33, "limit {after} after the first 503");
     let throttles = st.counters.lock()["congest-503"];
     // Additive now: 4 more waves (256 requests) add a few at most, and
     // any further 503 halves again.

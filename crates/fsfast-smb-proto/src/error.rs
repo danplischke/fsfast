@@ -6,6 +6,8 @@
 //! and converts into [`fsfast_core::Error`] with the most precise
 //! [`ErrorKind`].
 
+use std::fmt;
+
 use fsfast_core::{Detail, Error, ErrorKind};
 
 use crate::header::Command;
@@ -16,11 +18,10 @@ pub type Result<T, E = ProtoError> = std::result::Result<T, E>;
 
 /// An error produced while encoding, decoding, authenticating or applying
 /// SMB cryptography.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProtoError {
     /// The input ended before a complete structure could be read.
-    #[error("truncated {what}: need {need} bytes, have {have}")]
     Truncated {
         /// The structure being decoded.
         what: &'static str,
@@ -31,7 +32,6 @@ pub enum ProtoError {
     },
     /// A structure is internally inconsistent (bad offsets, wrong structure
     /// size, wrong signature bytes, ...).
-    #[error("malformed {what}: {reason}")]
     Malformed {
         /// The structure being decoded.
         what: &'static str,
@@ -39,7 +39,6 @@ pub enum ProtoError {
         reason: &'static str,
     },
     /// A message body was decoded as the wrong command.
-    #[error("unexpected command: expected {expected:?}, got {actual:?}")]
     UnexpectedCommand {
         /// Command of the requested body type.
         expected: Command,
@@ -47,20 +46,16 @@ pub enum ProtoError {
         actual: Command,
     },
     /// A UTF-16LE string contained unpaired surrogates or had odd length.
-    #[error("invalid UTF-16LE string in {what}")]
     InvalidUtf16 {
         /// The field being decoded.
         what: &'static str,
     },
     /// A message signature did not verify.
-    #[error("SMB2 message signature verification failed")]
     BadSignature,
     /// An encrypted message failed authentication (wrong key, corrupted or
     /// forged message).
-    #[error("SMB3 decryption failed: authentication tag mismatch")]
     DecryptFailed,
     /// A frame announced a length above the configured limit.
-    #[error("frame of {len} bytes exceeds the limit of {max} bytes")]
     FrameTooLarge {
         /// Announced length.
         len: usize,
@@ -68,7 +63,6 @@ pub enum ProtoError {
         max: usize,
     },
     /// A caller-provided output buffer is too small.
-    #[error("output buffer too small: need {need} bytes, have {have}")]
     BufferTooSmall {
         /// Bytes required.
         need: usize,
@@ -77,18 +71,46 @@ pub enum ProtoError {
     },
     /// The caller passed a value the protocol cannot express (e.g. a name
     /// longer than 65535 bytes).
-    #[error("invalid input: {0}")]
     InvalidInput(&'static str),
     /// Authentication failed or the peer sent an unusable token.
-    #[error("authentication failed: {0}")]
     Auth(String),
     /// A feature the codec does not implement (e.g. a compression algorithm).
-    #[error("unsupported: {0}")]
     Unsupported(&'static str),
     /// The server answered with an error status.
-    #[error("server returned {0}")]
     Status(NtStatus),
 }
+
+impl fmt::Display for ProtoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated { what, need, have } => {
+                write!(f, "truncated {what}: need {need} bytes, have {have}")
+            }
+            Self::Malformed { what, reason } => write!(f, "malformed {what}: {reason}"),
+            Self::UnexpectedCommand { expected, actual } => write!(
+                f,
+                "unexpected command: expected {expected:?}, got {actual:?}"
+            ),
+            Self::InvalidUtf16 { what } => write!(f, "invalid UTF-16LE string in {what}"),
+            Self::BadSignature => f.write_str("SMB2 message signature verification failed"),
+            Self::DecryptFailed => {
+                f.write_str("SMB3 decryption failed: authentication tag mismatch")
+            }
+            Self::FrameTooLarge { len, max } => {
+                write!(f, "frame of {len} bytes exceeds the limit of {max} bytes")
+            }
+            Self::BufferTooSmall { need, have } => {
+                write!(f, "output buffer too small: need {need} bytes, have {have}")
+            }
+            Self::InvalidInput(value) => write!(f, "invalid input: {value}"),
+            Self::Auth(value) => write!(f, "authentication failed: {value}"),
+            Self::Unsupported(value) => write!(f, "unsupported: {value}"),
+            Self::Status(value) => write!(f, "server returned {value}"),
+        }
+    }
+}
+
+impl std::error::Error for ProtoError {}
 
 impl ProtoError {
     pub(crate) fn malformed(what: &'static str, reason: &'static str) -> Self {

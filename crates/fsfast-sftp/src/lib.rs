@@ -5,7 +5,8 @@
 //! `storage_options`, the same paths, the same `info()` keys and the same
 //! directory semantics, on a native client built for throughput:
 //!
-//! * **SSH transport: russh** (client only), AEAD ciphers preferred
+//! * **SSH transport: `fsfast-ssh`**, fsfast's own client (one task per
+//!   connection owns the socket), AEAD ciphers preferred
 //!   (`aes128-gcm@openssh.com`, `aes256-gcm@openssh.com`,
 //!   `chacha20-poly1305@openssh.com`, all through aws-lc), a 64 MiB channel
 //!   window and 64 KiB packets so the window never throttles a pipelined
@@ -43,8 +44,8 @@
 //! `transport_factory` and `auth_strategy` (Python objects) are rejected
 //! when set. fsfast extensions: `known_hosts`, `ssh_config`,
 //! `connections`, `max_inflight`, `read_chunk_size`, `write_chunk_size`,
-//! `request_timeout`, `keepalive_interval`, `fsync_on_close`. See
-//! [`SftpConfig`].
+//! `request_timeout`, `keepalive_interval`, `fsync_on_close`,
+//! `allow_ssh_rsa_sha1`. See [`SftpConfig`].
 //!
 //! Authentication follows paramiko's order (key, key files, agent,
 //! `~/.ssh/id_*`, password, keyboard-interactive with the password); see
@@ -56,13 +57,64 @@
 //! `ProxyJump`/`ProxyCommand` makes the connection fail with
 //! `Unsupported` rather than bypass the jump host.
 //!
+//! # Keys and algorithms
+//!
+//! What the SSH client (`fsfast-ssh`) does not do, by decision:
+//!
+//! * RSA keys sign with `rsa-sha2-512` or `rsa-sha2-256`, and the
+//!   server's RSA host key is accepted with those signatures. `ssh-rsa`,
+//!   RSA signatures with **SHA-1**, is neither made nor accepted by
+//!   default: SHA-1 is weak (chosen-prefix collisions have been computed),
+//!   RFC 8332 replaced the algorithm and OpenSSH has refused it by default
+//!   since 8.8. paramiko, the reference, still offers it. A server that
+//!   has nothing else for RSA (OpenSSH before 7.2, some appliances) fails
+//!   with an error that names the option **`allow_ssh_rsa_sha1`**
+//!   (fsfast extension, default `False`; the reference has no such
+//!   option). With `allow_ssh_rsa_sha1=True`:
+//!   * an RSA user key (key file, `pkey` or agent) signs as `ssh-rsa`
+//!     where the server's `server-sig-algs` lists neither `rsa-sha2` name,
+//!     or, for a server that sent no such list, as a second attempt after
+//!     the server rejected the key under `rsa-sha2-512` (two of the
+//!     server's authentication attempts for that key);
+//!   * `ssh-rsa` is offered as a host key algorithm behind every SHA-2
+//!     and elliptic-curve name of the same rank (last, or last of the RSA
+//!     names where `known_hosts` has an RSA key for the host), so it is
+//!     used only with a server that has no better one the client takes.
+//!
+//!   `disabled_algorithms` still wins: `ssh-rsa` under `pubkeys` or `keys`
+//!   switches that direction off again. Prefer another key type, or a
+//!   server upgrade, to this option. The SHA-1 signature is made by
+//!   fsfast's own RSA code (aws-lc-rs has none), which takes two to three
+//!   times as long as an `rsa-sha2` signature (milliseconds, once per
+//!   connection).
+//! * Private keys in PuTTY's `.ppk` format and keys encrypted with
+//!   triple-DES are `Unsupported` with a message that names the format
+//!   (convert them with `ssh-keygen -p` or `puttygen -O private-openssh`).
+//!   DSA keys are refused. An OpenSSH key whose bcrypt key derivation asks
+//!   for more rounds than `fsfast_ssh::keys::MAX_BCRYPT_ROUNDS` is refused
+//!   instead of stalling the login.
+//! * The key exchange methods are offered in the order of
+//!   `fsfast_ssh::kex::Method::DEFAULT_ORDER` (ML-KEM hybrid and
+//!   curve25519 first); `disabled_algorithms` removes names from the
+//!   `kex`, `keys`, `ciphers`, `macs`, `compression` and `pubkeys` lists as
+//!   in paramiko.
+//! * A server that presents another host key in a later key exchange of
+//!   the same connection is disconnected.
+//! * The negotiated MAC is reported as `none` with an AEAD cipher, which
+//!   has no separate MAC.
+//!
 //! # Host keys
 //!
 //! `host_key_policy` keeps fsspec's values and default (`auto_add`), but
 //! unlike paramiko (which fsspec gives no known hosts at all) the
-//! known-hosts files are consulted, and a key that conflicts with a
-//! recorded one, or is `@revoked`, is rejected in every mode. See
-//! [`ssh::known_hosts`].
+//! known-hosts files are consulted. A key that is `@revoked` is rejected
+//! in every mode, and so is the key of a host that has keys on record
+//! (in the files, or accepted earlier by this process) when it is none of
+//! them, whatever its type: a host recorded with an Ed25519 key that
+//! presents an ECDSA key is a mismatch, not a new key (paramiko's
+//! `BadHostKeyException`). A known-hosts file that exists and cannot be
+//! read fails the connection; a line in it that cannot be parsed is
+//! skipped with a warning. See [`ssh::known_hosts`].
 //!
 //! # `info()` records
 //!
@@ -113,6 +165,7 @@ pub mod pool;
 pub mod proto;
 pub mod session;
 pub mod ssh;
+mod text;
 mod ttfb;
 
 pub use fs::{ConnectionInfo, SFTPFileSystem, SftpFileSystem};

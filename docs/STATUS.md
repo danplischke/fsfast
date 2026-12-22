@@ -244,7 +244,7 @@ ksmbd, Azure Files, macOS, NAS appliances, Kerberos-only, DFS and netem.
 
 | item | status | evidence |
 |---|---|---|
-| russh transport with AEAD ciphers, connection pool | done | `crates/fsfast-sftp/src/{ssh,pool}.rs` |
+| `fsfast-ssh` transport with AEAD ciphers, connection pool | done | `crates/fsfast-sftp/src/{ssh,pool}.rs` |
 | extensions: `limits@`, `posix-rename@`, `statvfs@`, `fsync@`, `hardlink@`, `copy-data`, `expand-path@` | done | `src/proto`, `session.rs`, `fs.rs` |
 | pipelined READ/WRITE with out-of-order reassembly | done | `handle.rs`, `tests/bench.rs` |
 | auth: password, keys (OpenSSH/PEM, encrypted), agent, keyboard-interactive | done | `ssh/auth.rs`; `tests/key_auth.rs` (runs as root in CI) |

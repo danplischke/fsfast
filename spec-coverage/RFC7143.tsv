@@ -1,0 +1,21 @@
+# id	quote	status	note
+RFC7143:13.1:1	CRC32C | 32-bit CRC |0x11edc6f41|	planned	step 1.12: the generator is 0x11edc6f41 (Castagnoli); the table fallback uses its bit-reflected form 0x82F63B78 and the hardware path the SSE4.2 crc32 and ARMv8 crc32c instructions, which implement the same polynomial. The result is 32 bits.
+RFC7143:13.1:2	The generator polynomial G(x) for this digest is given in hexadecimal notation	planned	step 1.12: 0x11edc6f41 read as coefficients, x**32 down to x**0; a unit test derives the 256-entry table from this constant instead of pasting a table.
+RFC7143:13.1:3	SHOULD be set to 0 and are included in the CRC	not-applicable	iSCSI PDU padding; our CRC covers exactly the bytes of the object (GCS), with no padding.
+RFC7143:13.1:4	The CRC MUST be calculated by a method that produces the same results as the following process	planned	step 1.12: every path (hardware, table, and `combine`) gives the same value as a bit-by-bit reference written from the steps below; the property test compares them on random inputs, lengths and split points.
+RFC7143:13.1:5	bit 7 of the lowest numbered byte is considered the most significant bit	planned	step 1.12: in this document bit 7 is the least significant bit of a byte (bit 0 is 0x80, see the flag bytes of section 11), so each byte enters low bit first: the reflected algorithm. Confirmed against the A.4 examples.
+RFC7143:13.1:6	The most significant 32 bits are complemented.	planned	step 1.12: equivalent to starting the register at 0xFFFFFFFF; the CRC of the empty input is 0.
+RFC7143:13.1:7	The polynomial is multiplied by x**32, then divided by G(x)	planned	step 1.12: the reference implementation of the test does this literally; the production code is the usual table or instruction form of the same division.
+RFC7143:13.1:8	produces a remainder R(x) of degree <= 31	planned	step 1.12: the value is a u32.
+RFC7143:13.1:9	The coefficients of R(x) are formed into a 32-bit sequence	planned	step 1.12: the register after the last byte.
+RFC7143:13.1:10	The bit sequence is complemented, and the result is the CRC	planned	step 1.12: final XOR with 0xFFFFFFFF; the incremental API keeps the uncomplemented register between updates and complements only in `finalize`.
+RFC7143:13.1:11	The x**31 coefficient is mapped to bit 7 of the lowest numbered byte of the digest	planned	step 1.12: this fixes the conventional u32 value: its little-endian bytes are the digest word as shown in A.4 ('aa 36 91 8a' is 0x8A9136AA). The function returns the u32; byte order on the wire belongs to the caller (GCS sends the big-endian bytes in base64, a `// spec: none` behaviour).
+RFC7143:13.1:12	until the x**0 coefficient is mapped to bit 0 of the highest numbered byte	planned	step 1.12: same mapping, last byte; covered by the A.4 examples compared as bytes.
+RFC7143:13.1:13	will always get the value 0x1c2d19ed as its final remainder	planned	step 1.12: residue test: for random data, running the register (without the final complement) over data followed by the 4 little-endian CRC bytes gives 0xB798B438, which is 0x1c2d19ed bit-reversed.
+RFC7143:13.1:14	This value is given here in its polynomial form	planned	step 1.12: the test states the constant as 0x1c2d19ed and bit-reverses it, so the document's number appears in the test.
+RFC7143:A.4:1	Note: All values are hexadecimal.	planned	step 1.12: the examples below are test vectors for the hardware path, the table path and `combine` (each input split at every position); the CRC line is the digest in byte order, lowest byte first.
+RFC7143:A.4:2	CRC: aa 36 91 8a	planned	step 1.12: test vector: 32 bytes of 0x00 give 0x8A9136AA.
+RFC7143:A.4:3	CRC: 43 ab a8 62	planned	step 1.12: test vector: 32 bytes of 0xFF give 0x62A8AB43.
+RFC7143:A.4:4	CRC: 4e 79 dd 46	planned	step 1.12: test vector: bytes 0x00..0x1F ascending give 0x46DD794E.
+RFC7143:A.4:5	CRC: 5c db 3f 11	planned	step 1.12: test vector: bytes 0x1F..0x00 descending give 0x113FDB5C.
+RFC7143:A.4:6	CRC: 56 3a 96 d9	planned	step 1.12: test vector: the 48-byte SCSI Read (10) command PDU listed above gives 0xD9963A56.

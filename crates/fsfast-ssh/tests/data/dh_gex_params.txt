@@ -1,0 +1,28 @@
+    DH Parameters: (2048 bit)
+    P:   
+        ff:75:4d:0c:93:f5:5d:30:f7:9f:9b:26:15:82:76:23:
+        42:14:06:e1:af:57:d5:87:d8:b8:62:15:4d:25:1b:13:
+        15:08:b6:28:9e:f8:da:cf:24:c4:16:d2:7a:dc:36:53:
+        11:51:82:b2:76:5e:03:7e:6d:69:5f:6c:74:95:61:a2:
+        65:87:67:cb:d3:28:dd:e5:e8:1f:60:4f:28:4d:63:64:
+        a0:03:94:e4:13:cc:a4:07:73:f3:d8:bc:43:5b:e8:7d:
+        95:86:68:46:74:0b:80:fb:a5:8d:0e:9b:d5:66:bc:9f:
+        c5:55:dd:f4:75:3c:a0:f8:7d:5f:1e:c5:bd:d0:15:c1:
+        09:70:81:d4:cd:7a:c3:ec:3d:d2:fc:55:f4:50:ec:87:
+        79:fe:b0:4c:47:3e:03:71:a4:99:39:20:53:b7:50:f6:
+        d8:e6:0f:61:1e:2e:53:42:cf:68:db:05:2c:bd:00:03:
+        f1:32:24:3f:5a:2a:16:db:00:a7:15:8e:ad:ff:d6:a9:
+        ce:7e:ee:6e:b0:c3:a9:1f:5b:7b:dd:52:2a:8b:0d:c3:
+        60:72:50:a7:2a:c6:a9:2c:dd:98:8c:e8:29:28:49:c4:
+        1a:dd:89:84:d6:bf:0a:0b:0e:67:8b:80:e2:8d:b0:0d:
+        01:1a:92:43:71:48:89:e0:da:d2:b9:44:82:9e:dc:57
+    G:    2 (0x2)
+    recommended-private-length: 225 bits
+-----BEGIN DH PARAMETERS-----
+MIIBDAKCAQEA/3VNDJP1XTD3n5smFYJ2I0IUBuGvV9WH2LhiFU0lGxMVCLYonvja
+zyTEFtJ63DZTEVGCsnZeA35taV9sdJVhomWHZ8vTKN3l6B9gTyhNY2SgA5TkE8yk
+B3Pz2LxDW+h9lYZoRnQLgPuljQ6b1Wa8n8VV3fR1PKD4fV8exb3QFcEJcIHUzXrD
+7D3S/FX0UOyHef6wTEc+A3GkmTkgU7dQ9tjmD2EeLlNCz2jbBSy9AAPxMiQ/WioW
+2wCnFY6t/9apzn7ubrDDqR9be91SKosNw2ByUKcqxqks3ZiM6CkoScQa3YmE1r8K
+Cw5ni4DijbANARqSQ3FIieDa0rlEgp7cVwIBAgICAOE=
+-----END DH PARAMETERS-----

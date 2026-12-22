@@ -107,13 +107,48 @@ pub fn content_length(headers: &HeaderMap) -> Option<u64> {
         .and_then(|v| parse_digits(v.trim()))
 }
 
-/// Whether the body is sent with a content coding other than `identity`, in
-/// which case `Content-Length` does not describe the representation's size
-/// (fsspec's rule in `_file_info`).
+/// Whether the body is sent with a content coding, in which case
+/// `Content-Length` does not describe the size of the content (fsspec's rule
+/// in `_file_info`).
+///
+/// `Content-Encoding` is a list (RFC 9110, 8.4): members are separated by
+/// commas, may come in several field lines, and empty members do not count.
+/// Coding names are case-insensitive (8.4.1). `identity` should not be sent
+/// and names no coding, so a list of nothing else is not coded; any other
+/// member (also one that is no valid token) is.
 pub fn has_content_coding(headers: &HeaderMap) -> bool {
-    headers
-        .get(CONTENT_ENCODING)
-        .is_some_and(|v| !matches!(v.to_str().map(str::trim), Ok("" | "identity")))
+    headers.get_all(CONTENT_ENCODING).iter().any(|line| {
+        line.as_bytes()
+            .split(|b| *b == b',')
+            .map(trim_ows)
+            .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case(b"identity"))
+    })
+}
+
+/// `bytes` without leading and trailing optional whitespace (SP and HTAB,
+/// RFC 9110, 5.6.3).
+fn trim_ows(mut bytes: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = bytes {
+        bytes = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = bytes {
+        bytes = rest;
+    }
+    bytes
+}
+
+/// Whether a `Content-Type` value names the media type of a multiple-range
+/// response: `multipart/byteranges`, or the `multipart/x-byteranges` of
+/// implementations coded to an early draft (RFC 9110, 14.6). Type and subtype
+/// are case-insensitive and end at the `;` of the first parameter (8.3.1).
+fn is_multipart_byteranges(content_type: &[u8]) -> bool {
+    let essence = content_type
+        .split(|b| *b == b';')
+        .next()
+        .map(trim_ows)
+        .unwrap_or_default();
+    essence.eq_ignore_ascii_case(b"multipart/byteranges")
+        || essence.eq_ignore_ascii_case(b"multipart/x-byteranges")
 }
 
 /// How a server answered a GET that carried a `Range` header.
@@ -143,8 +178,9 @@ pub enum RangeReply {
 
 /// Classify the response to a GET sent with `Range: requested`.
 ///
-/// A 206 must describe a single range: `multipart/byteranges` (never
-/// requested by fsfast) is a protocol error. A 206 without `Content-Range` is
+/// A 206 must describe a single range: `multipart/byteranges` or
+/// `multipart/x-byteranges` (never requested by fsfast, which sends one range
+/// per request and has no multipart reader) is a protocol error. A 206 without `Content-Range` is
 /// accepted the way fsspec does, assuming the body starts at the requested
 /// offset (impossible to place for a suffix request, which is an error).
 pub fn classify_range_response(
@@ -156,12 +192,7 @@ pub fn classify_range_response(
         206 => {
             let is_multipart = headers
                 .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| {
-                    v.trim_start()
-                        .to_ascii_lowercase()
-                        .starts_with("multipart/byteranges")
-                });
+                .is_some_and(|v| is_multipart_byteranges(v.as_bytes()));
             if is_multipart {
                 return Err(Error::protocol(
                     "server sent a multipart/byteranges response to a single-range request",
@@ -373,6 +404,146 @@ mod tests {
             RangeReply::NotSatisfiable { total: Some(0) }
         );
         assert!(classify_range_response(StatusCode::FOUND, &HeaderMap::new(), r).is_err());
+    }
+
+    fn header_lines(name: &'static str, values: &[&'static str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for v in values {
+            h.append(name, HeaderValue::from_static(v));
+        }
+        h
+    }
+
+    // spec: RFC9110:8.4:1 RFC9110:8.4:3 RFC9110:8.4.1:2 RFC9110:8.4.1.1:1
+    // RFC 9110, 8.4 "Content-Encoding": the field is a list of content
+    // codings (in one or several field lines, RFC 9110 5.3); "identity" is
+    // reserved and names no coding; 8.4.1: coding names are
+    // case-insensitive; 8.4.1.1: x-compress is a coding like compress.
+    #[test]
+    fn content_coding_is_a_case_insensitive_list() {
+        // Not coded: no field, no member, or only `identity` in any case.
+        for lines in [
+            &[][..],
+            &[""],
+            &[" "],
+            &[","],
+            &[" , ,"],
+            &["identity"],
+            &["Identity"],
+            &["IDENTITY"],
+            &[" identity "],
+            &["\tidentity\t"],
+            &["identity,"],
+            &[",identity"],
+            &["identity, identity"],
+            &["identity", "Identity"],
+            &["", "identity"],
+        ] {
+            let h = header_lines("content-encoding", lines);
+            assert!(!has_content_coding(&h), "{lines:?}");
+        }
+        // Coded: any member that is not `identity`, wherever it stands.
+        for lines in [
+            &["gzip"][..],
+            &["GZIP"],
+            &[" gzip "],
+            &["gzip,"],
+            &["gzip, identity"],
+            &["identity, gzip"],
+            &["identity,gzip"],
+            &["Identity ,\tbr"],
+            &["identity", "gzip"],
+            &["gzip", "identity"],
+            &["", "br"],
+            &["x-compress"],
+            &["compress"],
+            &["x-gzip"],
+            &["identityx"],
+            &["identity gzip"],
+        ] {
+            let h = header_lines("content-encoding", lines);
+            assert!(has_content_coding(&h), "{lines:?}");
+        }
+        // A value that is not text cannot be `identity`: coded.
+        let mut h = HeaderMap::new();
+        h.insert(CONTENT_ENCODING, HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(has_content_coding(&h));
+    }
+
+    // spec: RFC9110:8.4:4
+    // RFC 9110, 8.4: with a content coding the other metadata, here
+    // Content-Length, is about the coded form, so a 200 to a ranged GET
+    // states no size of the content; without one (identity in any spelling)
+    // Content-Length is the size.
+    #[test]
+    fn full_reply_trusts_content_length_only_without_a_coding() {
+        let r = ByteRange::Bounded { start: 10, end: 20 };
+        for (lines, total) in [
+            (&["Identity"][..], Some(40)),
+            (&["identity,"], Some(40)),
+            (&["identity", "gzip"], None),
+            (&["GZIP"], None),
+            (&["gzip, identity"], None),
+        ] {
+            let mut h = header_lines("content-encoding", lines);
+            h.insert(CONTENT_LENGTH, HeaderValue::from_static("40"));
+            assert_eq!(
+                classify_range_response(StatusCode::OK, &h, r).unwrap(),
+                RangeReply::Full { total },
+                "{lines:?}"
+            );
+        }
+    }
+
+    // spec: RFC9110:14.6:1 RFC9110:14.6:2 RFC9110:14.6:3 RFC9110:14.6:5 RFC9110:14.6:6 RFC9110:14.6:7
+    // RFC 9110, 14.6 "Media Type multipart/byteranges": several ranges come
+    // as a multipart body whose parts carry the Content-Range fields; the
+    // type is followed by a boundary parameter, quoted or not; early
+    // implementations call it multipart/x-byteranges. We ask for one range
+    // and read no multipart body, so each is a protocol error and never a
+    // range that starts at the requested offset. Media types compare
+    // case-insensitively (RFC 9110, 8.3.1).
+    #[test]
+    fn multipart_byteranges_reply_is_refused() {
+        let r = ByteRange::Bounded { start: 10, end: 20 };
+        for ct in [
+            "multipart/byteranges; boundary=THIS_STRING_SEPARATES",
+            "multipart/byteranges",
+            "multipart/byteranges;boundary=\"x\"",
+            "multipart/byteranges ; boundary=x",
+            "Multipart/ByteRanges; Boundary=x",
+            "  multipart/byteranges; boundary=x",
+            "multipart/x-byteranges; boundary=x",
+            "multipart/x-byteranges",
+            "MULTIPART/X-BYTERANGES;boundary=\"x\"",
+            "multipart/x-byteranges\t; boundary=x",
+        ] {
+            // The header section of the example in 14.6: a Content-Length
+            // and no Content-Range.
+            let h = headers(&[("content-type", ct), ("content-length", "2331785")]);
+            let e = classify_range_response(StatusCode::PARTIAL_CONTENT, &h, r).expect_err(ct);
+            assert!(e.to_string().contains("multipart"), "{ct}: {e}");
+        }
+        // Other media types, also ones that only begin alike, are a single
+        // range (here without Content-Range: taken at the requested offset).
+        for ct in [
+            "multipart/mixed; boundary=x",
+            "multipart/byterangesx",
+            "multipart/x-byteranges-2",
+            "application/octet-stream; note=multipart/byteranges",
+            "text/plain",
+        ] {
+            let h = headers(&[("content-type", ct), ("content-length", "10")]);
+            assert_eq!(
+                classify_range_response(StatusCode::PARTIAL_CONTENT, &h, r).unwrap(),
+                RangeReply::Partial {
+                    start: 10,
+                    len: Some(10),
+                    total: None
+                },
+                "{ct}"
+            );
+        }
     }
 
     #[test]

@@ -158,8 +158,15 @@ jobs:
       # Requirement rows quote the registered specification texts and every
       # `tested` row has a test that cites it (CLAUDE.md, "Specification
       # coverage").
-      - name: spec-coverage
-        run: cargo run -q -p spec-coverage --locked
+      - name: forgecheck spec check
+        run: scripts/forgecheck.sh spec check
+      # `unsafe` has a SAFETY comment; smb-proto does no I/O (forgecheck.toml).
+      - name: forgecheck lint
+        run: scripts/forgecheck.sh lint
+      # forgecheck.deps lists every dependency edge of the workspace; a new
+      # one fails here until the list is regenerated in the same change.
+      - name: forgecheck deps check
+        run: scripts/forgecheck.sh deps check
       - name: cargo test (production features, without fsfast-sim)
         run: cargo test --workspace --exclude fsfast-sim --locked
       # The simulator's own tests (feature `sim` on).

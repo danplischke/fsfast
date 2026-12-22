@@ -1,0 +1,39 @@
+[package]
+name = "fsfast-deflate"
+description = "DEFLATE (RFC 1951) in both directions with the zlib (RFC 1950) and gzip (RFC 1952) containers, for fsfast"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1.5"
+# The oracle of the differential tests (plan decision D4): our output must
+# be readable by it and its output by us.
+flate2 = "1"
+
+# The workspace lints (root Cargo.toml, [workspace.lints]), repeated here
+# with two differences:
+#
+# * `unsafe_code` is "deny" instead of "forbid". A forbidden lint cannot be
+#   allowed anywhere, and plan decision D14 allows `unsafe` in exactly one
+#   module, `src/simd.rs` (the hardware checksums), which says
+#   `#![allow(unsafe_code)]`. Everywhere else in the crate `unsafe` is still
+#   an error.
+# * `clippy::undocumented_unsafe_blocks = "deny"` is added, which the
+#   workspace does not need while it forbids `unsafe` altogether.
+#
+# Keep this table equal to the workspace's otherwise.
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+# An `unsafe` block without a `// SAFETY:` comment does not compile clean.
+undocumented_unsafe_blocks = "deny"

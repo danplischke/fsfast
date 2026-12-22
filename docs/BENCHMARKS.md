@@ -988,6 +988,142 @@ Two approaches that were measured and dropped:
   and 77 % of what it fetched was wasted, against a gate of 80 % and 20 %
   (`bench/results/similar-files/`).
 
+## Our own SSH client and deflate codec (2026-12-22)
+
+`fsfast-sftp` runs on `fsfast-ssh` instead of russh since this date, and
+`fsfast-deflate` exists next to flate2 (nothing in the wheel uses it yet
+except SSH compression). These numbers are **not** from `bench/run.py` and
+not from the 4-core VM of the rest of this page: they come from scratch
+harnesses on an Apple M1 Max (10 cores), macOS, rustc 1.100, release build
+with thin LTO and one codegen unit, while other builds were running (load
+average 3 to 30, stated per table). Loopback only: they measure CPU and
+request overhead, not a network.
+
+### SFTP end to end: fsfast on fsfast-ssh against fsfast on russh
+
+Rootless OpenSSH 10.6 `sshd` with `internal-sftp` on loopback, key
+authentication, 15 interleaved rounds per side, load average 3 to 6.
+Milliseconds, minimum / median; lower is better. `tests/bench.rs` itself
+was not run (it logs in with a password, which a rootless sshd cannot
+check); a scratch harness did the same operations with a key.
+
+| operation | on russh | on fsfast-ssh |
+|---|---|---|
+| connect + `info` | 44.0 / 47.0 | 30.5 / 34.6 |
+| write stream, 256 MiB | 229 / 239 | 208 / 226 |
+| `put_file`, 256 MiB | 195 / 219 | 188 / 211 |
+| sequential read, 256 MiB | 199 / 207 | 199 / 203 |
+| `cat_file`, 256 MiB | 176 / 185 | 176 / 185 |
+| `get_file`, 256 MiB | 169 / 187 | 168 / 184 |
+| `ls` of 1,000 entries | 429 / 455 | 417 / 455 |
+| `cat` of 1,000 files of 16 KiB | 30.2 / 35.1 | 30.8 / 33.1 |
+| write 1,000 files of 16 KiB | 159 / 175 | 139 / 168 |
+| `rm` of 1,000 files | 60.5 / 61.7 | 60.5 / 62.1 |
+| `info` of 1,000 files, 32 in flight | 9.0 / 9.5 | **9.5 / 10.7** |
+
+**Slower in one row:** a burst of 1,000 `info` calls after an idle gap is
+5 to 13 % slower (5 % at the minimum, 13 % at the median of the row
+above; 11 % at the median in an earlier run). Back to back the same burst is faster
+(5.7 against 6.1 ms mean); 32 calls after idle are equal and 200 are 4 %
+slower. A CPU profile of the client shows no hot spot; merging small
+writes and yielding before the write were tried, measured without effect
+and removed. The cause is not found (`docs/PLAN.md`, status note of
+2026-12-22).
+
+Other clients, same server, 256 MiB get / put in ms: OpenSSH `sftp`
+1,366 / 1,250, paramiko 1,269 / 1,168, asyncssh 869 / 923. asyncssh is the fastest of the three on this input;
+against it fsfast (184 / 211 ms median) is 4.7 times faster on get and 4.4
+times on put. Against OpenSSH `sftp`, the competitor `docs/PLAN.md` names,
+it is 7.4 and 5.9 times. Loopback, so this compares CPU and request
+overhead.
+
+### SSH packet layer
+
+One direction, in memory, no socket; 0 allocations per packet after the
+handshake. Throughput in MiB/s: `aes128-gcm@openssh.com` about 6,000,
+`chacha20-poly1305@openssh.com` about 930, `aes128-ctr` with
+`hmac-sha2-256` about 1,800. Against russh's ciphers on the same input:
+equal on the two AEAD ciphers, 10 to 34 % faster on CTR with HMAC-SHA-256.
+
+### Key exchange, signatures and key files
+
+Minimum of 21 runs, microseconds; lower is better.
+
+| operation | fsfast-ssh | russh's path | OpenSSL 4.1.1 |
+|---|---|---|---|
+| DH key pair, group 14 / 16 / 18 | 164 / 535 / 1,900 | 3,477 / 26,474 / 229,989 | 436 / 1,622 / 6,392 |
+| DH shared secret, group 14 / 16 / 18 | 558 / 1,831 / 6,427 | | 436 / 1,622 / 6,392 |
+| ECDH, curve25519 / P-256 / P-384 / P-521 | 29 / 47 / 177 / 270 | 51 / 250 / 841 / 591 | |
+| `mlkem768x25519-sha256` | 52 | 144 | |
+| sign, Ed25519 / P-256 / RSA-2048 | 7.9 / 19 / 519 | 31 / 105 / 2,060 | |
+| six session keys (`KeyDeriver`) | 0.74 | 0.83 | |
+| `bcrypt_pbkdf`, 16 rounds | 127,148 | 129,582 | |
+| load an OpenSSH RSA-2048 key | 146 | 3.6 (`ssh-key`) | |
+
+**Slower in two rows.** The Diffie-Hellman shared secret is 1.28 times
+slower than OpenSSL's constant-time exponentiation at 2,048 bits, falling
+to equal at 8,192 bits (OpenSSL's inner loop is assembly). Loading an
+unencrypted RSA or ECDSA key is 20 to 100 times slower than `ssh-key`,
+because aws-lc-rs validates the key at load and `ssh-key` does not; load
+plus first signature is 665 against 2,064 microseconds for RSA-2048.
+Neither is on the path of the default key exchange
+(`mlkem768x25519-sha256`, then `curve25519-sha256`).
+
+### Deflate, inflate, zlib and gzip
+
+16 MiB inputs, 9 interleaved runs, best run in MiB/s (medians within about
+3 %), load average about 30; `r` is compressed size ÷ input size. The
+zlib-rs column is from a separate run. miniz_oxide 0.9.1 is flate2's
+default backend and what the wheel used; libdeflate is the strongest real
+competitor.
+
+| row | fsfast-deflate | miniz_oxide | zlib-rs | libdeflate |
+|---|---|---|---|---|
+| text, level 1 | 260 r .303 | 204 r .354 | 314 r .376 | 252 r .280 |
+| text, level 6 | 75 r .2504 | 45.5 r .2494 | 88 r .2507 | 124 r .2511 |
+| text, level 9 | 31 r .2490 | 24 r .2485 | 49 r .2484 | 52 r .2475 |
+| log, level 1 / 6 / 9 | 461 / 155 / 75 | 392 / 74 / 45 | 477 / 140 / 89 | 432 / 208 / 73 |
+| mixed, level 1 / 6 / 9 | 356 / 100 / 67 | 291 / 33 / 17 | 222 / 94 / 28 | 226 / 152 / 86 |
+| random, level 1 / 6 | 1,161 / 61 | 280 / 50 | 110 / 62 | 143 / 104 |
+| text inflate | 530–840 | 300–400 | 680–880 | 940–1,540 |
+| log inflate | 1,000–1,220 | 700–855 | 1,270–1,390 | 2,280–2,900 |
+| SSH compress, 100 B / 1 KiB / 32 KiB | 36 / 57 / 76 | 22 / 37 / 46 | 25 / 54 / 83 | |
+| SSH decompress, 100 B / 1 KiB / 32 KiB | 320 / 345 / 676 | 36 / 146 / 345 | 410 / 338 / 704 | |
+| zlib decode of random bytes | **6,600** | 9,700 | 9,400 | |
+| gzip decode of random bytes | **2,560** | 10,200 | 6,900 | |
+
+**Update, later the same day: the two checksum rows are closed.** One
+`unsafe` module (`src/simd.rs`, plan decision D14) computes CRC-32 by
+carry-less folding and Adler-32 with NEON, and the one-call zlib and gzip
+decoders reserve their output up front (the larger part of the gap: the
+output was copied again on every doubling). Same machine and inputs, 9
+interleaved runs, load average 16 to 30, fastest / median MiB/s:
+
+| row | before | after | flate2 |
+|---|---|---|---|
+| CRC-32, 16 MiB at once | 3,645 / 3,496 | 52,373 / 50,328 | 52,423 / 50,190 (crc32fast) |
+| CRC-32, 4 KiB pieces | 3,694 / 3,505 | 50,800 / 45,262 | 51,310 / 43,617 |
+| Adler-32, 16 MiB at once | 24,035 / 23,833 | 33,859 / 33,412 | not exported |
+| gzip decode of random bytes | 2,616 / 2,564 | 23,724 / 19,897 | 9,900 / 7,633 |
+| zlib decode of random bytes | 6,770 / 6,286 | 18,462 / 17,994 | 9,588 / 9,461 |
+| gzip decode of text | 625 / 608 | 707 / 673 | 331 / 326 |
+| zlib decode of text | 723 / 700 | 736 / 719 | 347 / 342 |
+
+CRC-32 is equal to crc32fast, not ahead. The x86-64 kernels (PCLMULQDQ,
+SSSE3, AVX2) pass their tests under Rosetta 2 only: no x86 processor ran
+them and no x86 speed was measured. zlib-rs and libdeflate were not
+measured again. The paragraph below describes the state before this.
+
+Faster than miniz_oxide on every deflate, inflate and SSH row, with a
+ratio at most 1 % worse at the same level. **Slower than miniz_oxide** on
+the two container rows where the checksum is nearly all the work: flate2
+computes Adler-32 and CRC-32 with NEON and PMULL intrinsics, and calling
+those needs `unsafe`, which this crate forbids. **Slower than zlib-rs** by
+0 to 15 % at inflate, 10 to 15 % at text levels 1 and 6 and 36 % at level
+9, and **slower than libdeflate** by about 1.8 times at inflate and 1.6
+times at levels 6 and 9. What would close each gap is in `docs/PLAN.md`
+(status note of 2026-12-22).
+
 ## Method
 
 `bench/run.py` (see [bench/README.md](../bench/README.md)) runs each

@@ -551,7 +551,7 @@ impl ReadHandle for SftpReadHandle {
             .await
             .map_err(|_| Error::invalid_input("read on a closed SFTP handle"))?;
         let known = self.known_size.load(Ordering::Relaxed);
-        let t = std::time::Instant::now();
+        let t = tokio::time::Instant::now();
         let (r, ttfb) = crate::ttfb::scope(
             ReadPipeline::new(
                 &self.lease,
@@ -602,7 +602,7 @@ impl ReadHandle for SftpReadHandle {
             .await
             .map_err(|_| Error::invalid_input("read on a closed SFTP handle"))?;
         let known = self.known_size.load(Ordering::Relaxed);
-        let t = std::time::Instant::now();
+        let t = tokio::time::Instant::now();
         let (r, ttfb) = crate::ttfb::scope(
             ReadPipeline::new(
                 &self.lease,
@@ -708,7 +708,7 @@ pub struct SftpWriteHandle {
     written: u64,
     /// WRITEs awaiting their status, with their payload length and when
     /// they were sent (for [`Stats::record`]).
-    inflight: VecDeque<(PendingCall, u64, std::time::Instant)>,
+    inflight: VecDeque<(PendingCall, u64, tokio::time::Instant)>,
     error: Option<(ErrorKind, String)>,
     state: WState,
     undo: Undo,
@@ -816,7 +816,7 @@ impl SftpWriteHandle {
             let len = data.len() as u64;
             // Before the WRITE is queued, as the TTFB is: a thread that is
             // preempted in between must not make the latency the shorter one.
-            let sent = std::time::Instant::now();
+            let sent = tokio::time::Instant::now();
             let call = self
                 .lease
                 .start_call(&Request::Write {
@@ -1545,7 +1545,9 @@ mod tests {
     /// calls (fsfast-py's direct `cat_file` and guarded `cat_ranges` use the
     /// *filesystem's* batch concurrency, 64) must not multiply it. Without
     /// the shared budget 6 calls with `max_inflight=8` had 48 READs out.
-    #[tokio::test]
+    // On a paused clock (code review 2026-12-22, item C): the times are
+    // the script's, not the machine's.
+    #[tokio::test(start_paused = true)]
     async fn concurrent_read_at_calls_share_the_max_inflight_budget() {
         const SIZE: usize = 1 << 20;
         const MAX_INFLIGHT: usize = 8;
@@ -1718,7 +1720,9 @@ mod tests {
     /// the session's reader task: neither the time before the send (here
     /// 200 ms) nor a caller that collects the reply late (400 ms after
     /// sending, the reply came after 100 ms) counts.
-    #[tokio::test]
+    // On a paused clock (code review 2026-12-22, item C): the times are
+    // the script's, not the machine's.
+    #[tokio::test(start_paused = true)]
     async fn request_ttfb_runs_from_send_to_the_replys_arrival() {
         let (tx, rx, srx, stx) = pair();
         let server = delayed_server(srx, stx, Bytes::new(), |_, _| Duration::from_millis(100));
@@ -1749,7 +1753,9 @@ mod tests {
     /// arrival time (the reader task's `frame_start`): the server sends the
     /// first half of a DATA reply after 100 ms and the rest 300 ms later, so
     /// the TTFB is ~100 ms, not the ~400 ms at which the frame completes.
-    #[tokio::test]
+    // On a paused clock (code review 2026-12-22, item C): the times are
+    // the script's, not the machine's.
+    #[tokio::test(start_paused = true)]
     async fn multi_chunk_reply_ttfb_is_its_first_chunks() {
         let (tx, rx, mut srx, stx) = pair();
         let server = tokio::spawn(async move {
@@ -1804,7 +1810,9 @@ mod tests {
     /// Like F-a0-018 for SMB: WRITE statuses are reaped lazily, so a WRITE's
     /// TTFB must come from when its reply arrived, not from the reap (the
     /// server answers after 300 ms; the handle reaps 500 ms after sending).
-    #[tokio::test]
+    // On a paused clock (code review 2026-12-22, item C): the times are
+    // the script's, not the machine's.
+    #[tokio::test(start_paused = true)]
     async fn write_ttfb_is_measured_from_sending_the_write() {
         let (tx, rx, srx, stx) = pair();
         let server = delayed_server(srx, stx, Bytes::new(), |_, r| match r {
@@ -1844,7 +1852,9 @@ mod tests {
     /// A pipelined `read_at` records the TTFB of its first READ reply, not
     /// the whole pipeline: the first READ is answered after 150 ms, the
     /// others after 450 ms.
-    #[tokio::test]
+    // On a paused clock (code review 2026-12-22, item C): the times are
+    // the script's, not the machine's.
+    #[tokio::test(start_paused = true)]
     async fn read_at_ttfb_is_its_first_replys() {
         let content = Bytes::from((0..64u32 << 10).map(|i| i as u8).collect::<Vec<_>>());
         let (tx, rx, srx, stx) = pair();

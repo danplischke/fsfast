@@ -12,7 +12,8 @@
 //!   input (`*_roundtrip` targets) survive `decode(encode(v)) == v`;
 //! * **differential** where a reference is cheap: the S3 and Azure XML
 //!   parsers against each other, the three ISO 8601 parsers against each
-//!   other, the ssh_config glob matcher against a reference matcher.
+//!   other, the ssh_config glob matcher against a reference matcher, the
+//!   DEFLATE decoders against flate2.
 //!
 //! The same functions are driven by libFuzzer (`fuzz/fuzz_targets/*.rs`,
 //! nightly, `cargo fuzz`) and by a deterministic replay of the committed
@@ -21,10 +22,14 @@
 
 pub mod alloc;
 pub mod config;
+pub mod deflate;
 pub mod http;
 pub mod objstore;
 pub mod sftp;
 pub mod smb;
+pub mod ssh;
+pub mod ssh_session;
+pub mod ssh_transport;
 
 use std::path::{Path, PathBuf};
 
@@ -56,6 +61,25 @@ pub const TARGETS: &[Target] = &[
     ("s3_paths", config::s3_paths),
     ("paths", config::paths),
     ("cli_args", config::cli_args),
+    ("deflate_inflate", deflate::deflate_inflate),
+    ("deflate_zlib", deflate::deflate_zlib),
+    ("deflate_gzip", deflate::deflate_gzip),
+    ("deflate_ssh", deflate::deflate_ssh),
+    ("deflate_roundtrip", deflate::deflate_roundtrip),
+    ("ssh_private_key", ssh::ssh_private_key),
+    ("ssh_public_key", ssh::ssh_public_key),
+    ("ssh_wire", ssh::ssh_wire),
+    ("ssh_kex", ssh::ssh_kex),
+    ("ssh_kex_dh", ssh::ssh_kex_dh),
+    ("ssh_transport", ssh_transport::ssh_transport),
+    (
+        "ssh_transport_packets",
+        ssh_transport::ssh_transport_packets,
+    ),
+    ("ssh_auth", ssh_session::ssh_auth),
+    ("ssh_channel", ssh_session::ssh_channel),
+    ("ssh_agent", ssh_session::ssh_agent),
+    ("ssh_verify", ssh_session::ssh_verify),
 ];
 
 /// The entry point of target `name`.
@@ -72,6 +96,10 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     out.extend(objstore::seeds());
     out.extend(http::seeds());
     out.extend(config::seeds());
+    out.extend(deflate::seeds());
+    out.extend(ssh::seeds());
+    out.extend(ssh_transport::seeds());
+    out.extend(ssh_session::seeds());
     out
 }
 

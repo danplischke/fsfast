@@ -67,7 +67,7 @@ pub fn sftp_packet(data: &[u8]) {
             request_reencode(id, &r);
         }
         if let Ok(v) = Version::decode(Bytes::copy_from_slice(data)) {
-            let _ = v.has("limits@openssh.com");
+            let _ = v.has("limits@openssh.com", "1");
             let enc = v.encode();
             // `encode` includes the length prefix.
             assert_eq!(
@@ -439,8 +439,14 @@ pub fn known_hosts(data: &[u8]) {
         let kh = KnownHosts::parse(rest, "fuzz");
         let _ = kh.len();
         let _ = kh.algorithms_for(host, port);
-        for k in [K1, K2, EC] {
-            let key = russh::keys::parse_public_key_base64(k).unwrap();
+        for (algorithm, k) in [
+            ("ssh-ed25519", K1),
+            ("ssh-ed25519", K2),
+            ("ecdsa-sha2-nistp256", EC),
+        ] {
+            let (key, _) =
+                fsfast_ssh::keys::PublicKey::from_openssh_line(&format!("{algorithm} {k}"))
+                    .unwrap();
             let _ = kh.check(host, port, &key);
         }
         let _ = fsfast_sftp::ssh::known_hosts::lookup_name(host, port);

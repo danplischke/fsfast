@@ -2,8 +2,7 @@
 
 use fsfast_core::{FileInfo, FileType, Value};
 use fsfast_http_transport::header::{
-    ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap,
-    HeaderName,
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap, HeaderName,
 };
 use fsfast_http_transport::range::{ContentRange, has_content_coding, parse_content_range};
 use fsfast_http_transport::{Response, Url};
@@ -96,10 +95,7 @@ pub fn probe_response(resp: &Response, requested_url: &str) -> Probe {
         Some(i) => ct[..i].to_owned(),
         None => ct,
     });
-    let partial = (h
-        .get(ACCEPT_RANGES)
-        .is_some_and(|v| v.as_bytes() == b"none"))
-    .then_some(false);
+    let partial = partial_from_headers(h);
     let url = response_url(resp.url(), requested_url);
     let mut fields = Vec::new();
     for key in CHECKSUM_FIELDS {
@@ -115,6 +111,27 @@ pub fn probe_response(resp: &Response, requested_url: &str) -> Probe {
         url: Some(url),
         fields,
     }
+}
+
+/// fsspec's `partial`: `Some(false)` when the server advises against range
+/// requests, `None` otherwise (fsspec never reports `True`).
+///
+/// `Accept-Ranges` is a list of case-insensitive range units, possibly in
+/// several field lines (RFC 9110, 14.3 and 14.1). `none` refuses ranges
+/// unless `bytes` is listed as well: the field is only advice, and a ranged
+/// GET that is answered in full is still read correctly. fsspec compares the
+/// whole value with `none`; this reading agrees with it on that value and
+/// follows the RFC for the other spellings (`NONE`, `none,`).
+pub fn partial_from_headers(h: &HeaderMap) -> Option<bool> {
+    let (mut none, mut bytes) = (false, false);
+    for line in h.get_all(ACCEPT_RANGES) {
+        for unit in line.as_bytes().split(|b| *b == b',') {
+            let unit = unit.trim_ascii();
+            none |= unit.eq_ignore_ascii_case(b"none");
+            bytes |= unit.eq_ignore_ascii_case(b"bytes");
+        }
+    }
+    (none && !bytes).then_some(false)
 }
 
 /// fsspec's `info()["url"]`: aiohttp's `str(r.url)` for the final URL,
@@ -209,10 +226,10 @@ fn lower(key: &'static str) -> &'static str {
 /// there is no Content-Length at all) the total of `Content-Range`.
 pub fn size_from_headers(h: &HeaderMap) -> Option<u64> {
     if let Some(cl) = h.get(CONTENT_LENGTH) {
-        let coded = h
-            .get(CONTENT_ENCODING)
-            .is_some_and(|v| !matches!(v.as_bytes(), b"identity" | b""));
-        if coded {
+        // fsspec compares the whole value with "identity" and ""; the field
+        // is a list of case-insensitive names (RFC 9110, 8.4), which
+        // `has_content_coding` reads.
+        if has_content_coding(h) {
             return None;
         }
         return cl.to_str().ok().and_then(|s| {
@@ -367,6 +384,92 @@ mod tests {
         );
         assert_eq!(size_from_headers(&h(&[("content-length", "x")])), None);
         assert_eq!(size_from_headers(&h(&[])), None);
+    }
+
+    fn lines(name: &'static str, values: &[&'static str]) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        for v in values {
+            m.append(name, HeaderValue::from_static(v));
+        }
+        m
+    }
+
+    // spec: RFC9110:14.3:1 RFC9110:14.3:2 RFC9110:14.3:6
+    // RFC 9110, 14.3 "Accept-Ranges": the value is a list of range units
+    // (case-insensitive, RFC 9110 14.1), in one or several field lines;
+    // `none` advises against range requests, `bytes` says byte ranges are
+    // supported. An absent field says nothing, and so does a list that names
+    // neither. fsspec reports `partial: False` for the exact value `none` and
+    // never `partial: True`.
+    #[test]
+    fn accept_ranges_is_a_case_insensitive_list() {
+        for values in [
+            &["none"][..],
+            &["NONE"],
+            &["None"],
+            &[" none "],
+            &["\tnone"],
+            &["none,"],
+            &[", none"],
+            &["none, none"],
+            &["", "none"],
+            &["none", "None"],
+        ] {
+            assert_eq!(
+                partial_from_headers(&lines("accept-ranges", values)),
+                Some(false),
+                "{values:?}"
+            );
+        }
+        for values in [
+            &[][..],
+            &[""],
+            &[","],
+            &["bytes"],
+            &["BYTES"],
+            &["bytes, exampleunit"],
+            &["exampleunit"],
+            &["nonesuch"],
+            &["no ne"],
+            // Contradictory advice: byte ranges are named, so they are tried
+            // (each reply to a ranged GET is classified by its own status).
+            &["none, bytes"],
+            &["Bytes,NONE"],
+            &["none", "bytes"],
+            &["bytes", "none"],
+        ] {
+            assert_eq!(
+                partial_from_headers(&lines("accept-ranges", values)),
+                None,
+                "{values:?}"
+            );
+        }
+    }
+
+    // spec: RFC9110:8.4:1 RFC9110:8.4:3 RFC9110:8.4.1:2 RFC9110:8.6:2
+    // RFC 9110, 8.4 and 8.4.1: Content-Encoding is a list of
+    // case-insensitive coding names, and `identity` names no coding; 8.6:
+    // Content-Length is then the length of the representation. fsspec
+    // compares the whole value with "identity" and "", so it reports no size
+    // for `Identity`; the RFC decides.
+    #[test]
+    fn size_with_content_encoding_list() {
+        for (values, want) in [
+            (&["Identity"][..], Some(42)),
+            (&["IDENTITY"], Some(42)),
+            (&["identity,"], Some(42)),
+            (&[" identity , identity"], Some(42)),
+            (&[","], Some(42)),
+            (&["GZIP"], None),
+            (&["identity, gzip"], None),
+            (&["gzip, identity"], None),
+            (&["identity", "gzip"], None),
+            (&["x-gzip"], None),
+        ] {
+            let mut m = lines("content-encoding", values);
+            m.insert(CONTENT_LENGTH, HeaderValue::from_static("42"));
+            assert_eq!(size_from_headers(&m), want, "{values:?}");
+        }
     }
 
     /// Expected values: `str(yarl.URL(u).with_fragment(None).with_user(None))`

@@ -1,0 +1,20 @@
+# id	quote	status	note
+RFC8018:5.2:1	PBKDF2 applies a pseudorandom function	tested	registered for PBES2 with PBKDF2 and AES-CBC as key files use them: sections 5.2, 6.2, A.2, A.4, B.1.1 (the default PRF), B.2.5. computed by aws-lc-rs (pbkdf2::derive); src/keys/crypt.rs, pbkdf2_vectors (a vector of RFC 6070 and one made with openssl), and every encrypted PKCS#8 test key.
+RFC8018:6.2:1	which shall be PBKDF2 (Section 5.2) for this version of PKCS #5	tested	another key derivation (scrypt) is unsupported (keys_pem.rs, unsupported_pkcs8_encryption_is_named).
+RFC8018:6.2.2:1	Obtain the salt S for the operation	tested	from PBKDF2-params (keys_pem.rs, encrypted_pkcs8_keys_are_read).
+RFC8018:6.2.2:2	Obtain the iteration count c for the key derivation function	tested	as the salt; limited to MAX_PBKDF2_ITERATIONS (pbkdf2_parameters_are_limited).
+RFC8018:6.2.2:3	Obtain the key length in octets, dkLen	tested	the key length of the cipher; a keyLength field that differs is malformed (pbkdf2_parameters_are_limited).
+RFC8018:6.2.2:4	DK = KDF (P, S, c, dkLen)	tested	encrypted_pkcs8_keys_are_read.
+RFC8018:6.2.2:5	If the decryption function outputs "decryption error", then output "decryption error" and stop	tested	a padding error is reported as WrongPassphrase (keys_pem.rs, wrong_and_missing_passphrases).
+RFC8018:A.2:1	id-PBKDF2 OBJECT IDENTIFIER ::= {pkcs-5 12}	tested	encrypted_pkcs8_keys_are_read; the constant is checked against openssl's files (src/keys/pkcs.rs, object_identifiers_occur_in_real_files).
+RFC8018:A.2:2	It shall either be an octet string or an algorithm ID	tested	the octet string; the other source is unsupported (pbkdf2_parameters_are_limited).
+RFC8018:A.2:3	iterationCount INTEGER (1..MAX)	tested	zero is malformed; more than MAX_PBKDF2_ITERATIONS is unsupported (pbkdf2_parameters_are_limited).
+RFC8018:A.2:4	The maximum iteration count allowed depends on the implementation	tested	MAX_PBKDF2_ITERATIONS, 10 000 000 (pbkdf2_parameters_are_limited).
+RFC8018:A.2:5	keyLength INTEGER (1..MAX) OPTIONAL	tested	pbkdf2_parameters_are_limited.
+RFC8018:A.2:6	prf AlgorithmIdentifier {{PBKDF2-PRFs}} DEFAULT algid-hmacWithSHA1	tested	absent means HMAC-SHA-1 (openssl_pkcs8_rsa_enc_aes128_sha1 has no prf field); HMAC-SHA-256 is the other one implemented; any other is unsupported (encrypted_pkcs8_keys_are_read, pbkdf2_parameters_are_limited).
+RFC8018:A.4:1	id-PBES2 OBJECT IDENTIFIER ::= {pkcs-5 13}	tested	encrypted_pkcs8_keys_are_read; another scheme is unsupported (unsupported_pkcs8_encryption_is_named).
+RFC8018:A.4:2	PBES2-params ::= SEQUENCE { keyDerivationFunc AlgorithmIdentifier {{PBES2-KDFs}}, encryptionScheme AlgorithmIdentifier {{PBES2-Encs}} }	tested	encrypted_pkcs8_keys_are_read.
+RFC8018:A.4:3	shall consist of id-PBKDF2 (Appendix A.2)	tested	unsupported_pkcs8_encryption_is_named (scrypt).
+RFC8018:B.2.5:1	AES-CBC-Pad has a variable key length of 16, 24, or 32 octets	tested	the three key lengths: files written by ssh-keygen (AES-128) and openssl (AES-128, AES-192, AES-256), encrypted_pkcs8_keys_are_read. DES-EDE3-CBC (B.2.2) is unsupported: unsupported_pkcs8_encryption_is_named.
+RFC8018:B.2.5:2	the padding string consists of 16-(||M|| mod 16) octets each with value 16-(||M|| mod 16)	tested	removed and checked by aws-lc-rs (cbc_pkcs7); wrong padding is WrongPassphrase (wrong_and_missing_passphrases).
+RFC8018:B.2.5:3	shall have type OCTET STRING (SIZE(16))	tested	an IV of another length is malformed (pbkdf2_parameters_are_limited).

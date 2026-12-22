@@ -61,3 +61,109 @@ rfc 2389
 rfc 2428
 rfc 3659
 rfc 4217
+
+# The specifications behind docs/phases/dependencies-plan.md (our own codecs
+# and HTTP client). RFC 9112 and RFC 9113 have no page breaks, like RFC 9110.
+rfc 4648                      # base64, base64url, hex
+rfc 3986                      # URIs and percent-encoding
+rfc 1951 --indented-headings  # DEFLATE
+rfc 1952 --indented-headings  # gzip
+rfc 7143                      # CRC32C only: 13.1 (the polynomial) and A.4 (examples)
+rfc 8259                      # JSON
+rfc 3492                      # Punycode
+rfc 7617                      # Basic authentication (proxies)
+rfc 8305                      # Happy Eyeballs v2 (address fallback)
+rfc 9112                      # HTTP/1.1
+rfc 9113                      # HTTP/2
+rfc 7541                      # HPACK
+
+# The SSH transport (docs/phases/dependencies-plan.md, step 4.2).
+rfc 4250                      # assigned numbers: message numbers, reason codes
+rfc 4251                      # architecture: data types, algorithm naming
+rfc 4252                      # user authentication
+rfc 4253                      # transport: packets, key exchange, rekeying
+rfc 4254                      # connection: channels, flow control, subsystems
+rfc 4256                      # keyboard-interactive
+rfc 4344                      # CTR modes, rekeying limits
+rfc 5647                      # AES-GCM
+rfc 5656                      # ECDH and ECDSA
+rfc 6668                      # HMAC-SHA-2
+rfc 8308                      # extension negotiation (server-sig-algs)
+rfc 8332                      # RSA with SHA-2
+rfc 8709                      # Ed25519
+rfc 8731                      # curve25519-sha256
+rfc 9142                      # which key exchange methods to offer
+rfc 1950 --indented-headings  # zlib (the "zlib" compression method)
+rfc 3526                      # MODP groups 14 to 18: the primes (crates/fsfast-ssh, kex/dh.rs)
+rfc 4419                      # Diffie-Hellman group exchange
+rfc 8268                      # diffie-hellman-group14-sha256 and group15 to group18 with SHA-512
+
+# Private key files (crates/fsfast-ssh, keys/). The large ones are registered
+# for the named parts only.
+rfc 7468                      # PEM framing ("textual encodings")
+rfc 5915                      # EC PRIVATE KEY (SEC1)
+rfc 5958                      # PKCS#8 (asymmetric key packages)
+rfc 5208                      # PKCS#8 version 1: PrivateKeyInfo, EncryptedPrivateKeyInfo (sections 5 and 6)
+rfc 8410                      # Ed25519 in PKCS#8
+rfc 8017                      # PKCS#1: RSAPrivateKey (appendix A.1.2) and EMSA-PKCS1-v1_5 (section 9.2)
+rfc 8018                      # PKCS#5: PBKDF2 (5.2), PBES2 (6.2), their parameters (A.2, A.4, B.2.5)
+rfc 1421                      # legacy PEM: the encapsulated header fields (4.6.1.1, 4.6.1.3)
+rfc 1423                      # legacy PEM: DEK-Info parameters (1.1) and the padding
+
+# Plain texts that are not RFCs: what OpenSSH does beyond them, pinned to a
+# release, and the agent protocol's Internet-Draft, pinned to a revision.
+# A wrapped line that starts with a number of three or more digits and a
+# full stop ("... RFC\n4253. These variants ...") would be taken for a
+# heading; it is joined to the line before it. No word changes.
+doc() { # name url [--paginated]
+  local out="specs/text/$1.txt" raw
+  [ -s "$out" ] && return 0
+  raw=$(mktemp)
+  curl -fsSL --max-time 120 -o "$raw" "$2"
+  if [ "${3:-}" = --paginated ]; then
+    python3 scripts/normalise-rfc.py "$raw" "$out"
+  else
+    python3 -c '
+import re, sys
+out = []
+for line in open(sys.argv[1], encoding="utf-8").read().split("\n"):
+    if out and re.match(r"\d{3,}\. ", line):
+        out[-1] = out[-1].rstrip() + " " + line
+    else:
+        out.append(line)
+open(sys.argv[2], "w", encoding="utf-8").write("\n".join(out).rstrip("\n") + "\n")
+' "$raw" "$out"
+  fi
+  rm -f "$raw"
+  echo "$out: $(wc -l < "$out") lines"
+}
+openssh=https://raw.githubusercontent.com/openssh/openssh-portable/V_10_0_P2
+doc OPENSSH-PROTOCOL "$openssh/PROTOCOL"
+doc OPENSSH-KEY "$openssh/PROTOCOL.key"
+# chacha20-poly1305@openssh.com: the packet cipher of fsfast-ssh, transport/.
+doc OPENSSH-CHACHA "$openssh/PROTOCOL.chacha20poly1305"
+# Its headings are underlined, not numbered, and a row cites a section by
+# number: number them in order ("1. Background" ... "6. References"). A
+# heading that already starts with a digit is left alone, so this can run
+# again. A wrapped line of the body that starts with a number ("256 bit
+# secret key.") would be read as a heading: it is joined to the line before.
+python3 -c '
+import re, sys
+lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
+out, n = [], 0
+for i, line in enumerate(lines):
+    heading = line.strip() and i + 1 < len(lines) and re.fullmatch(r"-{3,}", lines[i + 1])
+    if heading:
+        n += 1
+        if not line[0].isdigit():
+            line = f"{n}. {line}"
+    elif out and re.match(r"\d", line):
+        out[-1] = out[-1].rstrip() + " " + line
+        continue
+    out.append(line)
+open(sys.argv[1], "w", encoding="utf-8").write("\n".join(out))
+' specs/text/OPENSSH-CHACHA.txt
+doc SSH-AGENT https://www.ietf.org/archive/id/draft-ietf-sshm-ssh-agent-05.txt --paginated
+# The ML-KEM and ECDH hybrid key exchange (mlkem768x25519-sha256), an
+# Internet-Draft pinned to a revision; fsfast-ssh, kex/hybrid_mlkem.rs.
+doc SSH-MLKEM https://www.ietf.org/archive/id/draft-ietf-sshm-mlkem-hybrid-kex-10.txt --paginated

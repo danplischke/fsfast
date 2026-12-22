@@ -13,6 +13,7 @@
 use fsfast_core::{Detail, Error, ErrorKind};
 
 use crate::proto::{Status, status};
+use crate::text::{MAX_SERVER_TEXT, server_text};
 
 /// The error kind for an SFTP status code.
 pub fn kind_for(code: u32) -> ErrorKind {
@@ -40,7 +41,9 @@ pub fn status_error(s: &Status, op: &str, path: Option<&str>) -> Error {
     let msg = if s.message.is_empty() {
         format!("{op}: {}", status::name(s.code))
     } else {
-        format!("{op}: {}", s.message)
+        // The server's text: control characters escaped and the length
+        // bounded before it becomes part of an error (RFC 4251, 9.2).
+        format!("{op}: {}", server_text(&s.message, MAX_SERVER_TEXT))
     };
     let mut e = Error::new(kind_for(s.code), msg).with_detail(Detail::Sftp(s.code));
     if let Some(p) = path {
@@ -106,5 +109,41 @@ mod tests {
             refine(e, ErrorKind::NotADirectory).kind(),
             ErrorKind::NotADirectory
         );
+    }
+
+    // spec: RFC4251:9.2:1
+    // RFC 4251, 9.2 "Control Character Filtering": "When displaying text to
+    // a user, such as error or debug messages, the client software SHOULD
+    // replace any control characters (except tab, carriage return, and
+    // newline) with safe sequences". The message of an SSH_FXP_STATUS is
+    // the server's text and becomes the text of the Python exception.
+    #[test]
+    fn status_message_of_the_server_is_filtered_in_the_error() {
+        let s = Status {
+            code: status::FAILURE,
+            message: "\x1b[2J\x1b]0;owned\x07 denied\u{9b}31m\r\nERROR fake line".into(),
+            lang: String::new(),
+        };
+        let e = status_error(&s, "open", Some("/x"));
+        assert_eq!(
+            e.message(),
+            "open: \\x1b[2J\\x1b]0;owned\\x07 denied\\u{009b}31m\\r\\nERROR fake line"
+        );
+        assert!(!e.to_string().chars().any(char::is_control), "{e:?}");
+        assert_eq!(sftp_code(&e), Some(status::FAILURE));
+        // Bounded: `MAX_SERVER_TEXT` bytes of the server's text, marked.
+        let s = Status {
+            code: status::FAILURE,
+            message: "m".repeat(70_000),
+            lang: String::new(),
+        };
+        let e = status_error(&s, "open", None);
+        assert_eq!(
+            e.message(),
+            format!("open: {}... [truncated after 1024 bytes]", "m".repeat(1024))
+        );
+        // OpenSSH's own messages are unchanged.
+        let e = status_error(&Status::new(status::PERMISSION_DENIED), "open", None);
+        assert_eq!(e.message(), "open: Permission denied");
     }
 }

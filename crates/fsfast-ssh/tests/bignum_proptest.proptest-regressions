@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d2f4b08f34edb98fad8d8885f0c011aa3531ba3aaba96c359bb7280ec4550fb0 # shrinks to base = [2], exponent = [80], modulus = [70, 85, 29, 30, 65, 5, 17, 12, 139, 221, 104, 72, 101, 79, 5, 42, 30, 3, 116, 76, 153, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]

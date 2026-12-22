@@ -173,3 +173,115 @@ path = "fuzz_targets/cli_args.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "deflate_inflate"
+path = "fuzz_targets/deflate_inflate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deflate_zlib"
+path = "fuzz_targets/deflate_zlib.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deflate_gzip"
+path = "fuzz_targets/deflate_gzip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deflate_ssh"
+path = "fuzz_targets/deflate_ssh.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deflate_roundtrip"
+path = "fuzz_targets/deflate_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_private_key"
+path = "fuzz_targets/ssh_private_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_public_key"
+path = "fuzz_targets/ssh_public_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_wire"
+path = "fuzz_targets/ssh_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_kex"
+path = "fuzz_targets/ssh_kex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_kex_dh"
+path = "fuzz_targets/ssh_kex_dh.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_transport"
+path = "fuzz_targets/ssh_transport.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_transport_packets"
+path = "fuzz_targets/ssh_transport_packets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_auth"
+path = "fuzz_targets/ssh_auth.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_channel"
+path = "fuzz_targets/ssh_channel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_agent"
+path = "fuzz_targets/ssh_agent.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_verify"
+path = "fuzz_targets/ssh_verify.rs"
+test = false
+doc = false
+bench = false

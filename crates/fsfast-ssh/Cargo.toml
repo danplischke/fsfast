@@ -1,0 +1,35 @@
+[package]
+name = "fsfast-ssh"
+description = "fsfast's own SSH client: I/O-free transport, authentication and channel state machines, key exchange, private key files, and an async driver on tokio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# zlib and zlib@openssh.com compression (ours).
+fsfast-deflate = { path = "../fsfast-deflate" }
+# Cryptographic primitives (kept by docs/phases/dependencies-plan.md,
+# section 3). Everything else in this crate is ours.
+# The async driver (`client`) runs on tokio; nothing else here does I/O.
+tokio = { workspace = true }
+bytes.workspace = true
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+# `zeroize`: the hash state is wiped on drop (it has seen key material).
+sha1 = { version = "0.11", features = ["zeroize"] }
+sha2 = { version = "0.11", features = ["zeroize"] }
+md-5 = { version = "0.11", features = ["zeroize"] }
+subtle = "2.6"
+zeroize = "1.8"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+# A server that is not ours, for what a rootless OpenSSH cannot show:
+# password and keyboard-interactive logins, methods this OpenSSH lacks
+# (plan decision D4: the replaced crate stays as a test-only peer).
+russh = { version = "0.65.4", default-features = false, features = ["aws-lc-rs", "rsa", "flate2"] }
+proptest = "1.5"
+
+[lints]
+workspace = true

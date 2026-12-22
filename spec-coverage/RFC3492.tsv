@@ -1,0 +1,113 @@
+# id	quote	status	note
+RFC3492:1.1:1	restricts the length of a domain label to 63 characters	planned	step 3.2: a host label whose ASCII form (xn-- plus the Punycode output) is longer than 63 octets is rejected as an invalid URL; test with a label that encodes to 59 and to 60 characters.
+RFC3492:2:1	are to be interpreted as described in BCP 14, RFC 2119	not-applicable	Definition of the requirement keywords; states no behaviour of a program.
+RFC3492:2:2	The operators div and mod perform integer division	planned	step 3.2: all arithmetic is on u32 with truncating division; no value is ever negative.
+RFC3492:2:3	An overflow is an attempt to compute a value that exceeds the maximum value of an integer variable	planned	step 3.2: the encoder uses checked_add and checked_mul on u32 where section 6.3 says 'fail on overflow'.
+RFC3492:3.1:1	represented literally at the beginning of the basic string, in their original order	planned	step 3.2: the ASCII code points of the label are copied first, in order.
+RFC3492:3.1:2	followed by a delimiter if (and only if) the number of basic code points is nonzero	planned	step 3.2: '-' is written after the literal part only when the label has at least one ASCII code point (test: U+00FC alone gives 'tda', 'b' U+00FC 'cher' gives 'bcher-kva').
+RFC3492:3.1:3	The decoder can therefore find the end of the literal portion	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:3.2:1	It is an error if the inserted code point is a basic code point	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:3.2:2	repeatedly scanning the extended string for the next code point	planned	step 3.2: the encoder processes the non-basic code points in increasing numerical order, as in section 6.3.
+RFC3492:3.3:1	Fetch the next digit d and increase N by d * w	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:3.3:2	If N < t then output one digit for N and stop	planned	step 3.2: the variable-length integer writer of section 6.3; checked by the deltas of the section 7.3 traces.
+RFC3492:3.3:3	Bootstring uses little-endian ordering	planned	step 3.2: the least significant digit of a delta is written first.
+RFC3492:3.3:4	t(j) = base * (j + 1) - bias, clamped to the range tmin through tmax	planned	step 3.2: threshold of digit j; unit test of the clamp at k <= bias (tmin), k >= bias + tmax (tmax) and between.
+RFC3492:3.4:1	After each delta is encoded or decoded, bias is set for the next delta	planned	step 3.2: adapt() is called once after each encoded delta.
+RFC3492:3.4:2	let delta = delta div 2	planned	step 3.2: scaling of every delta but the first.
+RFC3492:3.4:3	the divisor is not 2, but instead a constant called damp	planned	step 3.2: the first delta of a label is divided by damp (700).
+RFC3492:3.4:4	let delta = delta + (delta div numpoints)	planned	step 3.2: second step of adapt().
+RFC3492:3.4:5	numpoints is the total number of code points encoded/decoded so far	planned	step 3.2: the encoder passes h + 1, which counts the basic code points and the one just encoded.
+RFC3492:3.4:6	while delta > ((base - tmin) * tmax) div 2 do let delta = delta div (base - tmin)	planned	step 3.2: the loop bound is 455 and the divisor 35 for Punycode.
+RFC3492:3.4:7	(base * the number of divisions performed in step 3) + (((base - tmin + 1) * delta) div (delta + skew))	planned	step 3.2: the new bias; checked against every 'bias becomes' line of the section 7.3 traces.
+RFC3492:4:1	need to satisfy the following constraints	not-applicable	Constraint on the choice of Bootstring parameters; Punycode's are fixed by section 5 and satisfy it.
+RFC3492:5:1	base = 36	planned	step 3.2: constant.
+RFC3492:5:2	tmin = 1	planned	step 3.2: constant.
+RFC3492:5:3	tmax = 26	planned	step 3.2: constant.
+RFC3492:5:4	skew = 38	planned	step 3.2: constant.
+RFC3492:5:5	damp = 700	planned	step 3.2: constant.
+RFC3492:5:6	initial_bias = 72	planned	step 3.2: constant.
+RFC3492:5:7	initial_n = 128 = 0x80	planned	step 3.2: constant.
+RFC3492:5:8	integers in the range 0..10FFFF (but not D800..DFFF	planned	step 3.2: the encoder takes Rust `char`s, so surrogates and values above 10FFFF cannot reach it; a host that is not valid UTF-8 after percent-decoding is rejected before.
+RFC3492:5:9	The basic code points are the ASCII [ASCII] code points (0..7F), of which U+002D (-) is the delimiter	planned	step 3.2: code points below 0x80 are basic and copied; the delimiter is '-'.
+RFC3492:5:10	41..5A (A-Z) = 0 to 25, respectively	not-applicable	Upper-case digits: the decoder's side of the table; our encoder writes lower-case digits only (RFC3492:5:16).
+RFC3492:5:11	61..7A (a-z) = 0 to 25, respectively	planned	step 3.2: digit values 0-25 are written as a-z.
+RFC3492:5:12	30..39 (0-9) = 26 to 35, respectively	planned	step 3.2: digit values 26-35 are written as 0-9.
+RFC3492:5:13	IDNA forbids such strings from being encoded	planned	step 3.2: a label that is entirely ASCII is never passed to the encoder and gets no xn-- prefix (D6: ASCII names are accepted as they are).
+RFC3492:5:14	IDNA prepends a prefix	planned	step 3.2: the URL host code writes 'xn--' before the encoder's output (the prefix is defined by RFC 3490, which is not in the tree; D6).
+RFC3492:5:15	A decoder MUST recognize the letters in both uppercase and lowercase forms	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:5:16	An encoder SHOULD output only uppercase forms or only lowercase forms	planned	step 3.2: only lower-case digits are written, and because D6 lower-cases the label before encoding, the whole output is lower case. Mixed-case annotation is not implemented.
+RFC3492:6:1	Some parts of the pseudocode can be omitted if the parameters satisfy certain conditions	planned	step 3.2: the brace-enclosed parts of section 6.3 are omitted, as the notes there allow for Punycode.
+RFC3492:6.1:1	if firsttime then let delta = delta div damp	planned	step 3.2: adapt(), line by line; unit test with the (delta, numpoints, firsttime) triples and resulting biases of the section 7.3 traces (19853, 1, true gives 21; 64, 2, false gives 20; ...).
+RFC3492:6.1:2	else let delta = delta div 2	planned	step 3.2: adapt(); same test.
+RFC3492:6.1:3	let delta = delta + (delta div numpoints)	planned	step 3.2: adapt(); same test.
+RFC3492:6.1:4	while delta > ((base - tmin) * tmax) div 2 do begin	planned	step 3.2: adapt(); the test includes a delta large enough to run the loop twice (88531).
+RFC3492:6.1:5	let k = k + base	planned	step 3.2: adapt(); same test.
+RFC3492:6.1:6	return k + (((base - tmin + 1) * delta) div (delta + skew))	planned	step 3.2: adapt(); same test.
+RFC3492:6.2:1	fail on any non-basic code point	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:6.2:2	consume a code point, or fail if there was none to consume	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:6.2:3	let digit = the code point's digit-value, fail if it has none	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:6.2:4	let i = i + digit * w, fail on overflow	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:6.2:5	let w = w * (base - t), fail on overflow	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:6.2:6	let n = n + i div (length(output) + 1), fail on overflow	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:6.2:7	{if n is a basic code point then fail}	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:6.2:8	The only error conditions are invalid code points	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:6.3:1	let n = initial_n let delta = 0 let bias = initial_bias	planned	step 3.2: initial state of the encoder: n 128, delta 0, bias 72.
+RFC3492:6.3:2	let h = b = the number of basic code points in the input	planned	step 3.2: as written.
+RFC3492:6.3:3	copy them to the output in order, followed by a delimiter if b > 0	planned	step 3.2: as written; same test as RFC3492:3.1:2.
+RFC3492:6.3:4	{if the input contains a non-basic code point < n then fail}	planned	step 3.2: omitted, as the note allows: code points are unsigned and everything below 128 is basic.
+RFC3492:6.3:5	while h < length(input) do begin	planned	step 3.2: outer loop; length is counted in code points, not UTF-8 octets.
+RFC3492:6.3:6	let m = the minimum {non-basic} code point >= n in the input	planned	step 3.2: as written, without the braced condition.
+RFC3492:6.3:7	let delta = delta + (m - n) * (h + 1), fail on overflow	planned	step 3.2: checked_mul and checked_add on u32; an overflow makes the host an invalid URL (test: 3999 ASCII code points followed by U+10FFFF returns the error and does not wrap).
+RFC3492:6.3:8	let n = m for each code point c in the input (in order) do begin	planned	step 3.2: inner loop over the label in its original order.
+RFC3492:6.3:9	if c < n {or c is basic} then increment delta, fail on overflow	planned	step 3.2: checked increment, without the braced condition.
+RFC3492:6.3:10	if c == n then begin let q = delta	planned	step 3.2: a code point equal to n is encoded; repeated code points each get their own delta (test: sample (E), where U+05D4 occurs twice in a row).
+RFC3492:6.3:11	for k = base to infinity in steps of base do begin	planned	step 3.2: digit loop.
+RFC3492:6.3:12	let t = tmin if k <= bias {+ tmin}, or tmax if k >= bias + tmax, or k - bias otherwise	planned	step 3.2: threshold without '+ tmin'; same unit test as RFC3492:3.3:4.
+RFC3492:6.3:13	if q < t then break	planned	step 3.2: as written.
+RFC3492:6.3:14	output the code point for digit t + ((q - t) mod (base - t))	planned	step 3.2: as written, with the lower-case digit table of section 5.
+RFC3492:6.3:15	let q = (q - t) div (base - t)	planned	step 3.2: as written.
+RFC3492:6.3:16	output the code point for digit q	planned	step 3.2: the last, most significant digit.
+RFC3492:6.3:17	let bias = adapt(delta, h + 1, test h equals b?)	planned	step 3.2: firsttime is true only for the first non-basic code point of the label.
+RFC3492:6.3:18	let delta = 0 increment h	planned	step 3.2: as written.
+RFC3492:6.3:19	increment delta and n	planned	step 3.2: at the bottom of the outer loop; n uses wrapping-free arithmetic that cannot overflow for `char` input (n <= 0x110000).
+RFC3492:6.3:20	can be omitted if all code points less than initial_n are basic code points	planned	step 3.2: this is why the first braced statement is omitted.
+RFC3492:6.3:21	The brace-enclosed conditions "non-basic" and "or c is basic" can be omitted	planned	step 3.2: this is why the braced conditions are omitted.
+RFC3492:6.3:22	"+ tmin" can always be omitted	planned	step 3.2: omitted.
+RFC3492:6.3:23	The checks for overflow are necessary to avoid producing invalid output	planned	step 3.2: see RFC3492:6.3:7; the encoder returns an error and never wraps or panics (the URL parser is a fuzz target, plan section 7.3).
+RFC3492:6.3:24	The increment of delta at the bottom of the outer loop cannot overflow	planned	step 3.2: this increment is still written as a checked operation, because the workspace lints leave no unchecked arithmetic to argue about.
+RFC3492:6.4:1	26-bit unsigned integers are sufficient to handle all valid IDNA labels	planned	step 3.2: u32 is used for delta, n, bias and the digit arithmetic.
+RFC3492:6.4:2	overflow handling is necessary because the inputs are not necessarily valid IDNA labels	planned	step 3.2: host names come from user URLs and redirects and are not validated as IDNA labels first, so the overflow checks stay (detection, RFC3492:6.3:7).
+RFC3492:6.4:3	A + B overflows if and only if B > maxint - A	planned	step 3.2: Rust's checked_add and checked_mul give the same results as this technique.
+RFC3492:6.4:4	Another approach is to enforce limits on the inputs that prevent overflow from happening	planned	step 3.2: not used; overflow is detected where it happens, and the 63-octet limit is applied to the output afterwards (RFC3492:1.1:1).
+RFC3492:6.4:5	the decoder could use an analogous approach	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:6.4:6	Yet another approach for the decoder is to allow overflow to occur	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:6.4:7	it need not check for overflow at all	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:7.1:1	the ACE prefix is not shown	planned	step 3.2: the sample tests call the Punycode encoder itself (no 'xn--'); the host tests add the prefix.
+RFC3492:7.1:2	Punycode: egbpdaj6bu4bxfgehfvwxn	planned	step 3.2: test vector (A): the encoder gives exactly this for the listed code points.
+RFC3492:7.1:3	Punycode: ihqwcrb4cv8a8dqg056pqjye	planned	step 3.2: test vector (B): the encoder gives exactly this for the listed code points.
+RFC3492:7.1:4	Punycode: ihqwctvzc91f659drss3x8bo0yb	planned	step 3.2: test vector (C): the encoder gives exactly this for the listed code points.
+RFC3492:7.1:5	Punycode: Proprostnemluvesky-uyb24dma41a	planned	step 3.2: test vector (D): the encoder alone copies the upper-case ASCII code points and gives exactly this; the host path lower-cases first (D6) and gives the lower-case form.
+RFC3492:7.1:6	Punycode: 4dbcagdahymbxekheh6e0a7fei0b	planned	step 3.2: test vector (E): the encoder gives exactly this for the listed code points.
+RFC3492:7.1:7	Punycode: i1baa7eci9glrd9b2ae1bj0hfcgg6iyaf8o0a1dig0cd	planned	step 3.2: test vector (F): the encoder gives exactly this for the listed code points.
+RFC3492:7.1:8	Punycode: n8jok5ay5dzabd5bym9f0cm5685rrjetr6pdxa	planned	step 3.2: test vector (G): the encoder gives exactly this for the listed code points.
+RFC3492:7.1:9	Punycode: 989aomsvi5e83db1d2a355cv1e0vak1dwrv93d5xbh15a0dt30a5j\ psd879ccm6fea98c	planned	step 3.2: test vector (H): the backslash marks a line break of the document; the expected output is the two parts joined (69 characters, so as a host label it is rejected by the 63-octet limit, RFC3492:1.1:1).
+RFC3492:7.1:10	Punycode: b1abfaaepdrnnbgefbaDotcwatmq2g4l	planned	step 3.2: test vector (I): the upper-case 'D' is mixed-case annotation for the 'U+043F' written in upper case, which we do not implement: our output is this string in lower case ('...bgefbadotcw...').
+RFC3492:7.1:11	Punycode: PorqunopuedensimplementehablarenEspaol-fmd56a	planned	step 3.2: test vector (J): the encoder alone copies the upper-case ASCII code points and gives exactly this; the host path lower-cases first (D6) and gives the lower-case form.
+RFC3492:7.1:12	Punycode: TisaohkhngthchnitingVit-kjcr8268qyxafd2f1b9g	planned	step 3.2: test vector (K): the encoder alone copies the upper-case ASCII code points and gives exactly this; the host path lower-cases first (D6) and gives the lower-case form.
+RFC3492:7.1:13	Punycode: 3B-ww4c5e180e575a65lsy2b	planned	step 3.2: test vector (L): the encoder alone copies the upper-case ASCII code points and gives exactly this; the host path lower-cases first (D6) and gives the lower-case form.
+RFC3492:7.1:14	Punycode: -with-SUPER-MONKEYS-pc58ag80a8qai00g7n9n	planned	step 3.2: test vector (M): the encoder alone copies the upper-case ASCII code points and gives exactly this; the host path lower-cases first (D6) and gives the lower-case form.
+RFC3492:7.1:15	Punycode: Hello-Another-Way--fc4qua05auwb3674vfr0b	planned	step 3.2: test vector (N): the encoder alone copies the upper-case ASCII code points and gives exactly this; the host path lower-cases first (D6) and gives the lower-case form.
+RFC3492:7.1:16	Punycode: 2-u9tlzr9756bt3uc0v	planned	step 3.2: test vector (O): the encoder gives exactly this for the listed code points.
+RFC3492:7.1:17	Punycode: MajiKoi5-783gue6qz075azm5e	planned	step 3.2: test vector (P): the encoder alone copies the upper-case ASCII code points and gives exactly this; the host path lower-cases first (D6) and gives the lower-case form.
+RFC3492:7.1:18	Punycode: de-jg4avhby1noc0d	planned	step 3.2: test vector (Q): the encoder gives exactly this for the listed code points.
+RFC3492:7.1:19	Punycode: d9juau41awczczp	planned	step 3.2: test vector (R): the encoder gives exactly this for the listed code points.
+RFC3492:7.1:20	Punycode: -> $1.00 <--	planned	step 3.2: test vector (S): the encoder alone copies an all-ASCII input and appends the delimiter; the host path never encodes an all-ASCII label (RFC3492:5:13).
+RFC3492:7.2:1	Decoding trace of example B from section 7.1	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:7.2:2	Decoding trace of example L from section 7.1	not-applicable	decoder; we only encode host names (step 3.2, D6: labels that already start with xn-- are passed through without decoding).
+RFC3492:7.3:1	Encoding trace of example B from section 7.1	planned	step 3.2: test vector: the nine (code point, delta, digits, bias) steps of the trace are asserted one by one through a test-only hook of the encoder (no basic code points, no delimiter).
+RFC3492:7.3:2	Encoding trace of example L from section 7.1	planned	step 3.2: test vector: the six steps of the trace are asserted one by one; the literal part is '3B-'.
+RFC3492:8:1	Punycode is designed so that each Unicode string has a unique encoding	planned	step 3.2: the encoder is deterministic and has no options; property test: two different lower-case labels never encode to the same output (checked by decoding with a test-only reference decoder).
+RFC3492:8:2	there can still be multiple Unicode representations of the "same" text	planned	step 3.2: planned deviation (D6): no Nameprep or UTS 46 mapping and no normalisation: the label is lower-cased with Unicode simple lower-casing only, so a host given in decomposed form (e + U+0301) gets a different xn-- label than the composed form the `url` crate produces today. Test pins both; documented limit.
+RFC3492:9.2:1	implementors of IDNA can disregard this appendix	planned	step 3.2: Appendix A (mixed-case annotation): not implemented; the encoder takes no annotation flags.
+RFC3492:9.2:2	Punycode encoders and decoders need not support these annotations	planned	step 3.2: Appendix A: not supported, see RFC3492:5:16 and sample (I).
+RFC3492:9.2:3	This is ANSI C code (C89) implementing Punycode (RFC 3492).	not-applicable	Appendix C: sample implementation in C; it restates section 6 and adds no requirement. Its output-size and bad-input statuses belong to its C interface.

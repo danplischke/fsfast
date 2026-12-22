@@ -1,0 +1,671 @@
+direct fsfast-azure dev axum@0.8.9 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-azure dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-azure dev tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-azure dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-azure normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-azure normal base64@0.23.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-azure normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-azure normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-azure normal hmac@0.13.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-azure normal httpdate@1.0.3 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-azure normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-azure normal serde_json@1.0.157 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-azure normal sha2@0.11.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-azure normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-azure normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-azure normal zeroize@1.9.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-chaos normal axum@0.8.9 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-chaos normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-chaos normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-chaos normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-chaos normal serde_json@1.0.157 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-chaos normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-chaos normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-cli dev tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-cli normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-cli normal clap@4.6.9 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-cli normal fastrand@2.5.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-cli normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-cli normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-cli normal serde_json@1.0.157 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-cli normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-cli normal tracing-subscriber@0.3.23 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-cli normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-core dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-core dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-core normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-core normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-core normal fastrand@2.5.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-core normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-core normal getrandom@0.4.3 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-core normal libc@0.2.191 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-core normal pin-project-lite@0.2.19 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-core normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-deflate dev flate2@1.1.11 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-deflate dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-engine dev criterion@0.8.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-engine dev fastrand@2.5.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-engine dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-engine dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-engine normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-engine normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-engine normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-engine normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-engine normal serde@1.0.230 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-engine normal serde_json@1.0.157 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-engine normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-engine normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ftp dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ftp dev socket2@0.6.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ftp normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ftp normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ftp normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ftp normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ftp normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ftp normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ftp normal zeroize@1.9.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-fuzz-targets normal arbitrary@1.5.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-fuzz-targets normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-fuzz-targets normal flate2@1.1.11 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-fuzz-targets normal serde_json@1.0.157 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs dev axum@0.8.9 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs dev tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs normal aws-lc-rs@1.19.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs normal base64@0.23.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs normal crc32c@0.6.9 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs normal hex@0.4.3 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs normal md-5@0.11.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs normal percent-encoding@2.3.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs normal serde_json@1.0.157 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs normal sha2@0.11.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs normal zeroize@1.9.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http dev axum@0.8.9 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http dev parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http dev tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http dev tower-http@0.6.11 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http dev tower@0.5.3 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http normal encoding_rs@0.8.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http normal httpdate@1.0.3 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http normal regex@1.13.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport dev axum@0.8.9 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport dev rustls@0.23.46 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport dev tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport dev tokio-rustls@0.26.6 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal httpdate@1.0.3 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal reqwest@0.13.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal rustls@0.23.46 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal tokio-util@0.7.20 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-local dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-local dev tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-local dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-local normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-local normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-local normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-local normal rustix@1.1.6 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-local normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-local normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-local normal windows-sys@0.61.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-memory dev futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-memory dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-memory dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-memory normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-memory normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-memory normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-memory normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-memory normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-models dev futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-models normal loom@0.7.3 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-models normal shuttle@0.9.11 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-models normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-py dev pyo3@0.30.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-py dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-py normal arc-swap@1.9.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-py normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-py normal flate2@1.1.11 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-py normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-py normal libc@0.2.191 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-py normal memchr@2.8.3 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-py normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-py normal pyo3-async-runtimes@0.30.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-py normal pyo3@0.30.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-py normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-py normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 dev axum@0.8.9 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 dev hex@0.4.3 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 dev md-5@0.11.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 dev parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 dev tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 normal base64@0.23.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 normal hex@0.4.3 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 normal hmac@0.13.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 normal httpdate@1.0.3 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 normal md-5@0.11.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 normal regex@1.13.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 normal serde_json@1.0.157 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 normal sha2@0.11.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 normal zeroize@1.9.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sftp dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sftp dev sha2@0.11.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sftp dev tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sftp dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sftp normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sftp normal base64@0.23.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sftp normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sftp normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sftp normal hmac@0.13.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sftp normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sftp normal rustix@1.1.6 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sftp normal sha1@0.11.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sftp normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sftp normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sftp normal zeroize@1.9.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sim dev http-body-util@0.1.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sim dev hyper-util@0.1.21 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sim dev hyper@1.13.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sim dev russh@0.65.4 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sim dev rustls@0.23.46 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sim dev shuttle-tokio@1.0.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sim dev shuttle@0.9.11 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sim dev tokio-rustls@0.26.6 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sim dev tower-service@0.3.3 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sim normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sim normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sim normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sim normal libc@0.2.191 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-sim normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb dev tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb normal aes@0.9.4 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto dev hex@0.4.3 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal aes-gcm@0.11.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal aes@0.9.4 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal bitflags@2.13.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal ccm@0.6.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal cmac@0.8.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal ctr@0.10.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal getrandom@0.4.3 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal ghash@0.6.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal hmac@0.13.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal md-5@0.11.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal md4@0.11.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal rc4@0.2.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal sha2@0.11.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal subtle@2.6.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-smb-proto normal zeroize@1.9.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ssh dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ssh dev russh@0.65.4 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ssh dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ssh normal aws-lc-rs@1.19.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ssh normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ssh normal md-5@0.11.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ssh normal sha1@0.11.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ssh normal sha2@0.11.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ssh normal subtle@2.6.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ssh normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ssh normal zeroize@1.9.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-testkit dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-testkit dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-testkit normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-testkit normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-testkit normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-testkit normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+package adler2@2.0.1 registry+https://github.com/rust-lang/crates.io-index
+package aead@0.6.1 registry+https://github.com/rust-lang/crates.io-index
+package aes-gcm@0.11.1 registry+https://github.com/rust-lang/crates.io-index
+package aes@0.9.4 registry+https://github.com/rust-lang/crates.io-index
+package aho-corasick@1.1.5 registry+https://github.com/rust-lang/crates.io-index
+package alloca@0.4.0 registry+https://github.com/rust-lang/crates.io-index
+package android_system_properties@0.1.6 registry+https://github.com/rust-lang/crates.io-index
+package anes@0.1.6 registry+https://github.com/rust-lang/crates.io-index
+package anstyle@1.0.14 registry+https://github.com/rust-lang/crates.io-index
+package arbitrary@1.5.0 registry+https://github.com/rust-lang/crates.io-index
+package arc-swap@1.9.5 registry+https://github.com/rust-lang/crates.io-index
+package argon2@0.6.0 registry+https://github.com/rust-lang/crates.io-index
+package assoc@0.1.3 registry+https://github.com/rust-lang/crates.io-index
+package async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
+package atomic-waker@1.1.2 registry+https://github.com/rust-lang/crates.io-index
+package autocfg@1.5.1 registry+https://github.com/rust-lang/crates.io-index
+package aws-lc-rs@1.19.0 registry+https://github.com/rust-lang/crates.io-index
+package aws-lc-sys@0.47.0 registry+https://github.com/rust-lang/crates.io-index
+package axum-core@0.5.6 registry+https://github.com/rust-lang/crates.io-index
+package axum@0.8.9 registry+https://github.com/rust-lang/crates.io-index
+package base16ct@1.0.0 registry+https://github.com/rust-lang/crates.io-index
+package base64@0.23.1 registry+https://github.com/rust-lang/crates.io-index
+package base64ct@1.8.3 registry+https://github.com/rust-lang/crates.io-index
+package bcrypt-pbkdf@0.11.0 registry+https://github.com/rust-lang/crates.io-index
+package bit-set@0.11.1 registry+https://github.com/rust-lang/crates.io-index
+package bit-vec@0.10.2 registry+https://github.com/rust-lang/crates.io-index
+package bitflags@2.13.2 registry+https://github.com/rust-lang/crates.io-index
+package bitvec@1.1.1 registry+https://github.com/rust-lang/crates.io-index
+package blake2@0.11.0 registry+https://github.com/rust-lang/crates.io-index
+package block-buffer@0.12.1 registry+https://github.com/rust-lang/crates.io-index
+package block-padding@0.4.2 registry+https://github.com/rust-lang/crates.io-index
+package blowfish@0.10.0 registry+https://github.com/rust-lang/crates.io-index
+package borsh-derive@1.8.1 registry+https://github.com/rust-lang/crates.io-index
+package borsh@1.8.1 registry+https://github.com/rust-lang/crates.io-index
+package bumpalo@3.20.4 registry+https://github.com/rust-lang/crates.io-index
+package byteorder@1.5.0 registry+https://github.com/rust-lang/crates.io-index
+package bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
+package cast@0.3.0 registry+https://github.com/rust-lang/crates.io-index
+package cbc@0.2.1 registry+https://github.com/rust-lang/crates.io-index
+package cc@1.11.3 registry+https://github.com/rust-lang/crates.io-index
+package ccm@0.6.1 registry+https://github.com/rust-lang/crates.io-index
+package cfg-if@1.0.5 registry+https://github.com/rust-lang/crates.io-index
+package cfg_aliases@0.2.2 registry+https://github.com/rust-lang/crates.io-index
+package chacha20@0.10.2 registry+https://github.com/rust-lang/crates.io-index
+package chrono@0.4.45 registry+https://github.com/rust-lang/crates.io-index
+package ciborium-io@0.2.2 registry+https://github.com/rust-lang/crates.io-index
+package ciborium-ll@0.2.2 registry+https://github.com/rust-lang/crates.io-index
+package ciborium@0.2.2 registry+https://github.com/rust-lang/crates.io-index
+package cipher@0.5.2 registry+https://github.com/rust-lang/crates.io-index
+package clap@4.6.9 registry+https://github.com/rust-lang/crates.io-index
+package clap_builder@4.6.7 registry+https://github.com/rust-lang/crates.io-index
+package clap_lex@1.1.2 registry+https://github.com/rust-lang/crates.io-index
+package cmac@0.8.0 registry+https://github.com/rust-lang/crates.io-index
+package cmake@0.1.58 registry+https://github.com/rust-lang/crates.io-index
+package cmov@0.5.4 registry+https://github.com/rust-lang/crates.io-index
+package combine@4.6.9 registry+https://github.com/rust-lang/crates.io-index
+package const-oid@0.10.3 registry+https://github.com/rust-lang/crates.io-index
+package const-siphasher@1.0.2 registry+https://github.com/rust-lang/crates.io-index
+package core-foundation-sys@0.8.7 registry+https://github.com/rust-lang/crates.io-index
+package core-foundation@0.10.1 registry+https://github.com/rust-lang/crates.io-index
+package core_detect@1.0.0 registry+https://github.com/rust-lang/crates.io-index
+package corosensei@0.3.4 registry+https://github.com/rust-lang/crates.io-index
+package cpubits@0.1.1 registry+https://github.com/rust-lang/crates.io-index
+package cpufeatures@0.3.1 registry+https://github.com/rust-lang/crates.io-index
+package crc32c@0.6.9 registry+https://github.com/rust-lang/crates.io-index
+package crc32fast@1.5.6 registry+https://github.com/rust-lang/crates.io-index
+package criterion-plot@0.8.2 registry+https://github.com/rust-lang/crates.io-index
+package criterion@0.8.2 registry+https://github.com/rust-lang/crates.io-index
+package crossbeam-deque@0.8.8 registry+https://github.com/rust-lang/crates.io-index
+package crossbeam-epoch@0.9.21 registry+https://github.com/rust-lang/crates.io-index
+package crossbeam-utils@0.8.23 registry+https://github.com/rust-lang/crates.io-index
+package crunchy@0.2.4 registry+https://github.com/rust-lang/crates.io-index
+package crypto-bigint@0.7.11 registry+https://github.com/rust-lang/crates.io-index
+package crypto-common@0.2.2 registry+https://github.com/rust-lang/crates.io-index
+package crypto-primes@0.7.2 registry+https://github.com/rust-lang/crates.io-index
+package ctr@0.10.1 registry+https://github.com/rust-lang/crates.io-index
+package ctutils@0.4.8 registry+https://github.com/rust-lang/crates.io-index
+package curve25519-dalek-derive@0.1.1 registry+https://github.com/rust-lang/crates.io-index
+package curve25519-dalek@5.1.0 registry+https://github.com/rust-lang/crates.io-index
+package data-encoding@2.11.1 registry+https://github.com/rust-lang/crates.io-index
+package dbl@0.5.0 registry+https://github.com/rust-lang/crates.io-index
+package delegate@0.13.5 registry+https://github.com/rust-lang/crates.io-index
+package der@0.8.3 registry+https://github.com/rust-lang/crates.io-index
+package des@0.9.0 registry+https://github.com/rust-lang/crates.io-index
+package digest@0.11.3 registry+https://github.com/rust-lang/crates.io-index
+package displaydoc@0.2.7 registry+https://github.com/rust-lang/crates.io-index
+package dunce@1.0.5 registry+https://github.com/rust-lang/crates.io-index
+package ecdsa@0.17.1 registry+https://github.com/rust-lang/crates.io-index
+package ed25519-dalek@3.0.0 registry+https://github.com/rust-lang/crates.io-index
+package ed25519@3.0.0 registry+https://github.com/rust-lang/crates.io-index
+package either@1.19.0 registry+https://github.com/rust-lang/crates.io-index
+package elliptic-curve@0.14.3 registry+https://github.com/rust-lang/crates.io-index
+package encoding_rs@0.8.44 registry+https://github.com/rust-lang/crates.io-index
+package enum_dispatch@0.3.13 registry+https://github.com/rust-lang/crates.io-index
+package equivalent@1.0.3 registry+https://github.com/rust-lang/crates.io-index
+package errno@0.3.15 registry+https://github.com/rust-lang/crates.io-index
+package fastrand@2.5.0 registry+https://github.com/rust-lang/crates.io-index
+package ff@0.14.0 registry+https://github.com/rust-lang/crates.io-index
+package fiat-crypto@0.3.0 registry+https://github.com/rust-lang/crates.io-index
+package find-msvc-tools@0.1.15 registry+https://github.com/rust-lang/crates.io-index
+package flate2@1.1.11 registry+https://github.com/rust-lang/crates.io-index
+package fnv@1.0.7 registry+https://github.com/rust-lang/crates.io-index
+package form_urlencoded@1.2.3 registry+https://github.com/rust-lang/crates.io-index
+package fs_extra@1.3.0 registry+https://github.com/rust-lang/crates.io-index
+package funty@2.0.0 registry+https://github.com/rust-lang/crates.io-index
+package futures-channel@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+package futures-core@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+package futures-executor@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+package futures-io@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+package futures-macro@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+package futures-sink@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+package futures-task@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+package futures-util@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+package futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+package generator@0.8.13 registry+https://github.com/rust-lang/crates.io-index
+package getrandom@0.2.17 registry+https://github.com/rust-lang/crates.io-index
+package getrandom@0.4.3 registry+https://github.com/rust-lang/crates.io-index
+package ghash@0.6.0 registry+https://github.com/rust-lang/crates.io-index
+package group@0.14.0 registry+https://github.com/rust-lang/crates.io-index
+package h2@0.4.20 registry+https://github.com/rust-lang/crates.io-index
+package half@2.7.1 registry+https://github.com/rust-lang/crates.io-index
+package hashbrown@0.17.2 registry+https://github.com/rust-lang/crates.io-index
+package heck@0.5.0 registry+https://github.com/rust-lang/crates.io-index
+package hex-literal@1.1.0 registry+https://github.com/rust-lang/crates.io-index
+package hex@0.4.3 registry+https://github.com/rust-lang/crates.io-index
+package hkdf@0.13.0 registry+https://github.com/rust-lang/crates.io-index
+package hmac@0.13.0 registry+https://github.com/rust-lang/crates.io-index
+package http-body-util@0.1.5 registry+https://github.com/rust-lang/crates.io-index
+package http-body@1.1.0 registry+https://github.com/rust-lang/crates.io-index
+package http-range-header@0.4.2 registry+https://github.com/rust-lang/crates.io-index
+package http@1.5.0 registry+https://github.com/rust-lang/crates.io-index
+package httparse@1.10.1 registry+https://github.com/rust-lang/crates.io-index
+package httpdate@1.0.3 registry+https://github.com/rust-lang/crates.io-index
+package hybrid-array@0.4.15 registry+https://github.com/rust-lang/crates.io-index
+package hyper-rustls@0.27.10 registry+https://github.com/rust-lang/crates.io-index
+package hyper-util@0.1.21 registry+https://github.com/rust-lang/crates.io-index
+package hyper@1.13.0 registry+https://github.com/rust-lang/crates.io-index
+package iana-time-zone-haiku@0.1.2 registry+https://github.com/rust-lang/crates.io-index
+package iana-time-zone@0.1.65 registry+https://github.com/rust-lang/crates.io-index
+package icu_collections@2.4.0 registry+https://github.com/rust-lang/crates.io-index
+package icu_locale_core@2.4.0 registry+https://github.com/rust-lang/crates.io-index
+package icu_normalizer@2.4.0 registry+https://github.com/rust-lang/crates.io-index
+package icu_normalizer_data@2.4.0 registry+https://github.com/rust-lang/crates.io-index
+package icu_properties@2.4.0 registry+https://github.com/rust-lang/crates.io-index
+package icu_properties_data@2.4.0 registry+https://github.com/rust-lang/crates.io-index
+package icu_provider@2.4.0 registry+https://github.com/rust-lang/crates.io-index
+package idna@1.1.0 registry+https://github.com/rust-lang/crates.io-index
+package idna_adapter@1.2.2 registry+https://github.com/rust-lang/crates.io-index
+package indexmap@2.14.2 registry+https://github.com/rust-lang/crates.io-index
+package inout@0.2.6 registry+https://github.com/rust-lang/crates.io-index
+package ipnet@2.12.2 registry+https://github.com/rust-lang/crates.io-index
+package itertools@0.13.0 registry+https://github.com/rust-lang/crates.io-index
+package itoa@1.0.19 registry+https://github.com/rust-lang/crates.io-index
+package jni-macros@0.22.4 registry+https://github.com/rust-lang/crates.io-index
+package jni-sys-macros@0.4.1 registry+https://github.com/rust-lang/crates.io-index
+package jni-sys@0.4.1 registry+https://github.com/rust-lang/crates.io-index
+package jni@0.22.4 registry+https://github.com/rust-lang/crates.io-index
+package jobserver@0.1.35 registry+https://github.com/rust-lang/crates.io-index
+package js-sys@0.3.107 registry+https://github.com/rust-lang/crates.io-index
+package keccak@0.2.2 registry+https://github.com/rust-lang/crates.io-index
+package kem@0.3.0 registry+https://github.com/rust-lang/crates.io-index
+package lazy_static@1.5.1 registry+https://github.com/rust-lang/crates.io-index
+package libc@0.2.191 registry+https://github.com/rust-lang/crates.io-index
+package linux-raw-sys@0.12.1 registry+https://github.com/rust-lang/crates.io-index
+package litemap@0.8.3 registry+https://github.com/rust-lang/crates.io-index
+package lock_api@0.4.14 registry+https://github.com/rust-lang/crates.io-index
+package log@0.4.35 registry+https://github.com/rust-lang/crates.io-index
+package loom@0.7.3 registry+https://github.com/rust-lang/crates.io-index
+package lru-slab@0.1.3 registry+https://github.com/rust-lang/crates.io-index
+package matchers@0.2.0 registry+https://github.com/rust-lang/crates.io-index
+package matchit@0.8.4 registry+https://github.com/rust-lang/crates.io-index
+package md-5@0.11.0 registry+https://github.com/rust-lang/crates.io-index
+package md4@0.11.0 registry+https://github.com/rust-lang/crates.io-index
+package md5@0.8.1 registry+https://github.com/rust-lang/crates.io-index
+package memchr@2.8.3 registry+https://github.com/rust-lang/crates.io-index
+package mime@0.3.18 registry+https://github.com/rust-lang/crates.io-index
+package mime_guess@2.0.5 registry+https://github.com/rust-lang/crates.io-index
+package miniz_oxide@0.9.1 registry+https://github.com/rust-lang/crates.io-index
+package mio@1.2.5 registry+https://github.com/rust-lang/crates.io-index
+package ml-kem@0.3.4 registry+https://github.com/rust-lang/crates.io-index
+package module-lattice@0.2.4 registry+https://github.com/rust-lang/crates.io-index
+package multiversion_no_op@1.0.0 registry+https://github.com/rust-lang/crates.io-index
+package nix@0.31.4 registry+https://github.com/rust-lang/crates.io-index
+package nu-ansi-term@0.50.3 registry+https://github.com/rust-lang/crates.io-index
+package num-bigint@0.5.1 registry+https://github.com/rust-lang/crates.io-index
+package num-integer@0.1.47 registry+https://github.com/rust-lang/crates.io-index
+package num-traits@0.2.19 registry+https://github.com/rust-lang/crates.io-index
+package once_cell@1.21.4 registry+https://github.com/rust-lang/crates.io-index
+package oorandom@11.1.5 registry+https://github.com/rust-lang/crates.io-index
+package openssl-probe@0.2.2 registry+https://github.com/rust-lang/crates.io-index
+package owo-colors@4.4.2 registry+https://github.com/rust-lang/crates.io-index
+package p256@0.14.0 registry+https://github.com/rust-lang/crates.io-index
+package p384@0.14.0 registry+https://github.com/rust-lang/crates.io-index
+package p521@0.14.1 registry+https://github.com/rust-lang/crates.io-index
+package page_size@0.6.0 registry+https://github.com/rust-lang/crates.io-index
+package pageant@0.2.5 registry+https://github.com/rust-lang/crates.io-index
+package parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+package parking_lot_core@0.9.12 registry+https://github.com/rust-lang/crates.io-index
+package password-hash@0.6.1 registry+https://github.com/rust-lang/crates.io-index
+package pbkdf2@0.13.0 registry+https://github.com/rust-lang/crates.io-index
+package pem-rfc7468@1.0.0 registry+https://github.com/rust-lang/crates.io-index
+package percent-encoding@2.3.2 registry+https://github.com/rust-lang/crates.io-index
+package phc@0.6.1 registry+https://github.com/rust-lang/crates.io-index
+package pin-project-internal@1.2.0 registry+https://github.com/rust-lang/crates.io-index
+package pin-project-lite@0.2.19 registry+https://github.com/rust-lang/crates.io-index
+package pin-project@1.2.0 registry+https://github.com/rust-lang/crates.io-index
+package pkcs1@0.8.0 registry+https://github.com/rust-lang/crates.io-index
+package pkcs5@0.8.1 registry+https://github.com/rust-lang/crates.io-index
+package pkcs8@0.11.0 registry+https://github.com/rust-lang/crates.io-index
+package pkg-config@0.3.34 registry+https://github.com/rust-lang/crates.io-index
+package plotters-backend@0.3.7 registry+https://github.com/rust-lang/crates.io-index
+package plotters-svg@0.3.7 registry+https://github.com/rust-lang/crates.io-index
+package plotters@0.3.7 registry+https://github.com/rust-lang/crates.io-index
+package poly1305@0.9.1 registry+https://github.com/rust-lang/crates.io-index
+package polyval@0.7.3 registry+https://github.com/rust-lang/crates.io-index
+package portable-atomic@1.15.0 registry+https://github.com/rust-lang/crates.io-index
+package potential_utf@0.1.6 registry+https://github.com/rust-lang/crates.io-index
+package ppv-lite86@0.2.21 registry+https://github.com/rust-lang/crates.io-index
+package primefield@0.14.0 registry+https://github.com/rust-lang/crates.io-index
+package primeorder@0.14.0 registry+https://github.com/rust-lang/crates.io-index
+package proc-macro-crate@3.5.0 registry+https://github.com/rust-lang/crates.io-index
+package proc-macro2@1.0.107 registry+https://github.com/rust-lang/crates.io-index
+package proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+package pyo3-async-runtimes@0.30.0 registry+https://github.com/rust-lang/crates.io-index
+package pyo3-build-config@0.30.1 registry+https://github.com/rust-lang/crates.io-index
+package pyo3-ffi@0.30.1 registry+https://github.com/rust-lang/crates.io-index
+package pyo3-macros-backend@0.30.1 registry+https://github.com/rust-lang/crates.io-index
+package pyo3-macros@0.30.1 registry+https://github.com/rust-lang/crates.io-index
+package pyo3@0.30.1 registry+https://github.com/rust-lang/crates.io-index
+package quick-error@1.2.3 registry+https://github.com/rust-lang/crates.io-index
+package quinn-proto@0.11.19 registry+https://github.com/rust-lang/crates.io-index
+package quinn-udp@0.5.16 registry+https://github.com/rust-lang/crates.io-index
+package quinn@0.11.12 registry+https://github.com/rust-lang/crates.io-index
+package quote@1.0.47 registry+https://github.com/rust-lang/crates.io-index
+package r-efi@6.0.0 registry+https://github.com/rust-lang/crates.io-index
+package radium@0.7.0 registry+https://github.com/rust-lang/crates.io-index
+package rand@0.10.4 registry+https://github.com/rust-lang/crates.io-index
+package rand@0.8.8 registry+https://github.com/rust-lang/crates.io-index
+package rand_chacha@0.3.1 registry+https://github.com/rust-lang/crates.io-index
+package rand_core@0.10.1 registry+https://github.com/rust-lang/crates.io-index
+package rand_core@0.6.4 registry+https://github.com/rust-lang/crates.io-index
+package rand_pcg@0.10.3 registry+https://github.com/rust-lang/crates.io-index
+package rand_pcg@0.3.1 registry+https://github.com/rust-lang/crates.io-index
+package rand_xorshift@0.5.0 registry+https://github.com/rust-lang/crates.io-index
+package rayon-core@1.13.0 registry+https://github.com/rust-lang/crates.io-index
+package rayon@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+package rc4@0.2.0 registry+https://github.com/rust-lang/crates.io-index
+package redox_syscall@0.5.18 registry+https://github.com/rust-lang/crates.io-index
+package regex-automata@0.4.19 registry+https://github.com/rust-lang/crates.io-index
+package regex-syntax@0.8.12 registry+https://github.com/rust-lang/crates.io-index
+package regex@1.13.2 registry+https://github.com/rust-lang/crates.io-index
+package reqwest@0.13.5 registry+https://github.com/rust-lang/crates.io-index
+package rfc6979@0.6.0 registry+https://github.com/rust-lang/crates.io-index
+package ring@0.17.14 registry+https://github.com/rust-lang/crates.io-index
+package rsa@0.10.0 registry+https://github.com/rust-lang/crates.io-index
+package russh-cryptovec@0.62.0 registry+https://github.com/rust-lang/crates.io-index
+package russh-util@0.52.0 registry+https://github.com/rust-lang/crates.io-index
+package russh@0.65.4 registry+https://github.com/rust-lang/crates.io-index
+package rustc-hash@2.1.3 registry+https://github.com/rust-lang/crates.io-index
+package rustc_version@0.4.1 registry+https://github.com/rust-lang/crates.io-index
+package rustix@1.1.6 registry+https://github.com/rust-lang/crates.io-index
+package rustls-native-certs@0.8.5 registry+https://github.com/rust-lang/crates.io-index
+package rustls-pki-types@1.16.0 registry+https://github.com/rust-lang/crates.io-index
+package rustls-platform-verifier-android@0.2.0 registry+https://github.com/rust-lang/crates.io-index
+package rustls-platform-verifier@0.7.1 registry+https://github.com/rust-lang/crates.io-index
+package rustls-webpki@0.103.17 registry+https://github.com/rust-lang/crates.io-index
+package rustls@0.23.46 registry+https://github.com/rust-lang/crates.io-index
+package rustversion@1.0.23 registry+https://github.com/rust-lang/crates.io-index
+package rusty-fork@0.3.1 registry+https://github.com/rust-lang/crates.io-index
+package salsa20@0.11.0 registry+https://github.com/rust-lang/crates.io-index
+package same-file@1.0.6 registry+https://github.com/rust-lang/crates.io-index
+package schannel@0.1.30 registry+https://github.com/rust-lang/crates.io-index
+package scoped-tls@1.0.1 registry+https://github.com/rust-lang/crates.io-index
+package scopeguard@1.2.0 registry+https://github.com/rust-lang/crates.io-index
+package scrypt@0.12.0 registry+https://github.com/rust-lang/crates.io-index
+package sec1@0.8.1 registry+https://github.com/rust-lang/crates.io-index
+package security-framework-sys@2.17.0 registry+https://github.com/rust-lang/crates.io-index
+package security-framework@3.7.0 registry+https://github.com/rust-lang/crates.io-index
+package semver@1.0.28 registry+https://github.com/rust-lang/crates.io-index
+package serde@1.0.230 registry+https://github.com/rust-lang/crates.io-index
+package serde_core@1.0.230 registry+https://github.com/rust-lang/crates.io-index
+package serde_derive@1.0.230 registry+https://github.com/rust-lang/crates.io-index
+package serde_json@1.0.157 registry+https://github.com/rust-lang/crates.io-index
+package serdect@0.4.3 registry+https://github.com/rust-lang/crates.io-index
+package sha1@0.11.0 registry+https://github.com/rust-lang/crates.io-index
+package sha2@0.11.1 registry+https://github.com/rust-lang/crates.io-index
+package sha3@0.12.0 registry+https://github.com/rust-lang/crates.io-index
+package shake@0.1.0 registry+https://github.com/rust-lang/crates.io-index
+package sharded-slab@0.1.7 registry+https://github.com/rust-lang/crates.io-index
+package shlex@2.0.1 registry+https://github.com/rust-lang/crates.io-index
+package shuttle-engine@0.1.9 registry+https://github.com/rust-lang/crates.io-index
+package shuttle-schedulers@0.1.1 registry+https://github.com/rust-lang/crates.io-index
+package shuttle-std@0.1.6 registry+https://github.com/rust-lang/crates.io-index
+package shuttle-tokio-impl-inner@0.1.8 registry+https://github.com/rust-lang/crates.io-index
+package shuttle-tokio-impl@0.1.2 registry+https://github.com/rust-lang/crates.io-index
+package shuttle-tokio-macros-impl@0.1.0 registry+https://github.com/rust-lang/crates.io-index
+package shuttle-tokio@1.0.0 registry+https://github.com/rust-lang/crates.io-index
+package shuttle@0.9.11 registry+https://github.com/rust-lang/crates.io-index
+package signal-hook-registry@1.4.8 registry+https://github.com/rust-lang/crates.io-index
+package signature@3.0.0 registry+https://github.com/rust-lang/crates.io-index
+package simd-adler32@0.3.10 registry+https://github.com/rust-lang/crates.io-index
+package simd_cesu8@1.2.0 registry+https://github.com/rust-lang/crates.io-index
+package simdutf8@0.1.5 registry+https://github.com/rust-lang/crates.io-index
+package slab@0.4.12 registry+https://github.com/rust-lang/crates.io-index
+package smallvec@1.16.6 registry+https://github.com/rust-lang/crates.io-index
+package socket2@0.6.5 registry+https://github.com/rust-lang/crates.io-index
+package spki@0.8.1 registry+https://github.com/rust-lang/crates.io-index
+package sponge-cursor@0.1.0 registry+https://github.com/rust-lang/crates.io-index
+package ssh-cipher@0.3.0 registry+https://github.com/rust-lang/crates.io-index
+package ssh-encoding@0.3.0 registry+https://github.com/rust-lang/crates.io-index
+package ssh-key@0.7.0-rc.12 registry+https://github.com/rust-lang/crates.io-index
+package stable_deref_trait@1.2.1 registry+https://github.com/rust-lang/crates.io-index
+package strsim@0.11.1 registry+https://github.com/rust-lang/crates.io-index
+package subtle@2.6.1 registry+https://github.com/rust-lang/crates.io-index
+package syn@2.0.119 registry+https://github.com/rust-lang/crates.io-index
+package syn@3.0.10 registry+https://github.com/rust-lang/crates.io-index
+package sync_wrapper@1.0.2 registry+https://github.com/rust-lang/crates.io-index
+package synstructure@0.14.0 registry+https://github.com/rust-lang/crates.io-index
+package tap@1.0.1 registry+https://github.com/rust-lang/crates.io-index
+package target-lexicon@0.13.6 registry+https://github.com/rust-lang/crates.io-index
+package tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
+package test-log-core@0.2.21 registry+https://github.com/rust-lang/crates.io-index
+package test-log-macros@0.2.21 registry+https://github.com/rust-lang/crates.io-index
+package test-log@0.2.21 registry+https://github.com/rust-lang/crates.io-index
+package thiserror-impl@2.0.21 registry+https://github.com/rust-lang/crates.io-index
+package thiserror@2.0.21 registry+https://github.com/rust-lang/crates.io-index
+package thread_local@1.1.10 registry+https://github.com/rust-lang/crates.io-index
+package tinystr@0.8.5 registry+https://github.com/rust-lang/crates.io-index
+package tinytemplate@1.2.1 registry+https://github.com/rust-lang/crates.io-index
+package tinyvec@1.13.3 registry+https://github.com/rust-lang/crates.io-index
+package tokio-macros@2.7.2 registry+https://github.com/rust-lang/crates.io-index
+package tokio-rustls@0.26.6 registry+https://github.com/rust-lang/crates.io-index
+package tokio-util@0.7.20 registry+https://github.com/rust-lang/crates.io-index
+package tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+package toml_datetime@1.1.3+spec-1.1.0 registry+https://github.com/rust-lang/crates.io-index
+package toml_edit@0.25.20+spec-1.1.0 registry+https://github.com/rust-lang/crates.io-index
+package toml_parser@1.1.6+spec-1.1.0 registry+https://github.com/rust-lang/crates.io-index
+package tower-http@0.6.11 registry+https://github.com/rust-lang/crates.io-index
+package tower-layer@0.3.3 registry+https://github.com/rust-lang/crates.io-index
+package tower-service@0.3.3 registry+https://github.com/rust-lang/crates.io-index
+package tower@0.5.3 registry+https://github.com/rust-lang/crates.io-index
+package tracing-attributes@0.1.31 registry+https://github.com/rust-lang/crates.io-index
+package tracing-core@0.1.36 registry+https://github.com/rust-lang/crates.io-index
+package tracing-log@0.2.0 registry+https://github.com/rust-lang/crates.io-index
+package tracing-subscriber@0.3.23 registry+https://github.com/rust-lang/crates.io-index
+package tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+package try-lock@0.2.5 registry+https://github.com/rust-lang/crates.io-index
+package typenum@1.20.1 registry+https://github.com/rust-lang/crates.io-index
+package unarray@0.1.4 registry+https://github.com/rust-lang/crates.io-index
+package unicase@2.10.0 registry+https://github.com/rust-lang/crates.io-index
+package unicode-ident@1.0.27 registry+https://github.com/rust-lang/crates.io-index
+package universal-hash@0.6.1 registry+https://github.com/rust-lang/crates.io-index
+package untrusted@0.9.0 registry+https://github.com/rust-lang/crates.io-index
+package url@2.5.9 registry+https://github.com/rust-lang/crates.io-index
+package utf8_iter@1.1.0 registry+https://github.com/rust-lang/crates.io-index
+package utf_types@1.0.0 registry+https://github.com/rust-lang/crates.io-index
+package valuable@0.1.1 registry+https://github.com/rust-lang/crates.io-index
+package wait-timeout@0.2.1 registry+https://github.com/rust-lang/crates.io-index
+package walkdir@2.5.1 registry+https://github.com/rust-lang/crates.io-index
+package want@0.3.2 registry+https://github.com/rust-lang/crates.io-index
+package wasi@0.11.1+wasi-snapshot-preview1 registry+https://github.com/rust-lang/crates.io-index
+package wasm-bindgen-futures@0.4.80 registry+https://github.com/rust-lang/crates.io-index
+package wasm-bindgen-macro-support@0.2.130 registry+https://github.com/rust-lang/crates.io-index
+package wasm-bindgen-macro@0.2.130 registry+https://github.com/rust-lang/crates.io-index
+package wasm-bindgen-shared@0.2.130 registry+https://github.com/rust-lang/crates.io-index
+package wasm-bindgen@0.2.130 registry+https://github.com/rust-lang/crates.io-index
+package wasm-streams@0.5.0 registry+https://github.com/rust-lang/crates.io-index
+package web-sys@0.3.107 registry+https://github.com/rust-lang/crates.io-index
+package web-time@1.1.0 registry+https://github.com/rust-lang/crates.io-index
+package webpki-root-certs@1.0.12 registry+https://github.com/rust-lang/crates.io-index
+package winapi-i686-pc-windows-gnu@0.4.0 registry+https://github.com/rust-lang/crates.io-index
+package winapi-util@0.1.11 registry+https://github.com/rust-lang/crates.io-index
+package winapi-x86_64-pc-windows-gnu@0.4.0 registry+https://github.com/rust-lang/crates.io-index
+package winapi@0.3.9 registry+https://github.com/rust-lang/crates.io-index
+package windows-collections@0.3.2 registry+https://github.com/rust-lang/crates.io-index
+package windows-core@0.100.0 registry+https://github.com/rust-lang/crates.io-index
+package windows-core@0.62.2 registry+https://github.com/rust-lang/crates.io-index
+package windows-future@0.3.2 registry+https://github.com/rust-lang/crates.io-index
+package windows-implement@0.100.0 registry+https://github.com/rust-lang/crates.io-index
+package windows-implement@0.60.2 registry+https://github.com/rust-lang/crates.io-index
+package windows-interface@0.100.0 registry+https://github.com/rust-lang/crates.io-index
+package windows-interface@0.59.3 registry+https://github.com/rust-lang/crates.io-index
+package windows-link@0.100.0 registry+https://github.com/rust-lang/crates.io-index
+package windows-link@0.2.1 registry+https://github.com/rust-lang/crates.io-index
+package windows-numerics@0.3.1 registry+https://github.com/rust-lang/crates.io-index
+package windows-result@0.100.0 registry+https://github.com/rust-lang/crates.io-index
+package windows-result@0.4.1 registry+https://github.com/rust-lang/crates.io-index
+package windows-strings@0.100.0 registry+https://github.com/rust-lang/crates.io-index
+package windows-strings@0.5.1 registry+https://github.com/rust-lang/crates.io-index
+package windows-sys@0.52.0 registry+https://github.com/rust-lang/crates.io-index
+package windows-sys@0.59.0 registry+https://github.com/rust-lang/crates.io-index
+package windows-sys@0.61.2 registry+https://github.com/rust-lang/crates.io-index
+package windows-targets@0.52.6 registry+https://github.com/rust-lang/crates.io-index
+package windows-threading@0.2.1 registry+https://github.com/rust-lang/crates.io-index
+package windows@0.62.2 registry+https://github.com/rust-lang/crates.io-index
+package windows_aarch64_gnullvm@0.52.6 registry+https://github.com/rust-lang/crates.io-index
+package windows_aarch64_msvc@0.52.6 registry+https://github.com/rust-lang/crates.io-index
+package windows_i686_gnu@0.52.6 registry+https://github.com/rust-lang/crates.io-index
+package windows_i686_gnullvm@0.52.6 registry+https://github.com/rust-lang/crates.io-index
+package windows_i686_msvc@0.52.6 registry+https://github.com/rust-lang/crates.io-index
+package windows_x86_64_gnu@0.52.6 registry+https://github.com/rust-lang/crates.io-index
+package windows_x86_64_gnullvm@0.52.6 registry+https://github.com/rust-lang/crates.io-index
+package windows_x86_64_msvc@0.52.6 registry+https://github.com/rust-lang/crates.io-index
+package winnow@1.0.5 registry+https://github.com/rust-lang/crates.io-index
+package wnaf@0.14.1 registry+https://github.com/rust-lang/crates.io-index
+package writeable@0.6.4 registry+https://github.com/rust-lang/crates.io-index
+package wyz@0.5.1 registry+https://github.com/rust-lang/crates.io-index
+package yoke-derive@0.8.4 registry+https://github.com/rust-lang/crates.io-index
+package yoke@0.8.4 registry+https://github.com/rust-lang/crates.io-index
+package zerocopy-derive@0.8.64 registry+https://github.com/rust-lang/crates.io-index
+package zerocopy@0.8.64 registry+https://github.com/rust-lang/crates.io-index
+package zerofrom-derive@0.1.8 registry+https://github.com/rust-lang/crates.io-index
+package zerofrom@0.1.8 registry+https://github.com/rust-lang/crates.io-index
+package zeroize@1.9.2 registry+https://github.com/rust-lang/crates.io-index
+package zerotrie@0.2.5 registry+https://github.com/rust-lang/crates.io-index
+package zerovec-derive@0.11.7 registry+https://github.com/rust-lang/crates.io-index
+package zerovec@0.11.9 registry+https://github.com/rust-lang/crates.io-index
+package zlib-rs@0.6.9 registry+https://github.com/rust-lang/crates.io-index
+package zmij@1.0.23 registry+https://github.com/rust-lang/crates.io-index

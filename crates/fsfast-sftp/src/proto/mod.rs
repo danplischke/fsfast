@@ -189,6 +189,33 @@ pub mod ext {
     pub const COPY_DATA: &str = "copy-data";
     /// Home directory of a user.
     pub const HOME_DIRECTORY: &str = "home-directory";
+
+    /// The version of each extension that this client implements: the one
+    /// its section of OpenSSH's PROTOCOL names ("advertised in the
+    /// SSH_FXP_VERSION hello with version ..."). An extension offered only
+    /// at another version is treated as not offered.
+    pub mod version {
+        /// `posix-rename@openssh.com` (PROTOCOL 4.3).
+        pub const POSIX_RENAME: &str = "1";
+        /// `statvfs@openssh.com` (PROTOCOL 4.4).
+        pub const STATVFS: &str = "2";
+        /// `fstatvfs@openssh.com` (PROTOCOL 4.4).
+        pub const FSTATVFS: &str = "2";
+        /// `hardlink@openssh.com` (PROTOCOL 4.5).
+        pub const HARDLINK: &str = "1";
+        /// `fsync@openssh.com` (PROTOCOL 4.6).
+        pub const FSYNC: &str = "1";
+        /// `lsetstat@openssh.com` (PROTOCOL 4.7).
+        pub const LSETSTAT: &str = "1";
+        /// `limits@openssh.com` (PROTOCOL 4.8).
+        pub const LIMITS: &str = "1";
+        /// `expand-path@openssh.com` (PROTOCOL 4.9).
+        pub const EXPAND_PATH: &str = "1";
+        /// `copy-data` (PROTOCOL 4.10).
+        pub const COPY_DATA: &str = "1";
+        /// `home-directory` (PROTOCOL 4.11).
+        pub const HOME_DIRECTORY: &str = "1";
+    }
 }
 
 /// A malformed packet.

@@ -1,0 +1,10 @@
+# id	quote	status	note
+RFC5208:5:1	Private-key information shall have ASN.1 type PrivateKeyInfo	tested	registered for sections 5 and 6 (the two structures); the rest is prose and security considerations, superseded by RFC 5958. keys_pem.rs, pkcs8_keys_are_read.
+RFC5208:5:2	It shall be 0 for this version of the document	tested	version 0 is what ssh-keygen and openssl write (pkcs8_keys_are_read); version 1 is RFC 5958's, see RFC5958:2:4.
+RFC5208:5:3	privateKeyAlgorithm identifies the private-key algorithm	tested	see RFC5958:2:6 (pkcs8_keys_are_read).
+RFC5208:5:4	privateKey is an octet string whose contents are the value of the private key	tested	pkcs8_keys_are_read.
+RFC5208:5:5	attributes [0] IMPLICIT Attributes OPTIONAL	tested	see RFC5958:2:8 (ed25519_examples_of_rfc_8410).
+RFC5208:6:1	Encrypted private-key information shall have ASN.1 type EncryptedPrivateKeyInfo	tested	keys_pem.rs, encrypted_pkcs8_keys_are_read.
+RFC5208:6:2	Two examples are PKCS #5's pbeWithMD2AndDES-CBC and pbeWithMD5AndDES-CBC	tested	these PBES1 schemes are not implemented (single DES): unsupported (keys_pem.rs, unsupported_pkcs8_encryption_is_named).
+RFC5208:6:3	The private-key information is BER encoded	deviation	only DER is read (see RFC7468:10:2). Pinned by keys_pem.rs, der_that_is_not_minimal_is_refused.
+RFC5208:7:1	IMPORTS informationFramework FROM UsefulDefinitions	not-applicable	the ASN.1 module of the appendix repeats sections 5 and 6 (and has the document's one lower-case "shall" in a comment).
