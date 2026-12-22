@@ -3,15 +3,18 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// `Wed, 25 Nov 2026 06:28:54 GMT`.
+use fsfast_core::clock::wall_now;
+use fsfast_text::date::{format_http_date, parse_http_date};
+
+/// `Wed, 25 Nov 2026 06:28:54 GMT`. Empty for a year after 9999.
 pub fn rfc1123(t: SystemTime) -> String {
-    httpdate::fmt_http_date(t)
+    format_http_date(t).unwrap_or_default()
 }
 
 /// Parse an RFC 1123 date (the service's `Last-Modified`, `Creation-Time`,
 /// ...). `None` for anything else.
 pub fn parse_rfc1123(s: &str) -> Option<SystemTime> {
-    httpdate::parse_http_date(s.trim()).ok()
+    parse_http_date(s.trim(), wall_now)
 }
 
 /// Days since 1970-01-01 → (year, month, day) (proleptic Gregorian; Howard

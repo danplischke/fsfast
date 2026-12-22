@@ -94,7 +94,7 @@ pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
         return Some(Duration::from_secs(v.parse().unwrap_or(u64::MAX)));
     }
-    let when = httpdate::parse_http_date(v).ok()?;
+    let when = fsfast_text::date::parse_http_date(v, || now)?;
     Some(when.duration_since(now).unwrap_or(Duration::ZERO))
 }
 
@@ -317,6 +317,9 @@ mod tests {
         }
     }
 
+    // spec: RFC9110:10.2.3:4
+    // RFC 9110, 10.2.3 "Retry-After": digits are seconds, anything else has
+    // to be an HTTP-date.
     #[test]
     fn retry_after_forms() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(784_111_777);

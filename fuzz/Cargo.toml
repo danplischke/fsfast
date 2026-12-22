@@ -285,3 +285,17 @@ path = "fuzz_targets/ssh_verify.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "text_codecs"
+path = "fuzz_targets/text_codecs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_date"
+path = "fuzz_targets/http_date.rs"
+test = false
+doc = false
+bench = false

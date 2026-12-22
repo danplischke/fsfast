@@ -2,32 +2,21 @@
 //! generations when version aware), `_parent`, and URL quoting of bucket
 //! and object names.
 
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use fsfast_text::percent;
 
 /// fsspec protocol names served by this backend (gcsfs `protocol`).
 pub const PROTOCOLS: &[&str] = &["gs", "gcs"];
 
-/// Characters left as they are by Python's `urllib.parse.quote(s, safe="")`
-/// (RFC 3986 unreserved): everything else, `/` included, is escaped.
-const QUOTE: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
-
-/// Like [`QUOTE`] but keeping `/` (google-cloud-storage's `_quote(name,
-/// safe=b"/~")`, used for the resource of signed URLs).
-const QUOTE_KEEP_SLASH: &AsciiSet = &QUOTE.remove(b'/');
-
 /// gcsfs `quote`: percent-encode everything but unreserved characters,
 /// including `/` (object names are one URL path segment in the JSON API).
 pub fn quote(s: &str) -> String {
-    utf8_percent_encode(s, QUOTE).to_string()
+    percent::encode(s).into_owned()
 }
 
-/// Percent-encode keeping `/` (signed URL resources).
+/// Percent-encode keeping `/` (google-cloud-storage's `_quote(name,
+/// safe=b"/~")`, used for the resource of signed URLs).
 pub fn quote_keep_slash(s: &str) -> String {
-    utf8_percent_encode(s, QUOTE_KEEP_SLASH).to_string()
+    percent::encode_path(s).into_owned()
 }
 
 /// gcsfs `_strip_protocol`: remove each of `gs://`, `gs::`, `gcs://`,
@@ -136,10 +125,7 @@ fn query_generation(query: &str) -> Option<String> {
 }
 
 fn form_decode(s: &str) -> String {
-    let plus = s.replace('+', " ");
-    percent_encoding::percent_decode_str(&plus)
-        .decode_utf8_lossy()
-        .into_owned()
+    percent::decode_form_lossy(s).into_owned()
 }
 
 /// Whether Python's `int(s)` accepts `s`: optional surrounding whitespace,
@@ -275,8 +261,8 @@ mod proptests {
         fn quote_round_trips(s in "\\PC{0,40}") {
             let q = quote(&s);
             prop_assert!(q.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~%".contains(&b)));
-            let back = percent_encoding::percent_decode_str(&q).decode_utf8().unwrap();
-            prop_assert_eq!(back, s.as_str());
+            let back = percent::decode(&q);
+            prop_assert_eq!(&*back, s.as_bytes());
         }
 
         /// Without version awareness, `bucket/key` splits at the first `/`

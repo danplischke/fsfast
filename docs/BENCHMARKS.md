@@ -1235,6 +1235,39 @@ Measured on 2026-11-25 between 22:12 and 23:34 UTC. The documents are `bench/res
 * **Local target.** `/dev/shm` (tmpfs). The VM's ext4 disk creates new files at only 2–3k/s, and that rate swung by 20× between runs.
 * **Native tools.** smbclient 4.19.5, OpenSSH 9.6p1 `sftp` (through `sshpass`), curl 8.5.0, GNU coreutils.
 
+## Text codecs (2026-12-22)
+
+`fsfast-text` against the crates it replaced (`base64` 0.23.1 with its
+default SIMD code, `hex` 0.4.3, `percent-encoding` 2.3.2, `httpdate`
+1.0.3). Apple M1 Max, release build, load average 30 to 49 from other
+builds; one process, 15 alternating runs of each, median time per call.
+x86-64 was not measured.
+
+| Operation | Ours | Replaced crate |
+|---|---|---|
+| base64 encode, 16 B (Content-MD5) | 50.5 ns | 43.2 ns |
+| base64 decode, 16 B | 53.0 ns | 38.3 ns |
+| base64 encode, 32 B (HMAC-SHA256) | 47.3 ns | 45.5 ns |
+| base64 decode, 32 B | 53.2 ns | 42.4 ns |
+| base64 encode, 1 MiB | 189 us (5.5 GB/s) | 437 us |
+| base64 decode, 1 MiB | 325 us (3.2 GB/s) | 374 us |
+| hex encode, 32 B | 30.5 ns | 107 ns |
+| hex decode, 32 B | 29.5 ns | 195 ns |
+| percent-encode a key without escapes, 61 B | 59.5 ns | 65.5 ns |
+| percent-encode a key with `=` twice, 61 B | 160 ns | 160 ns |
+| percent-encode a UTF-8 key | 201 ns | 313 ns |
+| percent-decode the same three, with `+` | 90 to 165 ns | 238 to 239 ns |
+| format a date | 51.0 ns | 55.6 ns |
+| parse an IMF-fixdate | 22.3 ns | 39.4 ns |
+
+Slower: base64 of a digest, by 2 to 15 ns. It happens once or twice per
+request (Content-MD5, the Azure signature, `x-goog-hash`) and once per blob
+of an Azure listing. The old crate looks characters up in a table; ours are
+computed, because account and private keys pass through the same code.
+
+Reproduce: `cargo test -p fsfast-text --release --test throughput --
+--ignored --nocapture`.
+
 ## Results per backend
 
 Each cell shows **median (best)** of 3 timed iterations. The ratio

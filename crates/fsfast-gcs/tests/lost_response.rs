@@ -94,9 +94,7 @@ fn not_found() -> Reply {
 }
 
 fn decode(s: &str) -> String {
-    percent_encoding::percent_decode_str(s)
-        .decode_utf8_lossy()
-        .into_owned()
+    String::from_utf8_lossy(&fsfast_text::percent::decode(s)).into_owned()
 }
 
 /// A media reply honouring a `Range: bytes=a-b` header.

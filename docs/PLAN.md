@@ -177,6 +177,7 @@ crates/
   fsfast-smb/             SMB client: transport, session, tree, credits, crypto, DFS, handles
   fsfast-ssh/             SSH client: transport, key exchange, authentication, channels, key files, agent
   fsfast-deflate/         deflate, zlib and gzip (SSH compression today)
+  fsfast-text/            base64, hex, HTTP dates, percent-encoding
   fsfast-sftp/            SFTP v3 codec + client on fsfast-ssh
   fsfast-ftp/  fsfast-archive/ (zip, tar)  fsfast-reference/  fsfast-hdfs/ (wraps hdfs-native)
   fsfast-testkit/         backend conformance suite, fault injection, golden FileInfo schemas

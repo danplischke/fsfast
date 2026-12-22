@@ -31,6 +31,10 @@
     ("Terrapin") is negotiated with a server without strict key exchange.
   - Memory: a reader that stops reading can have its queue plus one 64 MiB
     channel window buffered per connection.
+- **HTTP dates follow RFC 9110 more closely** (`Last-Modified`,
+  `Retry-After`, dates in S3 parameters): dates before 1970 and leap seconds
+  are read, a two-digit year is at most 50 years ahead, and an S3 parameter
+  with a date after the year 9999 is an error instead of a panic.
 
 ### Added
 

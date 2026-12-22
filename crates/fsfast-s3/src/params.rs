@@ -17,9 +17,10 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use fsfast_core::{Error, Result, Value};
 use fsfast_http_transport::header::{HeaderMap, HeaderName, HeaderValue};
+use fsfast_text::date::format_http_date;
 use md5::{Digest, Md5};
 
-use crate::encode::{b64, http_date, iso8601};
+use crate::encode::{b64, iso8601};
 
 #[path = "params_table.rs"]
 #[allow(dead_code)]
@@ -192,18 +193,23 @@ impl Params {
                 (Rendered::Headers(hs), None)
             }
             (loc, kind) => {
+                let http_date = |t| {
+                    format_http_date(t).ok_or_else(|| {
+                        Error::invalid_input(format!("{name}: the year must be at most 9999"))
+                    })
+                };
                 let text = match (kind, value) {
                     (ParamKind::Timestamp(iso), Value::Time(t)) => {
                         if iso {
                             iso8601(*t)
                         } else {
-                            http_date(*t)
+                            http_date(*t)?
                         }
                     }
                     (ParamKind::Timestamp(iso), Value::Int(_) | Value::Float(_)) => {
                         let secs = value.as_f64().unwrap_or(0.0).max(0.0);
                         let t = UNIX_EPOCH + Duration::from_secs_f64(secs);
-                        if iso { iso8601(t) } else { http_date(t) }
+                        if iso { iso8601(t) } else { http_date(t)? }
                     }
                     (ParamKind::Boolean, Value::Bool(b)) => b.to_string(),
                     (ParamKind::Boolean, Value::Str(s))
@@ -366,6 +372,18 @@ mod tests {
         assert!(!sse.ops.contains(&Op::GetObject));
         let rp = spec("RequestPayer").unwrap();
         assert!(rp.ops.contains(&Op::GetObject) && rp.ops.contains(&Op::ListObjectsV2));
+    }
+
+    // spec: RFC9110:5.6.7:16
+    // RFC 9110, 5.6.7: a year has four digits. A later instant is refused
+    // instead of being sent as something that is no date.
+    #[test]
+    fn a_date_after_the_year_9999_is_refused() {
+        for (secs, ok) in [(253_402_300_799i64, true), (253_402_300_800, false)] {
+            let mut p = Params::default();
+            let r = p.set("Expires", &Value::Int(secs));
+            assert_eq!(r.is_ok(), ok, "{secs}: {r:?}");
+        }
     }
 
     #[test]

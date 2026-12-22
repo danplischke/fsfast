@@ -18,7 +18,6 @@ mod common;
 
 use std::process::Command;
 
-use base64::Engine as _;
 use bytes::Bytes;
 use common::{connection_string, destroy_container, filesystem, unique_container};
 use fsfast_core::{
@@ -92,7 +91,7 @@ fn val(v: &Value) -> J {
         Value::Int(i) => json!(i),
         Value::Float(f) => json!(f),
         Value::Str(s) => json!(s),
-        Value::Bytes(b) => json!(base64::engine::general_purpose::STANDARD.encode(b)),
+        Value::Bytes(b) => json!(fsfast_text::base64::STANDARD.encode(b)),
         Value::Time(_) => json!("TIME"),
         Value::List(l) => J::Array(l.iter().map(val).collect()),
         Value::Map(m) => J::Object(m.iter().map(|(k, v)| (k.clone(), val(v))).collect()),
@@ -289,7 +288,7 @@ async fn matches_adlfs() {
                 let r =
                     ByteRange::from_fsspec(op["start"].as_i64(), op["end"].as_i64(), None).unwrap();
                 outcome(fs.cat_file(path, r).await, |d| {
-                    json!(base64::engine::general_purpose::STANDARD.encode(d))
+                    json!(fsfast_text::base64::STANDARD.encode(d))
                 })
             }
             "rm" => outcome(fs.rm_file(path).await, |_| J::Null),

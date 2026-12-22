@@ -1,0 +1,22 @@
+[package]
+name = "fsfast-text"
+description = "Text encodings several backends need: base64 and hex (RFC 4648), HTTP dates (RFC 9110) and percent-encoding (RFC 3986), for fsfast"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1.5"
+# The crates this one replaced, as oracles of tests/differential.rs (plan
+# decision D4). Never a normal dependency of any of our crates.
+base64 = "0.23"
+hex = "0.4"
+httpdate = "1"
+percent-encoding = "2.3"
+
+[lints]
+workspace = true

@@ -16,6 +16,8 @@ members = [
     "crates/fsfast-ssh",
     # DEFLATE, zlib and gzip in both directions (plan steps 1.14 and 4.2).
     "crates/fsfast-deflate",
+    # base64, hex, HTTP dates and percent-encoding (plan steps 1.1 to 1.3).
+    "crates/fsfast-text",
     "crates/fsfast-ftp",
     "crates/fsfast-gcs",
     "crates/fsfast-azure",
@@ -45,6 +47,7 @@ repository = "https://github.com/danplischke/fsfast"
 fsfast-core = { path = "crates/fsfast-core" }
 fsfast-engine = { path = "crates/fsfast-engine" }
 fsfast-testkit = { path = "crates/fsfast-testkit" }
+fsfast-text = { path = "crates/fsfast-text" }
 fsfast-local = { path = "crates/fsfast-local" }
 fsfast-memory = { path = "crates/fsfast-memory" }
 fsfast-http-transport = { path = "crates/fsfast-http-transport" }

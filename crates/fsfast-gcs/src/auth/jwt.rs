@@ -10,8 +10,8 @@
 use std::fmt;
 
 use aws_lc_rs::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
-use base64::Engine as _;
 use fsfast_core::{Error, Result};
+use fsfast_text::percent;
 use serde_json::{Map, Value as Json};
 use zeroize::Zeroizing;
 
@@ -107,7 +107,7 @@ impl ServiceAccountKey {
         payload.push_str(", \"scope\": ");
         push_py_json_str(&mut payload, scope);
         payload.push('}');
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let b64 = fsfast_text::base64::URL_SAFE_NO_PAD;
         let mut out = Zeroizing::new(String::with_capacity(1024));
         out.push_str(&b64.encode(header.as_bytes()));
         out.push('.');
@@ -126,7 +126,7 @@ pub fn parse_private_key(pem: &str) -> Result<RsaKeyPair> {
         |why: &str| Error::invalid_input(format!("invalid service account private key: {why}"));
     let (label, body) = pem_body(pem).ok_or_else(|| bad("no PEM block found"))?;
     let der: Zeroizing<Vec<u8>> = Zeroizing::new(
-        base64::engine::general_purpose::STANDARD
+        fsfast_text::base64::STANDARD
             .decode(body.as_bytes())
             .map_err(|_| bad("invalid base64"))?,
     );
@@ -182,20 +182,9 @@ pub fn push_py_json_str(out: &mut String, s: &str) {
 /// `application/x-www-form-urlencoded` body from pairs, like Python's
 /// `urllib.parse.urlencode` (`quote_plus`).
 pub fn form_urlencode(pairs: &[(&str, &str)]) -> String {
-    const FORM: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-        .remove(b'-')
-        .remove(b'.')
-        .remove(b'_')
-        .remove(b'~')
-        .remove(b' ');
-    let enc = |s: &str| {
-        percent_encoding::utf8_percent_encode(s, FORM)
-            .to_string()
-            .replace(' ', "+")
-    };
     pairs
         .iter()
-        .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
+        .map(|(k, v)| format!("{}={}", percent::encode_form(k), percent::encode_form(v)))
         .collect::<Vec<_>>()
         .join("&")
 }

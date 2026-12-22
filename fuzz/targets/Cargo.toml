@@ -21,6 +21,7 @@ fsfast-azure.workspace = true
 fsfast-gcs.workspace = true
 fsfast-http.workspace = true
 fsfast-http-transport.workspace = true
+fsfast-text.workspace = true
 fsfast-cli = { path = "../../crates/fsfast-cli" }
 fsfast-deflate = { path = "../../crates/fsfast-deflate" }
 fsfast-ssh = { path = "../../crates/fsfast-ssh" }

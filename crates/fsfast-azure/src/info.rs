@@ -14,7 +14,6 @@
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
-use base64::Engine as _;
 use fsfast_core::{Error, FileInfo, FileType, Result, Value};
 use fsfast_http_transport::header::HeaderMap;
 
@@ -190,8 +189,7 @@ impl BlobProps {
                 content_type: s("content-type"),
                 content_encoding: s("content-encoding"),
                 content_language: s("content-language"),
-                content_md5: md5
-                    .and_then(|m| base64::engine::general_purpose::STANDARD.decode(m).ok()),
+                content_md5: md5.and_then(|m| fsfast_text::base64::STANDARD.decode(m).ok()),
                 content_disposition: s("content-disposition"),
                 cache_control: s("cache-control"),
             },
@@ -244,7 +242,7 @@ impl BlobProps {
                 content_encoding: p("Content-Encoding"),
                 content_language: p("Content-Language"),
                 content_md5: p("Content-MD5")
-                    .and_then(|m| base64::engine::general_purpose::STANDARD.decode(m).ok()),
+                    .and_then(|m| fsfast_text::base64::STANDARD.decode(m).ok()),
                 content_disposition: p("Content-Disposition"),
                 cache_control: p("Cache-Control"),
             },
@@ -501,7 +499,7 @@ mod tests {
         assert_eq!(
             cs["content_md5"],
             Value::Bytes(
-                base64::engine::general_purpose::STANDARD
+                fsfast_text::base64::STANDARD
                     .decode("PkQQcXClIFgq3lIvpzwdFQ==")
                     .unwrap()
             )

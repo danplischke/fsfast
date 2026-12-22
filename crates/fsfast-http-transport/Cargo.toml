@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 fsfast-core.workspace = true
 fsfast-engine.workspace = true
+fsfast-text.workspace = true
 bytes.workspace = true
 futures.workspace = true
 parking_lot.workspace = true
@@ -20,7 +21,6 @@ tracing.workspace = true
 # no native-tls, no automatic decompression (sizes and byte ranges must refer
 # to the bytes on the wire, see docs/adr/0002-http-client.md).
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream"] }
-httpdate = "1"
 tokio-util = { version = "0.7", default-features = false, features = ["io"] }
 # Only to recognise TLS failures in error chains (not retried); same version
 # reqwest uses, so no second copy is built.

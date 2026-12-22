@@ -141,6 +141,8 @@ replay_tests!(
     ssh_channel,
     ssh_agent,
     ssh_verify,
+    text_codecs,
+    http_date,
 );
 
 /// Every target has a corpus directory with at least one seed, and every
