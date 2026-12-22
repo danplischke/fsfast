@@ -211,8 +211,10 @@ mod closing {
             let mut byte = [0];
             asked.read_exact(&mut byte).unwrap();
             drop(first);
-            // The answer takes the way the FIN took, after it: once it is
-            // there, the client's socket has the FIN.
+            // The answer follows the FIN, but on another connection, and
+            // macOS may deliver the two in the other order under load. The
+            // server cannot see that the FIN has arrived, so it waits.
+            std::thread::sleep(std::time::Duration::from_millis(100));
             asked.write_all(&byte).unwrap();
             let (mut second, _) = listener.accept().unwrap();
             seen.push(request(&mut second));
