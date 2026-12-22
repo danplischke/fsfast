@@ -126,7 +126,12 @@ fn the_client_value_is_in_range_and_the_exponent_is_checked() {
         assert_eq!(a.e().len(), p.len());
         // Same length, so byte order is numeric order.
         assert!(a.e() < &minus(p, 1)[..]);
-        assert!(a.e().iter().any(|byte| *byte > 1) && a.e() > &[1u8][..]);
+        // 1 < e, with 1 written at e's own length: slices of different
+        // lengths compare byte by byte from the front, so `e > [1]` is
+        // false for every e with a leading zero byte (one in 256).
+        let mut one = vec![0u8; p.len()];
+        *one.last_mut().unwrap() = 1;
+        assert!(a.e() > &one[..]);
         assert!(a.e().iter().map(|b| b.count_ones()).sum::<u32>() >= 4);
     }
     let a = DhClient::generate(&GROUP14, 256).unwrap();
