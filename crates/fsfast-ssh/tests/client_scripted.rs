@@ -1,0 +1,1135 @@
+//! The async client against a scripted server over `tokio::io::duplex`:
+//! what no real server does on demand. The peer stops reading, grants a
+//! small window and extends it, half-closes in each order, does not
+//! answer keepalives, disconnects, vanishes, and asks for a new password.
+//! The script is deterministic: every step waits for the bytes it names.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+mod client_common;
+mod transport_common;
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use client_common::*;
+use fsfast_ssh::client::{
+    AuthOutcome, Channel, Client, ClientError, ClientErrorKind, Config, Incoming,
+};
+use fsfast_ssh::transport::DisconnectReason;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use transport_common::{Server, ServerLists};
+
+const DISCONNECT: u8 = 1;
+const SERVICE_REQUEST: u8 = 5;
+const SERVICE_ACCEPT: u8 = 6;
+const EXT_INFO: u8 = 7;
+const KEXINIT: u8 = 20;
+const NEWKEYS: u8 = 21;
+const KEX_ECDH_INIT: u8 = 30;
+const USERAUTH_REQUEST: u8 = 50;
+const USERAUTH_FAILURE: u8 = 51;
+const USERAUTH_SUCCESS: u8 = 52;
+const USERAUTH_PASSWD_CHANGEREQ: u8 = 60;
+const GLOBAL_REQUEST: u8 = 80;
+const REQUEST_FAILURE: u8 = 82;
+const CHANNEL_OPEN: u8 = 90;
+const CHANNEL_OPEN_CONFIRMATION: u8 = 91;
+const CHANNEL_OPEN_FAILURE: u8 = 92;
+const CHANNEL_WINDOW_ADJUST: u8 = 93;
+const CHANNEL_DATA: u8 = 94;
+const CHANNEL_EOF: u8 = 96;
+const CHANNEL_CLOSE: u8 = 97;
+const CHANNEL_REQUEST: u8 = 98;
+const CHANNEL_SUCCESS: u8 = 99;
+
+/// The server's number for the channel.
+const SERVER_CHANNEL: u32 = 7;
+/// How long the script waits to see that nothing happens.
+const QUIET: Duration = Duration::from_millis(150);
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn put_string(out: &mut Vec<u8>, s: &[u8]) {
+    put_u32(out, s.len() as u32);
+    out.extend_from_slice(s);
+}
+
+fn u32_at(p: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(p[at..at + 4].try_into().unwrap())
+}
+
+/// The string at `at` and the offset behind it.
+fn string_at(p: &[u8], at: usize) -> (&[u8], usize) {
+    let len = u32_at(p, at) as usize;
+    (&p[at + 4..at + 4 + len], at + 4 + len)
+}
+
+/// The scripted server and its end of the pipe.
+struct Peer {
+    server: Server,
+    io: DuplexStream,
+    queue: VecDeque<Vec<u8>>,
+    /// The client's number for the channel.
+    client_channel: u32,
+    /// What the client granted and has not been used.
+    window: u64,
+    /// Every `SSH_MSG_CHANNEL_WINDOW_ADJUST` of the client.
+    adjusts: Vec<u32>,
+}
+
+impl Peer {
+    /// The next payload of the client; `None` when it closed the pipe.
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        loop {
+            if let Some(p) = self.queue.pop_front() {
+                return Some(p);
+            }
+            let mut buf = vec![0; 1 << 16];
+            let n = self.io.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                return None;
+            }
+            self.queue.extend(self.server.read(&buf[..n]));
+        }
+    }
+
+    /// The next payload, or `None` when nothing comes for [`QUIET`].
+    async fn recv_soon(&mut self) -> Option<Vec<u8>> {
+        tokio::time::timeout(QUIET, self.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// The next payload with this message number; others are skipped,
+    /// window adjustments are counted.
+    async fn expect(&mut self, number: u8) -> Vec<u8> {
+        loop {
+            let p = self
+                .recv()
+                .await
+                .unwrap_or_else(|| panic!("the client left before message {number}"));
+            if p[0] == CHANNEL_WINDOW_ADJUST {
+                self.window += u64::from(u32_at(&p, 5));
+                self.adjusts.push(u32_at(&p, 5));
+            }
+            if p[0] == number {
+                return p;
+            }
+        }
+    }
+
+    async fn send(&mut self, payload: &[u8]) {
+        let packet = self.server.packet(payload);
+        self.io.write_all(&packet).await.unwrap();
+    }
+
+    /// Identification and the first key exchange.
+    async fn handshake(&mut self) {
+        let mut hello = self.server.identification.clone();
+        hello.extend_from_slice(b"\r\n");
+        let server_kexinit = self.server.lists.payload();
+        hello.extend_from_slice(&self.server.packet(&server_kexinit));
+        self.io.write_all(&hello).await.unwrap();
+        let client_kexinit = self.expect(KEXINIT).await;
+        let init = self.expect(KEX_ECDH_INIT).await;
+        let reply = self
+            .server
+            .ecdh_reply(&client_kexinit, &server_kexinit, &init);
+        self.send(&reply).await;
+        let newkeys = self.server.newkeys();
+        self.io.write_all(&newkeys).await.unwrap();
+    }
+
+    /// `SSH_MSG_EXT_INFO` with one extension, as the first message after
+    /// the server's `SSH_MSG_NEWKEYS`.
+    async fn ext_info(&mut self, name: &[u8], value: &[u8]) {
+        let mut p = vec![EXT_INFO];
+        put_u32(&mut p, 1);
+        put_string(&mut p, name);
+        put_string(&mut p, value);
+        self.send(&p).await;
+    }
+
+    /// `ssh-userauth` is accepted.
+    async fn accept_service(&mut self) {
+        let request = self.expect(SERVICE_REQUEST).await;
+        assert_eq!(string_at(&request, 1).0, b"ssh-userauth");
+        let mut accept = vec![SERVICE_ACCEPT];
+        put_string(&mut accept, b"ssh-userauth");
+        self.send(&accept).await;
+    }
+
+    /// The next authentication request: its method name.
+    async fn auth_request(&mut self) -> (String, Vec<u8>) {
+        let p = self.expect(USERAUTH_REQUEST).await;
+        let (_user, at) = string_at(&p, 1);
+        let (service, at) = string_at(&p, at);
+        assert_eq!(service, b"ssh-connection");
+        let (method, at) = string_at(&p, at);
+        (
+            String::from_utf8(method.to_vec()).unwrap(),
+            p[at..].to_vec(),
+        )
+    }
+
+    async fn auth_failure(&mut self, methods: &str) {
+        let mut p = vec![USERAUTH_FAILURE];
+        put_string(&mut p, methods.as_bytes());
+        p.push(0);
+        self.send(&p).await;
+    }
+
+    /// The channel is confirmed with `window` and `max_packet`, and the
+    /// subsystem starts.
+    async fn open_channel(&mut self, window: u32, max_packet: u32) {
+        let open = self.expect(CHANNEL_OPEN).await;
+        let (kind, at) = string_at(&open, 1);
+        assert_eq!(kind, b"session");
+        self.client_channel = u32_at(&open, at);
+        self.window = u64::from(u32_at(&open, at + 4));
+        let mut p = vec![CHANNEL_OPEN_CONFIRMATION];
+        put_u32(&mut p, self.client_channel);
+        put_u32(&mut p, SERVER_CHANNEL);
+        put_u32(&mut p, window);
+        put_u32(&mut p, max_packet);
+        self.send(&p).await;
+        let request = self.expect(CHANNEL_REQUEST).await;
+        assert_eq!(u32_at(&request, 1), SERVER_CHANNEL);
+        let (name, at) = string_at(&request, 5);
+        assert_eq!(name, b"subsystem");
+        assert_eq!(request[at], 1, "a reply is wanted");
+        self.channel_message(CHANNEL_SUCCESS, &[]).await;
+    }
+
+    /// A channel message: the number, the client's channel, `rest`.
+    async fn channel_message(&mut self, number: u8, rest: &[u8]) {
+        let mut p = vec![number];
+        put_u32(&mut p, self.client_channel);
+        p.extend_from_slice(rest);
+        self.send(&p).await;
+    }
+
+    async fn data(&mut self, data: &[u8]) {
+        assert!(
+            self.window >= data.len() as u64,
+            "the script overran the window"
+        );
+        self.window -= data.len() as u64;
+        let mut rest = Vec::new();
+        put_string(&mut rest, data);
+        self.channel_message(CHANNEL_DATA, &rest).await;
+    }
+
+    async fn adjust(&mut self, by: u32) {
+        self.channel_message(CHANNEL_WINDOW_ADJUST, &by.to_be_bytes())
+            .await;
+    }
+
+    /// The data of the next `SSH_MSG_CHANNEL_DATA` of the client.
+    async fn expect_data(&mut self) -> Vec<u8> {
+        let p = self.expect(CHANNEL_DATA).await;
+        assert_eq!(u32_at(&p, 1), SERVER_CHANNEL);
+        string_at(&p, 5).0.to_vec()
+    }
+
+    /// Channel data until `len` bytes arrived; each packet is checked
+    /// against `max_packet`.
+    async fn collect(&mut self, len: usize, max_packet: usize) -> Vec<u8> {
+        let mut got = Vec::new();
+        while got.len() < len {
+            let chunk = self.expect_data().await;
+            assert!(chunk.len() <= max_packet, "{} > {max_packet}", chunk.len());
+            got.extend_from_slice(&chunk);
+        }
+        got
+    }
+}
+
+/// A client and the peer on the two ends of a pipe of `pipe` bytes; the
+/// peer has done nothing yet.
+fn pair(pipe: usize) -> (DuplexStream, Peer) {
+    let (ours, theirs) = tokio::io::duplex(pipe);
+    let peer = Peer {
+        server: Server::new(ServerLists::default()),
+        io: theirs,
+        queue: VecDeque::new(),
+        client_channel: 0,
+        window: 0,
+        adjusts: Vec::new(),
+    };
+    (ours, peer)
+}
+
+async fn connect(stream: DuplexStream, config: Config) -> Client<DuplexStream> {
+    let mut accept = |_: &[u8], _: &str| Ok(());
+    Client::connect(stream, config, &mut accept).await.unwrap()
+}
+
+/// A logged-in client with its `sftp` channel open, and the peer; the
+/// server grants `window` and `max_packet`.
+async fn session(pipe: usize, config: Config, window: u32, max_packet: u32) -> (Channel, Peer) {
+    let (stream, mut peer) = pair(pipe);
+    let client = tokio::spawn(async move {
+        let mut ssh = connect(stream, config).await;
+        assert_eq!(ssh.authenticate_none().await.unwrap(), AuthOutcome::Success);
+        ssh.open_subsystem("sftp").await.unwrap()
+    });
+    peer.handshake().await;
+    peer.accept_service().await;
+    assert_eq!(peer.auth_request().await.0, "none");
+    peer.send(&[USERAUTH_SUCCESS]).await;
+    peer.open_channel(window, max_packet).await;
+    (client.await.unwrap(), peer)
+}
+
+/// Reads until the reader ends; the data, whether EOF was seen, and the
+/// end (`Ok`: closed in good order).
+async fn drain(channel: &mut Channel) -> (Vec<u8>, bool, Result<(), ClientError>) {
+    let mut data = Vec::new();
+    let mut eof = false;
+    loop {
+        match channel.reader.recv().await {
+            Ok(Some(Incoming::Data(chunk))) => data.extend_from_slice(&chunk),
+            Ok(Some(Incoming::Eof)) => eof = true,
+            Ok(Some(_)) => {}
+            Ok(None) => return (data, eof, Ok(())),
+            Err(e) => return (data, eof, Err(e)),
+        }
+    }
+}
+
+// spec: none
+// RFC 4254, 5.2: data is sent only while the server's window allows, in
+// packets of at most its maximum. The rows are tested in channel_flow.rs;
+// this is the whole stack over a pipe.
+#[tokio::test]
+async fn sending_stops_at_the_servers_window_and_goes_on_when_it_grows() {
+    within(async {
+        let (channel, mut peer) = session(1 << 16, Config::new("u"), 1000, 400).await;
+        let data = pattern(3000, 1);
+        let writer = channel.writer.clone();
+        let sent = Bytes::from(data.clone());
+        let send = tokio::spawn(async move { writer.send(sent).await });
+
+        // Exactly the window arrives, in packets of at most the server's
+        // maximum, and then nothing.
+        let mut got = peer.collect(1000, 400).await;
+        assert_eq!(got.len(), 1000);
+        assert_eq!(peer.recv_soon().await, None);
+        // 500 more bytes of window: exactly 500 more bytes of data.
+        peer.adjust(500).await;
+        got.extend(peer.collect(500, 400).await);
+        assert_eq!(got.len(), 1500);
+        assert_eq!(peer.recv_soon().await, None);
+        // Two adjustments add up.
+        peer.adjust(700).await;
+        peer.adjust(800).await;
+        got.extend(peer.collect(1500, 400).await);
+        assert_eq!(got, data);
+        send.await.unwrap().unwrap();
+        assert_eq!(peer.recv_soon().await, None);
+    })
+    .await;
+}
+
+// spec: none
+// fsfast-ssh's own design (client module docs, "Back-pressure"): a caller
+// is held back by a closed window through a bounded queue.
+#[tokio::test]
+async fn a_closed_window_holds_the_caller_back() {
+    within(async {
+        let (channel, mut peer) = session(1 << 16, Config::new("u"), 1000, 400).await;
+        const CHUNKS: usize = 200;
+        let done = Arc::new(AtomicUsize::new(0));
+        let counter = done.clone();
+        let writer = channel.writer.clone();
+        let send = tokio::spawn(async move {
+            for i in 0..CHUNKS {
+                writer
+                    .send(Bytes::from(pattern(1024, i as u64)))
+                    .await
+                    .unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let mut got = peer.collect(1000, 400).await;
+        assert_eq!(peer.recv_soon().await, None);
+        // The queue between the caller and the connection is bounded: the
+        // caller is held, it is not buffered without end.
+        let held = done.load(Ordering::SeqCst);
+        assert!(held < CHUNKS, "all {held} sends were taken");
+        assert!(
+            held <= fsfast_ssh::client::SEND_QUEUE_LEN + 2,
+            "{held} sends were taken with a closed window"
+        );
+        tokio::time::sleep(QUIET).await;
+        assert_eq!(done.load(Ordering::SeqCst), held);
+
+        peer.adjust(u32::MAX - 1000).await;
+        got.extend(peer.collect(CHUNKS * 1024 - 1000, 400).await);
+        send.await.unwrap();
+        let want: Vec<u8> = (0..CHUNKS).flat_map(|i| pattern(1024, i as u64)).collect();
+        assert_eq!(sha256(&got), sha256(&want));
+    })
+    .await;
+}
+
+// spec: none
+// fsfast-ssh's own design (client module docs, "Back-pressure"): what the
+// client buffers for a peer that does not read is bounded.
+#[tokio::test]
+async fn a_peer_that_stops_reading_holds_the_caller_back() {
+    within(async {
+        // A pipe of 4 KiB: the socket is full at once.
+        let (channel, mut peer) = session(4096, Config::new("u"), u32::MAX, 32_768).await;
+        const CHUNKS: usize = 400;
+        const CHUNK: usize = 16 * 1024;
+        let done = Arc::new(AtomicUsize::new(0));
+        let counter = done.clone();
+        let writer = channel.writer.clone();
+        let send = tokio::spawn(async move {
+            for i in 0..CHUNKS {
+                writer
+                    .send(Bytes::from(pattern(CHUNK, i as u64)))
+                    .await
+                    .unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        // The peer reads nothing. What the client took is bounded by its
+        // output buffer and its queue, whatever the caller offers.
+        tokio::time::sleep(QUIET * 2).await;
+        let held = done.load(Ordering::SeqCst);
+        let bound =
+            fsfast_ssh::client::OUTPUT_HIGH_WATER / CHUNK + fsfast_ssh::client::SEND_QUEUE_LEN + 4;
+        assert!(
+            held <= bound,
+            "{held} sends were taken, the bound is {bound}"
+        );
+        tokio::time::sleep(QUIET).await;
+        assert_eq!(done.load(Ordering::SeqCst), held);
+
+        // The peer reads again: everything arrives, in order.
+        let got = peer.collect(CHUNKS * CHUNK, 32_768).await;
+        send.await.unwrap();
+        let want: Vec<u8> = (0..CHUNKS).flat_map(|i| pattern(CHUNK, i as u64)).collect();
+        assert_eq!(sha256(&got), sha256(&want));
+    })
+    .await;
+}
+
+// spec: none
+// fsfast-ssh's own design (client module docs, "Back-pressure"): a reader
+// that does not read stops the socket, and TCP stops the server.
+#[tokio::test]
+async fn a_reader_that_stops_reading_holds_the_server_back() {
+    within(async {
+        const QUEUE: usize = 64 * 1024;
+        const TOTAL: usize = 4 << 20;
+        const PACKET: usize = 16 * 1024;
+        let mut config = Config::new("u");
+        config.recv_queue_bytes = QUEUE;
+        config.channel.initial_window = 1 << 20;
+        let (mut channel, mut peer) = session(4096, config, u32::MAX, 32_768).await;
+        assert_eq!(peer.window, 1 << 20);
+
+        // The peer sends as fast as the window and the pipe let it, and
+        // counts what it could write.
+        let written = Arc::new(AtomicUsize::new(0));
+        let counter = written.clone();
+        let serve = tokio::spawn(async move {
+            let mut sent = 0;
+            while sent < TOTAL {
+                while peer.window < PACKET as u64 {
+                    // Only the client's adjustment lets the script go on.
+                    peer.expect(CHANNEL_WINDOW_ADJUST).await;
+                }
+                peer.data(&pattern(PACKET, (sent / PACKET) as u64)).await;
+                sent += PACKET;
+                counter.store(sent, Ordering::SeqCst);
+            }
+            peer
+        });
+        // Nobody reads from the channel: the client stops reading the
+        // socket when its queue is full, and the peer cannot write.
+        tokio::time::sleep(QUIET * 2).await;
+        let held = written.load(Ordering::SeqCst);
+        assert!(held < TOTAL);
+        // The queue's limit, the block being filled and the socket buffer
+        // the transport read ahead.
+        let bound = QUEUE + 128 * 1024 + 64 * 1024 + 2 * PACKET;
+        assert!(
+            held <= bound,
+            "the server wrote {held} bytes, the bound is {bound}"
+        );
+        tokio::time::sleep(QUIET).await;
+        assert_eq!(written.load(Ordering::SeqCst), held);
+
+        // The reader reads: everything arrives, in order, and the window
+        // was extended as the data was consumed.
+        let mut got = Vec::with_capacity(TOTAL);
+        while got.len() < TOTAL {
+            match channel.reader.recv().await.unwrap() {
+                Some(Incoming::Data(chunk)) => got.extend_from_slice(&chunk),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let peer = serve.await.unwrap();
+        let want: Vec<u8> = (0..TOTAL / PACKET)
+            .flat_map(|i| pattern(PACKET, i as u64))
+            .collect();
+        assert_eq!(sha256(&got), sha256(&want));
+        assert!(!peer.adjusts.is_empty());
+    })
+    .await;
+}
+
+// spec: RFC4254:5.3:12
+// RFC 4254, 5.3: data sent before SSH_MSG_CHANNEL_CLOSE is delivered; the
+// close is answered once and ends both halves.
+#[tokio::test]
+async fn the_server_closing_first_ends_both_halves_in_good_order() {
+    within(async {
+        let (mut channel, mut peer) = session(1 << 16, Config::new("u"), 1 << 20, 32_768).await;
+        peer.data(b"last words").await;
+        peer.channel_message(CHANNEL_EOF, &[]).await;
+        // After EOF the server still takes data: the client may send.
+        channel
+            .writer
+            .send(Bytes::from_static(b"reply"))
+            .await
+            .unwrap();
+        assert_eq!(peer.expect_data().await, b"reply");
+        peer.channel_message(CHANNEL_CLOSE, &[]).await;
+        // The client answers the close with its own, once.
+        let close = peer.expect(CHANNEL_CLOSE).await;
+        assert_eq!(u32_at(&close, 1), SERVER_CHANNEL);
+
+        let (data, eof, end) = drain(&mut channel).await;
+        assert_eq!(data, b"last words");
+        assert!(eof);
+        assert_eq!(end, Ok(()));
+        // The channel is gone for the writer too.
+        channel.handle.closed().await;
+        let e = channel
+            .writer
+            .send(Bytes::from_static(b"too late"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ClientErrorKind::ChannelClosed);
+        // The connection ended with a disconnect of ours, and no second
+        // close.
+        let mut after = Vec::new();
+        while let Some(p) = peer.recv().await {
+            after.push(p[0]);
+        }
+        assert!(!after.contains(&CHANNEL_CLOSE), "{after:?}");
+        assert!(!after.contains(&CHANNEL_DATA), "{after:?}");
+    })
+    .await;
+}
+
+// spec: RFC4254:5.3:12
+// RFC 4254, 5.3: a close may come without SSH_MSG_CHANNEL_EOF; what came
+// before it is still delivered.
+#[tokio::test]
+async fn a_close_without_eof_ends_the_reader_without_an_eof() {
+    within(async {
+        let (mut channel, mut peer) = session(1 << 16, Config::new("u"), 1 << 20, 32_768).await;
+        peer.data(b"abrupt").await;
+        peer.channel_message(CHANNEL_CLOSE, &[]).await;
+        peer.expect(CHANNEL_CLOSE).await;
+        let (data, eof, end) = drain(&mut channel).await;
+        assert_eq!(data, b"abrupt");
+        assert!(!eof);
+        assert_eq!(end, Ok(()));
+    })
+    .await;
+}
+
+// spec: none
+// RFC 4254, 5.3: after our EOF the other direction stays open (rows tested
+// in channel_messages.rs); here through the client's halves.
+#[tokio::test]
+async fn after_our_eof_the_server_can_still_send() {
+    within(async {
+        let (mut channel, mut peer) = session(1 << 16, Config::new("u"), 1 << 20, 32_768).await;
+        channel
+            .writer
+            .send(Bytes::from_static(b"request"))
+            .await
+            .unwrap();
+        channel.writer.eof().await.unwrap();
+        // The data comes before the EOF.
+        assert_eq!(peer.expect_data().await, b"request");
+        let eof = peer.expect(CHANNEL_EOF).await;
+        assert_eq!(u32_at(&eof, 1), SERVER_CHANNEL);
+        // No data after our EOF.
+        let e = channel
+            .writer
+            .send(Bytes::from_static(b"more"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ClientErrorKind::Usage);
+        assert_eq!(peer.recv_soon().await, None);
+
+        // The other direction is still open.
+        peer.data(b"answer").await;
+        let mut status = Vec::new();
+        put_string(&mut status, b"exit-status");
+        status.push(0);
+        put_u32(&mut status, 3);
+        peer.channel_message(CHANNEL_REQUEST, &status).await;
+        peer.channel_message(CHANNEL_EOF, &[]).await;
+        peer.channel_message(CHANNEL_CLOSE, &[]).await;
+        peer.expect(CHANNEL_CLOSE).await;
+
+        let (data, eof, end) = drain(&mut channel).await;
+        assert_eq!(data, b"answer");
+        assert!(eof);
+        assert_eq!(end, Ok(()));
+        assert_eq!(channel.handle.exit_status(), Some(3));
+    })
+    .await;
+}
+
+// spec: none
+// RFC 4254, 5.3: one SSH_MSG_CHANNEL_CLOSE per side (rows tested in
+// channel_messages.rs); here the order EOF, CLOSE of ChannelWriter::close.
+#[tokio::test]
+async fn our_close_is_sent_once_and_what_comes_after_it_is_dropped() {
+    within(async {
+        let (mut channel, mut peer) = session(1 << 16, Config::new("u"), 1 << 20, 32_768).await;
+        channel
+            .writer
+            .send(Bytes::from_static(b"bye"))
+            .await
+            .unwrap();
+        channel.writer.close().await.unwrap();
+        assert_eq!(peer.expect_data().await, b"bye");
+        // Data, then EOF, then CLOSE: the order of the calls.
+        let mut numbers = Vec::new();
+        loop {
+            let p = peer.recv().await.unwrap();
+            numbers.push(p[0]);
+            if p[0] == CHANNEL_CLOSE {
+                break;
+            }
+        }
+        assert_eq!(numbers, [CHANNEL_EOF, CHANNEL_CLOSE]);
+        // The server may still have data on the way; then it closes.
+        peer.data(b"crossed on the wire").await;
+        peer.channel_message(CHANNEL_CLOSE, &[]).await;
+        let (data, _, end) = drain(&mut channel).await;
+        assert_eq!(data, b"");
+        assert_eq!(end, Ok(()));
+        let mut after = Vec::new();
+        while let Some(p) = peer.recv().await {
+            after.push(p[0]);
+        }
+        assert!(!after.contains(&CHANNEL_CLOSE), "{after:?}");
+    })
+    .await;
+}
+
+fn keepalive_config(interval: Duration, max: u32) -> Config {
+    let mut config = Config::new("u");
+    config.keepalive_interval = Some(interval);
+    config.keepalive_max = max;
+    config
+}
+
+// spec: none
+// OpenSSH's ServerAliveInterval and ServerAliveCountMax (ssh_config(5)):
+// the behaviour `keepalive_interval` promises.
+#[tokio::test]
+async fn unanswered_keepalives_end_the_connection_as_a_timeout() {
+    within(async {
+        let config = keepalive_config(Duration::from_millis(40), 2);
+        let (mut channel, mut peer) = session(1 << 16, config, 1 << 20, 32_768).await;
+        // The requests arrive, with a reply wanted, and stay unanswered.
+        let mut requests = 0;
+        let mut last = None;
+        while let Some(p) = peer.recv().await {
+            if p[0] == GLOBAL_REQUEST {
+                let (name, at) = string_at(&p, 1);
+                assert_eq!(name, b"keepalive@openssh.com");
+                assert_eq!(p[at], 1);
+                requests += 1;
+            }
+            last = Some(p);
+        }
+        assert_eq!(requests, 2);
+        // The client says why it leaves.
+        let last = last.unwrap();
+        assert_eq!(last[0], DISCONNECT);
+
+        let (_, _, end) = drain(&mut channel).await;
+        let e = end.unwrap_err();
+        assert_eq!(e.kind(), ClientErrorKind::KeepaliveTimeout);
+        let w = channel
+            .writer
+            .send(Bytes::from_static(b"x"))
+            .await
+            .unwrap_err();
+        assert_eq!(w.kind(), ClientErrorKind::KeepaliveTimeout);
+        assert_eq!(channel.handle.error(), Some(e));
+    })
+    .await;
+}
+
+// spec: none
+// OpenSSH's ServerAliveInterval (ssh_config(5)): any reply, also
+// SSH_MSG_REQUEST_FAILURE, and any traffic count as life.
+#[tokio::test]
+async fn an_answered_keepalive_keeps_the_connection_and_any_reply_counts() {
+    within(async {
+        let config = keepalive_config(Duration::from_millis(30), 1);
+        let (mut channel, mut peer) = session(1 << 16, config, 1 << 20, 32_768).await;
+        // Six intervals, each answered with SSH_MSG_REQUEST_FAILURE: a
+        // server that does not know the request is alive all the same.
+        for _ in 0..6 {
+            peer.expect(GLOBAL_REQUEST).await;
+            peer.send(&[REQUEST_FAILURE]).await;
+        }
+        assert!(!channel.handle.is_closed());
+        // Traffic counts as life too: no request while data arrives.
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            peer.data(b"tick").await;
+        }
+        assert!(peer.queue.iter().all(|p| p[0] != GLOBAL_REQUEST));
+        let mut got = 0;
+        while got < 40 {
+            match channel.reader.recv().await.unwrap() {
+                Some(Incoming::Data(chunk)) => got += chunk.len(),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        channel.handle.disconnect().await;
+        assert_eq!(channel.handle.error(), None);
+    })
+    .await;
+}
+
+// spec: none
+// RFC 4253, 11.1 (rows tested in transport_messages.rs): here the error
+// reaches both halves and the handle, with the server's words escaped.
+#[tokio::test]
+async fn a_disconnect_of_the_server_reaches_both_halves_with_its_reason() {
+    within(async {
+        let (mut channel, mut peer) = session(1 << 16, Config::new("u"), 1 << 20, 32_768).await;
+        peer.data(b"before").await;
+        let mut p = vec![DISCONNECT];
+        put_u32(&mut p, 11);
+        put_string(&mut p, b"maintenance window");
+        put_string(&mut p, b"en");
+        peer.send(&p).await;
+
+        // What arrived before the end is still delivered.
+        let (data, _, end) = drain(&mut channel).await;
+        assert_eq!(data, b"before");
+        let e = end.unwrap_err();
+        assert_eq!(e.kind(), ClientErrorKind::Disconnected);
+        assert_eq!(e.reason(), Some(DisconnectReason::BY_APPLICATION));
+        assert!(e.message().contains("maintenance window"), "{e}");
+        let w = channel
+            .writer
+            .send(Bytes::from_static(b"x"))
+            .await
+            .unwrap_err();
+        assert_eq!(w, e);
+        assert_eq!(channel.handle.closed().await, Some(e));
+        // Nothing is sent after a disconnect was received.
+        assert_eq!(peer.recv().await, None);
+    })
+    .await;
+}
+
+// spec: none
+// The client's contract: every death is reported to both halves.
+#[tokio::test]
+async fn a_server_that_vanishes_fails_both_halves() {
+    within(async {
+        let (mut channel, peer) = session(1 << 16, Config::new("u"), 1 << 20, 32_768).await;
+        drop(peer);
+        let (_, _, end) = drain(&mut channel).await;
+        let e = end.unwrap_err();
+        assert_eq!(e.kind(), ClientErrorKind::ConnectionClosed);
+        let w = channel
+            .writer
+            .send(Bytes::from_static(b"x"))
+            .await
+            .unwrap_err();
+        assert_eq!(w.kind(), ClientErrorKind::ConnectionClosed);
+        assert!(channel.handle.is_closed());
+    })
+    .await;
+}
+
+// spec: none
+// The client's contract: dropping the channel ends the connection with
+// SSH_MSG_DISCONNECT.
+#[tokio::test]
+async fn dropping_the_channel_disconnects() {
+    within(async {
+        let (channel, mut peer) = session(1 << 16, Config::new("u"), 1 << 20, 32_768).await;
+        drop(channel);
+        // The server is told, and the pipe closes.
+        let mut numbers = Vec::new();
+        while let Some(p) = peer.recv().await {
+            numbers.push(p[0]);
+        }
+        assert_eq!(numbers.last(), Some(&DISCONNECT), "{numbers:?}");
+    })
+    .await;
+}
+
+// spec: RFC4250:4.1.2:9 RFC4250:4.1.2:10 RFC4250:4.1.2:11 RFC4250:4.8:1 RFC4252:5:1 RFC4251:9.4.1:2 RFC4251:7:6 RFC4250:4.1.1:6
+// RFC 4252, 5 and 8: the request's head, the messages 50, 51, 52 and 60;
+// RFC 4251, 9.4.1: a request to change the password is not answered.
+#[tokio::test]
+async fn a_password_change_request_is_reported_and_not_answered() {
+    within(async {
+        let (stream, mut peer) = pair(1 << 16);
+        let client = tokio::spawn(async move {
+            let mut ssh = connect(stream, Config::new("u")).await;
+            let first = ssh.authenticate_password(b"expired").await.unwrap();
+            let second = ssh.authenticate_password(b"other").await.unwrap();
+            (first, second)
+        });
+        peer.handshake().await;
+        peer.accept_service().await;
+        assert_eq!(peer.auth_request().await.0, "none");
+        peer.auth_failure("password").await;
+        let (method, rest) = peer.auth_request().await;
+        assert_eq!(method, "password");
+        // FALSE, then the password.
+        assert_eq!(rest[0], 0);
+        assert_eq!(string_at(&rest, 1).0, b"expired");
+        let mut p = vec![USERAUTH_PASSWD_CHANGEREQ];
+        put_string(&mut p, b"Your password has expired.");
+        put_string(&mut p, b"en");
+        peer.send(&p).await;
+        // The client sends no new password (it has none): the next thing
+        // it sends is the next attempt, with FALSE again.
+        let (method, rest) = peer.auth_request().await;
+        assert_eq!(method, "password");
+        assert_eq!(rest[0], 0);
+        assert_eq!(string_at(&rest, 1).0, b"other");
+        peer.send(&[USERAUTH_SUCCESS]).await;
+
+        let (first, second) = client.await.unwrap();
+        assert_eq!(
+            first,
+            AuthOutcome::PasswordChangeRequested {
+                prompt: b"Your password has expired.".to_vec()
+            }
+        );
+        assert_eq!(second, AuthOutcome::Success);
+    })
+    .await;
+}
+
+// spec: RFC4252:11:1 RFC4251:9.4.1:3
+// RFC 4252, 11: authentication runs over a transport "which has already
+// authenticated the server machine": no service request after a refused
+// host key.
+#[tokio::test]
+async fn a_rejected_host_key_stops_before_anything_is_authenticated() {
+    within(async {
+        let (stream, mut peer) = pair(1 << 16);
+        let client = tokio::spawn(async move {
+            let mut reject = |_: &[u8], algorithm: &str| {
+                assert_eq!(algorithm, "ssh-ed25519");
+                Err("unknown host".to_owned())
+            };
+            Client::connect(stream, Config::new("u"), &mut reject)
+                .await
+                .map(|_| ())
+        });
+        peer.handshake().await;
+        // The client leaves with a disconnect and never asks for a
+        // service.
+        let mut numbers = Vec::new();
+        let mut reason = None;
+        while let Some(p) = peer.recv().await {
+            if p[0] == DISCONNECT {
+                reason = Some(u32_at(&p, 1));
+            }
+            numbers.push(p[0]);
+        }
+        assert!(!numbers.contains(&SERVICE_REQUEST), "{numbers:?}");
+        // SSH_DISCONNECT_HOST_KEY_NOT_VERIFIABLE.
+        assert_eq!(reason, Some(9));
+        let e = client.await.unwrap().unwrap_err();
+        assert_eq!(e.kind(), ClientErrorKind::HostKeyRejected);
+        assert!(e.message().contains("unknown host"), "{e}");
+    })
+    .await;
+}
+
+// spec: none
+// The error kind fsfast-sftp maps to a failure that is not retried; the
+// transport's message is pinned by its prefix (client/error.rs).
+#[tokio::test]
+async fn no_common_algorithm_is_an_error_kind_of_its_own() {
+    within(async {
+        let (stream, mut peer) = pair(1 << 16);
+        peer.server.lists.cipher_s2c = "arcfour".into();
+        let client = tokio::spawn(async move {
+            let mut accept = |_: &[u8], _: &str| Ok(());
+            Client::connect(stream, Config::new("u"), &mut accept)
+                .await
+                .map(|_| ())
+        });
+        let mut hello = peer.server.identification.clone();
+        hello.extend_from_slice(b"\r\n");
+        let kexinit = peer.server.lists.payload();
+        hello.extend_from_slice(&peer.server.packet(&kexinit));
+        peer.io.write_all(&hello).await.unwrap();
+        // The client says so to the server and leaves.
+        let mut reason = None;
+        while let Some(p) = peer.recv().await {
+            if p[0] == DISCONNECT {
+                reason = Some(u32_at(&p, 1));
+            }
+        }
+        // SSH_DISCONNECT_KEY_EXCHANGE_FAILED.
+        assert_eq!(reason, Some(3));
+        let e = client.await.unwrap().unwrap_err();
+        assert_eq!(e.kind(), ClientErrorKind::NoCommonAlgorithm);
+        // Both lists are in the message: that is what a user needs.
+        assert!(e.message().contains("arcfour"), "{e}");
+        assert!(e.message().contains("aes128-gcm@openssh.com"), "{e}");
+    })
+    .await;
+}
+
+// spec: RFC4253:10:1 RFC4253:10:2 RFC4253:10:3 RFC4253:10:5 RFC4253:10:6 RFC4253:10:9 RFC4253:10:13 RFC4253:7:11 RFC8308:2.4:4 RFC8308:2.4:5 RFC4252:5.3:3 RFC4252:5:11
+// RFC 4253, 10 "Service Request": one SSH_MSG_SERVICE_REQUEST for
+// ssh-userauth, whose accept is awaited; RFC 4252, 5: ssh-connection is
+// named in the authentication request and starts at success.
+#[tokio::test]
+async fn the_service_is_requested_once_and_its_accept_is_awaited() {
+    within(async {
+        let (stream, mut peer) = pair(1 << 16);
+        let client = tokio::spawn(async move {
+            let mut ssh = connect(stream, Config::new("someone")).await;
+            assert_eq!(ssh.authenticate_none().await.unwrap(), AuthOutcome::Success);
+            ssh.open_subsystem("sftp").await.unwrap()
+        });
+        // No SSH_MSG_EXT_INFO from this server: the client goes on
+        // without it.
+        peer.handshake().await;
+        // The first message after the key exchange (extension
+        // negotiation aside): byte 5, string "ssh-userauth", nothing else.
+        let mut first = peer.recv().await.unwrap();
+        while first[0] == NEWKEYS || first[0] == EXT_INFO {
+            first = peer.recv().await.unwrap();
+        }
+        let mut want = vec![SERVICE_REQUEST];
+        put_string(&mut want, b"ssh-userauth");
+        assert_eq!(first, want);
+        // Nothing is pipelined behind it: the authentication request
+        // waits for the accept.
+        assert_eq!(peer.recv_soon().await, None);
+        let mut accept = vec![SERVICE_ACCEPT];
+        put_string(&mut accept, b"ssh-userauth");
+        peer.send(&accept).await;
+
+        // The request names the service to start after authentication.
+        let request = peer.recv().await.unwrap();
+        assert_eq!(request[0], USERAUTH_REQUEST);
+        let (user, at) = string_at(&request, 1);
+        assert_eq!(user, b"someone");
+        let (service, at) = string_at(&request, at);
+        assert_eq!(service, b"ssh-connection");
+        assert_eq!(string_at(&request, at).0, b"none");
+        peer.send(&[USERAUTH_SUCCESS]).await;
+
+        // The connection protocol starts at once: no second service
+        // request, no accept to wait for.
+        let next = peer.recv().await.unwrap();
+        assert_eq!(next[0], CHANNEL_OPEN);
+        peer.queue.push_front(next);
+        peer.open_channel(1 << 20, 32_768).await;
+        let channel = client.await.unwrap();
+        channel.handle.disconnect().await;
+        let mut rest = Vec::new();
+        while let Some(p) = peer.recv().await {
+            rest.push(p[0]);
+        }
+        assert!(!rest.contains(&SERVICE_REQUEST), "{rest:?}");
+    })
+    .await;
+}
+
+// spec: RFC4253:10:10
+// RFC 4253, 10: SSH_MSG_SERVICE_ACCEPT carries the service name; another
+// name than the one asked for is not an accept.
+#[tokio::test]
+async fn an_accept_for_another_service_is_a_protocol_error() {
+    within(async {
+        let (stream, mut peer) = pair(1 << 16);
+        let client = tokio::spawn(async move {
+            let mut ssh = connect(stream, Config::new("u")).await;
+            ssh.authenticate_none().await
+        });
+        peer.handshake().await;
+        peer.expect(SERVICE_REQUEST).await;
+        let mut accept = vec![SERVICE_ACCEPT];
+        put_string(&mut accept, b"ssh-connection");
+        peer.send(&accept).await;
+        let mut reason = None;
+        let mut numbers = Vec::new();
+        while let Some(p) = peer.recv().await {
+            if p[0] == DISCONNECT {
+                reason = Some(u32_at(&p, 1));
+            }
+            numbers.push(p[0]);
+        }
+        // SSH_DISCONNECT_PROTOCOL_ERROR, and no authentication request.
+        assert_eq!(reason, Some(2), "{numbers:?}");
+        assert!(!numbers.contains(&USERAUTH_REQUEST), "{numbers:?}");
+        let e = client.await.unwrap().unwrap_err();
+        assert_eq!(e.kind(), ClientErrorKind::Protocol);
+    })
+    .await;
+}
+
+// spec: RFC4250:4.3:2 RFC4254:5.1:20 RFC4254:5.1:21
+// RFC 4254, 5.1: the description of SSH_MSG_CHANNEL_OPEN_FAILURE may be
+// shown, with the precautions of RFC 4251, 9.2.
+#[tokio::test]
+async fn a_refused_channel_reports_the_reason_and_the_filtered_description() {
+    within(async {
+        let (stream, mut peer) = pair(1 << 16);
+        let client = tokio::spawn(async move {
+            let mut ssh = connect(stream, Config::new("u")).await;
+            assert_eq!(ssh.authenticate_none().await.unwrap(), AuthOutcome::Success);
+            ssh.open_subsystem("sftp").await.map(|_| ())
+        });
+        peer.handshake().await;
+        peer.accept_service().await;
+        peer.auth_request().await;
+        peer.send(&[USERAUTH_SUCCESS]).await;
+        let open = peer.expect(CHANNEL_OPEN).await;
+        let (_, at) = string_at(&open, 1);
+        let mut p = vec![CHANNEL_OPEN_FAILURE];
+        put_u32(&mut p, u32_at(&open, at));
+        // SSH_OPEN_RESOURCE_SHORTAGE.
+        put_u32(&mut p, 4);
+        put_string(&mut p, b"too many \x1b[31msessions\x07");
+        put_string(&mut p, b"en");
+        peer.send(&p).await;
+
+        let e = client.await.unwrap().unwrap_err();
+        assert_eq!(e.kind(), ClientErrorKind::ChannelOpenRefused);
+        // The reason code, and the server's words with their control
+        // characters made harmless.
+        assert!(e.message().contains("reason 4"), "{e}");
+        assert!(e.message().contains("too many "), "{e}");
+        assert!(e.message().contains("sessions"), "{e}");
+        assert!(!e.message().contains('\x1b'), "{e:?}");
+        assert!(!e.message().contains('\x07'), "{e:?}");
+        // The client leaves: a connection without its channel is no use.
+        let mut last = None;
+        while let Some(p) = peer.recv().await {
+            last = Some(p[0]);
+        }
+        assert_eq!(last, Some(DISCONNECT));
+    })
+    .await;
+}
+
+// spec: RFC4254:5.4:11 RFC4254:6.5:9
+// RFC 4254, 5.4 allows sending without waiting for the reply; the client
+// does not, so that the subsystem's refusal loses nothing.
+#[tokio::test]
+async fn no_data_is_sent_before_the_subsystem_is_accepted() {
+    within(async {
+        let (stream, mut peer) = pair(1 << 16);
+        let client = tokio::spawn(async move {
+            let mut ssh = connect(stream, Config::new("u")).await;
+            assert_eq!(ssh.authenticate_none().await.unwrap(), AuthOutcome::Success);
+            let channel = ssh.open_subsystem("sftp").await.unwrap();
+            channel
+                .writer
+                .send(Bytes::from_static(b"first"))
+                .await
+                .unwrap();
+            channel
+        });
+        peer.handshake().await;
+        peer.accept_service().await;
+        peer.auth_request().await;
+        peer.send(&[USERAUTH_SUCCESS]).await;
+        let open = peer.expect(CHANNEL_OPEN).await;
+        let (_, at) = string_at(&open, 1);
+        peer.client_channel = u32_at(&open, at);
+        let mut p = vec![CHANNEL_OPEN_CONFIRMATION];
+        put_u32(&mut p, peer.client_channel);
+        put_u32(&mut p, SERVER_CHANNEL);
+        put_u32(&mut p, 1 << 20);
+        put_u32(&mut p, 32_768);
+        peer.send(&p).await;
+        // The request, with a reply wanted, and then nothing until the
+        // reply: the subsystem's first bytes must not be ours to lose.
+        let request = peer.recv().await.unwrap();
+        assert_eq!(request[0], CHANNEL_REQUEST);
+        let (kind, at) = string_at(&request, 5);
+        assert_eq!(kind, b"subsystem");
+        assert_eq!(request[at], 1);
+        assert_eq!(string_at(&request, at + 1).0, b"sftp");
+        assert_eq!(peer.recv_soon().await, None);
+        peer.channel_message(CHANNEL_SUCCESS, &[]).await;
+        assert_eq!(peer.expect_data().await, b"first");
+        drop(client.await.unwrap());
+    })
+    .await;
+}
+
+// spec: RFC8308:3.3:6 RFC8308:3.3.1:1
+// RFC 8308, 3.3 "no-flow-control": "This extension MUST be sent by both
+// parties" to take effect; we never send it.
+#[tokio::test]
+async fn no_flow_control_from_the_server_alone_leaves_the_window_in_force() {
+    within(async {
+        let (stream, mut peer) = pair(1 << 16);
+        let client = tokio::spawn(async move {
+            let mut ssh = connect(stream, Config::new("u")).await;
+            assert_eq!(ssh.authenticate_none().await.unwrap(), AuthOutcome::Success);
+            ssh.open_subsystem("sftp").await.unwrap()
+        });
+        peer.handshake().await;
+        // The server prefers to switch flow control off. We never send
+        // the extension, so it is not in effect.
+        peer.ext_info(b"no-flow-control", b"p").await;
+        peer.accept_service().await;
+        peer.auth_request().await;
+        peer.send(&[USERAUTH_SUCCESS]).await;
+        peer.open_channel(1000, 400).await;
+        let channel = client.await.unwrap();
+        // The client's own window is a real one, not 2^32 - 1.
+        assert!(peer.window < u64::from(u32::MAX));
+
+        let data = pattern(2500, 9);
+        let writer = channel.writer.clone();
+        let sent = Bytes::from(data.clone());
+        let send = tokio::spawn(async move { writer.send(sent).await });
+        let mut got = peer.collect(1000, 400).await;
+        assert_eq!(peer.recv_soon().await, None);
+        peer.adjust(1500).await;
+        got.extend(peer.collect(1500, 400).await);
+        assert_eq!(got, data);
+        send.await.unwrap().unwrap();
+    })
+    .await;
+}

@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Known-answer vectors for crates/fsfast-ssh/src/bignum.rs, from Python's
+pow(b, e, m) and %.
+
+    python3 bignum_vectors.py modexp > bignum_modexp.txt
+    python3 bignum_vectors.py reduce > bignum_reduce.txt
+
+Fields are hex strings of whole bytes, exactly the bytes handed to the
+function (leading zero bytes are part of the input; "-" is the empty
+string). The result is padded to the length of the modulus (of the prime).
+"""
+import random, sys
+
+rng = random.Random(0x66736661)  # fixed seed: the files are reproducible
+
+def hx(b): return b.hex() or "-"
+def be(n, length=None):
+    return n.to_bytes(length if length is not None else (n.bit_length() + 7) // 8, "big")
+def odd(bits):
+    return rng.getrandbits(bits) | (1 << (bits - 1)) | 1
+
+def modexp():
+    out = []
+    def case(label, b, e, m):
+        r = pow(int.from_bytes(b, "big"), int.from_bytes(e, "big"), int.from_bytes(m, "big"))
+        out.append((label, hx(b), hx(e), hx(m), hx(be(r, len(m)))))
+    # One limb and smaller.
+    for m in (3, 5, 0xff, 0xfffb, 0xffffffffffffffc5, 0x8000000000000001, 0xffffffffffffffff):
+        mb = be(m)
+        for b in (0, 1, 2, m - 1, m, m + 1, rng.getrandbits(64), rng.getrandbits(200)):
+            for e in (b"", b"\0", b"\1", b"\2", b"\0\0\3", be(rng.getrandbits(64)), be(m - 1)):
+                case("one-limb", be(b), e, mb)
+    # Limb boundaries: 63, 64, 65, 127, 128, 129, 191, 192, 193 bits.
+    for bits in (63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256, 257):
+        for _ in range(3):
+            m = odd(bits)
+            for b in (0, 1, m - 1, m, m + 1, rng.getrandbits(bits), rng.getrandbits(3 * bits + 5)):
+                case("boundary-%d" % bits, be(b), be(rng.getrandbits(bits)), be(m))
+        m = odd(bits)
+        case("boundary-%d-e0" % bits, be(rng.getrandbits(bits)), b"", be(m))
+        case("boundary-%d-e1" % bits, be(rng.getrandbits(bits)), b"\1", be(m))
+        case("boundary-%d-ezeros" % bits, be(rng.getrandbits(bits)), b"\0\0\0" + be(rng.getrandbits(70)), be(m))
+        case("boundary-%d-mzeros" % bits, be(rng.getrandbits(bits)), be(rng.getrandbits(70)), b"\0\0\0" + be(m))
+        case("boundary-%d-bzeros" % bits, bytes(11) + be(rng.getrandbits(bits)), be(rng.getrandbits(70)), be(m))
+    # Extreme limbs: all ones and 2^k + 1.
+    for limbs in (1, 2, 3, 4):
+        for m in ((1 << (64 * limbs)) - 1, (1 << (64 * limbs - 1)) + 1, (1 << (64 * limbs)) + 1):
+            for b in (m - 1, m - 2, (1 << (64 * limbs)) - 1, 2):
+                case("extreme-%d" % limbs, be(b), be(rng.getrandbits(64 * limbs)), be(m))
+                case("extreme-%d" % limbs, be(b), be((1 << (64 * limbs)) - 1), be(m))
+    # The sizes of the groups: 2048, 4096 and 8192 bits, and the limit.
+    for bits, ebits in ((2048, 2048), (2048, 512), (4096, 4096), (4096, 640), (8192, 1024), (8192, 8192)):
+        m = odd(bits)
+        case("size-%d-e%d" % (bits, ebits), be(rng.getrandbits(bits)), be(rng.getrandbits(ebits) | 1 << (ebits - 1)), be(m))
+    for bits in (2048, 4096, 8192):
+        m = odd(bits)
+        e = be(rng.getrandbits(256))
+        case("size-%d-b0" % bits, b"", e, be(m))
+        case("size-%d-b0byte" % bits, b"\0", e, be(m))
+        case("size-%d-b1" % bits, b"\1", e, be(m))
+        case("size-%d-bm1" % bits, be(m - 1), e, be(m))
+        case("size-%d-bm" % bits, be(m), e, be(m))
+        case("size-%d-bbig" % bits, be(m + rng.getrandbits(bits - 2)), e, be(m))
+        case("size-%d-e0" % bits, be(rng.getrandbits(bits)), b"", be(m))
+        case("size-%d-e1" % bits, be(rng.getrandbits(bits)), b"\1", be(m))
+        case("size-%d-ezeros" % bits, be(rng.getrandbits(bits)), bytes(5) + be(rng.getrandbits(200)), be(m))
+    m = odd(16384)
+    case("limit-16384", be(rng.getrandbits(16384), 2048), be(rng.getrandbits(128)), be(m))
+    case("limit-16384-fullmask", b"\xff" * 2048, b"\0" * 14 + be(65537), b"\xff" * 2048)
+    return out
+
+def reduce():
+    out = []
+    def case(label, v, p):
+        r = int.from_bytes(v, "big") % (int.from_bytes(p, "big") - 1)
+        out.append((label, hx(v), hx(p), hx(be(r, len(p)))))
+    for p in (2, 3, 4, 5, 0xff, 0x100, 0x101, 0xffffffffffffffc5, 1 << 64, (1 << 64) + 1, (1 << 64) + 2):
+        for v in (0, 1, p - 2, p - 1, p, p + 1, 2 * p - 2, 2 * p - 1, rng.getrandbits(64), rng.getrandbits(300)):
+            case("small", be(v), be(p))
+        case("small-vempty", b"", be(p))
+        case("small-vzeros", bytes(3) + be(rng.getrandbits(100)), be(p))
+        case("small-pzeros", be(rng.getrandbits(100)), bytes(9) + be(p))
+    for bits in (63, 64, 65, 127, 128, 129, 512, 1024, 2048, 4096):
+        for _ in range(3):
+            p = odd(bits)
+            case("d-%d" % bits, be(rng.getrandbits(2 * bits)), be(p))
+            case("d-%d-short" % bits, be(rng.getrandbits(bits // 2)), be(p))
+        p = odd(bits)
+        case("d-%d-multiple" % bits, be((p - 1) * rng.getrandbits(bits)), be(p))
+        case("d-%d-multiple-minus-1" % bits, be((p - 1) * (rng.getrandbits(bits) + 1) - 1), be(p))
+        case("d-%d-allones" % bits, b"\xff" * (bits // 4 + 1), be(p))
+    p = odd(8192)
+    case("limit", be(rng.getrandbits(16384), 2048), be(p))
+    case("limit-both", be(rng.getrandbits(16384), 2048), be(odd(16384)))
+    return out
+
+rows = {"modexp": modexp, "reduce": reduce}[sys.argv[1]]()
+print("# Generated by tests/data/bignum_vectors.py %s: Python %s." % (sys.argv[1], sys.version.split()[0]))
+print("# %s" % {"modexp": "label base exponent modulus pow(base,exponent,modulus)", "reduce": "label value prime value%(prime-1)"}[sys.argv[1]])
+for row in rows:
+    print(" ".join(row))

@@ -1,0 +1,261 @@
+//! `bignum` against Python's integers.
+//!
+//! The vectors of `data/bignum_modexp.txt` and `data/bignum_reduce.txt` were
+//! written by `data/bignum_vectors.py` (Python 3.15.3, `pow(b, e, m)` and
+//! `%`, fixed seed). No specification defines these functions, so the tests
+//! are tagged `spec: none`; the expectation is integer arithmetic as an
+//! independent implementation computes it.
+
+// Test code: a panic is a test failure. clippy.toml allows these in `#[test]`
+// functions only, so the helpers of an integration test need it spelled out
+// (as crates/fsfast-ftp/tests do).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use fsfast_ssh::ErrorKind;
+use fsfast_ssh::bignum::{
+    MAX_OPERAND_BYTES, ct_in_open_interval, ct_less_than, mod_exp, reduce_mod_minus_one,
+};
+
+fn unhex(field: &str) -> Vec<u8> {
+    if field == "-" {
+        return Vec::new();
+    }
+    assert_eq!(field.len() % 2, 0, "odd hex field");
+    (0..field.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&field[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn rows(text: &'static str) -> impl Iterator<Item = Vec<&'static str>> {
+    text.lines()
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .map(|line| line.split(' ').collect())
+}
+
+/// Runs every `modexp` vector whose label passes `wanted`; returns how many.
+fn run_modexp(wanted: impl Fn(&str) -> bool) -> usize {
+    let mut count = 0;
+    for row in rows(include_str!("data/bignum_modexp.txt")) {
+        let [label, base, exponent, modulus, expected] = row[..] else {
+            panic!("malformed vector line");
+        };
+        if !wanted(label) {
+            continue;
+        }
+        let modulus = unhex(modulus);
+        let got = mod_exp(&unhex(base), &unhex(exponent), &modulus).unwrap();
+        assert_eq!(got.len(), modulus.len(), "{label}: result length");
+        assert_eq!(
+            got,
+            unhex(expected),
+            "{label}: base {base} exponent {exponent}"
+        );
+        count += 1;
+    }
+    count
+}
+
+// spec: none
+// Python's pow(b, e, m): moduli of one byte to one limb, with base 0, 1,
+// m-1, m, m+1 and longer than m, and exponent empty, 0, 1, 2, with leading
+// zero bytes, and m-1.
+#[test]
+fn mod_exp_matches_python_for_one_limb() {
+    assert_eq!(run_modexp(|label| label == "one-limb"), 7 * 8 * 7);
+}
+
+// spec: none
+// Python's pow(b, e, m): moduli of 63 to 257 bits, one bit either side of
+// each limb boundary, including leading zero bytes in each operand.
+#[test]
+fn mod_exp_matches_python_at_limb_boundaries() {
+    assert_eq!(
+        run_modexp(|label| label.starts_with("boundary-")),
+        12 * (3 * 7 + 5)
+    );
+}
+
+// spec: none
+// Python's pow(b, e, m): moduli whose limbs are all ones, or a single top
+// and bottom bit, where every carry and the final subtraction are at their
+// extremes.
+#[test]
+fn mod_exp_matches_python_for_extreme_limbs() {
+    assert_eq!(
+        run_modexp(|label| label.starts_with("extreme-")),
+        4 * 3 * 4 * 2
+    );
+}
+
+// spec: none
+// Python's pow(b, e, m): 2048-bit moduli, the size of group 14.
+#[test]
+fn mod_exp_matches_python_for_2048_bits() {
+    assert_eq!(run_modexp(|label| label.starts_with("size-2048")), 2 + 9);
+}
+
+// spec: none
+// Python's pow(b, e, m): 4096-bit moduli, the size of group 16.
+#[test]
+fn mod_exp_matches_python_for_4096_bits() {
+    assert_eq!(run_modexp(|label| label.starts_with("size-4096")), 2 + 9);
+}
+
+// spec: none
+// Python's pow(b, e, m): 8192-bit moduli, the size of group 18.
+#[test]
+fn mod_exp_matches_python_for_8192_bits() {
+    assert_eq!(run_modexp(|label| label.starts_with("size-8192")), 2 + 9);
+}
+
+// spec: none
+// Our own limit, MAX_OPERAND_BYTES: operands of exactly 2048 bytes work
+// (result from Python's pow) and one more byte in any operand is refused.
+#[test]
+fn mod_exp_works_at_the_limit_and_refuses_beyond() {
+    assert_eq!(run_modexp(|label| label.starts_with("limit-")), 2);
+    let at = vec![0xffu8; MAX_OPERAND_BYTES];
+    let mut over = vec![0u8; MAX_OPERAND_BYTES + 1];
+    over[MAX_OPERAND_BYTES] = 3;
+    assert!(mod_exp(&at, &[1], &at).is_ok());
+    for (base, exponent, modulus) in [
+        (&over[..], &[1u8][..], &[7u8][..]),
+        (&[2], &over, &[7]),
+        (&[2], &[1], &over),
+    ] {
+        let err = mod_exp(base, exponent, modulus).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+}
+
+// spec: none
+// Our own contract: Montgomery arithmetic needs an odd modulus, and a
+// modulus of 0 or 1 has no residues to speak of.
+#[test]
+fn mod_exp_refuses_even_and_tiny_moduli() {
+    for modulus in [
+        &[][..],
+        &[0],
+        &[0, 0, 0],
+        &[1],
+        &[0, 0, 1],
+        &[2],
+        &[4],
+        &[0xff, 0xfe],
+        &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+        &[0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+    ] {
+        let err = mod_exp(&[2], &[3], modulus).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "modulus {modulus:?}");
+    }
+    assert_eq!(mod_exp(&[2], &[3], &[3]).unwrap(), [2]);
+    assert_eq!(mod_exp(&[2], &[3], &[0, 3]).unwrap(), [0, 2]);
+}
+
+// spec: none
+// Python's %: value mod (prime - 1) for moduli of 1 to 16384 bits, values
+// below, at and above the modulus, multiples of it, and leading zero bytes
+// in either operand.
+#[test]
+fn reduce_mod_minus_one_matches_python() {
+    let mut count = 0;
+    for row in rows(include_str!("data/bignum_reduce.txt")) {
+        let [label, value, prime, expected] = row[..] else {
+            panic!("malformed vector line");
+        };
+        let prime = unhex(prime);
+        let got = reduce_mod_minus_one(&unhex(value), &prime).unwrap();
+        assert_eq!(got.len(), prime.len(), "{label}: result length");
+        assert_eq!(got, unhex(expected), "{label}: value {value}");
+        count += 1;
+    }
+    assert_eq!(count, 11 * 13 + 10 * 9 + 2);
+}
+
+// spec: none
+// Our own contract: prime - 1 must be a positive modulus, and operands
+// have the limit MAX_OPERAND_BYTES.
+#[test]
+fn reduce_mod_minus_one_refuses_tiny_primes_and_oversize_operands() {
+    for prime in [
+        &[][..],
+        &[0],
+        &[1],
+        &[0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        &[0; 20],
+    ] {
+        let err = reduce_mod_minus_one(&[5], prime).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "prime {prime:?}");
+    }
+    assert_eq!(reduce_mod_minus_one(&[5], &[2]).unwrap(), [0]);
+    let over = vec![1u8; MAX_OPERAND_BYTES + 1];
+    assert!(reduce_mod_minus_one(&over, &[7]).is_err());
+    assert!(reduce_mod_minus_one(&[7], &over).is_err());
+    let at = vec![1u8; MAX_OPERAND_BYTES];
+    assert!(reduce_mod_minus_one(&at, &at).is_ok());
+}
+
+// spec: none
+// Integer order, checked against u128 comparison for magnitudes of
+// different lengths and with leading zero bytes.
+#[test]
+fn ct_less_than_is_integer_order() {
+    let values: [u128; 12] = [
+        0,
+        1,
+        2,
+        0xff,
+        0x100,
+        0x101,
+        0xffff,
+        u64::MAX as u128,
+        u64::MAX as u128 + 1,
+        u128::MAX - 1,
+        u128::MAX,
+        0x8000_0000_0000_0000_0000,
+    ];
+    for a in values {
+        for b in values {
+            for (pad_a, pad_b) in [(0, 0), (3, 0), (0, 5), (16, 16)] {
+                let mut a_bytes = vec![0u8; pad_a];
+                a_bytes.extend(a.to_be_bytes().iter().skip_while(|x| **x == 0));
+                let mut b_bytes = vec![0u8; pad_b];
+                b_bytes.extend(b.to_be_bytes().iter().skip_while(|x| **x == 0));
+                assert_eq!(
+                    bool::from(ct_less_than(&a_bytes, &b_bytes)),
+                    a < b,
+                    "{a} < {b}"
+                );
+            }
+        }
+    }
+    assert!(!bool::from(ct_less_than(&[], &[])));
+    assert!(bool::from(ct_less_than(&[], &[1])));
+}
+
+// spec: none
+// The definition 1 < x < m - 1 on small numbers, by enumeration, and at
+// the ends for a multi-limb modulus; a modulus of 0, 1 or 2 has no such x.
+#[test]
+fn ct_in_open_interval_is_the_definition() {
+    for m in 0u16..300 {
+        for x in 0u16..310 {
+            let expected = 1 < x && u32::from(x) + 1 < u32::from(m);
+            let got = ct_in_open_interval(&x.to_be_bytes(), &m.to_be_bytes());
+            assert_eq!(bool::from(got), expected, "1 < {x} < {m} - 1");
+        }
+    }
+    let m = [0xffu8; 24];
+    let mut m_minus_1 = m;
+    m_minus_1[23] = 0xfe;
+    let mut m_minus_2 = m;
+    m_minus_2[23] = 0xfd;
+    let mut m_plus_1 = vec![1u8];
+    m_plus_1.extend([0u8; 24]);
+    assert!(bool::from(ct_in_open_interval(&m_minus_2, &m)));
+    assert!(bool::from(ct_in_open_interval(&[2], &m)));
+    for x in [&[][..], &[0], &[1], &m_minus_1, &m, &m_plus_1] {
+        assert!(!bool::from(ct_in_open_interval(x, &m)));
+    }
+}
