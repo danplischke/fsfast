@@ -1,5 +1,6 @@
 //! [`HttpClient`]: a pooled reqwest client plus fsfast's request policy.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -15,7 +16,8 @@ use fsfast_engine::tune::options::Mode;
 use fsfast_engine::tune::pins::{KnobSource, PinClass, source_for};
 use fsfast_engine::tune::registry::{EndpointRegistry, HostHandle, HostKey, TuneContext};
 use fsfast_engine::tune::signals::is_speculative;
-use reqwest::header::{CONTENT_LENGTH, HeaderValue};
+use parking_lot::Mutex;
+use reqwest::header::{CONNECTION, CONTENT_LENGTH, HeaderMap, HeaderValue};
 use reqwest::{Method, Proxy, Url, redirect};
 use tokio::time::Instant;
 
@@ -54,6 +56,35 @@ struct Inner {
     /// tuner is attached to every host. `false` leaves the request path as
     /// it was before the tuner existed.
     online: bool,
+    /// Hosts that answered HTTP/1.0 and kept the connection open: hyper
+    /// drops a body of unknown length on such a connection, so none is sent
+    /// to them ([`body_would_be_lost`]). Such servers are rare; a host stays
+    /// in the set, because an idle connection to it may.
+    persistent_http10: Mutex<HashSet<HostKey>>,
+}
+
+/// Whether an HTTP/1.0 response keeps its connection open (hyper's rule: a
+/// `keep-alive` option in `Connection`).
+fn keeps_alive(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|option| option.trim().eq_ignore_ascii_case("keep-alive"))
+}
+
+/// The error of an upload of unknown length to an HTTP/1.0 server: hyper
+/// would send the request without its body and report success.
+fn body_would_be_lost(what: &str) -> Error {
+    Error::new(
+        ErrorKind::Unsupported,
+        format!(
+            "the server speaks HTTP/1.0, which cannot receive an upload of unknown length \
+             ({what}); upload the data with a known length instead"
+        ),
+    )
+    .with_retryable(false)
 }
 
 impl fmt::Debug for HttpClient {
@@ -222,6 +253,7 @@ impl HttpClientBuilder {
                 query: cfg.query.clone(),
                 config: cfg,
                 online,
+                persistent_http10: Mutex::new(HashSet::new()),
             }),
         })
     }
@@ -387,6 +419,17 @@ impl HttpClient {
     async fn attempt(&self, req: &Request) -> Result<Response> {
         let inner = &*self.inner;
         let path = req.error_path();
+        // Chunked transfer coding is the only way to send a body of unknown
+        // length over HTTP/1.1, and HTTP/1.0 has none.
+        let unsized_body = req.body.len().is_none() && !req.headers.contains_key(CONTENT_LENGTH);
+        if unsized_body
+            && inner
+                .persistent_http10
+                .lock()
+                .contains(&Self::host_key(&req.url))
+        {
+            return Err(body_would_be_lost("nothing was sent").with_path(path.to_string()));
+        }
         let mut url = req.url.clone();
         if !inner.query.is_empty() {
             url.query_pairs_mut().extend_pairs(inner.query.iter());
@@ -483,6 +526,28 @@ impl HttpClient {
         host.note_http_version(version);
         record.http_version = version;
         record.ttfb = Some(elapsed);
+        if resp.version() == reqwest::Version::HTTP_10 && keeps_alive(resp.headers()) {
+            // Before the caller sees the response, and so before its
+            // connection can be used again.
+            inner
+                .persistent_http10
+                .lock()
+                .insert(Self::host_key(resp.url()));
+        }
+        if unsized_body
+            && status.as_u16() < 400
+            && resp.version() == reqwest::Version::HTTP_10
+            && !activity.body_was_polled()
+        {
+            // The connection's earlier HTTP/1.0 response was one we did not
+            // see (a redirect that reqwest followed).
+            inner.stats.record(&record);
+            return Err(body_would_be_lost(
+                "the request was sent without its content, and the server may have stored an \
+                 empty file",
+            )
+            .with_path(path.to_string()));
+        }
         if status.as_u16() < 400 || req.pass.contains(&status.as_u16()) {
             record.ok = true;
             let resp = Response::new(
