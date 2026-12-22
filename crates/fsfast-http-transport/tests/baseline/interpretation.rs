@@ -310,32 +310,89 @@ async fn http10(head: &'static str) -> (String, Arc<Mutex<Vec<(usize, String)>>>
 }
 
 // spec: none
-// Today's client (reqwest 0.13.5), recorded 2026-12-22, plan A5, line (8) of
-// decision O16. THIS IS A FAULT, recorded and not endorsed: after a
-// persistent HTTP/1.0 response hyper writes the next request on that
-// connection as HTTP/1.0, which has no chunked coding, and drops a body of
-// unknown length without an error. The caller is told that the upload
-// succeeded.
+// Owner's decision of 2026-12-22 (docs/phases/http-client-plan.md, O16 line
+// (8)): an upload that would lose its body is refused. After a persistent
+// HTTP/1.0 response hyper writes the next request on that connection as
+// HTTP/1.0, which has no chunked coding, and drops a body of unknown length
+// without an error. Nothing of the upload may reach the server: an empty
+// PUT would replace an object.
 // plan: A5
 #[tokio::test]
-async fn a_body_of_unknown_length_is_lost_on_a_kept_alive_http_1_0_connection() {
+async fn an_upload_of_unknown_length_after_a_kept_alive_http_1_0_response_is_refused() {
     let (url, log) = http10("Connection: keep-alive\r\n").await;
     let c = client(config());
     get(&c, &url).await.unwrap();
     let r = exchange(&c, Request::post(&url).unwrap().body(one_shot(b"abc"))).await;
+    let e = r.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
+    assert!(!e.is_retryable(), "{e}");
+    assert!(e.to_string().contains("HTTP/1.0"), "{e}");
+    // The length known, the same upload is sent, on the same connection.
+    let body = RequestBody::from(b"abc".to_vec());
+    let r = exchange(&c, Request::post(&url).unwrap().body(body)).await;
     assert_eq!(outcome(&r), r#"200 HTTP/1.0 "ok""#);
-    // Had any octet of the body been sent, this request would start with it.
-    get(&c, &url).await.unwrap();
 
     let log = log.lock();
-    let conns: Vec<_> = log.iter().map(|(n, _)| *n).collect();
-    assert_eq!(conns, [0, 0, 0]);
-    let post = log[1].1.to_ascii_lowercase();
-    assert!(post.starts_with("post /x http/1.0\r\n"), "{post}");
-    assert!(!post.contains("transfer-encoding"), "{post}");
-    assert!(!post.contains("content-length"), "{post}");
-    assert!(post.ends_with("\r\n\r\n"), "{post}");
-    assert!(log[2].1.starts_with("GET /x HTTP/1.0\r\n"), "{}", log[2].1);
+    let seen: Vec<_> = log
+        .iter()
+        .map(|(n, r)| (*n, r.split(' ').next().unwrap_or_default()))
+        .collect();
+    assert_eq!(seen, [(0, "GET"), (0, "POST")], "{log:?}");
+    assert!(log[1].1.ends_with("\r\n\r\nabc"), "{}", log[1].1);
+}
+
+// spec: none
+// The same decision where the client cannot know beforehand: the HTTP/1.0
+// response was a redirect that reqwest followed, so no caller saw it. The
+// upload is sent without its body, and must not be reported as done.
+// plan: A5
+#[tokio::test]
+async fn an_upload_whose_body_was_never_read_is_not_reported_as_done() {
+    // The target is another server, which speaks HTTP/1.1: nothing the
+    // caller sees tells about the first one.
+    let (target, _) = serve(move |_, mut s| async move {
+        while read_request(&mut s).await.is_some() {
+            let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            let _ = s.write_all(reply.as_bytes()).await;
+        }
+    })
+    .await;
+    let redirect: &'static str =
+        format!("Connection: keep-alive\r\nLocation: http://{target}/\r\n").leak();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let l = log.clone();
+    let (addr, _) = serve(move |n, mut s| {
+        let l = l.clone();
+        async move {
+            while let Some(r) = read_request(&mut s).await {
+                let status = if r.starts_with(b"GET") {
+                    "302 Found"
+                } else {
+                    "200 OK"
+                };
+                l.lock().push((n, String::from_utf8(r).unwrap()));
+                let reply = format!("HTTP/1.0 {status}\r\n{redirect}Content-Length: 0\r\n\r\n");
+                let _ = s.write_all(reply.as_bytes()).await;
+            }
+        }
+    })
+    .await;
+    let c = client(config());
+    let url = format!("http://{addr}/x");
+    let r = get(&c, &url).await;
+    assert_eq!(outcome(&r), r#"200 HTTP/1.1 "ok""#);
+    let r = exchange(&c, Request::put(&url).unwrap().body(one_shot(b"abc"))).await;
+    {
+        // The premise: the same connection, and no octet of the body.
+        let log = log.lock();
+        assert_eq!((log.len(), log[1].0), (2, 0), "{log:?}");
+        assert!(log[1].1.starts_with("PUT /x HTTP/1.0\r\n"), "{log:?}");
+        assert!(log[1].1.ends_with("\r\n\r\n"), "{log:?}");
+    }
+    let e = r.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
+    assert!(!e.is_retryable(), "{e}");
+    assert!(e.to_string().contains("without its content"), "{e}");
 }
 
 // spec: none

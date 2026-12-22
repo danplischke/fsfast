@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed
+
+- **HTTP: an upload of unknown length could lose its data and be reported
+  as successful.** After an HTTP/1.0 server or proxy had kept a connection
+  open, a streamed upload on it was sent without its content. It now fails
+  (`Unsupported`) before anything is sent; uploads of known length work as
+  before.
+
 ### Changed
 
 - **SFTP runs on our own SSH client (`fsfast-ssh`) instead of russh.**

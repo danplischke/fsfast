@@ -23,6 +23,7 @@ names! {
     ACCEPT_RANGES "accept-ranges",
     AUTHORIZATION "authorization",
     CONTENT_ENCODING "content-encoding",
+    CONNECTION "connection",
     CONTENT_LENGTH "content-length",
     CONTENT_RANGE "content-range",
     CONTENT_TYPE "content-type",
