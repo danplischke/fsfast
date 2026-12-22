@@ -10,6 +10,7 @@
 //! Locations and options are parsed in [`target`] and [`options`]; see
 //! `fsf --help` and docs/dev/ci.md.
 
+pub mod args;
 pub mod backends;
 pub mod bench;
 pub mod cli;
