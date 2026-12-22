@@ -1,0 +1,19 @@
+[package]
+name = "fsfast-deflate"
+description = "DEFLATE (RFC 1951) in both directions with the zlib (RFC 1950) and gzip (RFC 1952) containers, for fsfast"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1.5"
+# The oracle of the differential tests (plan decision D4): our output must
+# be readable by it and its output by us.
+flate2 = "1"
+
+[lints]
+workspace = true

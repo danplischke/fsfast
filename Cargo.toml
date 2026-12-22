@@ -12,6 +12,8 @@ members = [
     "crates/fsfast-smb-proto",
     "crates/fsfast-smb",
     "crates/fsfast-sftp",
+    # DEFLATE, zlib and gzip in both directions (plan steps 1.14 and 4.2).
+    "crates/fsfast-deflate",
     "crates/fsfast-ftp",
     "crates/fsfast-gcs",
     "crates/fsfast-azure",
