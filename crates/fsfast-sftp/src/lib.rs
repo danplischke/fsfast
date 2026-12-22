@@ -114,7 +114,14 @@
 //! presents an ECDSA key is a mismatch, not a new key (paramiko's
 //! `BadHostKeyException`). A known-hosts file that exists and cannot be
 //! read fails the connection; a line in it that cannot be parsed is
-//! skipped with a warning. See [`ssh::known_hosts`].
+//! skipped with a warning. One case is not fatal: a *default* file
+//! (`~/.ssh/known_hosts`, `/etc/ssh/ssh_known_hosts` and their `2`
+//! variants) that cannot be reached at all, because the home directory
+//! is a file (`HOME=/dev/null` in a container) or a directory on the way
+//! may not be searched, is left out with a warning that names the path
+//! and the error. A file named by the `known_hosts` option or by
+//! `UserKnownHostsFile`/`GlobalKnownHostsFile` is never left out. See
+//! [`ssh::known_hosts`].
 //!
 //! # `info()` records
 //!

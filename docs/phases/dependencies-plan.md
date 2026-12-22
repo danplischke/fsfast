@@ -1020,3 +1020,58 @@ half of the SSH test files (searched only), `ssh_secret_wipe.rs`. Not
 verified: the Windows named-pipe retry (never compiled), the AVX2
 checksum kernel (never run), the live SFTP tests.
 
+## 20. After the merge: review of the SSH tests, and two decisions (2026-12-22)
+
+**Owner's decision: a default known_hosts file that cannot be reached is
+skipped with a warning.** `crates/fsfast-sftp/src/ssh/known_hosts.rs`
+("Reading the files"). A default location whose path cannot be walked
+(`ENOTDIR`: the home directory or a component is a file, as with
+`HOME=/dev/null`; `EACCES`/`EPERM` on a directory above it, so that
+whether the file exists cannot be found out) is left out; the warning
+names the path and the error, once per path in a process and at debug
+level after that. Still fatal: every file the user names (the
+`known_hosts` option, `UserKnownHostsFile`, `GlobalKnownHostsFile`),
+whatever the error, and a default file that exists and cannot be read
+(`EACCES` on the file, `EISDIR`, an I/O error). The two refusals are told
+apart by asking for the entry (`symlink_metadata`) after the failed read,
+with `std::io::ErrorKind`, not error numbers. Windows reports a path
+through a file as "path not found", which was already a silent skip.
+`Target::known_hosts_files` carries for each file whether it is a default.
+
+Not covered by the decision, and found while testing it: with the home
+directory a file, the default `~/.ssh/config` is read first
+(`ssh/config.rs`, `process_file`) and its `ENOTDIR` fails
+`Target::resolve` before any known_hosts file is opened (run with
+`HOME=/dev/null`: "Not a directory ... '/dev/null/.ssh/config'"). Such a
+process connects only with `ssh_config=False` until the same question is
+decided for the default ssh_config and the default identity files.
+
+**Owner's decision: the RSA minimum of 2,048 bits stays**, for user keys
+and host keys. It is now tested with genuine signatures of a 1,024-bit
+key (which a verifier with a lower minimum accepts), not with garbage.
+
+**The review of the SSH tests and fuzz oracles** (the files section 17
+lists as not read). Each corrected test was run against a deliberately
+wrong implementation and failed there:
+
+- Fuzz oracles that failed on correct behaviour: the channel model after
+  a stored protocol error (keepalive, EOF and the other calls return the
+  stored error), and the login model for a bad message after
+  `USERAUTH_SUCCESS`. Three regressions under `fuzz/regressions/`.
+- Fuzz oracles that could not fail: the transport model now requires
+  every payload of the caller to be sent or held, every ping answered,
+  and a key exchange to complete only with the host key the caller
+  accepted; the key-exchange targets compare against a second, plain
+  implementation of modular exponentiation (`fuzz/targets/src/naive.rs`)
+  instead of the code under test; the seed tests state for each seed what
+  it reaches.
+- Tests that asserted nothing or the wrong thing: padding lengths under
+  the minimum, the reply to `IGNORE`, the disconnect table, the host key
+  failures (each now reaches the check it names), the window arithmetic
+  of the reply pipeline, agent identities of unknown types (a real
+  certificate), the exposure warning, the OpenSSH log line.
+- Spec tags moved to tests that prove the row (RFC 8332 5.1, RFC 9142
+  3.1.3) or removed (RFC 4251 9.1: the randomness of the generator is
+  not ours to test).
+- The live OpenSSH tests skip loudly and fail on Linux CI when `sshd` is
+  missing; they take the user name from the system.

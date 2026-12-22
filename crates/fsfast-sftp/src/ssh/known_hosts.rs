@@ -43,6 +43,37 @@
 //! them would turn a pinned host into an unknown one. (OpenSSH skips such a
 //! file with a debug message; paramiko raises for a file it was given.)
 //!
+//! One exception (owner's decision, 2026-12-22): a **default** file, one
+//! that nobody named ([`default_files`]), that cannot even be **reached**
+//! is skipped with a warning that names the file and the error, as if it
+//! did not exist. "Cannot be reached" means that the system refuses to
+//! say whether the file exists:
+//!
+//! * a component of its path is not a directory (the home directory is a
+//!   file, as `HOME=/dev/null` in a container): `ENOTDIR` on Linux and
+//!   macOS, [`std::io::ErrorKind::NotADirectory`]. On Windows the same
+//!   path gives `ERROR_PATH_NOT_FOUND`, which is "not found" and was
+//!   skipped before this rule, or `ERROR_DIRECTORY`, which is this case;
+//! * a directory above it may not be searched (`~/.ssh` of another user
+//!   or of mode 000, a sandbox that hides the home directory): `EACCES`
+//!   or `EPERM` on Linux and macOS, `ERROR_ACCESS_DENIED` on Windows,
+//!   [`std::io::ErrorKind::PermissionDenied`], **and** asking for the
+//!   file's own entry (`lstat`, without following a link) is refused the
+//!   same way. If that question is answered, the file exists and the
+//!   refusal was about reading it: that stays fatal.
+//!
+//! Such a file can hold no pin that this user could have put there or
+//! could read with `ssh`, and a process that runs with such a home
+//! directory (a service account, a sandbox) could otherwise not connect
+//! at all without `known_hosts=False`. Everything else stays as it was:
+//! a file that the user **named** (the `known_hosts` option,
+//! `UserKnownHostsFile` and `GlobalKnownHostsFile` of ssh_config) fails
+//! the connection whenever it is there, or may be there, and cannot be
+//! read; and so does a default file that exists and cannot be read
+//! (`EACCES` on the file itself, a directory in its place, an I/O error).
+//! The warning is logged once per file in a process and at debug level
+//! after that (the files are read again for every connection).
+//!
 //! A file is read as bytes, line by line. Comments and the text behind the
 //! key may hold any bytes; a line that cannot be parsed (a marker, host
 //! list or key type that is not UTF-8, a key that does not decode, an
@@ -133,6 +164,100 @@ pub struct KnownHosts {
     entries: Vec<Entry>,
 }
 
+/// A known-hosts file to load, and who chose it: the two are read under
+/// different rules when they cannot be reached (see the
+/// [module documentation](self), "Reading the files").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownHostsFile {
+    /// The file.
+    pub path: PathBuf,
+    /// Whether it is a default location that nobody named
+    /// ([`default_files`]), and not a file of the `known_hosts` option or
+    /// of ssh_config's `UserKnownHostsFile`/`GlobalKnownHostsFile`.
+    pub is_default: bool,
+}
+
+impl KnownHostsFile {
+    /// A file the user named.
+    pub fn named(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            is_default: false,
+        }
+    }
+
+    /// A default location.
+    pub fn default_location(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            is_default: true,
+        }
+    }
+}
+
+/// Whether `error`, which reading `path` gave, means that the file cannot
+/// even be reached, so that nothing is known about whether it exists.
+///
+/// `ENOTDIR` says so by itself. `EACCES`/`EPERM` (on Windows
+/// `ERROR_ACCESS_DENIED`) is what both an unreadable file and an
+/// unsearchable directory above it give, so the file's own entry is asked
+/// for, without following a link: an answer means that every directory
+/// above could be searched and the entry is there (a file without read
+/// permission; on Windows also a directory in the file's place), which is
+/// not this case. Only the same refusal again, or "not a directory", is.
+/// The error kinds are std's mapping of the system's codes
+/// (`std::io::ErrorKind`), not numbers of one system.
+fn cannot_be_reached(path: &Path, error: &std::io::Error) -> bool {
+    use std::io::ErrorKind as Kind;
+    match error.kind() {
+        Kind::NotADirectory => true,
+        Kind::PermissionDenied => match std::fs::symlink_metadata(path) {
+            Ok(_) => false,
+            Err(e) => matches!(e.kind(), Kind::PermissionDenied | Kind::NotADirectory),
+        },
+        _ => false,
+    }
+}
+
+/// How many default files the process remembers to have warned about
+/// ([`UNREACHABLE_WARNED`]): there are four per home directory.
+const MAX_UNREACHABLE_WARNINGS: usize = 64;
+
+/// The default files that could not be reached and were warned about:
+/// the files are read again for every connection, and a pool opens
+/// several.
+static UNREACHABLE_WARNED: LazyLock<Mutex<Vec<PathBuf>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Says that the default file `path` is left out because of `error`: a
+/// warning the first time in a process, a debug message after that (and
+/// beyond [`MAX_UNREACHABLE_WARNINGS`] files, which no real process has,
+/// a warning every time rather than none).
+fn note_unreachable_default(path: &Path, error: &std::io::Error) {
+    let first = {
+        let mut warned = UNREACHABLE_WARNED.lock();
+        if warned.iter().any(|p| p == path) {
+            false
+        } else {
+            if warned.len() < MAX_UNREACHABLE_WARNINGS {
+                warned.push(path.to_path_buf());
+            }
+            true
+        }
+    };
+    if first {
+        tracing::warn!(
+            "the default known_hosts file {} cannot be reached: {error}; continuing without \
+             it (host keys are checked against the other known_hosts files only)",
+            path.display()
+        );
+    } else {
+        tracing::debug!(
+            "the default known_hosts file {} cannot be reached: {error}; continuing without it",
+            path.display()
+        );
+    }
+}
+
 /// Outcome of looking a key up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostKeyMatch {
@@ -182,16 +307,28 @@ fn same_key(a: &PublicKey, b: &PublicKey) -> bool {
 }
 
 impl KnownHosts {
-    /// Load `paths` in order. A file that does not exist is skipped; a
-    /// file that exists and cannot be read is an error that names it (see
-    /// the [module documentation](self), "Reading the files"). Lines that
-    /// cannot be parsed are skipped with a warning.
+    /// Load `paths`, as files the user named, in order: see
+    /// [`Self::load_files`].
     pub fn load(paths: &[PathBuf]) -> fsfast_core::Result<Self> {
+        let files: Vec<KnownHostsFile> = paths.iter().map(KnownHostsFile::named).collect();
+        Self::load_files(&files)
+    }
+
+    /// Load `files` in order. A file that does not exist is skipped; a
+    /// file that exists and cannot be read is an error that names it; a
+    /// default file that cannot even be reached is skipped with a warning
+    /// (see the [module documentation](self), "Reading the files"). Lines
+    /// that cannot be parsed are skipped with a warning.
+    pub fn load_files(files: &[KnownHostsFile]) -> fsfast_core::Result<Self> {
         let mut kh = KnownHosts::default();
-        for p in paths {
+        for file in files {
+            let p = &file.path;
             match std::fs::read(p) {
                 Ok(bytes) => kh.add_bytes(&bytes, &p.display().to_string()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if file.is_default && cannot_be_reached(p, &e) => {
+                    note_unreachable_default(p, &e);
+                }
                 Err(e) => {
                     let message = format!(
                         "cannot read the known_hosts file {}: {e} (host keys cannot be \
@@ -1287,6 +1424,182 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
         assert_eq!(code(&e).as_deref(), Some("KnownHostsUnreadable"), "{e}");
         assert!(e.to_string().contains(&file.display().to_string()), "{e}");
+    }
+
+    /// Whether this user is stopped by file modes at all: root (a CI
+    /// container) searches a directory of mode 000 and reads such a file.
+    #[cfg(unix)]
+    fn modes_are_enforced(dir: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let probe = dir.join("probe");
+        std::fs::create_dir(&probe).unwrap();
+        std::fs::write(probe.join("f"), b"x").unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let enforced = std::fs::read(probe.join("f")).is_err();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if !enforced {
+            eprintln!("skipped: this user (root?) is not stopped by a directory of mode 000");
+        }
+        enforced
+    }
+
+    fn defaults_of(home: &Path) -> Vec<KnownHostsFile> {
+        default_files(Some(home))
+            .into_iter()
+            .take(2)
+            .map(KnownHostsFile::default_location)
+            .collect()
+    }
+
+    // spec: none
+    // Owner's decision of 2026-12-22 (docs/phases/dependencies-plan.md,
+    // section 20): a default known_hosts file that cannot be reached is
+    // left out with a warning. Here the home directory is a file, as
+    // `HOME=/dev/null` is in a container: Linux and macOS answer ENOTDIR
+    // for `<file>/.ssh/known_hosts`, which is the case of the rule;
+    // Windows answers ERROR_PATH_NOT_FOUND, which is "not found" and was
+    // skipped silently before the rule (so no warning is required there).
+    // The files that can be read are still read.
+    #[test]
+    fn default_files_under_a_home_that_is_a_file_are_left_out_with_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home-is-a-file");
+        std::fs::write(&home, b"not a directory").unwrap();
+        let good = dir.path().join("ssh_known_hosts");
+        std::fs::write(&good, format!("h ssh-ed25519 {K1}\n")).unwrap();
+        let mut files = defaults_of(&home);
+        files.push(KnownHostsFile::default_location(&good));
+        let mut loaded = None;
+        let warned = warnings(|| loaded = Some(KnownHosts::load_files(&files)));
+        let kh = loaded.unwrap().unwrap();
+        assert_eq!(kh.len(), 1, "the readable file was not read");
+        if cfg!(windows) {
+            assert!(warned.len() <= 2, "{warned:?}");
+        } else {
+            assert_eq!(warned.len(), 2, "{warned:?}");
+        }
+        for (warning, file) in warned.iter().zip(&files) {
+            assert!(
+                warning.contains(&file.path.display().to_string()),
+                "{warning}"
+            );
+            assert!(warning.contains("cannot be reached"), "{warning}");
+        }
+        // Once per file in a process: the next connection says it at
+        // debug level.
+        let again = logged_up_to(tracing::Level::DEBUG, || {
+            KnownHosts::load_files(&files).unwrap();
+        });
+        assert!(
+            again
+                .iter()
+                .all(|(level, _)| *level == tracing::Level::DEBUG),
+            "{again:?}"
+        );
+        if !cfg!(windows) {
+            assert_eq!(again.len(), 2, "{again:?}");
+        }
+
+        // The same paths, named by the user: fatal on the systems where
+        // the path is not simply "not found".
+        let named: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+        let result = load(&named);
+        if cfg!(windows) {
+            // ERROR_PATH_NOT_FOUND is a file that does not exist.
+            let _ = result;
+        } else {
+            let e = result.unwrap_err();
+            assert_eq!(code(&e).as_deref(), Some("KnownHostsUnreadable"), "{e}");
+            assert!(
+                e.to_string().contains(&named[0].display().to_string()),
+                "{e}"
+            );
+        }
+    }
+
+    // spec: none
+    // The same decision, the other way of not reaching a file: `~/.ssh`
+    // may not be searched (EACCES on Linux and macOS for the file and for
+    // its entry alike). A default file is left out with a warning; a file
+    // the user named in that directory still fails the load. Unix only:
+    // the test takes the search permission away with a mode, which
+    // Windows does not have.
+    #[cfg(unix)]
+    #[test]
+    fn a_default_file_in_a_directory_that_may_not_be_searched_is_left_out_and_a_named_one_is_fatal()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        if !modes_are_enforced(dir.path()) {
+            return;
+        }
+        let home = dir.path().join("home");
+        let ssh = home.join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("known_hosts"), format!("h ssh-ed25519 {K1}\n")).unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let files = defaults_of(&home);
+        let mut loaded = None;
+        let warned = warnings(|| loaded = Some(KnownHosts::load_files(&files)));
+        let named = load(std::slice::from_ref(&files[0].path));
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let kh = loaded.unwrap().unwrap();
+        assert!(kh.is_empty());
+        assert_eq!(warned.len(), 2, "{warned:?}");
+        assert!(
+            warned[0].contains(&files[0].path.display().to_string()),
+            "{warned:?}"
+        );
+        assert!(warned[0].contains("cannot be reached"), "{warned:?}");
+
+        let e = named.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+        assert_eq!(code(&e).as_deref(), Some("KnownHostsUnreadable"), "{e}");
+    }
+
+    // spec: none
+    // What the decision did not change: a default file that exists and
+    // cannot be read fails the load. Without read permission (EACCES on
+    // the file itself: its entry can be asked for, so it is there), and
+    // with a directory in its place (EISDIR on Linux and macOS, access
+    // denied on Windows, where the entry can be asked for too).
+    #[test]
+    fn a_default_file_that_exists_and_cannot_be_read_still_fails_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".ssh/known_hosts")).unwrap();
+        let files = defaults_of(&home);
+        let mut loaded = None;
+        let warned = warnings(|| loaded = Some(KnownHosts::load_files(&files)));
+        let e = loaded.unwrap().unwrap_err();
+        assert_eq!(code(&e).as_deref(), Some("KnownHostsUnreadable"), "{e}");
+        assert!(
+            e.to_string().contains(&files[0].path.display().to_string()),
+            "{e}"
+        );
+        assert_eq!(warned, Vec::<String>::new());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if !modes_are_enforced(dir.path()) {
+                return;
+            }
+            let home = dir.path().join("home2");
+            std::fs::create_dir_all(home.join(".ssh")).unwrap();
+            let file = home.join(".ssh/known_hosts");
+            std::fs::write(&file, format!("h ssh-ed25519 {K1}\n")).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let files = defaults_of(&home);
+            let mut loaded = None;
+            let warned = warnings(|| loaded = Some(KnownHosts::load_files(&files)));
+            let e = loaded.unwrap().unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+            assert_eq!(code(&e).as_deref(), Some("KnownHostsUnreadable"), "{e}");
+            assert!(e.to_string().contains(&file.display().to_string()), "{e}");
+            assert_eq!(warned, Vec::<String>::new());
+        }
     }
 
     #[test]

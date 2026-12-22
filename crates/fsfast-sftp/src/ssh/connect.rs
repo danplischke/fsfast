@@ -15,7 +15,7 @@ use fsfast_ssh::transport::{self, Cipher, DisconnectReason, Mac, NegotiatedAlgor
 
 use super::auth::{self, AuthParams};
 use super::config::{self as sshconf, Context, Tokens};
-use super::known_hosts::{self, HostKeyPolicy, HostKeyVerifier, KnownHosts};
+use super::known_hosts::{self, HostKeyPolicy, HostKeyVerifier, KnownHosts, KnownHostsFile};
 use crate::options::{SftpConfig, SshConfigSource};
 use crate::text::{MAX_SERVER_LONG_TEXT, server_text};
 
@@ -57,8 +57,11 @@ pub struct Target {
     /// (meaning "no `[name]:port` form") when `key_host` comes from
     /// `HostKeyAlias`, which OpenSSH looks up exactly as written.
     pub key_port: u16,
-    /// Known-hosts files to load.
-    pub known_hosts_files: Vec<PathBuf>,
+    /// Known-hosts files to load, each with whether it is a default
+    /// location or one the options or ssh_config name: a default that
+    /// cannot be reached is skipped, a named one never is
+    /// ([`known_hosts`], "Reading the files").
+    pub known_hosts_files: Vec<KnownHostsFile>,
     /// Policy for unknown keys.
     pub policy: HostKeyPolicy,
     /// Authentication material.
@@ -147,31 +150,37 @@ impl Target {
         };
         let expand = |v: &str| PathBuf::from(sshconf::expand_tokens(v, &tokens));
 
-        let known_hosts_files = match &cfg.known_hosts {
-            Some(v) => v.clone(),
+        // Which files are defaults and which are named decides what an
+        // unreachable one means (`known_hosts`, "Reading the files"): a
+        // file of the `known_hosts` option or of ssh_config is named,
+        // also when it is the path of a default.
+        let known_hosts_files: Vec<KnownHostsFile> = match &cfg.known_hosts {
+            Some(v) => v.iter().map(KnownHostsFile::named).collect(),
             None => {
                 let user_files = hc.user_known_hosts_files.clone();
                 let global_files = hc.global_known_hosts_files.clone();
+                let defaults = known_hosts::default_files(home.as_deref());
+                let default = |files: &mut dyn Iterator<Item = &PathBuf>| -> Vec<KnownHostsFile> {
+                    files.map(KnownHostsFile::default_location).collect()
+                };
+                let named = |files: &[String]| -> Vec<KnownHostsFile> {
+                    files
+                        .iter()
+                        .filter(|f| !f.eq_ignore_ascii_case("none"))
+                        .map(|f| KnownHostsFile::named(expand(f)))
+                        .collect()
+                };
                 if user_files.is_none() && global_files.is_none() {
-                    known_hosts::default_files(home.as_deref())
+                    default(&mut defaults.iter())
                 } else {
                     let mut v = Vec::new();
-                    let defaults = known_hosts::default_files(home.as_deref());
                     match user_files {
-                        Some(f) => v.extend(
-                            f.iter()
-                                .filter(|f| !f.eq_ignore_ascii_case("none"))
-                                .map(|f| expand(f)),
-                        ),
-                        None => v.extend(defaults.iter().take(2).cloned()),
+                        Some(f) => v.extend(named(&f)),
+                        None => v.extend(default(&mut defaults.iter().take(2))),
                     }
                     match global_files {
-                        Some(f) => v.extend(
-                            f.iter()
-                                .filter(|f| !f.eq_ignore_ascii_case("none"))
-                                .map(|f| expand(f)),
-                        ),
-                        None => v.extend(defaults.iter().skip(2).cloned()),
+                        Some(f) => v.extend(named(&f)),
+                        None => v.extend(default(&mut defaults.iter().skip(2))),
                     }
                     v
                 }
@@ -662,7 +671,7 @@ impl SshConnection {
         let desc = t.describe();
         // Known hosts are re-read for every connection, so edits apply
         // without recreating the filesystem.
-        let known = KnownHosts::load(&t.known_hosts_files)?;
+        let known = KnownHosts::load_files(&t.known_hosts_files)?;
         let verifier = HostKeyVerifier::new(t.policy, known, &t.key_host, t.key_port);
         let mut config = client::Config::new(t.user.clone());
         config.transport = t.transport_config(&verifier.preferred_algorithms());
@@ -969,6 +978,54 @@ mod tests {
         let on = target(true, &["ssh-rsa"]).transport_config(&[KeyAlgorithm::Rsa]);
         assert!(!on.host_key.iter().any(|n| n == "ssh-rsa"));
         assert!(usable(&on));
+    }
+
+    // spec: none
+    // Owner's decision of 2026-12-22 (`known_hosts`, "Reading the
+    // files"): only a default location may be skipped when it cannot be
+    // reached. The files of the `known_hosts` option and of ssh_config's
+    // UserKnownHostsFile/GlobalKnownHostsFile are named, the rest of the
+    // list are defaults.
+    #[test]
+    fn known_hosts_files_are_marked_as_named_or_default() {
+        let t = resolve_with_config("Host other\n  User x\n", 22);
+        assert!(!t.known_hosts_files.is_empty());
+        assert!(t.known_hosts_files.iter().all(|f| f.is_default), "{t:?}");
+
+        let t = resolve_with_config("Host *\n  UserKnownHostsFile /named/user_kh\n", 22);
+        let named: Vec<_> = t
+            .known_hosts_files
+            .iter()
+            .filter(|f| !f.is_default)
+            .collect();
+        assert_eq!(named.len(), 1, "{:?}", t.known_hosts_files);
+        assert_eq!(named[0].path, PathBuf::from("/named/user_kh"));
+        assert!(
+            t.known_hosts_files
+                .iter()
+                .any(|f| f.is_default && f.path == std::path::Path::new("/etc/ssh/ssh_known_hosts")),
+            "{:?}",
+            t.known_hosts_files
+        );
+
+        let t = resolve_with_config("Host *\n  GlobalKnownHostsFile /named/global_kh\n", 22);
+        let named: Vec<_> = t
+            .known_hosts_files
+            .iter()
+            .filter(|f| !f.is_default)
+            .collect();
+        assert_eq!(named.len(), 1, "{:?}", t.known_hosts_files);
+        assert_eq!(named[0].path, PathBuf::from("/named/global_kh"));
+
+        let mut cfg = SftpConfig::new("example.test");
+        cfg.username = Some("u".into());
+        cfg.ssh_config = SshConfigSource::Disabled;
+        cfg.known_hosts = Some(vec![PathBuf::from("/etc/ssh/ssh_known_hosts")]);
+        let t = Target::resolve(&cfg).unwrap();
+        assert_eq!(
+            t.known_hosts_files,
+            [KnownHostsFile::named("/etc/ssh/ssh_known_hosts")]
+        );
     }
 
     #[test]

@@ -545,6 +545,12 @@ struct Server {
     garbage_at: Option<usize>,
     /// A reply went out that must not be believed.
     tampered: bool,
+    /// The host key of the last reply that may be believed: the key of
+    /// the exchange that the next `KexDone` completes.
+    reply_key: Option<Vec<u8>>,
+    /// The key the client's caller accepted last (`Event::HostKey`
+    /// followed by `accept_host_key`).
+    accepted_key: Option<Vec<u8>>,
     /// Bytes went out that are not the server's own packets, or its
     /// identification line did not come first and once: the client may
     /// frame the stream differently than the server meant it.
@@ -607,6 +613,8 @@ impl Server {
             expect_pongs: VecDeque::new(),
             garbage_at: None,
             tampered: false,
+            reply_key: None,
+            accepted_key: None,
             raw: false,
             identified: false,
             saw_disconnect: false,
@@ -763,6 +771,7 @@ impl Server {
         }
         let honest = matches!(tamper, Tamper::Honest | Tamper::OtherHostKey);
         if honest {
+            self.reply_key = Some(blob.clone());
             let session_id = self
                 .session_id
                 .get_or_insert_with(|| h.as_bytes().to_vec())
@@ -1040,15 +1049,37 @@ fn scripted_run(
                     "a host key was presented after a reply that must not be believed"
                 );
                 assert_eq!(*algorithm, server.host_key_algorithm);
-                assert!(
-                    key.as_slice() == server.host_key.public_key().blob()
-                        || key.as_slice() == server.other_host_key.public_key().blob()
+                // Invariant: the key presented is the key of this
+                // exchange's reply, and the caller is asked about a key
+                // it has not accepted on this connection (`Event::HostKey`:
+                // a later exchange with the same key does not ask again).
+                assert_eq!(
+                    Some(key),
+                    server.reply_key.as_ref(),
+                    "the host key presented is not the one the server sent in this exchange"
                 );
+                assert_ne!(
+                    Some(key),
+                    server.accepted_key.as_ref(),
+                    "the caller was asked again about the key it accepted"
+                );
+                // `Client::poll` has answered: accepted unless it is dead.
+                if client.error.is_none() {
+                    server.accepted_key = Some(key.clone());
+                }
             }
             Ev::KexDone => {
                 assert!(
                     !server.tampered,
                     "a key exchange completed after a reply that must not be believed"
+                );
+                // Invariant: no exchange completes with a host key the
+                // caller did not accept: when the server's key changes in
+                // a later exchange, `Event::HostKey` comes first.
+                assert!(server.reply_key.is_some());
+                assert_eq!(
+                    server.accepted_key, server.reply_key,
+                    "a key exchange completed with a host key the caller was not asked about"
                 );
                 // Invariant: both sides agree on the session and on what
                 // was negotiated.
@@ -1197,6 +1228,24 @@ fn scripted_run(
             server.expect_events.is_empty(),
             "payloads from the server were not delivered"
         );
+        // Invariant: every well-formed ping was answered and what the
+        // caller sent has reached the server, unless a key exchange in
+        // flight holds the pongs and payloads back
+        // (`Transport::held_payload_bytes` counts both). Without this a
+        // transport that never answers, or that drops what it held,
+        // passes: `on_payload` only compares what does arrive.
+        if client.t.held_payload_bytes() == 0 {
+            assert!(
+                server.expect_pongs.is_empty(),
+                "{} pings of the server were not answered",
+                server.expect_pongs.len()
+            );
+            assert!(
+                server.expect_payloads.is_empty(),
+                "{} payloads of the caller were neither sent nor are they held",
+                server.expect_payloads.len()
+            );
+        }
     }
     ScriptResult {
         events: client.events,
@@ -1789,6 +1838,38 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     script_op(&mut ops, op::PAYLOAD, 0, Some(&[msg::IGNORE, 0, 0, 0, 0]));
     script_op(&mut ops, op::REPLY, 0, None);
     out.push(("ssh_transport", script(manual, 0, 0x00, 0, &ops)));
+    // A second KEXINIT inside the exchange, without strict key exchange
+    // (so that the refusal is about the KEXINIT and not about the rule
+    // that refuses everything).
+    let mut ops = Vec::new();
+    script_op(&mut ops, op::IDENTIFICATION, 0, None);
+    script_op(&mut ops, op::KEXINIT, 0, None);
+    script_op(
+        &mut ops,
+        op::PAYLOAD,
+        0,
+        Some(&kexinit(
+            "curve25519-sha256",
+            "ssh-ed25519",
+            "aes128-gcm@openssh.com",
+            "none",
+            false,
+        )),
+    );
+    out.push(("ssh_transport", script(0x40, 0, 0x00, 0, &ops)));
+    // Sessions that end alive, for what the end of a run checks. A ping
+    // is answered. A payload the caller sends while the server's key
+    // exchange is in flight is held back and goes out after NEWKEYS.
+    let mut ops = Vec::new();
+    script_op(&mut ops, op::PAYLOAD, 0, Some(&service_accept));
+    script_op(&mut ops, op::PING, 0, Some(b"are you there"));
+    out.push(("ssh_transport", script(0x20, 7, 0x00, 0, &ops)));
+    let mut ops = handshake(0);
+    script_op(&mut ops, op::KEXINIT, 0, None);
+    script_op(&mut ops, op::CLIENT_PAYLOAD, 0, Some(&channel_data));
+    script_op(&mut ops, op::REPLY, 0, None);
+    script_op(&mut ops, op::NEWKEYS, 0, None);
+    out.push(("ssh_transport", script(manual, 2, 0x00, 0, &ops)));
     // Under the session keys: garbage, a flipped bit at the front and at
     // the back, a packet beyond the limit, a payload that is no deflate
     // stream's continuation.
@@ -1869,43 +1950,125 @@ mod tests {
             .join(" ")
     }
 
-    // The scripted server and the transport stay in step: every seed that
-    // is a session completes its key exchanges (the first, the client's
-    // and the server's, and the one the clock asks for), and each thing a
-    // server must not do ends the connection in the way the seed means.
+    // The scripted server and the transport stay in step, seed by seed:
+    // each ends with the events and the error its comment in `seeds`
+    // means, and for that reason (a fragment of the error's text). The
+    // table is in the order of `seeds`.
     #[test]
     fn seeds_reach_what_they_are_for() {
+        use TransportErrorKind::{Closed, HostKeyRejected, Integrity, KeyExchange, Protocol};
+        // The first exchange, the client's, the server's and the one the
+        // clock asks for; strict key exchange resets the sequence numbers.
+        const SESSION: &str = "hostkey kex ext p6#1 p52#2 p94#3 kex p94#0 kex debug p94#1 kex";
+        const NOT_STRICT: &str = "hostkey kex ext p6#4 p52#5 p94#6 kex p94#11 kex debug p94#16 kex";
+        const BAD_SIGNATURE: &str = "the signature does not verify";
+        const STRICT: &str = "during the first key exchange (strict key exchange)";
+        // Events, the final error (kind, a fragment of its text), whether
+        // the stream turned to garbage under the session keys.
+        type Expected = (
+            &'static str,
+            Option<(TransportErrorKind, &'static str)>,
+            bool,
+        );
+        let closed = Some((Closed, "the transport was closed"));
+        let expected: &[Expected] = &[
+            // Six sessions that the caller ends.
+            (SESSION, closed, false),
+            (SESSION, closed, false),
+            (SESSION, closed, false),
+            (SESSION, closed, false),
+            (NOT_STRICT, closed, false),
+            (SESSION, closed, false),
+            // Rekeying by the packet limit while payloads flow.
+            (
+                "hostkey kex p94#0 p94#1 p94#2 p94#3 p94#4 p94#5 p94#6 p94#7 kex \
+                 p94#0 p94#1 p94#2 p94#3",
+                None,
+                false,
+            ),
+            // Step by step: honest, a wrong signature, another signer, a
+            // zero value.
+            ("hostkey kex p6#0", None, false),
+            ("", Some((KeyExchange, BAD_SIGNATURE)), false),
+            ("", Some((KeyExchange, BAD_SIGNATURE)), false),
+            ("", Some((KeyExchange, "shared secret is all zero")), false),
+            // Another host key in the second exchange: asked again.
+            ("hostkey kex hostkey kex p6#0", None, false),
+            // The caller rejects the host key.
+            (
+                "hostkey",
+                Some((HostKeyRejected, "host key was rejected")),
+                false,
+            ),
+            // NEWKEYS too early; SSH_MSG_IGNORE in a strict first exchange.
+            (
+                "",
+                Some((
+                    KeyExchange,
+                    "SSH_MSG_NEWKEYS before the key exchange completed",
+                )),
+                false,
+            ),
+            ("", Some((KeyExchange, STRICT)), false),
+            // A second KEXINIT.
+            (
+                "",
+                Some((Protocol, "SSH_MSG_KEXINIT during a key exchange")),
+                false,
+            ),
+            // A ping answered; a payload held back by a key exchange.
+            ("hostkey kex p6#0", None, false),
+            ("hostkey kex kex", None, false),
+            // A flipped bit at the front (the length), at the back (the
+            // tag), in the middle with zlib.
+            ("hostkey kex p6#0", Some((Protocol, "packet length")), true),
+            (
+                "hostkey kex p6#0",
+                Some((Integrity, "integrity check")),
+                true,
+            ),
+            (
+                "hostkey kex p6#0",
+                Some((Integrity, "integrity check")),
+                true,
+            ),
+            // Bytes that are no packet of the cipher's.
+            (
+                "hostkey kex",
+                Some((Protocol, "multiple of the block size")),
+                true,
+            ),
+            // A packet beyond the limit.
+            (
+                "hostkey kex p94#0",
+                Some((Protocol, "is outside 6 to 35000")),
+                false,
+            ),
+        ];
         let now = Instant::now();
-        let mut sessions = 0;
-        let mut seen = Vec::new();
+        let mut scripts = 0;
         for (name, seed) in seeds() {
             if name != "ssh_transport" || seed[0] & 0x80 == 0 {
                 continue;
             }
             let r = scripted_run(seed[0], seed[3], seed[4], &seed[5..], Chunker::new(3), now);
-            let text = summary(&r.events);
-            let done = r.events.iter().filter(|e| **e == Ev::KexDone).count();
-            if text.contains("p52#") {
-                sessions += 1;
-                assert_eq!(done, 4, "{text}");
-                assert!(text.contains("ext") && text.contains("debug"), "{text}");
-                assert_eq!(
-                    r.error.as_ref().map(TransportError::kind),
-                    Some(TransportErrorKind::Closed)
-                );
+            let (events, error, garbage) = expected
+                .get(scripts)
+                .unwrap_or_else(|| panic!("script {scripts} has no expected outcome"));
+            let what = format!("script {scripts} ({:02x?})", &seed[..5]);
+            assert_eq!(summary(&r.events), *events, "{what}");
+            match (&r.error, error) {
+                (None, None) => {}
+                (Some(e), Some((kind, text))) => {
+                    assert_eq!(e.kind(), *kind, "{what}: {e}");
+                    assert!(e.message().contains(text), "{what}: {e}");
+                }
+                (got, _) => panic!("{what}: ended with {got:?}, expected {error:?}"),
             }
-            seen.push((done, r.error.map(|e| e.kind()), r.garbage_at.is_some()));
+            assert_eq!(r.garbage_at.is_some(), *garbage, "{what}");
+            scripts += 1;
         }
-        assert_eq!(sessions, 6);
-        for expected in [
-            (0, Some(TransportErrorKind::KeyExchange), false),
-            (0, Some(TransportErrorKind::HostKeyRejected), false),
-            (2, None, false),
-            (1, Some(TransportErrorKind::Integrity), true),
-            (1, Some(TransportErrorKind::Protocol), false),
-        ] {
-            assert!(seen.contains(&expected), "{expected:?} not in {seen:?}");
-        }
+        assert_eq!(scripts, expected.len());
     }
 
     // The raw streams get as far as the signature check of each method
