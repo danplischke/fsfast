@@ -1,7 +1,9 @@
 # Phase plan: our own code instead of external dependencies
 
-Status: **draft, not approved.** No code is written before the owner
-approves this file (CLAUDE.md, "Phase gate"). One independent review was
+Status: **approved by the owner on 2026-12-22**, with the decisions of
+section 4 as they stand that day (CLAUDE.md, "Phase gate", step 4). A
+change of scope goes into this file first. The HTTP client (tier 3)
+still needs its own plan, review and approval. One independent review was
 done on the first draft; it had 15 findings, and section 13 says what was
 done with each. The owner's decisions D1, D3 and D5 and the HTTP/2 work
 that follows from D3 were added after that review started and have not
@@ -197,8 +199,9 @@ section 15.
 
 ### Open
 
-Nothing is open. The plan as a whole still needs the owner's approval
-before the first code of tiers 1 to 3 (phase gate, step 4).
+Nothing is open. The owner approved the plan as a whole on 2026-12-22.
+Before tier 1 starts: the package limits of E2 to E4 are recounted with
+`encoding_rs`, `url` and `idna` kept (D6).
 
 Not Rust crates, and assumed out of scope unless the owner says otherwise:
 the wheel's runtime dependency `fsspec`, the build tool `maturin`, and
@@ -884,9 +887,8 @@ Two things the fuzzing agent saw and no target asserts, both open:
 - `.venv` does not exist in the tree; the independent implementations
   were OpenSSL, `ssh-keygen`, system `gzip`, and Python in scratch
   environments.
-- `scripts/forgecheck.sh deps check` reports unapproved edges from the
-  new crates (see the report of 2026-12-22); `forgecheck.deps` is the
-  owner's list and was not changed.
+- `forgecheck.deps` was updated on the owner's instruction (14 edges
+  added, two stale russh edges removed); `deps check` passes.
 - The SSH compressor ends a packet with a sync flush; a partial flush, as
   OpenSSH sends, would save 2 to 3 bytes per packet.
 - Ruled on by the owner on 2026-12-22 (D11 to D14); `ssh-rsa` behind an
