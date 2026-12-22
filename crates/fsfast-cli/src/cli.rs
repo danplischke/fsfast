@@ -3,9 +3,9 @@
 use std::ffi::OsString;
 use std::io::Write;
 
-use clap::{Arg, ArgAction, ArgMatches, Command};
 use fsfast_core::{Error, ErrorKind, Result};
 
+use crate::args::{Action, Command, Matches, Opt, Positional, Program, Stop};
 use crate::bench::{BenchConfig, Workload};
 use crate::options::{OptSpec, OptionSet, parse_opt};
 use crate::target::Session;
@@ -92,166 +92,406 @@ EXAMPLES:
   fsf cp -r -j 32 ./data s3://bucket/data/
   fsf --test-services bench s3://bucket --workloads W1,W3,W6 --size 256MiB --json";
 
-fn url_arg(name: &'static str, help: &'static str) -> Arg {
-    Arg::new(name).required(true).help(help)
-}
-
-fn flag(name: &'static str, short: Option<char>, help: &'static str) -> Arg {
-    let a = Arg::new(name)
-        .long(name)
-        .action(ArgAction::SetTrue)
-        .overrides_with(name)
-        .help(help);
-    match short {
-        Some(c) => a.short(c),
-        None => a,
+const fn flag(long: &'static str, short: Option<char>, help: &'static str) -> Opt {
+    Opt {
+        long,
+        short,
+        action: Action::Flag,
+        value: "",
+        default: None,
+        help,
     }
 }
 
-/// `--opt`: accepted before and after the subcommand. It is defined on
-/// every command instead of being a clap `global` argument, because clap
-/// replaces (rather than merges) global values given at both levels.
-fn opt_arg() -> Arg {
-    Arg::new("opt")
-        .short('o')
-        .long("opt")
-        .value_name("[PROTO:]KEY=VALUE")
-        .action(ArgAction::Append)
-        .help("Backend option (repeatable); see `fsf --help`")
+/// An option with a value. Later occurrences override earlier ones, so
+/// wrappers such as bench/run.py can append overrides to a preset argument
+/// list.
+const fn value(
+    long: &'static str,
+    short: Option<char>,
+    value: &'static str,
+    default: Option<&'static str>,
+    help: &'static str,
+) -> Opt {
+    Opt {
+        long,
+        short,
+        action: Action::Last,
+        value,
+        default,
+        help,
+    }
 }
 
-fn value(name: &'static str, help: &'static str) -> Arg {
-    // Later occurrences override earlier ones, so wrappers such as
-    // bench/run.py can append overrides to a preset argument list.
-    Arg::new(name)
-        .long(name)
-        .value_name("N")
-        .overrides_with(name)
-        .help(help)
+const fn location(name: &'static str, help: &'static str) -> Positional {
+    Positional {
+        name,
+        many: false,
+        help,
+    }
 }
 
-/// The clap command tree.
-pub fn command() -> Command {
-    let bench = Command::new("bench")
-        .about("Run benchmark workloads against a location (everything is created under a unique prefix and removed afterwards)")
-        .arg(opt_arg())
-        .arg(url_arg("url", "Directory, bucket or container to benchmark in"))
-        .arg(
-            Arg::new("workloads")
-                .short('w')
-                .long("workloads")
-                .value_name("LIST")
-                .default_value("all")
-                .overrides_with("workloads")
-                .help("Comma-separated workloads: W1 seq-read, W2 seq-write, W3 small-read, W4 small-write, W5 metadata, W6 random-read, W7 copy, W8 delete, or all"),
-        )
-        .arg(value("size", "Large file size for W1/W2/W6 [default: 64MiB]").value_name("SIZE"))
-        .arg(value("file-size", "Small file size for W3/W4/W5/W7/W8 [default: 16KiB]").value_name("SIZE"))
-        .arg(value("count", "Number of small files [default: 256]"))
-        .arg(value("concurrency", "Operations in flight [default: 16]").short('c'))
-        .arg(value("io-concurrency", "Requests in flight within one large read (W1) [default: backend hint]"))
-        .arg(value("block-size", "W1 read request size and W2 write chunk size [default: backend hint]").value_name("SIZE"))
-        .arg(value("range-size", "Length of each W6 random read [default: 256KiB]").value_name("SIZE"))
-        .arg(value("ranges", "Random reads per W6 iteration [default: 256]"))
-        .arg(value("dirs", "Directories of the W5 tree [default: count/64]"))
-        .arg(value("info-count", "W5: info on only the first N files, 0 for none [default: all]"))
-        .arg(value("iterations", "Measured iterations per workload [default: 3]").short('n'))
-        .arg(value("warmup", "Untimed warm-up iterations [default: 1]"))
-        .arg(value("seed", "Seed for random offsets and payload"))
-        .arg(Arg::new("dest").long("dest").value_name("URL").overrides_with("dest").help("W7: copy to this location (another filesystem) instead of within the target"))
-        .arg(flag("keep", None, "Do not delete the benchmark prefix"))
-        .arg(flag("create", None, "Create the target directory/bucket when missing (and remove it afterwards)"));
-    Command::new("fsf")
-        .version(env!("CARGO_PKG_VERSION"))
-        .about(ABOUT)
-        .after_help(AFTER_HELP)
-        .subcommand_required(true)
-        .arg_required_else_help(true)
-        .arg(opt_arg())
-        .arg(flag("test-services", None, "Use the FSFAST_TEST_* settings of scripts/test-services.sh as option defaults").global(true))
-        .arg(flag("json", None, "Machine-readable JSON output").global(true))
-        .arg(flag("stats", None, "Print engine request counters to stderr when done").global(true))
-        .arg(flag("quiet", Some('q'), "Suppress progress and summary lines on stderr").global(true))
-        .arg(
-            Arg::new("record")
-                .long("record")
-                .value_name("PATH")
-                .global(true)
-                .help("Write a workload trace (JSON lines, paths as ordinals) of every backend call to PATH; a second filesystem writes PATH.2, ..."),
-        )
-        .arg(
-            Arg::new("verbose")
-                .short('v')
-                .long("verbose")
-                .action(ArgAction::Count)
-                .global(true)
-                .help("More log output on stderr (-v info, -vv debug, -vvv trace; RUST_LOG overrides)"),
-        )
-        .subcommand(
-            Command::new("ls")
-                .about("List a directory (or a file)")
-                .arg(opt_arg())
-                .arg(url_arg("url", "Location"))
-                .arg(flag("long", Some('l'), "Type, size, modification time and name")),
-        )
-        .subcommand(
-            Command::new("info")
-                .about("Print the fsspec info() dict of a path as JSON")
-                .arg(opt_arg())
-                .arg(url_arg("url", "Location")),
-        )
-        .subcommand(
-            Command::new("find")
-                .about("Recursive listing")
-                .arg(opt_arg())
-                .arg(url_arg("url", "Location"))
-                .arg(value("maxdepth", "Maximum depth"))
-                .arg(flag("withdirs", None, "Include directories"))
-                .arg(flag("long", Some('l'), "Type, size, modification time and name")),
-        )
-        .subcommand(
-            Command::new("cat")
-                .about("Write a file (or a byte range of it) to stdout")
-                .arg(opt_arg())
-                .arg(url_arg("url", "Location"))
-                .arg(value("start", "First byte (inclusive)"))
-                .arg(value("end", "End byte (exclusive)")),
-        )
-        .subcommand(
-            Command::new("cp")
-                .about("Copy files: local<->remote, remote<->remote (server-side within one filesystem)")
-                .arg(opt_arg())
-                .arg(url_arg("src", "Source location"))
-                .arg(url_arg("dst", "Destination (an existing directory or a trailing / copies into it)"))
-                .arg(flag("recursive", Some('r'), "Copy directories recursively"))
-                .arg(value("jobs", "Files copied in parallel [default: 8]").short('j')),
-        )
-        .subcommand(
-            Command::new("rm")
-                .about("Delete files (and trees with -r)")
-                .arg(opt_arg())
-                .arg(Arg::new("urls").required(true).num_args(1..).help("Locations"))
-                .arg(flag("recursive", Some('r'), "Delete directories recursively")),
-        )
-        .subcommand(
-            Command::new("mkdir")
-                .about("Create directories (buckets/containers at the top level of object stores)")
-                .arg(opt_arg())
-                .arg(Arg::new("urls").required(true).num_args(1..).help("Locations"))
-                .arg(flag("parents", Some('p'), "Create parents; no error if it exists")),
-        )
-        .subcommand(Command::new("protocols")
-                .about("List the compiled-in protocols")
-                .arg(opt_arg()))
-        .subcommand(bench)
-}
+const LOCATIONS: Positional = Positional {
+    name: "URLS",
+    many: true,
+    help: "Locations",
+};
+
+/// `--opt`: accepted before and after the subcommand, and all of them
+/// count.
+const OPT: Opt = Opt {
+    long: "opt",
+    short: Some('o'),
+    action: Action::Append,
+    value: "[PROTO:]KEY=VALUE",
+    default: None,
+    help: "Backend option (repeatable); see `fsf --help`",
+};
+const TEST_SERVICES: Opt = flag(
+    "test-services",
+    None,
+    "Use the FSFAST_TEST_* settings of scripts/test-services.sh as option defaults",
+);
+const JSON: Opt = flag("json", None, "Machine-readable JSON output");
+const STATS: Opt = flag(
+    "stats",
+    None,
+    "Print engine request counters to stderr when done",
+);
+const QUIET: Opt = flag(
+    "quiet",
+    Some('q'),
+    "Suppress progress and summary lines on stderr",
+);
+const RECORD: Opt = Opt {
+    long: "record",
+    short: None,
+    action: Action::Once,
+    value: "PATH",
+    default: None,
+    help: "Write a workload trace (JSON lines, paths as ordinals) of every backend call to PATH; a second filesystem writes PATH.2, ...",
+};
+const VERBOSE: Opt = Opt {
+    long: "verbose",
+    short: Some('v'),
+    action: Action::Count,
+    value: "",
+    default: None,
+    help: "More log output on stderr (-v info, -vv debug, -vvv trace; RUST_LOG overrides)",
+};
+const HELP: Opt = Opt {
+    long: "help",
+    short: Some('h'),
+    action: Action::Help,
+    value: "",
+    default: None,
+    help: "Print help",
+};
+const VERSION: Opt = Opt {
+    long: "version",
+    short: Some('V'),
+    action: Action::Version,
+    value: "",
+    default: None,
+    help: "Print version",
+};
+
+const LONG: Opt = flag("long", Some('l'), "Type, size, modification time and name");
+
+/// Default of `cp --jobs`.
+const CP_JOBS: usize = 8;
+
+/// The command line of `fsf`: every subcommand lists its own options, then
+/// the program's (which are accepted on both sides of the subcommand).
+pub static PROGRAM: Program = Program {
+    name: "fsf",
+    version: env!("CARGO_PKG_VERSION"),
+    about: ABOUT,
+    after_help: AFTER_HELP,
+    options: &[
+        OPT,
+        TEST_SERVICES,
+        JSON,
+        STATS,
+        QUIET,
+        RECORD,
+        VERBOSE,
+        HELP,
+        VERSION,
+    ],
+    commands: &[
+        Command {
+            name: "ls",
+            about: "List a directory (or a file)",
+            options: &[
+                LONG,
+                OPT,
+                TEST_SERVICES,
+                JSON,
+                STATS,
+                QUIET,
+                RECORD,
+                VERBOSE,
+                HELP,
+            ],
+            positionals: &[location("URL", "Location")],
+        },
+        Command {
+            name: "info",
+            about: "Print the fsspec info() dict of a path as JSON",
+            options: &[
+                OPT,
+                TEST_SERVICES,
+                JSON,
+                STATS,
+                QUIET,
+                RECORD,
+                VERBOSE,
+                HELP,
+            ],
+            positionals: &[location("URL", "Location")],
+        },
+        Command {
+            name: "find",
+            about: "Recursive listing",
+            options: &[
+                value("maxdepth", None, "N", None, "Maximum depth"),
+                flag("withdirs", None, "Include directories"),
+                LONG,
+                OPT,
+                TEST_SERVICES,
+                JSON,
+                STATS,
+                QUIET,
+                RECORD,
+                VERBOSE,
+                HELP,
+            ],
+            positionals: &[location("URL", "Location")],
+        },
+        Command {
+            name: "cat",
+            about: "Write a file (or a byte range of it) to stdout",
+            options: &[
+                value("start", None, "N", None, "First byte (inclusive)"),
+                value("end", None, "N", None, "End byte (exclusive)"),
+                OPT,
+                TEST_SERVICES,
+                JSON,
+                STATS,
+                QUIET,
+                RECORD,
+                VERBOSE,
+                HELP,
+            ],
+            positionals: &[location("URL", "Location")],
+        },
+        Command {
+            name: "cp",
+            about: "Copy files: local<->remote, remote<->remote (server-side within one filesystem)",
+            options: &[
+                flag("recursive", Some('r'), "Copy directories recursively"),
+                value(
+                    "jobs",
+                    Some('j'),
+                    "N",
+                    Some("8"),
+                    "Files copied in parallel",
+                ),
+                OPT,
+                TEST_SERVICES,
+                JSON,
+                STATS,
+                QUIET,
+                RECORD,
+                VERBOSE,
+                HELP,
+            ],
+            positionals: &[
+                location("SRC", "Source location"),
+                location(
+                    "DST",
+                    "Destination (an existing directory or a trailing / copies into it)",
+                ),
+            ],
+        },
+        Command {
+            name: "rm",
+            about: "Delete files (and trees with -r)",
+            options: &[
+                flag("recursive", Some('r'), "Delete directories recursively"),
+                OPT,
+                TEST_SERVICES,
+                JSON,
+                STATS,
+                QUIET,
+                RECORD,
+                VERBOSE,
+                HELP,
+            ],
+            positionals: &[LOCATIONS],
+        },
+        Command {
+            name: "mkdir",
+            about: "Create directories (buckets/containers at the top level of object stores)",
+            options: &[
+                flag(
+                    "parents",
+                    Some('p'),
+                    "Create parents; no error if it exists",
+                ),
+                OPT,
+                TEST_SERVICES,
+                JSON,
+                STATS,
+                QUIET,
+                RECORD,
+                VERBOSE,
+                HELP,
+            ],
+            positionals: &[LOCATIONS],
+        },
+        Command {
+            name: "protocols",
+            about: "List the compiled-in protocols",
+            options: &[
+                OPT,
+                TEST_SERVICES,
+                JSON,
+                STATS,
+                QUIET,
+                RECORD,
+                VERBOSE,
+                HELP,
+            ],
+            positionals: &[],
+        },
+        Command {
+            name: "bench",
+            about: "Run benchmark workloads against a location (everything is created under a unique prefix and removed afterwards)",
+            options: &[
+                value(
+                    "workloads",
+                    Some('w'),
+                    "LIST",
+                    Some("all"),
+                    "Comma-separated workloads: W1 seq-read, W2 seq-write, W3 small-read, W4 small-write, W5 metadata, W6 random-read, W7 copy, W8 delete, or all",
+                ),
+                value(
+                    "size",
+                    None,
+                    "SIZE",
+                    Some("64MiB"),
+                    "Large file size for W1/W2/W6",
+                ),
+                value(
+                    "file-size",
+                    None,
+                    "SIZE",
+                    Some("16KiB"),
+                    "Small file size for W3/W4/W5/W7/W8",
+                ),
+                value("count", None, "N", Some("256"), "Number of small files"),
+                value(
+                    "concurrency",
+                    Some('c'),
+                    "N",
+                    Some("16"),
+                    "Operations in flight",
+                ),
+                value(
+                    "io-concurrency",
+                    None,
+                    "N",
+                    Some("backend hint"),
+                    "Requests in flight within one large read (W1)",
+                ),
+                value(
+                    "block-size",
+                    None,
+                    "SIZE",
+                    Some("backend hint"),
+                    "W1 read request size and W2 write chunk size",
+                ),
+                value(
+                    "range-size",
+                    None,
+                    "SIZE",
+                    Some("256KiB"),
+                    "Length of each W6 random read",
+                ),
+                value(
+                    "ranges",
+                    None,
+                    "N",
+                    Some("256"),
+                    "Random reads per W6 iteration",
+                ),
+                value(
+                    "dirs",
+                    None,
+                    "N",
+                    Some("count/64"),
+                    "Directories of the W5 tree",
+                ),
+                value(
+                    "info-count",
+                    None,
+                    "N",
+                    Some("all"),
+                    "W5: info on only the first N files, 0 for none",
+                ),
+                value(
+                    "iterations",
+                    Some('n'),
+                    "N",
+                    Some("3"),
+                    "Measured iterations per workload",
+                ),
+                value("warmup", None, "N", Some("1"), "Untimed warm-up iterations"),
+                value(
+                    "seed",
+                    None,
+                    "N",
+                    Some("24301"),
+                    "Seed for random offsets and payload",
+                ),
+                value(
+                    "dest",
+                    None,
+                    "URL",
+                    None,
+                    "W7: copy to this location (another filesystem) instead of within the target",
+                ),
+                flag("keep", None, "Do not delete the benchmark prefix"),
+                flag(
+                    "create",
+                    None,
+                    "Create the target directory/bucket when missing (and remove it afterwards)",
+                ),
+                OPT,
+                TEST_SERVICES,
+                JSON,
+                STATS,
+                QUIET,
+                RECORD,
+                VERBOSE,
+                HELP,
+            ],
+            positionals: &[location(
+                "URL",
+                "Directory, bucket or container to benchmark in",
+            )],
+        },
+    ],
+};
 
 fn usage(cmd: &str, m: impl std::fmt::Display) -> Error {
     Error::invalid_input(format!("{cmd}: {m}"))
 }
 
-fn get_num<T: std::str::FromStr>(m: &ArgMatches, name: &str) -> Result<Option<T>> {
-    match m.get_one::<String>(name) {
+fn get_num<T: std::str::FromStr>(m: &Matches, name: &str) -> Result<Option<T>> {
+    match m.value(name) {
         None => Ok(None),
         Some(s) => s
             .trim()
@@ -261,26 +501,19 @@ fn get_num<T: std::str::FromStr>(m: &ArgMatches, name: &str) -> Result<Option<T>
     }
 }
 
-fn get_size(m: &ArgMatches, name: &str) -> Result<Option<u64>> {
-    m.get_one::<String>(name)
+fn get_size(m: &Matches, name: &str) -> Result<Option<u64>> {
+    m.value(name)
         .map(|s| parse_size(s).map_err(|e| usage(&format!("--{name}"), e.message())))
         .transpose()
 }
 
-fn get_str(m: &ArgMatches, name: &str) -> String {
-    m.get_one::<String>(name).cloned().unwrap_or_default()
-}
-
-fn get_strs(m: &ArgMatches, name: &str) -> Vec<String> {
-    m.get_many::<String>(name)
-        .map(|v| v.cloned().collect())
-        .unwrap_or_default()
-}
-
-fn bench_config(m: &ArgMatches) -> Result<BenchConfig> {
+fn bench_config(m: &Matches) -> Result<BenchConfig> {
     let d = BenchConfig::default();
     let cfg = BenchConfig {
-        workloads: Workload::parse_list(&get_str(m, "workloads"))?,
+        workloads: match m.value("workloads") {
+            Some(list) => Workload::parse_list(list)?,
+            None => d.workloads,
+        },
         size: get_size(m, "size")?.unwrap_or(d.size),
         file_size: get_size(m, "file-size")?.unwrap_or(d.file_size),
         count: get_num(m, "count")?.unwrap_or(d.count),
@@ -296,99 +529,117 @@ fn bench_config(m: &ArgMatches) -> Result<BenchConfig> {
         iterations: get_num(m, "iterations")?.unwrap_or(d.iterations),
         warmup: get_num(m, "warmup")?.unwrap_or(d.warmup),
         seed: get_num(m, "seed")?.unwrap_or(d.seed),
-        keep: m.get_flag("keep"),
-        create: m.get_flag("create"),
-        dest: m.get_one::<String>("dest").cloned(),
+        keep: m.flag("keep"),
+        create: m.flag("create"),
+        dest: m.value("dest").map(str::to_owned),
     };
     cfg.validate()?;
     Ok(cfg)
 }
 
-/// Parse a command line. `Err(Ok(clap error))` is a usage/help/version
-/// outcome for clap to print; `Err(Err(..))` an invalid value.
-pub fn parse_args<I, T>(
-    args: I,
-) -> std::result::Result<Cli, std::result::Result<clap::Error, Error>>
+/// Why a command line yields no command to run.
+enum Refusal {
+    /// Help, version or a usage error, with its text.
+    Stop(Stop),
+    /// A value an option does not accept, and the subcommand it was for.
+    Invalid(&'static str, Error),
+}
+
+fn parse<I, T>(args: I) -> std::result::Result<Cli, Refusal>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let m = command().try_get_matches_from(args).map_err(Ok)?;
-    from_matches(&m).map_err(Err)
+    // The first argument is the program's own name.
+    let m = PROGRAM
+        .parse(args.into_iter().skip(1).map(Into::into))
+        .map_err(Refusal::Stop)?;
+    from_matches(&m).map_err(|e| Refusal::Invalid(m.command.name, e))
 }
 
-fn from_matches(m: &ArgMatches) -> Result<Cli> {
-    let (name, sm) = m.subcommand().expect("subcommand_required");
+/// Parse a command line (the program's name first). `Err(Ok(stop))` is a
+/// help, version or usage outcome to print; `Err(Err(..))` an invalid
+/// value.
+pub fn parse_args<I, T>(args: I) -> std::result::Result<Cli, std::result::Result<Stop, Error>>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    parse(args).map_err(|r| match r {
+        Refusal::Stop(s) => Ok(s),
+        Refusal::Invalid(_, e) => Err(e),
+    })
+}
+
+fn from_matches(m: &Matches) -> Result<Cli> {
     // Options before the subcommand first, so later ones win.
-    let mut raw = get_strs(m, "opt");
-    raw.extend(get_strs(sm, "opt"));
-    let opts = raw
-        .iter()
-        .map(|s| parse_opt(s))
+    let opts = m
+        .values("opt")
+        .into_iter()
+        .map(parse_opt)
         .collect::<Result<Vec<_>>>()?;
-    let command = match name {
+    let url = || m.positional(0).to_owned();
+    let command = match m.command.name {
         "ls" => Cmd::Ls {
-            url: get_str(sm, "url"),
-            long: sm.get_flag("long"),
+            url: url(),
+            long: m.flag("long"),
         },
-        "info" => Cmd::Info {
-            url: get_str(sm, "url"),
-        },
+        "info" => Cmd::Info { url: url() },
         "find" => Cmd::Find {
-            url: get_str(sm, "url"),
-            maxdepth: get_num(sm, "maxdepth")?,
-            withdirs: sm.get_flag("withdirs"),
-            long: sm.get_flag("long"),
+            url: url(),
+            maxdepth: get_num(m, "maxdepth")?,
+            withdirs: m.flag("withdirs"),
+            long: m.flag("long"),
         },
         "cat" => {
-            let start = get_num(sm, "start")?;
-            let end = get_num(sm, "end")?;
+            let start = get_num(m, "start")?;
+            let end = get_num(m, "end")?;
             if let (Some(s), Some(e)) = (start, end)
                 && e < s
             {
                 return Err(usage("cat", "--end must not be before --start"));
             }
             Cmd::Cat {
-                url: get_str(sm, "url"),
+                url: url(),
                 start,
                 end,
             }
         }
         "cp" => {
-            let jobs = get_num(sm, "jobs")?.unwrap_or(8);
+            let jobs = get_num(m, "jobs")?.unwrap_or(CP_JOBS);
             if jobs == 0 {
                 return Err(usage("cp", "--jobs must be at least 1"));
             }
             Cmd::Cp {
-                src: get_str(sm, "src"),
-                dst: get_str(sm, "dst"),
-                recursive: sm.get_flag("recursive"),
+                src: m.positional(0).to_owned(),
+                dst: m.positional(1).to_owned(),
+                recursive: m.flag("recursive"),
                 jobs,
             }
         }
         "rm" => Cmd::Rm {
-            urls: get_strs(sm, "urls"),
-            recursive: sm.get_flag("recursive"),
+            urls: m.positionals().to_vec(),
+            recursive: m.flag("recursive"),
         },
         "mkdir" => Cmd::Mkdir {
-            urls: get_strs(sm, "urls"),
-            parents: sm.get_flag("parents"),
+            urls: m.positionals().to_vec(),
+            parents: m.flag("parents"),
         },
         "protocols" => Cmd::Protocols,
         "bench" => Cmd::Bench {
-            url: get_str(sm, "url"),
-            config: bench_config(sm)?,
+            url: url(),
+            config: bench_config(m)?,
         },
         other => return Err(usage(other, "unknown command")),
     };
     Ok(Cli {
         opts,
-        test_services: m.get_flag("test-services"),
-        json: m.get_flag("json"),
-        stats: m.get_flag("stats"),
-        quiet: m.get_flag("quiet"),
-        verbose: m.get_count("verbose"),
-        record: m.get_one::<String>("record").map(std::path::PathBuf::from),
+        test_services: m.flag("test-services"),
+        json: m.flag("json"),
+        stats: m.flag("stats"),
+        quiet: m.flag("quiet"),
+        verbose: u8::try_from(m.count("verbose")).unwrap_or(u8::MAX),
+        record: m.value("record").map(std::path::PathBuf::from),
         command,
     })
 }
@@ -558,15 +809,14 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let cli = match parse_args(args) {
+    let cli = match parse(args) {
         Ok(c) => c,
-        Err(Ok(e)) => {
-            let code = e.exit_code();
-            let _ = e.print();
-            return code;
+        Err(Refusal::Stop(stop)) => {
+            let _ = stop.print();
+            return stop.exit_code();
         }
-        Err(Err(e)) => {
-            eprintln!("fsf: error: {e}");
+        Err(Refusal::Invalid(command, e)) => {
+            eprintln!("fsf: error: {e}\n\nFor more information, try 'fsf {command} --help'.");
             return 2;
         }
     };
@@ -604,7 +854,7 @@ mod tests {
         v.extend_from_slice(args);
         match parse_args(v) {
             Ok(c) => c,
-            Err(Ok(e)) => panic!("clap: {e}"),
+            Err(Ok(e)) => panic!("{e}"),
             Err(Err(e)) => panic!("{e}"),
         }
     }
@@ -613,11 +863,6 @@ mod tests {
         let mut v = vec!["fsf"];
         v.extend_from_slice(args);
         parse_args(v).is_err()
-    }
-
-    #[test]
-    fn clap_definition_is_consistent() {
-        command().debug_assert();
     }
 
     #[test]
