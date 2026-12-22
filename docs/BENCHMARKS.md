@@ -1022,7 +1022,8 @@ check); a scratch harness did the same operations with a key.
 | `info` of 1,000 files, 32 in flight | 9.0 / 9.5 | **9.5 / 10.7** |
 
 **Slower in one row:** a burst of 1,000 `info` calls after an idle gap is
-5 to 11 % slower at the median. Back to back the same burst is faster
+5 to 13 % slower (5 % at the minimum, 13 % at the median of the row
+above; 11 % at the median in an earlier run). Back to back the same burst is faster
 (5.7 against 6.1 ms mean); 32 calls after idle are equal and 200 are 4 %
 slower. A CPU profile of the client shows no hot spot; merging small
 writes and yielding before the write were tried, measured without effect
@@ -1030,9 +1031,11 @@ and removed. The cause is not found (`docs/PLAN.md`, status note of
 2026-12-22).
 
 Other clients, same server, 256 MiB get / put in ms: OpenSSH `sftp`
-1,366 / 1,250, paramiko 1,269 / 1,168, asyncssh 869 / 923. OpenSSH `sftp`
-is the strongest real competitor named in `docs/PLAN.md`; fsfast is about
-7 times faster on both here, on loopback.
+1,366 / 1,250, paramiko 1,269 / 1,168, asyncssh 869 / 923. asyncssh is the fastest of the three on this input;
+against it fsfast (184 / 211 ms median) is 4.7 times faster on get and 4.4
+times on put. Against OpenSSH `sftp`, the competitor `docs/PLAN.md` names,
+it is 7.4 and 5.9 times. Loopback, so this compares CPU and request
+overhead.
 
 ### SSH packet layer
 

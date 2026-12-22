@@ -132,8 +132,9 @@ set of servers and key files we work with does not get narrower. Read as:
   encrypted private keys with our own `bcrypt_pbkdf`, an inflater) are
   code now, ahead of the SSH transport that will use them: the crates
   `fsfast-ssh` and `fsfast-deflate` (section 15). This is the one part of
-  the plan with code before the plan as a whole is approved; nothing in
-  the wheel uses it yet.
+  the plan with code before the plan as a whole was approved. Since
+  2026-12-22 `fsfast-sftp`, and so the wheel, runs on `fsfast-ssh`;
+  nothing in the wheel uses `fsfast-deflate` outside SSH compression yet.
 - The six defects in today's code are fixed now (section 15).
 - Item 4 (narrower parsing) and item 6 (HTTP/2 to a proxy, the fallback
   on HTTP_1_1_REQUIRED, the PING probe, more than one connection per
@@ -798,8 +799,9 @@ no `unsafe`; depends on `fsfast-deflate`, `tokio`, `bytes`, `aws-lc-rs`,
 | `auth`, `channel`, `agent` | I/O-free: `none`, `publickey`, `password`, `keyboard-interactive`; one session channel with flow control (window 64 MiB, packets 65,535); the agent protocol | scripted peers; OpenSSH and russh servers through `client` |
 | `client` | the async driver on tokio, generic over the stream: connect, authenticate, open a subsystem, rekey, disconnect; agent over a Unix socket or a Windows named pipe | 12 tests against OpenSSH `sshd`, 11 against a russh server, 21 scripted; each run three times |
 
-`fsfast-deflate` (4,283 lines of source, 4,110 of tests; no dependencies,
-no `unsafe`): inflate and deflate (stored, fixed and dynamic blocks,
+`fsfast-deflate` (4,283 lines of source, 4,110 of tests when first built;
+no dependencies; `unsafe` only in `src/simd.rs`, the hardware checksums
+of D14): inflate and deflate (stored, fixed and dynamic blocks,
 levels 1 to 9, sync flush), zlib and gzip in both directions, Adler-32
 and CRC-32 (IEEE), and one stream object per direction for SSH's `zlib`
 and `zlib@openssh.com`. Differential property tests against flate2 in
@@ -863,7 +865,7 @@ status note of the same date. In short, on an Apple M1 Max, loopback:
 
 - SFTP end to end against the russh-based client: connect 26 % faster,
   equal or up to 6 % faster on reads, writes, listings and deletes, and
-  **5 to 11 % slower on a burst of 1,000 `info` calls after an idle gap**
+  **5 to 13 % slower on a burst of 1,000 `info` calls after an idle gap**
   (cause not found).
 - Key exchange and signatures: faster than russh's path everywhere;
   the Diffie-Hellman shared secret is 1.28 times OpenSSL's at 2,048

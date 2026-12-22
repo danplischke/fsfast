@@ -1357,7 +1357,8 @@ and its maintainers accept upstream work, we contribute upstream instead.
 - Differential runs against `smb-rs` and the Linux kernel client.
 
 ### 6.6 SFTP
-- **Transport:** russh. AEAD ciphers are preferred (aes128-gcm@openssh.com,
+- **Transport:** our own client, `fsfast-ssh` (russh until 2026-12-22).
+  AEAD ciphers are preferred (aes128-gcm@openssh.com,
   chacha20-poly1305@openssh.com), with large channel windows. Several
   channels or connections are used for parallel transfers of many files.
 - **SFTP v3 (as OpenSSH implements it), plus these extensions:**
@@ -1374,7 +1375,7 @@ and its maintainers accept upstream work, we contribute upstream instead.
   **ProxyJump** and Port.
 - **Host keys:** strict checking against `known_hosts` (hashed entries
   supported) by default.
-- **Phase 0 spike:** raw russh channel throughput against OpenSSH on a
+- **Phase 0 spike (historical, from when the transport was russh):** raw russh channel throughput against OpenSSH on a
   1 Gbps link with 20 ms RTT. If russh is the bottleneck, we fix it upstream
   (window and buffer handling).
 
@@ -1787,7 +1788,7 @@ evidence.
 Measured in `docs/BENCHMARKS.md`, "Our own SSH client and deflate codec".
 What would close each gap:
 
-- **A burst of 1,000 SFTP `info` calls after an idle gap, 5 to 11 % behind
+- **A burst of 1,000 SFTP `info` calls after an idle gap, 5 to 13 % behind
   the russh-based client.** Cause not found. Next step: a packet capture
   of both clients for the first 10 ms of the burst, to compare how many
   requests go into each TCP segment and when the first window adjustment

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The local gate (CLAUDE.md, "Build hygiene"): format check, specification
-# coverage, source lints, clippy, a compile check for Windows and tests.
+# coverage, source lints, the dependency list, clippy, a compile check for Windows and tests.
 #
 #   scripts/gate.sh fsfast-s3 fsfast-engine   # only these crates
 #   scripts/gate.sh                           # the whole workspace
@@ -25,11 +25,12 @@ step() { printf '\n== %s\n' "$*"; "$@"; }
 step cargo fmt --all --check
 step scripts/forgecheck.sh spec check
 step scripts/forgecheck.sh lint
+step scripts/forgecheck.sh deps check
 step cargo clippy "${select[@]}" --all-targets -- -D warnings
 
 # Crates whose Windows code can be checked without a Windows C compiler (the
 # others build aws-lc or have Windows-only dependencies; CI covers them).
-windows_crates=(core local memory testkit smb-proto smb ftp engine)
+windows_crates=(core local memory testkit smb-proto smb ftp engine deflate)
 windows=x86_64-pc-windows-msvc
 # Any rustup toolchain that has the target, so that nothing needs installing;
 # the `cargo` on PATH may not be rustup's.

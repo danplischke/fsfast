@@ -79,7 +79,7 @@ as a failed job without failing the workflow: that is the signal to bump.
 
 What is special about Windows:
 
-* `aws-lc-sys` (rustls and russh go through aws-lc-rs) needs CMake and NASM there. The `prebuilt-nasm` feature, enabled through fsfast-gcs, covers NASM.
+* `aws-lc-sys` (rustls and fsfast-ssh go through aws-lc-rs) needs CMake and NASM there. The `prebuilt-nasm` feature, enabled through fsfast-gcs, covers NASM.
 * The service-backed tests (SMB, SFTP, the object stores) run on Linux only. On Windows and macOS `os-tests` runs all tests that need no service, with the comparisons against the installed reference implementations.
 * `scripts/gate.sh` checks the crates without C dependencies for Windows (`cargo check`, tests included) when a rustup toolchain has the target `x86_64-pc-windows-msvc`, and says so when it skips that.
 * Parts of `tests/python` assume POSIX (fork, FIFOs, `SIGALRM`); those tests are skipped where the feature does not exist (`hasattr(os, "fork")`, `hasattr(signal, "setitimer")`, ...). The async completion queue needs `loop.add_reader`, which the Proactor loop lacks: async calls fall back to `pyo3-async-runtimes` there.

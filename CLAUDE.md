@@ -17,7 +17,9 @@ file is the day-to-day contract.
 - `crates/fsfast-testkit` — backend conformance suite every backend must pass.
 - `crates/fsfast-<backend>` — one crate per backend (`local`, `memory`,
   `http`, `s3`, `smb` + `smb-proto`, `sftp`, ...). `fsfast-http-transport` is
-  the shared HTTP client for all HTTP-based backends.
+  the shared HTTP client for all HTTP-based backends. `fsfast-ssh` is our
+  own SSH client (transport, key exchange, keys, authentication, channels)
+  under `fsfast-sftp`; `fsfast-deflate` is our DEFLATE/zlib/gzip codec.
 - `crates/fsfast-py` — PyO3 extension module `fsfast._core`;
   `python/fsfast/` — thin fsspec-compatible Python classes.
 - `scripts/test-services.sh` — local S3 (RustFS container), Samba, sshd.

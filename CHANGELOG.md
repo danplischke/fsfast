@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### Changed
+
+- **SFTP runs on our own SSH client (`fsfast-ssh`) instead of russh.**
+  Option names are unchanged. What a user can notice:
+  - **Breaking: SHA-1 `ssh-rsa` is off by default**, for the server's host
+    key signature and for signing with an RSA user key. A server that
+    offers nothing else needs the new storage option
+    `allow_ssh_rsa_sha1=True`. `rsa-sha2-256` and `rsa-sha2-512` are
+    unaffected.
+  - **Breaking: a host recorded in `known_hosts` with one key type is
+    refused when it presents a key of another type**, in every host key
+    policy (as paramiko does). Before, `auto_add` and `warning` accepted
+    it.
+  - **Breaking: a `known_hosts` file that exists and cannot be read fails
+    the connection** instead of being skipped. A bad line costs only that
+    line and is logged as a warning.
+  - Keyboard-interactive answers the password only to a single prompt that
+    does not echo; other shapes are refused (stricter than paramiko).
+  - An encrypted OpenSSH key with more than 1,024 bcrypt rounds is refused.
+  - A `Match` line in `ssh_config` with a criterion we do not implement
+    never matches.
+  - A key re-exchange that takes over 120 s ends the connection, as does a
+    server that sends other messages in the middle of one.
+  - A warning is logged when a cipher open to prefix truncation
+    ("Terrapin") is negotiated with a server without strict key exchange.
+  - Memory: a reader that stops reading can have its queue plus one 64 MiB
+    channel window buffered per connection.
+
 ### Added
 
 - **Experimental autotuner, phase A1a (opt-in, default off).** Every

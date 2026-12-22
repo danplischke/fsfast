@@ -1,18 +1,18 @@
 [tiers]
-evidence = [["forgecheck", "verify", "RFC9110:14.4:1"]]
+evidence = [["scripts/forgecheck.sh", "verify", "RFC9110:14.4:1"]]
 fast = [
-  ["forgecheck", "spec", "check"],
-  ["forgecheck", "lint"],
-  ["forgecheck", "deps", "check"],
+  ["scripts/forgecheck.sh", "spec", "check"],
+  ["scripts/forgecheck.sh", "lint"],
+  ["scripts/forgecheck.sh", "deps", "check"],
   ["cargo", "fmt", "--all", "--check"],
 ]
 commit = [
-  ["forgecheck", "spec", "check"],
-  ["forgecheck", "lint"],
-  ["forgecheck", "deps", "check"],
+  ["scripts/forgecheck.sh", "spec", "check"],
+  ["scripts/forgecheck.sh", "lint"],
+  ["scripts/forgecheck.sh", "deps", "check"],
   ["scripts/gate.sh", "fsfast-core", "fsfast-memory", "fsfast-local"],
 ]
-audit = [["forgecheck", "lint"]]
+audit = [["scripts/forgecheck.sh", "lint"]]
 
 [lint.unsafe]
 mode = "operations"
