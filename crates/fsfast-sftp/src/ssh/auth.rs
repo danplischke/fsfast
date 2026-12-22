@@ -6,9 +6,10 @@
 //!    `IdentityAgent`; with `IdentitiesOnly yes` only keys matching an
 //!    identity file);
 //! 4. `~/.ssh/id_rsa`, `id_ecdsa`, `id_ed25519` (`look_for_keys`);
-//! 5. the password: `password` authentication, or `keyboard-interactive`
-//!    answering every prompt with the password when the server only offers
-//!    that (paramiko's `auth_password` fallback).
+//! 5. the password: `password` authentication, or, when the server only
+//!    offers `keyboard-interactive`, the answer to a request with a single
+//!    prompt that does not echo (paramiko's `auth_password` fallback,
+//!    narrowed: see `kbdint_answers`).
 //!
 //! A `none` request first learns which methods the server accepts, so keys
 //! are only tried when `publickey` is offered. Encrypted keys are unlocked
@@ -16,19 +17,19 @@
 //! decryption (bcrypt KDF) runs on the blocking pool. Partial success
 //! (multi-factor) continues with the remaining methods.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 
-use russh::MethodKind;
-use russh::client::{AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse};
-use russh::keys::agent::AgentIdentity;
-use russh::keys::agent::client::AgentClient;
-use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
+use tokio::io::{AsyncRead, AsyncWrite};
+use zeroize::Zeroizing;
 
 use fsfast_core::{Error, ErrorKind, Result};
+use fsfast_ssh::auth::{AlgorithmRefusal, InfoRequest};
+use fsfast_ssh::client::{AgentClient, AuthOutcome, Client};
+use fsfast_ssh::keys::{KeyAlgorithm, PrivateKey, PublicKey};
 
 use super::connect::map_ssh_error;
 use crate::options::Secret;
+use crate::text::{MAX_SERVER_LONG_TEXT, MAX_SERVER_TEXT, server_text};
 
 /// Authentication material for one destination.
 #[derive(Debug, Clone)]
@@ -70,119 +71,84 @@ enum Step {
     Continue,
 }
 
-fn methods_list(m: &[MethodKind]) -> String {
-    let v: Vec<&str> = m.iter().map(<&str>::from).collect();
-    v.join(",")
+const PUBLICKEY: &str = "publickey";
+const PASSWORD: &str = "password";
+const KEYBOARD_INTERACTIVE: &str = "keyboard-interactive";
+
+/// One prompt of a keyboard-interactive request, as text.
+struct Prompt {
+    prompt: String,
+    echo: bool,
 }
 
-struct Session<'a, H: Handler> {
-    handle: &'a mut Handle<H>,
+struct Session<'a, S> {
+    client: &'a mut Client<S>,
     p: &'a AuthParams,
     desc: &'a str,
-    methods: Vec<MethodKind>,
-    rsa_hash: Option<Option<Option<HashAlg>>>,
     attempts: Attempts,
 }
 
-impl<H: Handler> Session<'_, H> {
-    fn allows(&self, k: MethodKind) -> bool {
-        self.methods.contains(&k)
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<'_, S> {
+    fn allows(&self, method: &str) -> bool {
+        self.client.allows(method)
     }
 
-    fn outcome(&mut self, r: AuthResult, what: &str) -> Step {
+    /// Records what the server said to an attempt. The methods that can
+    /// continue are the client's (`allows`).
+    fn outcome(&mut self, r: &AuthOutcome, what: &str) -> Step {
         match r {
-            AuthResult::Success => Step::Done,
-            AuthResult::Failure {
-                remaining_methods,
-                partial_success,
+            AuthOutcome::Success => Step::Done,
+            AuthOutcome::Failure {
+                partial_success: true,
             } => {
-                self.methods = remaining_methods.to_vec();
-                if partial_success {
-                    self.attempts
-                        .note(format!("{what}: accepted, more authentication required"));
-                } else {
-                    self.attempts.note(format!("{what}: rejected"));
-                }
+                self.attempts
+                    .note(format!("{what}: accepted, more authentication required"));
+                Step::Continue
+            }
+            _ => {
+                self.attempts.note(format!("{what}: rejected"));
                 Step::Continue
             }
         }
     }
 
-    /// The RSA signature hash to use, honouring server-sig-algs and
-    /// `disabled_algorithms["pubkeys"]`. `None` inside means `ssh-rsa`
-    /// (SHA-1); `Err` means every variant is disabled.
-    async fn rsa_hash(&mut self) -> std::result::Result<Option<HashAlg>, ()> {
-        let server = match self.rsa_hash {
-            Some(h) => h,
-            None => {
-                let h = self.handle.best_supported_rsa_hash().await.ok().flatten();
-                self.rsa_hash = Some(h);
-                h
+    /// The note for a key that is not offered.
+    fn refusal_note(key: KeyAlgorithm, refusal: AlgorithmRefusal, label: &str) -> String {
+        match (refusal, key) {
+            (AlgorithmRefusal::Disabled, KeyAlgorithm::Rsa) => {
+                format!("{label}: RSA disabled by disabled_algorithms")
             }
-        };
-        let disabled = |name: &str| self.p.disabled_pubkeys.iter().any(|d| d == name);
-        // Server preference (or SHA-512 when the server did not say), then
-        // the other variants as fallbacks.
-        let first = server.unwrap_or(Some(HashAlg::Sha512));
-        let mut order = vec![first, Some(HashAlg::Sha512), Some(HashAlg::Sha256), None];
-        if server.is_some() {
-            // The server told us what it accepts; do not offer SHA-1
-            // unless it asked for exactly that.
-            order.retain(|h| h.is_some() || first.is_none());
-        }
-        for h in order {
-            let name = Algorithm::Rsa { hash: h }.to_string();
-            if !disabled(&name) {
-                return Ok(h);
+            (AlgorithmRefusal::Disabled, key) => {
+                format!("{label}: {} disabled by disabled_algorithms", key.name())
             }
+            // The server wants `ssh-rsa` (SHA-1) signatures, which are
+            // never made, or lists no RSA algorithm that is enabled.
+            (refusal, _) => format!("{label}: {refusal}"),
         }
-        Err(())
     }
 
     async fn try_private_key(&mut self, key: PrivateKey, label: &str) -> Result<Step> {
-        let hash = if key.algorithm().is_rsa() {
-            match self.rsa_hash().await {
-                Ok(h) => h,
-                Err(()) => {
-                    self.attempts
-                        .note(format!("{label}: RSA disabled by disabled_algorithms"));
-                    return Ok(Step::Continue);
-                }
-            }
-        } else {
-            if self
-                .p
-                .disabled_pubkeys
-                .iter()
-                .any(|d| d == key.algorithm().as_str())
-            {
-                self.attempts.note(format!(
-                    "{label}: {} disabled by disabled_algorithms",
-                    key.algorithm().as_str()
-                ));
-                return Ok(Step::Continue);
-            }
-            None
-        };
-        let k = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+        // The signature algorithm honours server-sig-algs and
+        // `disabled_algorithms["pubkeys"]`; `ssh-rsa` (SHA-1) is never used.
         let r = self
-            .handle
-            .authenticate_publickey(self.p.user.clone(), k)
+            .client
+            .authenticate_publickey(&key, &self.p.disabled_pubkeys)
             .await
             .map_err(|e| {
                 map_ssh_error(e, &format!("public key authentication to {}", self.desc))
             })?;
-        Ok(self.outcome(r, label))
+        if let AuthOutcome::NotOffered(refusal) = r {
+            self.attempts
+                .note(Self::refusal_note(key.algorithm(), refusal, label));
+            return Ok(Step::Continue);
+        }
+        Ok(self.outcome(&r, label))
     }
 
-    async fn try_agent(&mut self, socket: &PathBuf, only: &[PublicKey]) -> Result<Step> {
+    async fn try_agent(&mut self, socket: &Path, only: &[PublicKey]) -> Result<Step> {
         // The agent listens on a Unix-domain socket, or on Windows on a
         // named pipe (OpenSSH for Windows: `\\.\pipe\openssh-ssh-agent`).
-        #[cfg(unix)]
-        let connected = AgentClient::connect_uds(socket).await;
-        #[cfg(windows)]
-        let connected = AgentClient::connect_named_pipe(socket).await;
-        let mut agent = match connected {
+        let mut agent = match AgentClient::connect(socket).await {
             Ok(a) => a,
             Err(e) => {
                 self.attempts.note(format!(
@@ -192,7 +158,7 @@ impl<H: Handler> Session<'_, H> {
                 return Ok(Step::Continue);
             }
         };
-        let ids = match agent.request_identities().await {
+        let ids = match agent.identities().await {
             Ok(ids) => ids,
             Err(e) => {
                 self.attempts
@@ -201,106 +167,185 @@ impl<H: Handler> Session<'_, H> {
             }
         };
         for id in ids {
-            let AgentIdentity::PublicKey { key, comment } = id else {
-                continue; // certificates are not supported
+            let Ok(key) = PublicKey::from_blob(&id.key_blob) else {
+                continue; // certificates and security keys are not supported
             };
-            if self.p.identities_only && !only.iter().any(|k| k.key_data() == key.key_data()) {
+            if self.p.identities_only && !only.iter().any(|k| k.blob() == key.blob()) {
                 continue;
             }
-            if !self.allows(MethodKind::PublicKey) {
+            if !self.allows(PUBLICKEY) {
                 break;
             }
+            let comment = String::from_utf8_lossy(&id.comment);
             let label = format!("ssh-agent key {comment:?}");
-            let hash = if key.algorithm().is_rsa() {
-                match self.rsa_hash().await {
-                    Ok(h) => h,
-                    Err(()) => continue,
-                }
-            } else {
-                if self
-                    .p
-                    .disabled_pubkeys
-                    .iter()
-                    .any(|d| d == key.algorithm().as_str())
-                {
-                    continue;
-                }
-                None
-            };
-            match self
-                .handle
-                .authenticate_publickey_with(self.p.user.clone(), key, hash, &mut agent)
+            let r = self
+                .client
+                .authenticate_agent(&mut agent, &key, &self.p.disabled_pubkeys)
                 .await
-            {
-                Ok(r) => {
-                    if let Step::Done = self.outcome(r, &label) {
+                .map_err(|e| {
+                    map_ssh_error(e, &format!("public key authentication to {}", self.desc))
+                })?;
+            match r {
+                // As before: a key ruled out by `disabled_algorithms` is
+                // skipped without a note.
+                AuthOutcome::NotOffered(AlgorithmRefusal::Disabled) => {}
+                AuthOutcome::NotOffered(refusal) => {
+                    self.attempts
+                        .note(Self::refusal_note(key.algorithm(), refusal, &label))
+                }
+                AuthOutcome::AgentFailed(e) => self
+                    .attempts
+                    .note(format!("{label}: agent failed to sign: {e}")),
+                r => {
+                    if let Step::Done = self.outcome(&r, &label) {
                         return Ok(Step::Done);
                     }
                 }
-                Err(e) => self
-                    .attempts
-                    .note(format!("{label}: agent failed to sign: {e}")),
             }
         }
         Ok(Step::Continue)
     }
 
     async fn try_password(&mut self, pw: &Secret) -> Result<Step> {
-        if self.allows(MethodKind::Password) {
+        if self.allows(PASSWORD) {
             let r = self
-                .handle
-                .authenticate_password(self.p.user.clone(), pw.expose().to_owned())
+                .client
+                .authenticate_password(pw.expose().as_bytes())
                 .await
                 .map_err(|e| {
                     map_ssh_error(e, &format!("password authentication to {}", self.desc))
                 })?;
-            return Ok(self.outcome(r, "password"));
+            if let AuthOutcome::PasswordChangeRequested { .. } = r {
+                // RFC 4252 section 8: the server wants a new password. We
+                // have none to give; the attempt is over.
+                self.attempts
+                    .note("password: rejected (the server asks for a password change)");
+                return Ok(Step::Continue);
+            }
+            return Ok(self.outcome(&r, "password"));
         }
-        if !self.allows(MethodKind::KeyboardInteractive) {
+        if !self.allows(KEYBOARD_INTERACTIVE) {
             return Ok(Step::Continue);
         }
-        let map = |e| map_ssh_error(e, "keyboard-interactive authentication");
-        let mut resp = self
-            .handle
-            .authenticate_keyboard_interactive_start(self.p.user.clone(), None)
-            .await
-            .map_err(map)?;
-        // Each round answers every prompt with the password (paramiko's
-        // `auth_interactive_dumb` behaviour); bound the rounds so a server
-        // cannot keep us here forever.
-        for _ in 0..16 {
-            match resp {
-                KeyboardInteractiveAuthResponse::Success => return Ok(Step::Done),
-                KeyboardInteractiveAuthResponse::Failure {
-                    remaining_methods,
-                    partial_success,
-                } => {
-                    return Ok(self.outcome(
-                        AuthResult::Failure {
-                            remaining_methods,
-                            partial_success,
-                        },
-                        "keyboard-interactive",
-                    ));
-                }
-                KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                    let answers = prompts.iter().map(|_| pw.expose().to_owned()).collect();
-                    resp = self
-                        .handle
-                        .authenticate_keyboard_interactive_respond(answers)
-                        .await
-                        .map_err(map)?;
+        // Each request is answered by the rule of `kbdint_answers`; the
+        // rounds are bounded (`fsfast_ssh::auth::MAX_INFO_ROUNDS`, 16) so a
+        // server cannot keep us here forever. RFC 4256 section 3.2: "the
+        // client MUST be prepared to handle multiple exchanges"; OpenSSH
+        // with PAM needs two (the password, then a request without
+        // prompts) and asks again after a wrong password.
+        let desc = self.desc;
+        let mut refused = None;
+        let mut responder = |request: &InfoRequest<'_>| {
+            // RFC 4256 section 3.2: name and instruction may be empty and
+            // are meant for a user; here they go to the log, filtered like
+            // every text of the server.
+            if !request.name.is_empty() || !request.instruction.is_empty() {
+                tracing::debug!(
+                    "keyboard-interactive request from {}: name \"{}\", instruction \"{}\"",
+                    desc,
+                    server_text(&String::from_utf8_lossy(request.name), MAX_SERVER_TEXT),
+                    server_text(
+                        &String::from_utf8_lossy(request.instruction),
+                        MAX_SERVER_LONG_TEXT
+                    )
+                );
+            }
+            let prompts: Vec<Prompt> = request
+                .prompts
+                .iter()
+                .map(|p| Prompt {
+                    prompt: String::from_utf8_lossy(p.text).into_owned(),
+                    echo: p.echo,
+                })
+                .collect();
+            match kbdint_answers(&prompts, pw.expose()) {
+                Ok(answers) => Some(
+                    answers
+                        .into_iter()
+                        .map(|a| Zeroizing::new(a.into_bytes()))
+                        .collect(),
+                ),
+                Err(why) => {
+                    // The request stays unanswered: this is the last
+                    // method, so the caller reports the failure and drops
+                    // the connection.
+                    refused = Some(why);
+                    None
                 }
             }
+        };
+        let r = self
+            .client
+            .authenticate_keyboard_interactive(&mut responder)
+            .await
+            .map_err(|e| map_ssh_error(e, "keyboard-interactive authentication"))?;
+        match r {
+            AuthOutcome::Abandoned => {
+                let why = refused.unwrap_or_else(|| "the request was not answered".to_owned());
+                self.attempts.note(format!("keyboard-interactive: {why}"));
+                Ok(Step::Continue)
+            }
+            AuthOutcome::TooManyRounds => {
+                self.attempts
+                    .note("keyboard-interactive: too many prompt rounds");
+                Ok(Step::Continue)
+            }
+            r => Ok(self.outcome(&r, "keyboard-interactive")),
         }
-        self.attempts
-            .note("keyboard-interactive: too many prompt rounds");
-        Ok(Step::Continue)
     }
 }
 
-/// Decode a private key on the blocking pool. `Ok(None)` when the file does
-/// not exist.
+/// The responses to one SSH_MSG_USERAUTH_INFO_REQUEST when all we have is
+/// the password, or the reason why the request is not answered.
+///
+/// The rule:
+///
+/// * no prompt: no response strings (RFC 4256 section 3.4: "the client MUST
+///   send a response message with a `0' num-responses field");
+/// * exactly one prompt with echo off: the password. This is the exchange
+///   of an OpenSSH server with PAM that this fallback exists for;
+/// * anything else is refused and the password is not sent:
+///   * more than one prompt, as in paramiko's `auth_password` fallback
+///     ("Fallback authentication failed"): one password cannot answer
+///     several questions;
+///   * one prompt with echo on. paramiko answers that one with the password
+///     as well; we do not. RFC 4256 section 3.3: "the corresponding echo
+///     field indicates whether the user input should be echoed as
+///     characters are typed", so the server declares that this answer may
+///     be shown on a screen (a user name, a one-time code). The password is
+///     not such an answer, and the same section tells a client to "err on
+///     the side of masking input". Failing costs a login that could not
+///     have asked for the password; sending costs the password.
+///
+/// The prompt's text is not looked at (asyncssh searches it for "password";
+/// prompts are localised and server-specific). The reason quotes it after
+/// control character filtering and never contains the password.
+fn kbdint_answers(prompts: &[Prompt], password: &str) -> std::result::Result<Vec<String>, String> {
+    match prompts {
+        [] => Ok(Vec::new()),
+        [p] if !p.echo => Ok(vec![password.to_owned()]),
+        [p] => Err(format!(
+            "the server's prompt {} asks for an answer that is echoed, which is not a \
+             password; the password was not sent",
+            quoted_prompt(p)
+        )),
+        [first, ..] => Err(format!(
+            "the server sent {} prompts in one request (the first is {}); the password \
+             answers a single hidden prompt only and was not sent",
+            prompts.len(),
+            quoted_prompt(first)
+        )),
+    }
+}
+
+/// A prompt as it may appear in a message: filtered and bounded.
+fn quoted_prompt(p: &Prompt) -> String {
+    format!("\"{}\"", server_text(&p.prompt, MAX_SERVER_TEXT))
+}
+
+/// Decode a private key on the blocking pool (a key encrypted with bcrypt
+/// takes a tenth of a second and more). `Ok(None)` when the file does not
+/// exist.
 async fn load_key(
     source: KeySource,
     passphrase: Option<Secret>,
@@ -315,17 +360,12 @@ async fn load_key(
             },
         };
         let text = zeroize::Zeroizing::new(text);
-        // russh reports a missing passphrase as KeyIsEncrypted only for
-        // OpenSSH-format keys; recognise encrypted PEM and PKCS#8 here.
-        if passphrase.is_none()
-            && (text.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
-                || text.contains("Proc-Type: 4,ENCRYPTED"))
-        {
-            return Err(ENCRYPTED.into());
-        }
-        match russh::keys::decode_secret_key(&text, passphrase.as_ref().map(Secret::expose)) {
+        let passphrase = passphrase.as_ref().map(|p| p.expose().as_bytes());
+        match PrivateKey::from_bytes(text.as_bytes(), passphrase) {
             Ok(k) => Ok(Some(k)),
-            Err(russh::keys::Error::KeyIsEncrypted) => Err(ENCRYPTED.into()),
+            Err(e) if e.kind() == fsfast_ssh::ErrorKind::PassphraseRequired => {
+                Err(ENCRYPTED.into())
+            }
             Err(e) => Err(format!("cannot decode: {e}")),
         }
     })
@@ -341,46 +381,47 @@ enum KeySource {
 }
 
 /// Public key next to an identity file (`<file>.pub`), for IdentitiesOnly.
-async fn sidecar_public_key(path: &std::path::Path) -> Option<PublicKey> {
+async fn sidecar_public_key(path: &Path) -> Option<PublicKey> {
     let mut p = path.as_os_str().to_owned();
     p.push(".pub");
     let p = PathBuf::from(p);
-    tokio::task::spawn_blocking(move || russh::keys::load_public_key(p).ok())
-        .await
-        .ok()
-        .flatten()
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::read(p).ok()?;
+        fsfast_ssh::keys::public_key_from_openssh_file(&file).ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
-/// Authenticate `p.user` on `handle`.
-pub async fn authenticate<H: Handler>(
-    handle: &mut Handle<H>,
+/// Authenticate `p.user` on `client`.
+pub async fn authenticate<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    client: &mut Client<S>,
     p: &AuthParams,
     desc: &str,
 ) -> Result<()> {
-    let first = handle
-        .authenticate_none(p.user.clone())
+    let first = client
+        .authenticate_none()
         .await
         .map_err(|e| map_ssh_error(e, &format!("authentication to {desc}")))?;
-    let methods = match first {
-        AuthResult::Success => return Ok(()),
-        AuthResult::Failure {
-            remaining_methods, ..
-        } => remaining_methods.to_vec(),
-    };
-    let offered = methods_list(&methods);
+    if first == AuthOutcome::Success {
+        return Ok(());
+    }
+    let offered = client
+        .methods()
+        .map(ToString::to_string)
+        .unwrap_or_default();
     let mut s = Session {
-        handle,
+        client,
         p,
         desc,
-        methods,
-        rsa_hash: None,
         attempts: Attempts::default(),
     };
     let passphrase = p.passphrase.clone().or_else(|| p.password.clone());
 
     if let Some(pk) = &p.pkey {
         match load_key(KeySource::Text(pk.clone()), passphrase.clone()).await {
-            Ok(Some(k)) if s.allows(MethodKind::PublicKey) => {
+            Ok(Some(k)) if s.allows(PUBLICKEY) => {
                 if let Step::Done = s.try_private_key(k, "pkey").await? {
                     return Ok(());
                 }
@@ -399,7 +440,7 @@ pub async fn authenticate<H: Handler>(
         match load_key(KeySource::File(f.clone()), passphrase.clone()).await {
             Ok(Some(k)) => {
                 identity_pubkeys.push(k.public_key().clone());
-                if s.allows(MethodKind::PublicKey)
+                if s.allows(PUBLICKEY)
                     && let Step::Done = s
                         .try_private_key(k, &format!("key {}", f.display()))
                         .await?
@@ -418,14 +459,14 @@ pub async fn authenticate<H: Handler>(
     }
 
     if let Some(sock) = &p.agent_socket
-        && s.allows(MethodKind::PublicKey)
+        && s.allows(PUBLICKEY)
         && let Step::Done = s.try_agent(sock, &identity_pubkeys).await?
     {
         return Ok(());
     }
 
     for f in &p.default_identity_files {
-        if !s.allows(MethodKind::PublicKey) {
+        if !s.allows(PUBLICKEY) {
             break;
         }
         match load_key(KeySource::File(f.clone()), passphrase.clone()).await {
@@ -458,4 +499,121 @@ pub async fn authenticate<H: Handler>(
         format!("authentication to {desc} failed (server offers: {offered}): {tried}"),
     )
     .with_retryable(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PW: &str = "correct horse";
+
+    fn prompt(text: &str, echo: bool) -> Prompt {
+        Prompt {
+            prompt: text.to_owned(),
+            echo,
+        }
+    }
+
+    // spec: RFC4256:3.4:3 RFC4256:3.4:12
+    // RFC 4256, 3.4: "int num-responses", "response[n] MUST be the answer to
+    // prompt[n]"; 3.2: "boolean echo[1]". The usual exchange of an OpenSSH
+    // server with PAM, and of paramiko's `auth_password` fallback handler
+    // (`paramiko/transport.py`: one field is answered with the password):
+    // one prompt, echo off, one response.
+    #[test]
+    fn one_hidden_prompt_is_answered_with_the_password() {
+        assert_eq!(
+            kbdint_answers(&[prompt("Password: ", false)], PW),
+            Ok(vec![PW.to_owned()])
+        );
+        // The prompt's text does not matter (it is localised and
+        // server-specific), nor does an empty one (RFC 4256 3.2 forbids it
+        // to servers; we do not enforce that).
+        assert_eq!(
+            kbdint_answers(&[prompt("Mot de passe\u{a0}: ", false)], PW),
+            Ok(vec![PW.to_owned()])
+        );
+        assert_eq!(
+            kbdint_answers(&[prompt("", false)], PW),
+            Ok(vec![PW.to_owned()])
+        );
+    }
+
+    // spec: RFC4256:3.3:18
+    // RFC 4256, 3.3: "Clients MUST also accept empty responses from the user
+    // and pass them on as empty strings." An empty `password` option is an
+    // answer, not "no password".
+    #[test]
+    fn an_empty_password_is_passed_on_as_an_empty_response() {
+        assert_eq!(
+            kbdint_answers(&[prompt("Password: ", false)], ""),
+            Ok(vec![String::new()])
+        );
+    }
+
+    // spec: RFC4256:3.4:10
+    // RFC 4256, 3.2: "The num-prompts field may be `0'"; 3.4: "the client
+    // MUST send a response message with a `0' num-responses field to
+    // complete the exchange". (OpenSSH with PAM ends its exchange with such
+    // a request; paramiko's handler returns an empty list for it.)
+    #[test]
+    fn zero_prompts_are_answered_with_zero_responses() {
+        assert_eq!(kbdint_answers(&[], PW), Ok(vec![]));
+    }
+
+    // spec: RFC4256:3.3:14
+    // RFC 4256, 3.3: "the corresponding echo field indicates whether the
+    // user input should be echoed as characters are typed"; "the client MUST
+    // err on the side of masking input". A prompt with echo TRUE declares
+    // its answer to be something that may be shown (a user name, a one-time
+    // code): the password is not that answer, so it is not sent and the
+    // attempt fails with a reason that names the prompt and never the
+    // password.
+    #[test]
+    fn an_echoing_prompt_never_gets_the_password() {
+        let e = kbdint_answers(&[prompt("Verification code: ", true)], PW).unwrap_err();
+        assert!(e.contains("\"Verification code: \""), "{e}");
+        assert!(e.contains("echo"), "{e}");
+        assert!(!e.contains(PW), "{e}");
+    }
+
+    // spec: none
+    // paramiko's `Transport.auth_password` fallback (`handler` in
+    // `paramiko/transport.py`): "if len(fields) > 1: raise
+    // SSHException('Fallback authentication failed.')". One password cannot
+    // be the answer to several questions (password and one-time code, or
+    // old and new password), whatever their echo flags.
+    #[test]
+    fn several_prompts_in_one_request_are_refused() {
+        for prompts in [
+            vec![prompt("Password: ", false), prompt("Code: ", false)],
+            vec![prompt("Password: ", false), prompt("Code: ", true)],
+            vec![prompt("Login: ", true), prompt("Password: ", false)],
+            vec![
+                prompt("Old: ", false),
+                prompt("New: ", false),
+                prompt("Again: ", false),
+            ],
+        ] {
+            let e = kbdint_answers(&prompts, PW).unwrap_err();
+            assert!(e.contains(&format!("{} prompts", prompts.len())), "{e}");
+            assert!(!e.contains(PW), "{e}");
+        }
+    }
+
+    // spec: RFC4256:3.3:13 RFC4251:9.2:1
+    // RFC 4256, 3.3: "Clients SHOULD use control character filtering, as
+    // discussed in [SSH-ARCH], to avoid attacks by including terminal
+    // control characters in the fields to be displayed." The prompt of a
+    // refused request ends up in the error message of the failed login.
+    #[test]
+    fn a_refused_prompt_is_filtered_and_bounded_in_the_reason() {
+        let e = kbdint_answers(&[prompt("\x1b[2JCode\u{9b}1m:\r\n", true)], PW).unwrap_err();
+        assert!(e.contains("\\x1b[2JCode\\u{009b}1m:\\r\\n"), "{e}");
+        assert!(!e.chars().any(char::is_control), "{e:?}");
+        let long = "p".repeat(100_000);
+        let e = kbdint_answers(&[prompt(&long, true)], PW).unwrap_err();
+        assert!(e.len() < crate::text::MAX_SERVER_TEXT + 300, "{}", e.len());
+        assert!(e.contains("[truncated after 1024 bytes]"), "{e}");
+    }
 }

@@ -32,9 +32,9 @@ use std::sync::LazyLock;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use fsfast_ssh::keys::{KeyAlgorithm as Algorithm, PublicKey};
 use hmac::{Hmac, KeyInit, Mac};
 use parking_lot::Mutex;
-use russh::keys::{Algorithm, PublicKey};
 use sha1::Sha1;
 
 use fsfast_core::{Detail, Error, ErrorKind};
@@ -131,14 +131,13 @@ pub fn lookup_name(host: &str, port: u16) -> String {
 }
 
 fn same_key_type(a: &PublicKey, b: &PublicKey) -> bool {
-    match (a.algorithm(), b.algorithm()) {
-        (Algorithm::Rsa { .. }, Algorithm::Rsa { .. }) => true,
-        (x, y) => x == y,
-    }
+    // One key type per algorithm: an RSA key is the same type whichever
+    // rsa-sha2 signature it makes.
+    a.algorithm() == b.algorithm()
 }
 
 fn same_key(a: &PublicKey, b: &PublicKey) -> bool {
-    a.key_data() == b.key_data()
+    a.blob() == b.blob()
 }
 
 impl KnownHosts {
@@ -280,13 +279,15 @@ fn parse_line(line: &str, source: &str) -> Result<Option<Entry>, String> {
     }
     let keytype = fields.next().ok_or("missing key type")?;
     let blob = fields.next().ok_or("missing key")?;
-    let key = russh::keys::parse_public_key_base64(blob).map_err(|e| format!("bad key: {e}"))?;
-    if key.algorithm().as_str() != keytype
-        && !(keytype == "ssh-rsa" && matches!(key.algorithm(), Algorithm::Rsa { .. }))
-    {
+    let key = B64
+        .decode(blob)
+        .map_err(|e| e.to_string())
+        .and_then(|blob| PublicKey::from_blob(&blob).map_err(|e| e.to_string()))
+        .map_err(|e| format!("bad key: {e}"))?;
+    if key.algorithm().name() != keytype {
         return Err(format!(
             "key type {keytype} does not match the key ({})",
-            key.algorithm().as_str()
+            key.algorithm().name()
         ));
     }
     let mut hosts = Vec::new();
@@ -360,7 +361,7 @@ impl HostKeyVerifier {
     /// Accept or reject `key`.
     pub fn verify(&self, key: &PublicKey) -> fsfast_core::Result<()> {
         let name = lookup_name(&self.host, self.port);
-        let fp = key.fingerprint(Default::default());
+        let fp = key.fingerprint();
         let reject = |code: &str, msg: String| {
             Err(Error::new(ErrorKind::ConnectionFailed, msg)
                 .with_detail(Detail::Code(code.to_owned()))
@@ -373,7 +374,7 @@ impl HostKeyVerifier {
                     "HostKeyRevoked",
                     format!(
                         "host key {fp} ({}) of {name} is marked @revoked in {source}",
-                        key.algorithm().as_str()
+                        key.algorithm().name()
                     ),
                 );
             }
@@ -384,7 +385,7 @@ impl HostKeyVerifier {
                         "host key verification failed: {name} presented {} key {fp}, which \
                          differs from the key recorded in {source} (possible \
                          man-in-the-middle attack)",
-                        key.algorithm().as_str()
+                        key.algorithm().name()
                     ),
                 );
             }
@@ -407,7 +408,7 @@ impl HostKeyVerifier {
                         "host key verification failed: {name} presented {} key {fp}, which \
                          differs from the key accepted earlier in this process (possible \
                          man-in-the-middle attack)",
-                        key.algorithm().as_str()
+                        key.algorithm().name()
                     ),
                 );
             }
@@ -416,7 +417,7 @@ impl HostKeyVerifier {
             HostKeyPolicy::AutoAdd => {
                 tracing::info!(
                     "accepting unknown {} host key {fp} for {name} (host_key_policy=auto_add)",
-                    key.algorithm().as_str()
+                    key.algorithm().name()
                 );
                 learned.entry(name).or_default().push(key.clone());
                 Ok(())
@@ -424,7 +425,7 @@ impl HostKeyVerifier {
             HostKeyPolicy::Warning => {
                 tracing::warn!(
                     "unknown {} host key {fp} for {name} (host_key_policy=warning)",
-                    key.algorithm().as_str()
+                    key.algorithm().name()
                 );
                 Ok(())
             }
@@ -433,7 +434,7 @@ impl HostKeyVerifier {
                 format!(
                     "{name} is not in known_hosts and host_key_policy is 'reject' \
                      (server {} key {fp})",
-                    key.algorithm().as_str()
+                    key.algorithm().name()
                 ),
             ),
         }
@@ -468,7 +469,7 @@ mod tests {
     const EC: &str = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFKcB7s+J+rjvBRb2Mld/UCy1ftO9/9jAZYod3XRAoYsQfCvu0xWBC+W5jfOwpfzFDKaZJCcRQuyhoMqftIA7oY=";
 
     fn key(b: &str) -> PublicKey {
-        russh::keys::parse_public_key_base64(b).unwrap()
+        PublicKey::from_blob(&B64.decode(b).unwrap()).unwrap()
     }
 
     fn hashed(name: &str, salt: &[u8]) -> String {

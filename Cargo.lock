@@ -1102,6 +1102,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fsfast-deflate"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "proptest",
+]
+
+[[package]]
 name = "fsfast-engine"
 version = "0.1.0"
 dependencies = [
@@ -1145,9 +1153,11 @@ version = "0.1.0"
 dependencies = [
  "arbitrary",
  "bytes",
+ "flate2",
  "fsfast-azure",
  "fsfast-cli",
  "fsfast-core",
+ "fsfast-deflate",
  "fsfast-gcs",
  "fsfast-http",
  "fsfast-http-transport",
@@ -1155,7 +1165,7 @@ dependencies = [
  "fsfast-sftp",
  "fsfast-smb",
  "fsfast-smb-proto",
- "russh",
+ "fsfast-ssh",
  "serde_json",
 ]
 
@@ -1340,12 +1350,12 @@ dependencies = [
  "bytes",
  "fsfast-core",
  "fsfast-engine",
+ "fsfast-ssh",
  "fsfast-testkit",
  "futures",
  "hmac",
  "parking_lot",
  "proptest",
- "russh",
  "rustix",
  "sha1",
  "sha2",
@@ -1420,9 +1430,25 @@ dependencies = [
  "rc4",
  "sha2",
  "subtle",
- "thiserror",
  "tokio",
  "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "fsfast-ssh"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "fsfast-deflate",
+ "md-5",
+ "proptest",
+ "russh",
+ "sha1",
+ "sha2",
+ "subtle",
+ "tokio",
  "zeroize",
 ]
 
@@ -3634,10 +3660,6 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "spec-coverage"
-version = "0.1.0"
 
 [[package]]
 name = "spki"

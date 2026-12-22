@@ -1,5 +1,5 @@
 //! The SSH side: configuration files, host keys, authentication and the
-//! russh connection that carries the SFTP subsystem.
+//! `fsfast-ssh` connection that carries the SFTP subsystem.
 
 pub mod auth;
 pub mod config;

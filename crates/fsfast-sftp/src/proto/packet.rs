@@ -998,9 +998,19 @@ impl Version {
         b.freeze()
     }
 
-    /// Whether extension `name` is offered (any version string).
-    pub fn has(&self, name: &str) -> bool {
-        self.extensions.iter().any(|(n, _)| n == name)
+    /// Whether extension `name` is offered at exactly `version`.
+    ///
+    /// OpenSSH's PROTOCOL, section 4.2: "Clients MUST check the version
+    /// number before attempting to use the extension." The version is "an
+    /// ASCII encoded string" and is compared as bytes, as OpenSSH's
+    /// `sftp-client.c` does: a higher version may have other request or
+    /// reply fields, so it does not count as an offer. All pairs are
+    /// looked at, because "the server MAY advertise the same extension with
+    /// multiple versions".
+    pub fn has(&self, name: &str, version: &str) -> bool {
+        self.extensions
+            .iter()
+            .any(|(n, v)| n == name && v.as_ref() == version.as_bytes())
     }
 }
 
@@ -1215,8 +1225,9 @@ mod tests {
         let wire = v.encode();
         let d = Version::decode(wire.slice(4..)).unwrap();
         assert_eq!(d, v);
-        assert!(d.has("limits@openssh.com"));
-        assert!(!d.has("copy-data"));
+        assert!(d.has("limits@openssh.com", "1"));
+        assert!(!d.has("limits@openssh.com", "2"));
+        assert!(!d.has("copy-data", "1"));
         let s = Statvfs {
             bsize: 4096,
             namemax: 255,

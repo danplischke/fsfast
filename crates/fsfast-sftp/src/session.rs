@@ -40,6 +40,7 @@ use crate::proto::{
     self, Encoded, ExtRequest, FileAttributes, Frame, FrameAssembler, Limits, NameEntry, Payload,
     Reply, Request, Statvfs, Version, ext, fxp, status,
 };
+use crate::text::{MAX_SERVER_TEXT, server_bytes, server_text};
 
 /// Read/write size used when the server does not announce
 /// `limits@openssh.com`: the draft guarantees 32 KiB of data per packet.
@@ -70,36 +71,48 @@ pub trait PacketRx: Send + 'static {
 }
 
 #[async_trait]
-impl PacketTx for russh::ChannelWriteHalf<russh::client::Msg> {
+impl PacketTx for fsfast_ssh::client::ChannelWriter {
     async fn send(&mut self, data: Bytes) -> std::io::Result<()> {
-        self.data_bytes(data)
+        fsfast_ssh::client::ChannelWriter::send(self, data)
             .await
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e.to_string()))
     }
 
     async fn close(&mut self) {
-        let _ = self.eof().await;
-        let _ = russh::ChannelWriteHalf::close(self).await;
+        // EOF, then CLOSE.
+        let _ = fsfast_ssh::client::ChannelWriter::close(self).await;
     }
 }
 
 #[async_trait]
-impl PacketRx for russh::ChannelReadHalf {
+impl PacketRx for fsfast_ssh::client::ChannelReader {
     async fn recv(&mut self) -> Option<Bytes> {
+        use fsfast_ssh::client::Incoming;
         loop {
-            match self.wait().await? {
-                russh::ChannelMsg::Data { data } => return Some(data),
-                russh::ChannelMsg::ExtendedData { data, .. } => {
-                    tracing::debug!(
-                        "sftp server stderr: {}",
-                        String::from_utf8_lossy(&data).trim_end()
-                    );
+            match fsfast_ssh::client::ChannelReader::recv(self).await {
+                Ok(Some(Incoming::Data(data))) => return Some(data),
+                Ok(Some(Incoming::ExtendedData { data, .. })) => {
+                    tracing::debug!("sftp server stderr: {}", stderr_log_text(&data));
                 }
-                russh::ChannelMsg::Eof | russh::ChannelMsg::Close => return None,
-                _ => {}
+                Ok(Some(Incoming::Eof)) | Ok(None) => return None,
+                // A kind of message added later: not channel data.
+                Ok(Some(_)) => {}
+                Err(e) => {
+                    // The connection died; the session reports the closed
+                    // channel, the log says how it died.
+                    tracing::debug!("SSH connection ended: {e}");
+                    return None;
+                }
             }
         }
     }
+}
+
+/// What is logged for a chunk of the sftp subsystem's stderr: the server's
+/// bytes with control characters escaped (RFC 4251 section 9.2) and at most
+/// [`MAX_SERVER_TEXT`] bytes of them.
+fn stderr_log_text(data: &[u8]) -> String {
+    server_bytes(data.trim_ascii_end(), MAX_SERVER_TEXT)
 }
 
 /// A reply as the reader task delivers it: decoding happens in the task
@@ -370,19 +383,22 @@ pub struct Extensions {
 }
 
 impl Extensions {
-    /// Extensions offered in a VERSION reply.
+    /// Extensions offered in a VERSION reply at the version this client
+    /// implements ([`ext::version`]); one offered only at another version
+    /// is left unset, so every use falls back as if it were absent.
     pub fn from_version(v: &Version) -> Self {
+        use ext::version as ver;
         Extensions {
-            posix_rename: v.has(ext::POSIX_RENAME),
-            statvfs: v.has(ext::STATVFS),
-            fstatvfs: v.has(ext::FSTATVFS),
-            hardlink: v.has(ext::HARDLINK),
-            fsync: v.has(ext::FSYNC),
-            lsetstat: v.has(ext::LSETSTAT),
-            limits: v.has(ext::LIMITS),
-            expand_path: v.has(ext::EXPAND_PATH),
-            copy_data: v.has(ext::COPY_DATA),
-            home_directory: v.has(ext::HOME_DIRECTORY),
+            posix_rename: v.has(ext::POSIX_RENAME, ver::POSIX_RENAME),
+            statvfs: v.has(ext::STATVFS, ver::STATVFS),
+            fstatvfs: v.has(ext::FSTATVFS, ver::FSTATVFS),
+            hardlink: v.has(ext::HARDLINK, ver::HARDLINK),
+            fsync: v.has(ext::FSYNC, ver::FSYNC),
+            lsetstat: v.has(ext::LSETSTAT, ver::LSETSTAT),
+            limits: v.has(ext::LIMITS, ver::LIMITS),
+            expand_path: v.has(ext::EXPAND_PATH, ver::EXPAND_PATH),
+            copy_data: v.has(ext::COPY_DATA, ver::COPY_DATA),
+            home_directory: v.has(ext::HOME_DIRECTORY, ver::HOME_DIRECTORY),
         }
     }
 }
@@ -620,7 +636,11 @@ impl Session {
             version
                 .extensions
                 .iter()
-                .map(|(n, _)| n.as_str())
+                .map(|(n, v)| format!(
+                    "{}={}",
+                    server_text(n, MAX_SERVER_TEXT),
+                    server_bytes(v, MAX_SERVER_TEXT)
+                ))
                 .collect::<Vec<_>>()
         );
 
@@ -659,7 +679,10 @@ impl Session {
             {
                 Reply::ExtendedReply(b) => Some(Limits::decode(b)?),
                 Reply::Status(s) => {
-                    tracing::debug!("limits@openssh.com failed: {}", s.message);
+                    tracing::debug!(
+                        "limits@openssh.com failed: {}",
+                        server_text(&s.message, MAX_SERVER_TEXT)
+                    );
                     None
                 }
                 other => return Err(unexpected("limits@openssh.com", &other)),
@@ -1303,6 +1326,185 @@ mod tests {
         };
         server_tx.send(v.encode()).unwrap();
         rr
+    }
+
+    // spec: RFC4251:9.2:1
+    // RFC 4251, 9.2 "Control Character Filtering": error or debug messages
+    // of the server are shown with control characters replaced. The sftp
+    // subsystem's stderr (SSH_MSG_CHANNEL_EXTENDED_DATA) is such a message
+    // and need not be UTF-8.
+    #[test]
+    fn server_stderr_is_filtered_before_it_is_logged() {
+        let text = stderr_log_text(b"sftp-server: \x1b[31mfatal\x1b[0m \xff\x9b2J\r\n");
+        assert_eq!(
+            text,
+            "sftp-server: \\x1b[31mfatal\\x1b[0m \u{fffd}\u{fffd}2J"
+        );
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        let text = stderr_log_text(&vec![b'e'; 1 << 20]);
+        assert_eq!(
+            text,
+            format!("{}... [truncated after 1024 bytes]", "e".repeat(1024))
+        );
+    }
+
+    /// Like [`handshake`], with a version string per extension.
+    async fn handshake_versions(
+        server_rx: mpsc::UnboundedReceiver<Bytes>,
+        server_tx: &mpsc::UnboundedSender<Bytes>,
+        exts: &[(&str, &str)],
+    ) -> ReqReader {
+        let mut rr = ReqReader {
+            rx: server_rx,
+            buf: BytesMut::new(),
+        };
+        let init = rr.next().await.unwrap();
+        assert_eq!(&init[..], &[fxp::INIT, 0, 0, 0, 3]);
+        server_tx.send(version_with(exts).encode()).unwrap();
+        rr
+    }
+
+    /// One accessor of an [`Extensions`] flag.
+    type Flag = fn(&Extensions) -> bool;
+
+    /// Every extension this client knows, with the version the text of
+    /// OpenSSH's PROTOCOL names for it, and the flag it sets.
+    fn known_extensions() -> [(&'static str, &'static str, Flag); 10] {
+        [
+            (ext::POSIX_RENAME, "1", |e| e.posix_rename),
+            (ext::STATVFS, "2", |e| e.statvfs),
+            (ext::FSTATVFS, "2", |e| e.fstatvfs),
+            (ext::HARDLINK, "1", |e| e.hardlink),
+            (ext::FSYNC, "1", |e| e.fsync),
+            (ext::LSETSTAT, "1", |e| e.lsetstat),
+            (ext::LIMITS, "1", |e| e.limits),
+            (ext::EXPAND_PATH, "1", |e| e.expand_path),
+            (ext::COPY_DATA, "1", |e| e.copy_data),
+            (ext::HOME_DIRECTORY, "1", |e| e.home_directory),
+        ]
+    }
+
+    fn version_with(exts: &[(&str, &str)]) -> Version {
+        Version {
+            version: 3,
+            extensions: exts
+                .iter()
+                .map(|(n, v)| ((*n).to_owned(), Bytes::copy_from_slice(v.as_bytes())))
+                .collect(),
+        }
+    }
+
+    // spec: OPENSSH-PROTOCOL:4.2:4 OPENSSH-PROTOCOL:4.2:6 OPENSSH-PROTOCOL:4.3:3 OPENSSH-PROTOCOL:4.4:18 OPENSSH-PROTOCOL:4.5:3 OPENSSH-PROTOCOL:4.6:3 OPENSSH-PROTOCOL:4.8:20 OPENSSH-PROTOCOL:4.9:4 OPENSSH-PROTOCOL:4.10:10 OPENSSH-PROTOCOL:4.11:3
+    // OpenSSH PROTOCOL, 4.2: "Each extension reports its integer version
+    // number as an ASCII encoded string, e.g. "1"" and "Clients MUST check
+    // the version number before attempting to use the extension"; 4.3 to
+    // 4.11: each extension "is advertised in the SSH_FXP_VERSION hello with
+    // version "1"" ("2" for statvfs and fstatvfs). OpenSSH's sftp-client.c
+    // compares name and version string in the same way.
+    #[test]
+    fn an_extension_is_enabled_only_at_the_version_of_its_section() {
+        for (name, version, flag) in known_extensions() {
+            // The version of the text: enabled, and nothing else is.
+            let e = Extensions::from_version(&version_with(&[(name, version)]));
+            assert!(flag(&e), "{name} version {version} must be usable");
+            let only = known_extensions().iter().filter(|(_, _, f)| f(&e)).count();
+            assert_eq!(only, 1, "{name} enabled another extension: {e:?}");
+            // Any other version string: as if the server had not offered it.
+            let other = if version == "1" { "2" } else { "1" };
+            for wrong in [
+                other, "3", "0", "", "10", "1 ", " 1", "01", "1.0", "1\0", "v1",
+            ] {
+                let e = Extensions::from_version(&version_with(&[(name, wrong)]));
+                assert_eq!(
+                    e,
+                    Extensions::default(),
+                    "{name} version {wrong:?} must not be used"
+                );
+            }
+        }
+        // All at once, each with its version.
+        let all: Vec<(&str, &str)> = known_extensions()
+            .iter()
+            .map(|(n, v, _)| (*n, *v))
+            .collect();
+        let e = Extensions::from_version(&version_with(&all));
+        assert!(known_extensions().iter().all(|(_, _, f)| f(&e)), "{e:?}");
+    }
+
+    // spec: OPENSSH-PROTOCOL:4.2:5
+    // OpenSSH PROTOCOL, 4.2: "The server MAY advertise the same extension
+    // with multiple versions (though this is unlikely)." Whatever the
+    // order, the pair with the version we implement enables the extension
+    // and a pair with another version neither enables nor hides it.
+    #[test]
+    fn an_extension_advertised_with_several_versions_is_found_at_ours() {
+        for (name, version, flag) in known_extensions() {
+            for exts in [
+                [(name, "7"), (name, version)],
+                [(name, version), (name, "7")],
+            ] {
+                let e = Extensions::from_version(&version_with(&exts));
+                assert!(flag(&e), "{exts:?}");
+            }
+            let e = Extensions::from_version(&version_with(&[(name, "7"), (name, "8")]));
+            assert_eq!(e, Extensions::default());
+        }
+    }
+
+    // spec: OPENSSH-PROTOCOL:4.2:6 OPENSSH-PROTOCOL:4.3:3 OPENSSH-PROTOCOL:4.4:18 OPENSSH-PROTOCOL:4.5:3 OPENSSH-PROTOCOL:4.6:3 OPENSSH-PROTOCOL:4.8:20 OPENSSH-PROTOCOL:4.9:4 OPENSSH-PROTOCOL:4.10:10 OPENSSH-PROTOCOL:4.11:3
+    // OpenSSH PROTOCOL, 4.2: "Clients MUST check the version number before
+    // attempting to use the extension." A server that advertises every
+    // extension at a version this client does not know gets no extended
+    // request at all: no limits request after the hello, a rename is the
+    // plain SSH_FXP_RENAME, and the other operations report "unsupported"
+    // without anything being sent.
+    #[tokio::test]
+    async fn extensions_at_unknown_versions_are_never_requested() {
+        let (tx, rx, srx, stx) = pair();
+        let server = tokio::spawn(async move {
+            let exts: Vec<(&str, &str)> = known_extensions()
+                .iter()
+                .map(|(n, v, _)| (*n, if *v == "1" { "2" } else { "3" }))
+                .collect();
+            let mut rr = handshake_versions(srx, &stx, &exts).await;
+            // The only two requests the client sends: RENAME, then STAT.
+            let (id, r) = Request::decode(rr.next().await.unwrap()).unwrap();
+            assert_eq!(
+                r,
+                Request::Rename {
+                    old: bytes_of("/a"),
+                    new: bytes_of("/b"),
+                }
+            );
+            stx.send(Reply::Status(Status::new(status::OK)).encode(id))
+                .unwrap();
+            let (id, r) = Request::decode(rr.next().await.unwrap()).unwrap();
+            assert!(matches!(r, Request::Stat { .. }), "{r:?}");
+            stx.send(Reply::Attrs(FileAttributes::with_size(1)).encode(id))
+                .unwrap();
+        });
+        let s = Session::start(tx, rx, SessionOptions::default(), "t".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(s.extensions(), Extensions::default());
+        // No limits known: the sizes every version 3 server accepts.
+        assert_eq!(s.read_chunk(), FALLBACK_IO_SIZE);
+        s.rename("/a", "/b").await.unwrap();
+        let h = Bytes::from_static(b"h");
+        let unsupported = [
+            s.statvfs("/").await.err(),
+            s.hardlink("/a", "/b").await.err(),
+            s.fsync(&h, "/a").await.err(),
+            s.expand_path("~").await.err(),
+            s.home_directory("u").await.err(),
+            s.copy_data(&h, 0, 1, &h, 0, "/a").await.err(),
+        ];
+        for (i, e) in unsupported.into_iter().enumerate() {
+            let e = e.unwrap_or_else(|| panic!("operation {i} was sent"));
+            assert_eq!(e.kind(), ErrorKind::Unsupported, "operation {i}: {e}");
+        }
+        s.stat("/x").await.unwrap();
+        server.await.unwrap();
     }
 
     #[tokio::test]

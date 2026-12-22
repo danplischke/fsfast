@@ -5,7 +5,8 @@
 //! `storage_options`, the same paths, the same `info()` keys and the same
 //! directory semantics, on a native client built for throughput:
 //!
-//! * **SSH transport: russh** (client only), AEAD ciphers preferred
+//! * **SSH transport: `fsfast-ssh`**, fsfast's own client (one task per
+//!   connection owns the socket), AEAD ciphers preferred
 //!   (`aes128-gcm@openssh.com`, `aes256-gcm@openssh.com`,
 //!   `chacha20-poly1305@openssh.com`, all through aws-lc), a 64 MiB channel
 //!   window and 64 KiB packets so the window never throttles a pipelined
@@ -55,6 +56,30 @@
 //! `ServerAliveInterval`, `Include`); explicit options win. A configured
 //! `ProxyJump`/`ProxyCommand` makes the connection fail with
 //! `Unsupported` rather than bypass the jump host.
+//!
+//! # Keys and algorithms
+//!
+//! What the SSH client (`fsfast-ssh`) does not do, by decision:
+//!
+//! * RSA keys sign with `rsa-sha2-512` or `rsa-sha2-256` only. `ssh-rsa`
+//!   signatures (SHA-1) are never made, so a server that accepts RSA keys
+//!   only with SHA-1 (OpenSSH before 7.2) needs another key type; the
+//!   failed login says so.
+//! * Private keys in PuTTY's `.ppk` format and keys encrypted with
+//!   triple-DES are `Unsupported` with a message that names the format
+//!   (convert them with `ssh-keygen -p` or `puttygen -O private-openssh`).
+//!   DSA keys are refused. An OpenSSH key whose bcrypt key derivation asks
+//!   for more rounds than `fsfast_ssh::keys::MAX_BCRYPT_ROUNDS` is refused
+//!   instead of stalling the login.
+//! * The key exchange methods are offered in the order of
+//!   `fsfast_ssh::kex::Method::DEFAULT_ORDER` (ML-KEM hybrid and
+//!   curve25519 first); `disabled_algorithms` removes names from the
+//!   `kex`, `keys`, `ciphers`, `macs`, `compression` and `pubkeys` lists as
+//!   in paramiko.
+//! * A server that presents another host key in a later key exchange of
+//!   the same connection is disconnected.
+//! * The negotiated MAC is reported as `none` with an AEAD cipher, which
+//!   has no separate MAC.
 //!
 //! # Host keys
 //!
@@ -113,6 +138,7 @@ pub mod pool;
 pub mod proto;
 pub mod session;
 pub mod ssh;
+mod text;
 mod ttfb;
 
 pub use fs::{ConnectionInfo, SFTPFileSystem, SftpFileSystem};

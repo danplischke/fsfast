@@ -1,7 +1,7 @@
 //! A pool of SFTP sessions, one per SSH connection.
 //!
 //! Each SSH connection carries one SFTP channel, so every session has its
-//! own server process and its own encryption pipeline on both ends (russh
+//! own server process and its own encryption pipeline on both ends (`fsfast-ssh`
 //! runs one task per connection): parallel transfers of many files then use
 //! several cores instead of sharing one.
 //!
