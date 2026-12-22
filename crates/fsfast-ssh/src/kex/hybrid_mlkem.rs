@@ -206,11 +206,11 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::kex::{KeyUse, derive_key};
+    use crate::kex::{KeyDeriver, KeyUse};
 
     /// `tests/mlkem_openssl_vector.txt`: ML-KEM-768 by OpenSSL 4.1.1,
     /// X25519 by Python integers checked against OpenSSL, the hashes by
-    /// hashlib (gen_vectors.py).
+    /// hashlib (tests/ecdh_vectors.py; its `check` computes the file again).
     fn vector() -> HashMap<&'static str, Vec<u8>> {
         include_str!("../../tests/mlkem_openssl_vector.txt")
             .lines()
@@ -235,7 +235,7 @@ mod tests {
             .unwrap()
     }
 
-    /// The transcript of gen_vectors.py (`TRANSCRIPT`).
+    /// The transcript of tests/ecdh_vectors.py (`TRANSCRIPT`).
     fn vector_hash(c_init: &[u8], s_reply: &[u8], k: &SharedSecret) -> Vec<u8> {
         let mut i_c = vec![20];
         i_c.extend(0u8..16);
@@ -283,15 +283,9 @@ mod tests {
         assert_eq!(k.encoded(), string(&v["k"]));
         let h = vector_hash(&v["c_init"], &v["s_reply"], &k);
         assert_eq!(h, v["h"]);
-        let key = derive_key(
-            HASH,
-            k.encoded(),
-            &h,
-            KeyUse::EncryptionClientToServer,
-            &h,
-            64,
-        )
-        .unwrap();
+        let key = KeyDeriver::new(HASH, k.encoded(), &h)
+            .derive(KeyUse::EncryptionClientToServer, &h, 64)
+            .unwrap();
         assert_eq!(key.as_bytes(), v["key_c_64"]);
 
         // The combiner, spelled out: K_PQ first, then K_CL, nothing else.

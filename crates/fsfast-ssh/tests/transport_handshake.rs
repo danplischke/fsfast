@@ -436,7 +436,7 @@ fn ssh_rsa_host_key_signatures_are_off_unless_allowed() {
     assert!(!offered.contains(&"ssh-rsa".to_owned()), "{offered:?}");
     let mut p = Pipe::new(Config::default(), only_sha1());
     let e = p.exchange_kexinit().unwrap_err();
-    assert_eq!(e.kind(), TransportErrorKind::KeyExchange);
+    assert_eq!(e.kind(), TransportErrorKind::NoCommonAlgorithm);
     assert_eq!(e.reason().unwrap().0, 3);
     assert!(e.message().contains("no common host key algorithm"), "{e}");
     assert!(e.message().contains("allow_ssh_rsa_sha1"), "{e}");
@@ -558,7 +558,7 @@ fn no_common_algorithm_is_a_failed_key_exchange() {
     for lists in failing {
         let mut p = Pipe::new(Config::default(), lists.clone());
         let e = p.exchange_kexinit().unwrap_err();
-        assert_eq!(e.kind(), TransportErrorKind::KeyExchange, "{lists:?}");
+        assert_eq!(e.kind(), TransportErrorKind::NoCommonAlgorithm, "{lists:?}");
         assert_eq!(e.reason().unwrap().0, 3);
         assert!(e.message().contains("no common"), "{e}");
         assert_eq!(disconnect_reason(&mut p), Some(3));

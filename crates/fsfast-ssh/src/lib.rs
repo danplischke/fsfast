@@ -1,10 +1,22 @@
-//! I/O-free building blocks of fsfast's own SSH client
-//! (`docs/phases/dependencies-plan.md`, decision D2 and section 14).
+//! fsfast's own SSH client (`docs/phases/dependencies-plan.md`, decision
+//! D2 and section 14): I/O-free building blocks, and one module that
+//! drives them over a byte stream.
 //!
-//! Nothing here opens a socket. The crate holds what the kept cryptography
-//! crates do not give us: big-number arithmetic for finite-field
-//! Diffie-Hellman and RSA key files, the key exchange methods, `bcrypt_pbkdf`
-//! and the private key file formats.
+//! * **I/O-free**: [`bignum`] (arithmetic for finite-field
+//!   Diffie-Hellman and RSA key files), [`kex`] (the key exchange
+//!   methods), [`bcrypt_pbkdf`] and [`keys`] (the private key file
+//!   formats, signing and verifying), [`wire`], and the state machines
+//!   [`transport`], [`auth`], [`channel`] and [`agent`] (the messages of
+//!   `ssh-agent`). They take bytes and give bytes; none of them opens a
+//!   socket, reads a clock or spawns a task. This is what the crate has
+//!   that the kept cryptography crates do not give us.
+//! * **[`client`]** does the I/O, on tokio: it runs the state machines
+//!   over a stream **the caller connected** (it resolves no name and
+//!   opens no TCP connection), spawns one task per connection once the
+//!   user is logged in, and reads tokio's clock for keepalives and key
+//!   exchanges. The one thing it connects to itself is the `ssh-agent`,
+//!   when asked: [`client::AgentClient::connect`] opens the agent's
+//!   Unix-domain socket, or on Windows its named pipe.
 //!
 //! # `ssh-rsa`: RSA signatures with SHA-1
 //!

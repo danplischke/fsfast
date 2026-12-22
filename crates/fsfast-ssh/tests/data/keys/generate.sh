@@ -83,13 +83,21 @@ chmod 600 openssl_*
 # writes it.
 openssl ecparam -name secp384r1 -genkey -noout -out openssl_sec1_p384
 openssl ecparam -name secp521r1 -genkey -noout -out openssl_sec1_p521
+# SEC1 keys as `openssl ecparam -genkey` writes them without -noout: an
+# EC PARAMETERS block (the curve's name) in front of the EC PRIVATE KEY
+# block.
+openssl ecparam -name prime256v1 -genkey -out openssl_sec1_p256_with_params
+openssl ecparam -name secp384r1 -genkey -out openssl_sec1_p384_with_params
+openssl ecparam -name secp521r1 -genkey -out openssl_sec1_p521_with_params
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out openssl_pkcs8_ecdsa_p256
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out openssl_pkcs8_ecdsa_p384
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-521 -out openssl_pkcs8_ecdsa_p521
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out openssl_pkcs8_rsa_2048
 chmod 600 openssl_*
 for f in openssl_sec1_p384 openssl_sec1_p521 openssl_pkcs8_ecdsa_p256 openssl_pkcs8_ecdsa_p384 \
-         openssl_pkcs8_ecdsa_p521 openssl_pkcs8_rsa_2048 openssl_sec1_p256_explicit_params; do
+         openssl_pkcs8_ecdsa_p521 openssl_pkcs8_rsa_2048 openssl_sec1_p256_explicit_params \
+         openssl_sec1_p256_with_params openssl_sec1_p384_with_params \
+         openssl_sec1_p521_with_params; do
   ssh-keygen -y -f "$f" > "$f.pub"
 done
 # The public key lines of the openssl keys: `ssh-keygen -y` for those it
@@ -108,6 +116,25 @@ printf 'ssh-ed25519 %s\n' "$( (printf '\0\0\0\013ssh-ed25519\0\0\0\040'
 # The encrypted file holds the same key.
 cp openssl_pkcs8_ed25519.pub openssl_pkcs8_ed25519_enc_aes256_sha256.pub
 
+# 4b. RSA keys of two shapes that neither program writes by default.
+#     p < q: openssl and ssh-keygen put the larger prime first; RFC 8017
+#     does not ask for that. swap_primes.py exchanges the primes of
+#     pem_rsa_2048 (same key pair, so the same public key), and `ssh-keygen
+#     -p` rewrites a copy in OpenSSH's format, which keeps the order.
+#     e = 3: the smallest public exponent, in PKCS#8 and in OpenSSH's
+#     format.
+python3 swap_primes.py pem_rsa_2048 > pem_rsa_2048_p_lt_q
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -pkeyopt rsa_keygen_pubexp:3 \
+  -out openssl_pkcs8_rsa_2048_e3
+cp pem_rsa_2048_p_lt_q openssh_rsa_2048_p_lt_q
+cp openssl_pkcs8_rsa_2048_e3 openssh_rsa_2048_e3
+chmod 600 pem_rsa_2048_p_lt_q openssl_pkcs8_rsa_2048_e3 openssh_rsa_2048_p_lt_q openssh_rsa_2048_e3
+ssh-keygen -q -p -N "" -f openssh_rsa_2048_p_lt_q
+ssh-keygen -q -p -N "" -f openssh_rsa_2048_e3
+for f in pem_rsa_2048_p_lt_q openssl_pkcs8_rsa_2048_e3 openssh_rsa_2048_p_lt_q openssh_rsa_2048_e3; do
+  ssh-keygen -y -f "$f" > "$f.pub"
+done
+
 # 5. Signatures made by other implementations, for the signing tests.
 printf 'fsfast test message\n' > message.txt
 # `ssh-keygen -Y sign` (PROTOCOL.sshsig) for every key it can read; the
@@ -116,7 +143,7 @@ printf 'fsfast test message\n' > message.txt
 askpass=$(mktemp); printf '#!/bin/sh\necho %s\n' "$P" > "$askpass"; chmod 700 "$askpass"
 for f in openssh_* pem_* pkcs8_* openssl_legacy_rsa_aes128 openssl_sec1_* \
          openssl_pkcs8_ecdsa_p256 openssl_pkcs8_ecdsa_p384 openssl_pkcs8_ecdsa_p521 \
-         openssl_pkcs8_rsa_2048; do
+         openssl_pkcs8_rsa_2048 openssl_pkcs8_rsa_2048_e3; do
   case $f in *.pub|*.sshsig|*.sig|*3des*|*_1024) continue ;; esac
   rm -f message.txt.sig
   SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force \
@@ -143,6 +170,15 @@ for f in openssh_rsa_2048 openssh_rsa_3072 openssh_rsa_4096; do
   openssl dgst -sha1 -sign "$tmp/$f" -out "$f.ssh-rsa.sig" message.txt
 done
 rm -rf "$tmp"
+# The same three kinds of signature for the keys of section 4b. openssl
+# signs with the file it can read; the OpenSSH file holds the same key.
+for pair in pem_rsa_2048_p_lt_q:pem_rsa_2048_p_lt_q pem_rsa_2048_p_lt_q:openssh_rsa_2048_p_lt_q \
+            openssl_pkcs8_rsa_2048_e3:openssl_pkcs8_rsa_2048_e3 \
+            openssl_pkcs8_rsa_2048_e3:openssh_rsa_2048_e3; do
+  openssl dgst -sha1 -sign "${pair%:*}" -out "${pair#*:}.ssh-rsa.sig" message.txt
+  openssl dgst -sha256 -sign "${pair%:*}" -out "${pair#*:}.rsa-sha2-256.sig" message.txt
+  openssl dgst -sha512 -sign "${pair%:*}" -out "${pair#*:}.rsa-sha2-512.sig" message.txt
+done
 # A message whose ssh-rsa signature begins with a zero byte (one in 256
 # does), for the length of the signature: I2OSP keeps the leading zero.
 i=0

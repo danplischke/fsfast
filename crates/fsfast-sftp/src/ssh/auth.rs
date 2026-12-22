@@ -27,7 +27,7 @@ use fsfast_ssh::auth::{AlgorithmRefusal, InfoRequest};
 use fsfast_ssh::client::{AgentClient, AuthOutcome, Client};
 use fsfast_ssh::keys::{KeyAlgorithm, PrivateKey, PublicKey};
 
-use super::connect::map_ssh_error;
+use super::connect::map_auth_error;
 use crate::options::Secret;
 use crate::text::{MAX_SERVER_LONG_TEXT, MAX_SERVER_TEXT, server_text};
 
@@ -138,7 +138,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<'_, S> {
             .authenticate_publickey(&key, &self.p.disabled_pubkeys)
             .await
             .map_err(|e| {
-                map_ssh_error(e, &format!("public key authentication to {}", self.desc))
+                map_auth_error(e, &format!("public key authentication to {}", self.desc))
             })?;
         if let AuthOutcome::NotOffered(refusal) = r {
             self.attempts
@@ -186,7 +186,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<'_, S> {
                 .authenticate_agent(&mut agent, &key, &self.p.disabled_pubkeys)
                 .await
                 .map_err(|e| {
-                    map_ssh_error(e, &format!("public key authentication to {}", self.desc))
+                    map_auth_error(e, &format!("public key authentication to {}", self.desc))
                 })?;
             match r {
                 // As before: a key ruled out by `disabled_algorithms` is
@@ -196,9 +196,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<'_, S> {
                     self.attempts
                         .note(Self::refusal_note(key.algorithm(), refusal, &label))
                 }
-                AuthOutcome::AgentFailed(e) => self
-                    .attempts
-                    .note(format!("{label}: agent failed to sign: {e}")),
+                AuthOutcome::AgentFailed(e) => {
+                    self.attempts
+                        .note(format!("{label}: agent failed to sign: {e}"));
+                    if agent.is_poisoned() {
+                        // The answer to that request was not one, or was
+                        // not read to its end: the next answer on this
+                        // connection could be the old request's. The
+                        // agent's other keys are not tried.
+                        self.attempts.note(
+                            "ssh-agent: the connection is out of step; \
+                             its remaining keys are not tried",
+                        );
+                        break;
+                    }
+                }
                 r => {
                     if let Step::Done = self.outcome(&r, &label) {
                         return Ok(Step::Done);
@@ -216,7 +228,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<'_, S> {
                 .authenticate_password(pw.expose().as_bytes())
                 .await
                 .map_err(|e| {
-                    map_ssh_error(e, &format!("password authentication to {}", self.desc))
+                    map_auth_error(e, &format!("password authentication to {}", self.desc))
                 })?;
             if let AuthOutcome::PasswordChangeRequested { .. } = r {
                 // RFC 4252 section 8: the server wants a new password. We
@@ -281,7 +293,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<'_, S> {
             .client
             .authenticate_keyboard_interactive(&mut responder)
             .await
-            .map_err(|e| map_ssh_error(e, "keyboard-interactive authentication"))?;
+            .map_err(|e| map_auth_error(e, "keyboard-interactive authentication"))?;
         match r {
             AuthOutcome::Abandoned => {
                 let why = refused.unwrap_or_else(|| "the request was not answered".to_owned());
@@ -406,7 +418,7 @@ pub async fn authenticate<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let first = client
         .authenticate_none()
         .await
-        .map_err(|e| map_ssh_error(e, &format!("authentication to {desc}")))?;
+        .map_err(|e| map_auth_error(e, &format!("authentication to {desc}")))?;
     if first == AuthOutcome::Success {
         return Ok(());
     }

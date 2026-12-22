@@ -206,7 +206,57 @@ pub const LOADABLE: &[&str] = &[
     "openssl_pkcs8_ecdsa_p384",
     "openssl_pkcs8_ecdsa_p521",
     "openssl_pkcs8_rsa_2048",
+    "pem_rsa_2048_p_lt_q",
+    "openssh_rsa_2048_p_lt_q",
+    "openssl_pkcs8_rsa_2048_e3",
+    "openssh_rsa_2048_e3",
 ];
+
+/// RSA test keys of shapes the two programs do not write by default
+/// (generate.sh, section 4b): the smaller prime first, and the public
+/// exponent 3. Each in a format whose CRT exponents are in the file and in
+/// OpenSSH's format, for which we compute them. Each has the three
+/// signature files of openssl: `.ssh-rsa.sig`, `.rsa-sha2-256.sig`,
+/// `.rsa-sha2-512.sig`.
+pub const UNUSUAL_RSA: &[&str] = &[
+    "pem_rsa_2048_p_lt_q",
+    "openssh_rsa_2048_p_lt_q",
+    "openssl_pkcs8_rsa_2048_e3",
+    "openssh_rsa_2048_e3",
+];
+
+/// p and q of an unencrypted RSA test key, as big-endian magnitudes
+/// without leading zero bytes, read from the file by the test helpers.
+pub fn rsa_primes(name: &str) -> (Vec<u8>, Vec<u8>) {
+    let strip = |bytes: &[u8]| {
+        let zeros = bytes.iter().take_while(|b| **b == 0).count();
+        bytes[zeros..].to_vec()
+    };
+    let (label, der) = unarmor(&data(name));
+    let numbers = match label.as_str() {
+        "OPENSSH PRIVATE KEY" => {
+            let file = OpensshFile::read(name);
+            let mut r = Reader::new(&file.private);
+            r.take(8).unwrap();
+            assert_eq!(r.string().unwrap(), b"ssh-rsa");
+            // n, e, d, iqmp, p, q.
+            let fields: Vec<_> = (0..6).map(|_| r.string().unwrap().to_vec()).collect();
+            vec![fields[4].clone(), fields[5].clone()]
+        }
+        // version, n, e, d, p, q, ...
+        "RSA PRIVATE KEY" => {
+            let fields = der_items(&der_items(&der)[0].1);
+            vec![fields[4].1.clone(), fields[5].1.clone()]
+        }
+        "PRIVATE KEY" => {
+            let info = der_items(&der_items(&der)[0].1);
+            let fields = der_items(&der_items(&info[2].1)[0].1);
+            vec![fields[4].1.clone(), fields[5].1.clone()]
+        }
+        other => panic!("{name}: {other}"),
+    };
+    (strip(&numbers[0]), strip(&numbers[1]))
+}
 
 /// The names of `LOADABLE` that start with `prefix`.
 pub fn names(prefix: &str) -> impl Iterator<Item = &'static str> {

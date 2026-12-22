@@ -50,14 +50,23 @@ impl Drop for Agent {
 
 impl Agent {
     /// Starts an agent and adds the test keys; `None` (with a message)
-    /// when the programs are not there.
+    /// when the programs are not installed. Programs that are there and
+    /// do not work are a failure, not a skip (code review 2026-12-22,
+    /// item C).
     fn start(tag: &str) -> Option<Self> {
-        // A short name: a Unix socket address holds about 100 bytes.
-        let dir = std::env::temp_dir().join(format!("fsa-{}-{tag}", std::process::id()));
+        // A short name: a Unix socket address holds about 100 bytes. A
+        // temporary directory with a long path (TMPDIR of a CI runner)
+        // is replaced by /tmp.
+        let name = format!("fsa-{}-{tag}", std::process::id());
+        let mut dir = std::env::temp_dir().join(&name);
         if !socket_usable(&dir.join("agent.sock")) {
-            eprintln!("skipped: the temporary directory's path is too long for a socket");
-            return None;
+            dir = Path::new("/tmp").join(&name);
         }
+        assert!(
+            socket_usable(&dir.join("agent.sock")),
+            "{} is too long for a socket",
+            dir.display()
+        );
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -72,19 +81,20 @@ impl Agent {
             .spawn();
         let child = match child {
             Ok(child) => child,
-            Err(e) => {
-                eprintln!("skipped: cannot run ssh-agent: {e}");
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipped: ssh-agent is not installed");
                 let _ = std::fs::remove_dir_all(&dir);
                 return None;
             }
+            Err(e) => panic!("cannot run ssh-agent: {e}"),
         };
         let agent = Self { child, dir, socket };
         let deadline = Instant::now() + Duration::from_secs(10);
         while !agent.socket.exists() {
-            if Instant::now() > deadline {
-                eprintln!("skipped: ssh-agent did not create its socket");
-                return None;
-            }
+            assert!(
+                Instant::now() <= deadline,
+                "ssh-agent did not create its socket in 10 s"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
         for (name, _) in KEYS {
@@ -99,17 +109,15 @@ impl Agent {
                 .output();
             match added {
                 Ok(out) if out.status.success() => {}
-                Ok(out) => {
-                    eprintln!(
-                        "skipped: ssh-add {name} failed: {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    );
+                Ok(out) => panic!(
+                    "ssh-add {name} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    eprintln!("skipped: ssh-add is not installed");
                     return None;
                 }
-                Err(e) => {
-                    eprintln!("skipped: cannot run ssh-add: {e}");
-                    return None;
-                }
+                Err(e) => panic!("cannot run ssh-add: {e}"),
             }
         }
         Some(agent)

@@ -558,6 +558,78 @@ fn other_key_types_are_unsupported() {
 }
 
 // spec: none
+// Our contract for a damaged file: ErrorKind::Malformed, whatever the
+// damage. In OpenSSH's format the exponents d mod (p-1) and d mod (q-1)
+// are computed by us (the file has d, p and q), and that arithmetic has
+// its own preconditions: a prime greater than 1 and operands of at most
+// 2048 bytes. A file that breaks them is a malformed file, not a wrong
+// argument of the caller (InvalidInput). The check integers of these files
+// agree, so for an encrypted file the passphrase was right and the answer
+// is the same.
+#[test]
+fn rsa_numbers_that_cannot_be_used_are_malformed() {
+    let fields = OpensshFile::read("openssh_rsa_2048");
+    let (body, _) = fields.split_padding();
+    // check integers, "ssh-rsa", then n, e, d, iqmp, p, q and the comment.
+    let mut r = Reader::new(&body);
+    let head = r.take(8).unwrap().to_vec();
+    let parts: Vec<Vec<u8>> = (0..8).map(|_| r.string().unwrap().to_vec()).collect();
+    assert!(r.is_empty());
+    assert_eq!(parts[0], b"ssh-rsa");
+    let file = |replace: &[(usize, &[u8])]| {
+        let mut parts = parts.clone();
+        for (at, with) in replace {
+            parts[*at] = with.to_vec();
+        }
+        let mut private = head.clone();
+        for part in &parts {
+            wire::put_string(&mut private, part).unwrap();
+        }
+        let mut pad = 0u8;
+        while !private.len().is_multiple_of(8) {
+            pad += 1;
+            private.push(pad);
+        }
+        let mut changed = fields.clone();
+        changed.private = private;
+        changed.file()
+    };
+    // The helper rebuilds the file it read.
+    let key = PrivateKey::from_bytes(&file(&[]), None).unwrap();
+    assert_eq!(key.public_key(), &public("openssh_rsa_2048").0);
+
+    const D: usize = 3;
+    const P: usize = 5;
+    const Q: usize = 6;
+    let long = [0x7f; 2049];
+    let cases: [(&str, usize, &[u8]); 6] = [
+        ("p = 0", P, &[]),
+        ("p = 1", P, &[1]),
+        ("q = 0", Q, &[]),
+        ("q = 1", Q, &[1]),
+        ("d of 2049 bytes", D, &long),
+        ("p of 2049 bytes", P, &long),
+    ];
+    for (what, at, with) in cases {
+        assert_eq!(
+            kind_of(&file(&[(at, with)]), None),
+            ErrorKind::Malformed,
+            "{what}"
+        );
+        // A passphrase given for the unencrypted file changes nothing.
+        assert_eq!(
+            kind_of(&file(&[(at, with)]), Some(PASSPHRASE)),
+            ErrorKind::Malformed,
+            "{what}"
+        );
+    }
+    // Numbers that can be computed with and are not the key's: aws-lc
+    // refuses the key.
+    assert_eq!(kind_of(&file(&[(P, &[3])]), None), ErrorKind::Malformed);
+    assert_eq!(kind_of(&file(&[(D, &[1])]), None), ErrorKind::Malformed);
+}
+
+// spec: none
 // The limit MIN_RSA_MODULUS_BITS (aws-lc-rs signs with 2048 to 8192 bits):
 // the 1024-bit key ssh-keygen still makes is Unsupported, and the message
 // says why. Its public key can still be read.

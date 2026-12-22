@@ -12,7 +12,9 @@ use super::error::{ClientError, ClientErrorKind, ClientResult};
 use super::{CLOSE_FLUSH_TIMEOUT, Config, now};
 use crate::auth::{self, AlgorithmRefusal, Authenticator, InfoRequest, MethodList};
 use crate::keys::{PrivateKey, PublicKey};
-use crate::transport::{DisconnectReason, Event, NegotiatedAlgorithms, Transport};
+use crate::transport::{
+    DisconnectReason, Event, NegotiatedAlgorithms, Transport, TransportErrorKind,
+};
 
 /// Decides whether a host key is the right one for the server: the
 /// `known_hosts` logic of the caller.
@@ -182,6 +184,54 @@ pub(super) async fn flush_last<S: AsyncWrite + Unpin>(stream: &mut S, transport:
     .await;
 }
 
+/// After the socket failed with `error`: looks at what the server sent
+/// before that. A server that sends `SSH_MSG_DISCONNECT` ("Too many
+/// authentication failures") and closes makes our next write fail
+/// (EPIPE, ECONNRESET) while its reason is still unread, in the
+/// transport's buffer or in the socket's; the reason is what the caller
+/// needs. Nothing is written any more. Returns the server's disconnect
+/// when there is one, `error` otherwise.
+pub(super) async fn last_words<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    transport: &mut Transport,
+    error: ClientError,
+) -> ClientError {
+    // The server has gone, so what it sent is there or arrives at once;
+    // the time is for a socket that says nothing at all.
+    let read_on = async {
+        loop {
+            loop {
+                match transport.poll_event(now()) {
+                    Ok(None) => break,
+                    // The connection is dead: no message matters but the
+                    // one that says why.
+                    Ok(Some(_)) => {}
+                    Err(e) => return Some(e),
+                }
+            }
+            if transport.is_input_paused() || read_more(stream, transport).await.is_err() {
+                return None;
+            }
+        }
+    };
+    match tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, read_on).await {
+        Ok(Some(e)) if e.kind() == TransportErrorKind::Disconnected => e.into(),
+        _ => error,
+    }
+}
+
+/// [`flush`]; when the socket does not take our bytes, the error is the
+/// server's reason for leaving if it gave one ([`last_words`]).
+async fn flush_or_explain<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    transport: &mut Transport,
+) -> ClientResult<()> {
+    match flush(stream, transport).await {
+        Ok(()) => Ok(()),
+        Err(error) => Err(last_words(stream, transport, error).await),
+    }
+}
+
 /// Reads once from the socket into the transport's buffer.
 async fn read_more<S: AsyncRead + Unpin>(
     stream: &mut S,
@@ -199,7 +249,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Handshake<S> {
     /// The next thing the key exchange needs the caller for.
     async fn next(&mut self) -> ClientResult<Step> {
         loop {
-            flush(&mut self.stream, &mut self.transport).await?;
+            flush_or_explain(&mut self.stream, &mut self.transport).await?;
             loop {
                 match self.transport.poll_event(now()) {
                     Ok(None) => break,
@@ -225,7 +275,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Handshake<S> {
             // input unprocessed: then it has to be polled again once the
             // output is written, not given more bytes to wait for.
             let input_waits = self.transport.is_input_paused();
-            flush(&mut self.stream, &mut self.transport).await?;
+            flush_or_explain(&mut self.stream, &mut self.transport).await?;
             if input_waits {
                 continue;
             }
@@ -276,9 +326,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         // Every cipher of the transport encrypts: a password may be sent.
         let mut auth = Authenticator::new(&config.user, session_id, true)?;
         auth.set_allow_ssh_rsa_sha1(config.allow_ssh_rsa_sha1);
-        if let Some(list) = transport.server_sig_algs() {
-            auth.set_server_sig_algs(list.join(",").as_bytes())?;
-        }
+        // The server's `server-sig-algs` are not known yet: its
+        // SSH_MSG_EXT_INFO follows its SSH_MSG_NEWKEYS (RFC 8308, 2.4),
+        // and the handshake stopped at the event of that message. `next`
+        // hands the list to `auth` when the transport has it, which is
+        // before the first authentication request (the service request's
+        // answer comes after it).
         Ok(Self {
             stream,
             transport,
@@ -372,7 +425,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
 
     async fn send(&mut self, payload: &[u8]) -> ClientResult<()> {
         self.transport.send_payload(payload)?;
-        flush(&mut self.stream, &mut self.transport).await
+        flush_or_explain(&mut self.stream, &mut self.transport).await
     }
 
     /// The next message of the authentication protocol. Banners go to
@@ -382,7 +435,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         mut responder: Option<&mut dyn KeyboardInteractive>,
     ) -> ClientResult<AuthStep> {
         loop {
-            flush(&mut self.stream, &mut self.transport).await?;
+            flush_or_explain(&mut self.stream, &mut self.transport).await?;
             loop {
                 let event = match self.transport.poll_event(now()) {
                     Ok(None) => break,
@@ -398,7 +451,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
                     Nothing,
                     Step(AuthStep),
                     Unimplemented(u32),
+                    /// The server broke the authentication protocol.
                     Fail(String),
+                    /// A key exchange during authentication presented
+                    /// another host key than the one that was accepted.
+                    HostKeyChanged,
                 }
                 let after = match event {
                     Event::Payload { sequence, payload } => match payload.first() {
@@ -436,7 +493,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
                         },
                         _ => After::Unimplemented(sequence),
                     },
-                    Event::HostKey { .. } => After::Fail(String::new()),
+                    Event::HostKey { .. } => After::HostKeyChanged,
                     // A key exchange the server started, `EXT_INFO`,
                     // debug messages.
                     _ => After::Nothing,
@@ -459,9 +516,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
                     After::Unimplemented(sequence) => {
                         self.transport.send_unimplemented(sequence)?;
                     }
-                    After::Fail(message) if message.is_empty() => {
-                        // A key exchange during authentication that
-                        // presents another host key.
+                    After::HostKeyChanged => {
                         let error = self.transport.reject_host_key(
                             "the host key changed in a key exchange during authentication",
                         );
@@ -475,7 +530,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
             // input unprocessed: then it has to be polled again once the
             // output is written, not given more bytes to wait for.
             let input_waits = self.transport.is_input_paused();
-            flush(&mut self.stream, &mut self.transport).await?;
+            flush_or_explain(&mut self.stream, &mut self.transport).await?;
             if input_waits {
                 continue;
             }

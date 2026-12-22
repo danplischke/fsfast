@@ -345,8 +345,18 @@ fn rsa_private_key_der(
     q: &[u8],
     iqmp: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let exponent1 = Zeroizing::new(crate::bignum::reduce_mod_minus_one(d, p)?);
-    let exponent2 = Zeroizing::new(crate::bignum::reduce_mod_minus_one(d, q)?);
+    // The division refuses a prime that is not greater than 1 and operands
+    // over 2048 bytes as invalid input; here they come from the file, so
+    // the file is malformed. (For an encrypted file too: the check
+    // integers agreed, so the passphrase was the right one.) Which of the
+    // two it was is all the error tells about the numbers.
+    let reduce = |prime: &[u8]| {
+        crate::bignum::reduce_mod_minus_one(d, prime)
+            .map(Zeroizing::new)
+            .map_err(|_| malformed("an RSA private key with numbers that cannot be a key's"))
+    };
+    let exponent1 = reduce(p)?;
+    let exponent2 = reduce(q)?;
     let mut fields = Zeroizing::new(Vec::with_capacity(n.len() * 5 + 64));
     der::put_unsigned(&mut fields, &[0]);
     for number in [n, e, d, p, q, &exponent1, &exponent2, iqmp] {

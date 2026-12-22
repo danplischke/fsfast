@@ -53,6 +53,12 @@ pub enum ClientErrorKind {
     /// A cryptographic primitive failed, or the keys reached their limit
     /// without a key exchange.
     Crypto,
+    /// Something of ours is of a kind this crate does not implement (a
+    /// key that cannot make the signature that is asked for).
+    Unsupported,
+    /// The task that runs the connection was cancelled or panicked (its
+    /// runtime was shut down) before the connection ended.
+    Aborted,
 }
 
 /// An error of the client. Cloneable: when a connection dies both halves
@@ -100,7 +106,9 @@ impl ClientError {
         self.io_kind
     }
 
-    pub(crate) fn with_reason(mut self, reason: DisconnectReason) -> Self {
+    /// The error with `reason` as the reason code of its
+    /// `SSH_MSG_DISCONNECT` ([`Self::reason`]).
+    pub fn with_reason(mut self, reason: DisconnectReason) -> Self {
         self.reason = Some(reason);
         self
     }
@@ -137,10 +145,6 @@ impl fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
-/// The start of the transport's message for a negotiation without a
-/// common algorithm (`transport::negotiate`); a test pins it.
-pub(crate) const NO_COMMON_PREFIX: &str = "no common ";
-
 impl From<TransportError> for ClientError {
     fn from(e: TransportError) -> Self {
         let kind = match e.kind() {
@@ -148,9 +152,7 @@ impl From<TransportError> for ClientError {
             TransportErrorKind::Protocol => ClientErrorKind::Protocol,
             TransportErrorKind::Integrity => ClientErrorKind::Integrity,
             TransportErrorKind::Compression => ClientErrorKind::Compression,
-            TransportErrorKind::KeyExchange if e.message().starts_with(NO_COMMON_PREFIX) => {
-                ClientErrorKind::NoCommonAlgorithm
-            }
+            TransportErrorKind::NoCommonAlgorithm => ClientErrorKind::NoCommonAlgorithm,
             TransportErrorKind::KeyExchange => ClientErrorKind::KeyExchange,
             TransportErrorKind::VersionUnsupported => ClientErrorKind::VersionUnsupported,
             TransportErrorKind::HostKeyRejected => ClientErrorKind::HostKeyRejected,
@@ -196,9 +198,66 @@ impl From<io::Error> for ClientError {
 }
 
 impl From<crate::Error> for ClientError {
-    /// An error of the authentication or channel state machine for one
-    /// of *our* calls (not for a message of the server).
+    /// An error of the authentication or channel state machine, or of a
+    /// key, for one of *our* calls (not for a message of the server:
+    /// those are answered with a disconnect where they are received).
     fn from(e: crate::Error) -> Self {
-        Self::usage(e.message().to_owned())
+        let kind = match e.kind() {
+            // Signing failed inside the library.
+            crate::ErrorKind::Crypto => ClientErrorKind::Crypto,
+            // A key that cannot make the signature that is asked for.
+            crate::ErrorKind::Unsupported => ClientErrorKind::Unsupported,
+            // A call that is not allowed now, or an argument of ours
+            // that is not what it has to be (a key blob that does not
+            // parse, a name that is too long).
+            _ => ClientErrorKind::Usage,
+        };
+        Self::new(kind, e.message().to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: none
+    // Code review 2026-12-22, item J: every error of the crate's own
+    // calls became `Usage`, also a signature that the library could not
+    // make and a key of a kind that cannot sign what is asked for.
+    #[test]
+    fn errors_of_our_own_calls_keep_their_kind() {
+        let kind = |kind| ClientError::from(crate::Error::new(kind, "x")).kind();
+        assert_eq!(kind(crate::ErrorKind::Crypto), ClientErrorKind::Crypto);
+        assert_eq!(
+            kind(crate::ErrorKind::Unsupported),
+            ClientErrorKind::Unsupported
+        );
+        assert_eq!(kind(crate::ErrorKind::InvalidInput), ClientErrorKind::Usage);
+        assert_eq!(kind(crate::ErrorKind::Malformed), ClientErrorKind::Usage);
+    }
+
+    // spec: none
+    // Code review 2026-12-22, item J: "no common algorithm" was told from
+    // other failures of the key exchange by the start of the message. It
+    // is a kind of the transport's error now, and the text decides
+    // nothing.
+    #[test]
+    fn no_common_algorithm_is_told_by_the_kind_not_by_the_text() {
+        let by_text = TransportError::new(
+            TransportErrorKind::KeyExchange,
+            "no common sense in the server's public value",
+        );
+        assert_eq!(
+            ClientError::from(by_text).kind(),
+            ClientErrorKind::KeyExchange
+        );
+        let by_kind = TransportError::new(
+            TransportErrorKind::NoCommonAlgorithm,
+            "the two lists share nothing",
+        );
+        assert_eq!(
+            ClientError::from(by_kind).kind(),
+            ClientErrorKind::NoCommonAlgorithm
+        );
     }
 }

@@ -262,7 +262,11 @@ pub struct Config {
     pub transport: transport::Config,
     /// The window and packet size of the session channel.
     /// `max_send_data` is lowered to what one packet of the transport
-    /// holds.
+    /// holds, and `max_packet` (what we tell the server it may send in
+    /// one message) to what the transport accepts
+    /// ([`transport::Config::max_packet_length`] and
+    /// [`transport::Config::max_inflated_payload`]); with the defaults
+    /// neither changes.
     pub channel: channel::Config,
     /// After this long without a byte from the server the driver sends a
     /// `keepalive@openssh.com` request, and again after each further
@@ -273,7 +277,10 @@ pub struct Config {
     /// whether the [`ChannelReader`] is read or not.
     pub keepalive_interval: Option<Duration>,
     /// The connection ends with [`ClientErrorKind::KeepaliveTimeout`] when
-    /// this many keepalive requests in a row went unanswered.
+    /// this many keepalive requests in a row went unanswered. A value
+    /// above [`channel::MAX_PENDING_KEEPALIVES`] (64) counts as that: the
+    /// channel does not count more requests, and a server that has left
+    /// 64 of them unanswered is not coming back.
     pub keepalive_max: u32,
     /// While more than this many bytes of channel data wait for the
     /// [`ChannelReader`] (each piece counts with [`RECV_ITEM_OVERHEAD`]

@@ -25,7 +25,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// tokio's clock, not `std::time::Instant`: the same thing in a release
+// build, and under a paused test clock the times of first byte that the
+// tests assert are exact instead of margins on a busy machine.
+use tokio::time::Instant;
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};

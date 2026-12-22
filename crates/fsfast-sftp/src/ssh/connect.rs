@@ -11,7 +11,7 @@ use fsfast_ssh::client::{
     self, ChannelReader, ChannelWriter, Client, ClientError, ClientErrorKind, ConnectionHandle,
 };
 use fsfast_ssh::keys::{KeyAlgorithm, PublicKey};
-use fsfast_ssh::transport::{self, Cipher, Mac, NegotiatedAlgorithms};
+use fsfast_ssh::transport::{self, Cipher, DisconnectReason, Mac, NegotiatedAlgorithms};
 
 use super::auth::{self, AuthParams};
 use super::config::{self as sshconf, Context, Tokens};
@@ -439,11 +439,67 @@ fn identification(crate_version: &str) -> String {
     id
 }
 
-/// Map an error of the SSH client to an fsfast error.
+/// The [`Detail::Code`] of an SSH client error's kind: the name of the
+/// [`ClientErrorKind`] (`Disconnected`, `KeepaliveTimeout`, ...).
+pub fn ssh_kind_code(kind: ClientErrorKind) -> String {
+    format!("{kind:?}")
+}
+
+/// The [`Detail::Code`] of an `SSH_MSG_DISCONNECT` reason code: the name
+/// RFC 4253, section 11.1, gives it (`SSH_DISCONNECT_PROTOCOL_ERROR`),
+/// or `SSH_DISCONNECT_<number>` for a code the RFC does not define.
+pub fn ssh_disconnect_code(reason: DisconnectReason) -> String {
+    match reason.name() {
+        Some(name) => format!("SSH_DISCONNECT_{name}"),
+        None => format!("SSH_DISCONNECT_{}", reason.0),
+    }
+}
+
+/// What a server's `SSH_MSG_DISCONNECT` with `reason` is for the caller
+/// (RFC 4253, section 11.1, lists the codes), and whether the same
+/// connection attempt may be made again: `None` leaves that to the kind.
+///
+/// A login that the server has ended must not be retried: the pool would
+/// repeat it, and an OpenSSH server counts every failed login against
+/// the client's address (`PerSourcePenalties`).
+fn disconnect_kind(reason: DisconnectReason) -> (ErrorKind, Option<bool>) {
+    use DisconnectReason as R;
+    match reason {
+        // The server will not talk to this host or this user, or has no
+        // authentication method left for it: the answer is the same the
+        // next time.
+        R::HOST_NOT_ALLOWED_TO_CONNECT
+        | R::AUTH_CANCELLED_BY_USER
+        | R::NO_MORE_AUTH_METHODS_AVAILABLE
+        | R::ILLEGAL_USER_NAME => (ErrorKind::PermissionDenied, Some(false)),
+        // The server says that we, or the bytes between us, broke the
+        // protocol; the kind is not retried.
+        R::PROTOCOL_ERROR | R::KEY_EXCHANGE_FAILED | R::MAC_ERROR | R::COMPRESSION_ERROR => {
+            (ErrorKind::Protocol, None)
+        }
+        // It does not offer the service (ssh-userauth, ssh-connection).
+        R::SERVICE_NOT_AVAILABLE => (ErrorKind::Unsupported, None),
+        // Nothing a second attempt changes.
+        R::PROTOCOL_VERSION_NOT_SUPPORTED | R::HOST_KEY_NOT_VERIFIABLE => {
+            (ErrorKind::ConnectionFailed, Some(false))
+        }
+        // "Slow down": retried with the backoff of a throttled request.
+        R::TOO_MANY_CONNECTIONS => (ErrorKind::Throttled, None),
+        // SSH_DISCONNECT_CONNECTION_LOST, SSH_DISCONNECT_BY_APPLICATION
+        // (a server that is shut down or restarted), the reserved code
+        // and codes the RFC does not define: a lost connection.
+        _ => (ErrorKind::ConnectionFailed, None),
+    }
+}
+
+/// Map an error of the SSH client to an fsfast error. The client's error
+/// kind and, when an `SSH_MSG_DISCONNECT` was received or sent, its
+/// reason code are attached as [`Detail::Code`]s ([`ssh_kind_code`],
+/// [`ssh_disconnect_code`]).
 pub fn map_ssh_error(e: ClientError, what: &str) -> Error {
     use ClientErrorKind as K;
     let msg = format!("{what}: {e}");
-    match e.kind() {
+    let error = match e.kind() {
         K::Io => {
             let io = std::io::Error::from(e.io_kind().unwrap_or(std::io::ErrorKind::Other));
             Error::new(Error::from(io).kind(), msg)
@@ -455,7 +511,46 @@ pub fn map_ssh_error(e: ClientError, what: &str) -> Error {
         K::Protocol | K::Integrity | K::Compression | K::KeyExchange | K::Crypto => {
             Error::new(ErrorKind::Protocol, msg)
         }
+        // A key of ours that cannot make the signature asked for.
+        K::Unsupported => Error::new(ErrorKind::Unsupported, msg),
+        // The server's own goodbye: its reason code decides.
+        K::Disconnected => {
+            let (kind, retryable) = e
+                .reason()
+                .map_or((ErrorKind::ConnectionFailed, None), disconnect_kind);
+            let error = Error::new(kind, msg);
+            match retryable {
+                Some(retryable) => error.with_retryable(retryable),
+                None => error,
+            }
+        }
         _ => Error::new(ErrorKind::ConnectionFailed, msg),
+    };
+    let error = error.with_detail(Detail::Code(ssh_kind_code(e.kind())));
+    match e.reason() {
+        Some(reason) => error.with_detail(Detail::Code(ssh_disconnect_code(reason))),
+        None => error,
+    }
+}
+
+/// [`map_ssh_error`] for an error **during authentication**. One case
+/// is different there: OpenSSH ends a login that has used up
+/// `MaxAuthTries` with `SSH_MSG_DISCONNECT`, reason
+/// `SSH_DISCONNECT_PROTOCOL_ERROR`, "Too many authentication failures"
+/// (`auth.c`, `auth_maxtries_exceeded`); so do its other refusals in
+/// this phase. Before the user is logged in, a server's disconnect with
+/// that reason is therefore a refused login: `PermissionDenied`, not
+/// retried.
+pub fn map_auth_error(e: ClientError, what: &str) -> Error {
+    let refused = e.kind() == ClientErrorKind::Disconnected
+        && e.reason() == Some(DisconnectReason::PROTOCOL_ERROR);
+    let error = map_ssh_error(e, what);
+    if refused {
+        error
+            .with_kind(ErrorKind::PermissionDenied)
+            .with_retryable(false)
+    } else {
+        error
     }
 }
 
@@ -571,6 +666,15 @@ impl SshConnection {
         let verifier = HostKeyVerifier::new(t.policy, known, &t.key_host, t.key_port);
         let mut config = client::Config::new(t.user.clone());
         config.transport = t.transport_config(&verifier.preferred_algorithms());
+        // For the message of a mismatch against a recorded RSA key: the
+        // RSA names with SHA-2 are offered (not all of them are disabled)
+        // and `ssh-rsa` is not, because the option is off.
+        let rsa_sha2_offered = config
+            .transport
+            .host_key
+            .iter()
+            .any(|name| name == "rsa-sha2-512" || name == "rsa-sha2-256");
+        let verifier = verifier.with_ssh_rsa_sha1_off(!t.allow_ssh_rsa_sha1 && rsa_sha2_offered);
         config.channel.initial_window = CHANNEL_WINDOW;
         config.channel.max_packet = MAX_PACKET;
         config.keepalive_interval = t.keepalive;
@@ -1030,6 +1134,135 @@ mod tests {
             String::from_utf8(line).unwrap(),
             format!("SSH-2.0-fsfast_{version}\r\n")
         );
+    }
+
+    fn codes(e: &Error) -> Vec<String> {
+        e.details()
+            .iter()
+            .filter_map(|d| match d {
+                Detail::Code(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn disconnected(reason: DisconnectReason) -> ClientError {
+        ClientError::new(ClientErrorKind::Disconnected, "the server disconnected")
+            .with_reason(reason)
+    }
+
+    // spec: none
+    // Code review 2026-12-22, item L; CLAUDE.md, "attach the native code
+    // as a Detail". The codes of RFC 4253, section 11.1, by what they
+    // mean for a retry: a login that the server ended is a refusal and
+    // is not made again by the pool.
+    #[test]
+    fn a_disconnect_keeps_its_reason_code_and_a_refused_login_is_not_retried() {
+        use DisconnectReason as R;
+        let e = map_ssh_error(disconnected(R::NO_MORE_AUTH_METHODS_AVAILABLE), "login");
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+        assert!(!e.is_retryable());
+        assert_eq!(
+            codes(&e),
+            [
+                "Disconnected",
+                "SSH_DISCONNECT_NO_MORE_AUTH_METHODS_AVAILABLE"
+            ]
+        );
+        for reason in [
+            R::HOST_NOT_ALLOWED_TO_CONNECT,
+            R::AUTH_CANCELLED_BY_USER,
+            R::ILLEGAL_USER_NAME,
+        ] {
+            let e = map_ssh_error(disconnected(reason), "login");
+            assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{reason}");
+            assert!(!e.is_retryable(), "{reason}");
+        }
+        // Not transient either, each for its own reason.
+        for (reason, kind) in [
+            (R::PROTOCOL_ERROR, ErrorKind::Protocol),
+            (R::KEY_EXCHANGE_FAILED, ErrorKind::Protocol),
+            (R::MAC_ERROR, ErrorKind::Protocol),
+            (R::COMPRESSION_ERROR, ErrorKind::Protocol),
+            (R::SERVICE_NOT_AVAILABLE, ErrorKind::Unsupported),
+            (
+                R::PROTOCOL_VERSION_NOT_SUPPORTED,
+                ErrorKind::ConnectionFailed,
+            ),
+            (R::HOST_KEY_NOT_VERIFIABLE, ErrorKind::ConnectionFailed),
+        ] {
+            let e = map_ssh_error(disconnected(reason), "x");
+            assert_eq!(e.kind(), kind, "{reason}");
+            assert!(!e.is_retryable(), "{reason}");
+        }
+        // What may pass: the pool tries again.
+        for (reason, kind) in [
+            (R::CONNECTION_LOST, ErrorKind::ConnectionFailed),
+            (R::BY_APPLICATION, ErrorKind::ConnectionFailed),
+            (R::RESERVED, ErrorKind::ConnectionFailed),
+            (R::TOO_MANY_CONNECTIONS, ErrorKind::Throttled),
+            (DisconnectReason(77), ErrorKind::ConnectionFailed),
+        ] {
+            let e = map_ssh_error(disconnected(reason), "x");
+            assert_eq!(e.kind(), kind, "{reason}");
+            assert!(e.is_retryable(), "{reason}");
+        }
+        // A code the RFC does not name is kept as its number.
+        let e = map_ssh_error(disconnected(DisconnectReason(77)), "x");
+        assert_eq!(codes(&e), ["Disconnected", "SSH_DISCONNECT_77"]);
+    }
+
+    // spec: none
+    // Code review 2026-12-22, item L: every error of the SSH client
+    // carries the client's kind, and the reason code of a disconnect we
+    // sent ourselves.
+    #[test]
+    fn every_ssh_error_carries_the_clients_kind() {
+        let e = map_ssh_error(
+            ClientError::new(ClientErrorKind::KeepaliveTimeout, "silent"),
+            "x",
+        );
+        assert_eq!(e.kind(), ErrorKind::Timeout);
+        assert_eq!(codes(&e), ["KeepaliveTimeout"]);
+        let ours = ClientError::new(ClientErrorKind::Protocol, "bad packet")
+            .with_reason(DisconnectReason::PROTOCOL_ERROR);
+        let e = map_ssh_error(ours, "x");
+        assert_eq!(e.kind(), ErrorKind::Protocol);
+        assert_eq!(codes(&e), ["Protocol", "SSH_DISCONNECT_PROTOCOL_ERROR"]);
+        let e = map_ssh_error(
+            ClientError::new(ClientErrorKind::Unsupported, "this key cannot sign that"),
+            "x",
+        );
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        assert!(!e.is_retryable());
+    }
+
+    // spec: none
+    // Code review 2026-12-22, item L. OpenSSH's sshd ends a login over
+    // MaxAuthTries with SSH_DISCONNECT_PROTOCOL_ERROR, "Too many
+    // authentication failures" (auth.c): during authentication that is a
+    // refused login, and the server's words are in the message.
+    #[test]
+    fn too_many_authentication_failures_is_a_refused_login() {
+        let said = ClientError::new(
+            ClientErrorKind::Disconnected,
+            "the server disconnected: PROTOCOL_ERROR (2): \"Too many authentication failures\"",
+        )
+        .with_reason(DisconnectReason::PROTOCOL_ERROR);
+        let e = map_auth_error(said.clone(), "password authentication to u@h:22");
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+        assert!(!e.is_retryable());
+        assert!(
+            e.to_string().contains("Too many authentication failures"),
+            "{e}"
+        );
+        assert_eq!(codes(&e), ["Disconnected", "SSH_DISCONNECT_PROTOCOL_ERROR"]);
+        // After the login the same code is a protocol error.
+        assert_eq!(map_ssh_error(said, "x").kind(), ErrorKind::Protocol);
+        // A connection lost during the login is still a lost connection.
+        let lost = map_auth_error(disconnected(DisconnectReason::CONNECTION_LOST), "x");
+        assert_eq!(lost.kind(), ErrorKind::ConnectionFailed);
+        assert!(lost.is_retryable());
     }
 
     /// A server that accepts and immediately closes the connection (what a

@@ -535,6 +535,8 @@ pub struct HostKeyVerifier {
     known: KnownHosts,
     host: String,
     port: u16,
+    /// See [`Self::with_ssh_rsa_sha1_off`].
+    ssh_rsa_sha1_off: bool,
 }
 
 impl HostKeyVerifier {
@@ -546,6 +548,48 @@ impl HostKeyVerifier {
             known,
             host: host.to_owned(),
             port,
+            ssh_rsa_sha1_off: false,
+        }
+    }
+
+    /// Tells the verifier that the connection offers the `rsa-sha2-256`
+    /// and `rsa-sha2-512` host key algorithms but not `ssh-rsa` (RSA
+    /// with SHA-1), because `allow_ssh_rsa_sha1` is off. A mismatch
+    /// against a recorded RSA key then says what that can mean: see
+    /// [`Self::ssh_rsa_hint`]. Without this call no such thing is said.
+    pub fn with_ssh_rsa_sha1_off(mut self, off: bool) -> Self {
+        self.ssh_rsa_sha1_off = off;
+        self
+    }
+
+    /// What to add to a mismatch when the host has an RSA key on record
+    /// and presented a key of a type that is not on record at all.
+    ///
+    /// The recorded types are offered first, so `rsa-sha2-512` and
+    /// `rsa-sha2-256` led our list, and a server that has an RSA host
+    /// key and can sign with it under either name would have been
+    /// negotiated to present it. It presented another key, so one of two
+    /// things is true: it has no RSA host key (any more), or it can
+    /// prove its RSA key only as `ssh-rsa`, with SHA-1 (OpenSSH before
+    /// 7.2, some appliances), which we did not offer. The second is not
+    /// an attack, and only the option lets us find out; the message says
+    /// both, and the key is refused either way.
+    ///
+    /// Nothing is added when the presented key is itself RSA or of a
+    /// type that is on record: then a recorded key of that type was
+    /// there to be matched and is not the one presented, which SHA-1
+    /// does not explain.
+    fn ssh_rsa_hint(&self, key: &PublicKey, recorded: &[&'static str]) -> &'static str {
+        let rsa = Algorithm::Rsa.name();
+        let presented = key.algorithm().name();
+        if self.ssh_rsa_sha1_off && recorded.contains(&rsa) && !recorded.contains(&presented) {
+            ". An RSA key is recorded for this host, and the server did not present one \
+             although RSA with SHA-2 (rsa-sha2-512, rsa-sha2-256) was offered first: either it has no RSA \
+             host key any more, or it can sign with it only as ssh-rsa (RSA with SHA-1, e.g. \
+             OpenSSH before 7.2), which is not offered because allow_ssh_rsa_sha1 is off. If \
+             it is such a server, allow_ssh_rsa_sha1=true lets it present the recorded key"
+        } else {
+            ""
         }
     }
 
@@ -590,9 +634,10 @@ impl HostKeyVerifier {
                     format!(
                         "host key verification failed: {name} presented {} key {fp}, which \
                          is none of the keys recorded for it ({}; first at {source}) \
-                         (possible man-in-the-middle attack)",
+                         (possible man-in-the-middle attack){}",
                         key.algorithm().name(),
-                        recorded.join(", ")
+                        recorded.join(", "),
+                        self.ssh_rsa_hint(key, &recorded)
                     ),
                 );
             }
@@ -684,6 +729,69 @@ mod tests {
 
     fn key(b: &str) -> PublicKey {
         PublicKey::from_blob(&B64.decode(b).unwrap()).unwrap()
+    }
+
+    /// Another RSA key than the one of `RSA_LINE` (public half).
+    const RSA2: &str = "AAAAB3NzaC1yc2EAAAADAQABAAABAQC9d8ECT4HjJ1eI6QRP4lKIicYMeHtjtXO8f1yExye6fIx7P8xdEUgD5KDkV8rz0xboMDJDMQGiSU38GJGizrYuW9z/LCPOvlvVYzotDwvuK4eNTzzyJq8z/swilrtLFrEIaIXGqM9viJrOLFQoCqfokoWEvQe7fj9PjNtR6QHffd5bmjwMgaf/SB6QpeEo2nISURMwZJvN25LSsewpkYoftyG+r3PZRIxJuwRoLJoPLY7W5E41Qlss0b1H7BZYzIQ4KzFtyuFSymi7WTRKQbLYR4euKNx9axSjNsCMHmy3uyZICdMTwvBlkPdNbQxhNci/V095z6d3oAcYBOFyHRbR";
+
+    // spec: none
+    // Code review 2026-12-22, item M. With `allow_ssh_rsa_sha1` off, a
+    // server that can prove its RSA host key only with SHA-1 (`ssh-rsa`;
+    // OpenSSH before 7.2) presents another of its keys, and a host that
+    // has only the RSA key on record is refused as a mismatch that looks
+    // like an attack. It is still a mismatch and still refused; the
+    // message now names the other explanation and the option. Not when
+    // SHA-1 cannot be the explanation: a key of a recorded type, or an
+    // RSA key, that is not the recorded one.
+    #[test]
+    fn a_mismatch_against_a_recorded_rsa_key_names_the_sha1_option_when_it_can_explain_it() {
+        let rsa_blob = RSA_LINE.split(' ').nth(1).unwrap();
+        let only_rsa = KnownHosts::parse(&format!("old.test {RSA_LINE}\n"), "kh");
+        let verifier = |kh: &KnownHosts, off: bool| {
+            HostKeyVerifier::new(HostKeyPolicy::Reject, kh.clone(), "old.test", 22)
+                .with_ssh_rsa_sha1_off(off)
+        };
+        // The case: RSA on record, another type presented, the option off.
+        for policy in POLICIES {
+            let v = HostKeyVerifier::new(policy, only_rsa.clone(), "old.test", 22)
+                .with_ssh_rsa_sha1_off(true);
+            let e = v.verify(&key(K1)).unwrap_err();
+            assert_eq!(code(&e).as_deref(), Some("HostKeyMismatch"), "{e}");
+            assert_eq!(e.kind(), ErrorKind::ConnectionFailed);
+            assert!(!e.is_retryable());
+            let text = e.to_string();
+            assert!(text.contains("man-in-the-middle"), "{text}");
+            assert!(text.contains("allow_ssh_rsa_sha1"), "{text}");
+            assert!(text.contains("SHA-1"), "{text}");
+        }
+        // The recorded key itself is accepted as before.
+        verifier(&only_rsa, true).verify(&key(rsa_blob)).unwrap();
+
+        let silent = |e: Error| {
+            assert_eq!(code(&e).as_deref(), Some("HostKeyMismatch"), "{e}");
+            let text = e.to_string();
+            assert!(!text.contains("allow_ssh_rsa_sha1"), "{text}");
+            assert!(!text.contains("SHA-1"), "{text}");
+        };
+        // `ssh-rsa` is offered (the option is on), or nothing is known
+        // about what is offered: SHA-1 is not what kept the key away.
+        silent(verifier(&only_rsa, false).verify(&key(K1)).unwrap_err());
+        silent(
+            HostKeyVerifier::new(HostKeyPolicy::Reject, only_rsa.clone(), "old.test", 22)
+                .verify(&key(K1))
+                .unwrap_err(),
+        );
+        // Another RSA key: the server did present an RSA key.
+        silent(verifier(&only_rsa, true).verify(&key(RSA2)).unwrap_err());
+        // A key of a type that is on record too, and is not that key.
+        let both = KnownHosts::parse(
+            &format!("old.test {RSA_LINE}\nold.test ssh-ed25519 {K1}\n"),
+            "kh",
+        );
+        silent(verifier(&both, true).verify(&key(K2)).unwrap_err());
+        // No RSA key on record.
+        let ed = KnownHosts::parse(&format!("old.test ssh-ed25519 {K1}\n"), "kh");
+        silent(verifier(&ed, true).verify(&key(EC)).unwrap_err());
     }
 
     fn hashed(name: &str, salt: &[u8]) -> String {

@@ -22,9 +22,18 @@ fn bad(what: &str) -> Error {
     Error::new(ErrorKind::Malformed, format!("key file: {what}"))
 }
 
-/// Space and horizontal tab removed from both ends of a line.
+/// The white space of RFC 7468, section 2, that is not a line end (HT, VT,
+/// FF and SP) removed from both ends of a line. `trim_ascii` would leave
+/// VT; OpenSSL and ssh-keygen drop every byte up to SP from the end of a
+/// line, so files with a VT or FF there exist and are read by them.
 fn trim(line: &[u8]) -> &[u8] {
-    line.trim_ascii()
+    let space = |b: &u8| matches!(*b, b'\t' | 0x0b | 0x0c | b' ');
+    let start = line.iter().position(|b| !space(b)).unwrap_or(line.len());
+    let end = line
+        .iter()
+        .rposition(|b| !space(b))
+        .map_or(start, |i| i + 1);
+    line.get(start..end).unwrap_or_default()
 }
 
 /// The label of a boundary line `-----<kind> <label>-----`.
@@ -33,6 +42,37 @@ fn boundary<'a>(line: &'a [u8], kind: &[u8]) -> Option<&'a [u8]> {
         .strip_prefix(kind)?
         .strip_prefix(b" ")?
         .strip_suffix(b"-----")
+}
+
+/// The label of the one kind of block that may stand in front of a private
+/// key block: `openssl ecparam -genkey` writes the curve's parameters there.
+const EC_PARAMETERS: &str = "EC PARAMETERS";
+
+/// Reads the private key block of `text`: the first framed block, after
+/// any number of `EC PARAMETERS` blocks.
+///
+/// A parameters block must be well formed (ssh-keygen refuses the file
+/// otherwise) but what it holds is not looked at: an EC key block names its
+/// curve itself, and neither OpenSSL nor ssh-keygen compares the two. A
+/// block of any other kind is returned as it is, so that the caller names
+/// its label in the error: only parameters are skipped. The number of
+/// blocks is bounded by the length of the file, which the caller limits.
+pub(crate) fn parse_key(text: &[u8]) -> Result<Block> {
+    let mut lines = lines(text);
+    let mut skipped = false;
+    loop {
+        let block = match read_block(&mut lines, text.len()) {
+            Ok(block) => block,
+            Err(Missing::Begin) if skipped => {
+                return Err(bad("an EC PARAMETERS block and no private key block"));
+            }
+            Err(missing) => return Err(missing.into()),
+        };
+        if block.label != EC_PARAMETERS {
+            return Ok(block);
+        }
+        skipped = true;
+    }
 }
 
 /// Reads the first framed block of `text`.
@@ -46,27 +86,62 @@ fn boundary<'a>(line: &'a [u8], kind: &[u8]) -> Option<&'a [u8]> {
 /// which is secret in a private key file, goes to a decoder that does not
 /// branch on it.
 pub(crate) fn parse(text: &[u8]) -> Result<Block> {
-    // Splitting at both CR and LF makes an empty line out of CRLF; empty
-    // lines are skipped everywhere.
-    let mut lines = text
-        .split(|b| *b == b'\n' || *b == b'\r')
+    read_block(&mut lines(text), text.len()).map_err(Error::from)
+}
+
+/// The lines of a file without the white space around them; empty lines
+/// are left out. Splitting at both CR and LF makes an empty line out of
+/// CRLF.
+fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|b| *b == b'\n' || *b == b'\r')
         .map(trim)
-        .filter(|line| !line.is_empty());
+        .filter(|line| !line.is_empty())
+}
+
+/// Why no block was read: there is none (left), or one is not well formed.
+enum Missing {
+    Begin,
+    Bad(Error),
+}
+
+impl From<Missing> for Error {
+    fn from(missing: Missing) -> Self {
+        match missing {
+            Missing::Begin => bad("no -----BEGIN line"),
+            Missing::Bad(err) => err,
+        }
+    }
+}
+
+impl From<Error> for Missing {
+    fn from(err: Error) -> Self {
+        Self::Bad(err)
+    }
+}
+
+/// Reads the next framed block from `lines`, leaving the lines after its
+/// END line. `file_len` is the length of the whole file.
+fn read_block<'a>(
+    lines: &mut impl Iterator<Item = &'a [u8]>,
+    file_len: usize,
+) -> std::result::Result<Block, Missing> {
     let label = lines
         .by_ref()
         .find_map(|line| boundary(line, b"BEGIN"))
-        .ok_or_else(|| bad("no -----BEGIN line"))?;
+        .ok_or(Missing::Begin)?;
     let label = std::str::from_utf8(label)
         .map_err(|_| bad("a label that is not text"))?
         .to_owned();
     let mut headers = Vec::new();
-    let mut encoded = Zeroizing::new(Vec::with_capacity(text.len()));
+    // The file's length is a bound for one block's text, so the buffer,
+    // which holds secret text, never grows and leaves no copy behind.
+    let mut encoded = Zeroizing::new(Vec::with_capacity(file_len));
     let mut ended = false;
     for line in lines {
         if line.starts_with(b"-----") {
             // The label is public, so it is compared directly.
             if boundary(line, b"END") != Some(label.as_bytes()) {
-                return Err(bad("the -----END line does not match the -----BEGIN line"));
+                return Err(bad("the -----END line does not match the -----BEGIN line").into());
             }
             ended = true;
             break;
@@ -75,7 +150,7 @@ pub(crate) fn parse(text: &[u8]) -> Result<Block> {
         // base64 alphabet does not have.
         if let Some(colon) = line.iter().position(|b| *b == b':') {
             if !encoded.is_empty() {
-                return Err(bad("a header field after the base64 text"));
+                return Err(bad("a header field after the base64 text").into());
             }
             let (name, value) = line.split_at_checked(colon).unwrap_or((line, b""));
             let value = value.strip_prefix(b":").unwrap_or(value);
@@ -90,10 +165,10 @@ pub(crate) fn parse(text: &[u8]) -> Result<Block> {
         }
     }
     if !ended {
-        return Err(bad("no -----END line"));
+        return Err(bad("no -----END line").into());
     }
     if encoded.is_empty() {
-        return Err(bad("no data between the -----BEGIN and -----END lines"));
+        return Err(bad("no data between the -----BEGIN and -----END lines").into());
     }
     let data = base64::decode(&encoded)?;
     Ok(Block {
@@ -196,6 +271,32 @@ mod tests {
         }
         let text = "\n\n  -----BEGIN A-----  \n\n \tZm9v \n\nYmFy\t\n-----END A-----";
         assert_eq!(block(text).data.as_slice(), b"foobar");
+    }
+
+    // spec: RFC7468:3:4
+    // RFC 7468, 3: white space after a line is ignored; which bytes those
+    // are is said in section 2 (the row RFC7468:2:5): "whitespace means HT (0x09), VT (0x0B), FF (0x0C), SP
+    // (0x20), CR (0x0D), and LF (0x0A)". Each of the four that do not end a
+    // line is ignored at both ends of a line (section 3, Figure 2:
+    // "W = WSP / CR / LF / %x0B / %x0C"). OpenSSL 4.1.1 and ssh-keygen
+    // 10.6p1 read a key file with a VT or FF after every line. No other
+    // control character is white space.
+    #[test]
+    fn white_space_is_what_rfc_7468_says() {
+        for space in ["\t", "\x0b", "\x0c", " ", " \x0b\t\x0c"] {
+            let text = format!(
+                "{space}-----BEGIN A-----{space}\n{space}Zm9v{space}\n{space}YmFy{space}\n{space}-----END A-----{space}\n"
+            );
+            assert_eq!(block(&text).data.as_slice(), b"foobar", "{space:?}");
+            assert_eq!(trim(format!("{space}{space}").as_bytes()), b"", "{space:?}");
+        }
+        for other in ["\x00", "\x08", "\x1f", "\x7f", "\u{a0}"] {
+            refused(&format!(
+                "-----BEGIN A-----\nZm9v{other}\nYmFy\n-----END A-----\n"
+            ));
+            assert_eq!(trim(other.as_bytes()), other.as_bytes());
+        }
+        assert_eq!(trim(b" a b \t"), b"a b");
     }
 
     // spec: RFC7468:3:3 RFC7468:3:5 RFC4648:3.3:1

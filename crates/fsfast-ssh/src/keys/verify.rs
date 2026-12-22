@@ -13,7 +13,7 @@ use aws_lc_rs::signature::{
     RSA_PKCS1_2048_8192_SHA512, RsaPublicKeyComponents, UnparsedPublicKey,
 };
 
-use super::{KeyAlgorithm, MAX_RSA_MODULUS_BITS, PublicKey};
+use super::{Curve, KeyAlgorithm, MAX_RSA_MODULUS_BITS, PublicKey};
 use crate::wire::Reader;
 use crate::{Error, ErrorKind, Result};
 
@@ -140,12 +140,12 @@ pub fn verify(key: &PublicKey, algorithm: &str, data: &[u8], signature: &[u8]) -
             // as long as the field.
             k.string()?;
             let point = k.string()?;
-            let (parameters, field_len): (&signature::EcdsaVerificationAlgorithm, usize) =
-                match needs {
-                    KeyAlgorithm::EcdsaP256 => (&ECDSA_P256_SHA256_FIXED, 32),
-                    KeyAlgorithm::EcdsaP384 => (&ECDSA_P384_SHA384_FIXED, 48),
-                    _ => (&ECDSA_P521_SHA512_FIXED, 66),
-                };
+            let (parameters, curve): (&signature::EcdsaVerificationAlgorithm, Curve) = match needs {
+                KeyAlgorithm::EcdsaP256 => (&ECDSA_P256_SHA256_FIXED, Curve::P256),
+                KeyAlgorithm::EcdsaP384 => (&ECDSA_P384_SHA384_FIXED, Curve::P384),
+                _ => (&ECDSA_P521_SHA512_FIXED, Curve::P521),
+            };
+            let field_len = curve.field_len();
             let mut numbers = Reader::new(blob);
             let r = numbers.mpint()?;
             let s = numbers.mpint()?;

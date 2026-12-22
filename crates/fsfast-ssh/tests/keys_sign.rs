@@ -79,13 +79,18 @@ fn ed25519_signatures_equal_openssls() {
 // ssh-keygen signed with (OpenSSH format, where we compute the two CRT
 // exponents ourselves; PKCS#1; PKCS#8; encrypted ones) our rsa-sha2-512
 // blob equals ssh-keygen's, and for pem_rsa_2048 both algorithms equal
-// what `openssl dgst -sign` wrote.
+// what `openssl dgst -sign` wrote. The same against openssl for the keys
+// with p < q and with e = 3 (UNUSUAL_RSA), which are also among those
+// ssh-keygen signed with.
 #[test]
 fn rsa_signatures_equal_ssh_keygens() {
     let data = sshsig_signed_data();
     let names = with_sshsig(|a| a == KeyAlgorithm::Rsa);
     assert!(names.contains(&"openssh_rsa_2048") && names.contains(&"openssh_rsa_3072"));
     assert!(names.contains(&"openssh_rsa_2048_enc") && names.contains(&"pkcs8_rsa_2048_enc"));
+    for name in UNUSUAL_RSA {
+        assert!(names.contains(name), "{name}");
+    }
     for name in names {
         let key = load(name);
         let theirs = sshsig(name);
@@ -94,16 +99,53 @@ fn rsa_signatures_equal_ssh_keygens() {
         assert_eq!(ours, theirs.signature, "{name}");
     }
     let message = keys_common::data("message.txt");
-    let key = load("pem_rsa_2048");
-    for algorithm in ["rsa-sha2-256", "rsa-sha2-512"] {
-        let expected = keys_common::data(&format!("pem_rsa_2048.{algorithm}.sig"));
-        let blob = key.sign(algorithm, &message).unwrap();
-        let mut r = Reader::new(&blob);
-        assert_eq!(r.string().unwrap(), algorithm.as_bytes());
-        let s = r.string().unwrap();
-        assert_eq!(s.len(), 256);
-        assert_eq!(s, expected, "{algorithm}");
-        assert!(r.is_empty());
+    for name in ["pem_rsa_2048"].iter().chain(UNUSUAL_RSA) {
+        let key = load(name);
+        for algorithm in ["rsa-sha2-256", "rsa-sha2-512"] {
+            let expected = keys_common::data(&format!("{name}.{algorithm}.sig"));
+            let blob = key.sign(algorithm, &message).unwrap();
+            let mut r = Reader::new(&blob);
+            assert_eq!(r.string().unwrap(), algorithm.as_bytes());
+            let s = r.string().unwrap();
+            assert_eq!(s.len(), 256);
+            assert_eq!(s, expected, "{name}: {algorithm}");
+            assert!(r.is_empty());
+        }
+    }
+}
+
+// spec: none
+// What the test keys of UNUSUAL_RSA are, read from the files by the test
+// helpers: openssl and ssh-keygen write p > q and e = 65537, and every
+// other RSA test key is like that; these are the ones that are not. (RFC
+// 8017, 3.2, asks for neither.) Without this the signature tests above and
+// below could lose the two cases unnoticed when the keys are made anew.
+#[test]
+fn the_unusual_rsa_keys_are_what_their_names_say() {
+    let exponent = |name: &str| {
+        let (key, _) = public(name);
+        let mut r = Reader::new(key.blob());
+        r.string().unwrap();
+        r.mpint().unwrap().to_vec()
+    };
+    let larger_first = |name: &str| {
+        let (p, q) = rsa_primes(name);
+        assert_ne!(p, q, "{name}");
+        (p.len(), p.as_slice()) > (q.len(), q.as_slice())
+    };
+    for name in ["pem_rsa_2048", "openssh_rsa_2048", "openssl_pkcs8_rsa_2048"] {
+        assert!(larger_first(name), "{name}");
+        assert_eq!(exponent(name), [1, 0, 1], "{name}");
+    }
+    for name in ["pem_rsa_2048_p_lt_q", "openssh_rsa_2048_p_lt_q"] {
+        assert!(!larger_first(name), "{name}");
+        assert_eq!(exponent(name), [1, 0, 1], "{name}");
+        // The same key pair as the key it was made from.
+        assert_eq!(public(name).0, public("pem_rsa_2048").0, "{name}");
+    }
+    for name in ["openssl_pkcs8_rsa_2048_e3", "openssh_rsa_2048_e3"] {
+        assert!(larger_first(name), "{name}");
+        assert_eq!(exponent(name), [3], "{name}");
     }
 }
 
@@ -178,7 +220,8 @@ fn every_test_key_signs() {
 // deterministic, so our own RSA code must give exactly the bytes `openssl
 // dgst -sha1 -sign` wrote for the same key and message: keys of 2048, 3072
 // and 4096 bits, read from PKCS#1 and from OpenSSH files (for which dP and
-// dQ are computed by us). A second message is checked by aws-lc's
+// dQ are computed by us), and keys with p < q (m1 - m2 is then reduced
+// modulo the smaller number) and with e = 3 (UNUSUAL_RSA). A second message is checked by aws-lc's
 // verifier (keys::verify), which shares nothing with the signing code.
 #[test]
 fn ssh_rsa_sha1_signatures_equal_openssls() {
@@ -188,6 +231,10 @@ fn ssh_rsa_sha1_signatures_equal_openssls() {
         ("openssh_rsa_2048", 2048),
         ("openssh_rsa_3072", 3072),
         ("openssh_rsa_4096", 4096),
+        ("pem_rsa_2048_p_lt_q", 2048),
+        ("openssh_rsa_2048_p_lt_q", 2048),
+        ("openssl_pkcs8_rsa_2048_e3", 2048),
+        ("openssh_rsa_2048_e3", 2048),
     ] {
         let key = load(name);
         let expected = keys_common::data(&format!("{name}.ssh-rsa.sig"));
@@ -252,7 +299,13 @@ fn ssh_rsa_sha1_signatures_verify_with_openssl() {
     let message = b"a message that openssl did not sign\n";
     std::fs::write(dir.join("message"), message).unwrap();
     let mut verified = 0;
-    for name in ["openssh_rsa_2048", "openssh_rsa_3072", "openssh_rsa_4096"] {
+    for name in [
+        "openssh_rsa_2048",
+        "openssh_rsa_3072",
+        "openssh_rsa_4096",
+        "openssh_rsa_2048_p_lt_q",
+        "openssh_rsa_2048_e3",
+    ] {
         let public = Command::new("ssh-keygen")
             .args(["-e", "-m", "PKCS8", "-f"])
             .arg(keys_common::dir().join(format!("{name}.pub")))

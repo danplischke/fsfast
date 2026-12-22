@@ -289,6 +289,111 @@ fn pkcs8_fields_are_checked() {
     assert_eq!(kind_of(&file(&unknown), None), ErrorKind::Malformed);
 }
 
+/// A PKCS#8 file made of `fields` with the version set to 2 and this
+/// `[1] publicKey` (a BIT STRING without unused bits) at the end.
+fn pkcs8_v2(fields: &[Vec<u8>], public_key: &[u8]) -> Vec<u8> {
+    let mut fields = fields.to_vec();
+    fields[0] = tlv(INTEGER, &[1]);
+    fields.push(tlv(0x81, &[&[0][..], public_key].concat()));
+    armor("PRIVATE KEY", &seq(&fields))
+}
+
+/// The point of an ECDSA test key, from its `.pub` file.
+fn point_of(name: &str) -> Vec<u8> {
+    let (key, _) = public(name);
+    let mut r = Reader::new(key.blob());
+    r.string().unwrap();
+    r.string().unwrap();
+    r.string().unwrap().to_vec()
+}
+
+// spec: RFC5958:2:10
+// RFC 5958, 2: "publicKey is OPTIONAL. When present, it contains the
+// public key encoded in a BIT STRING." For RSA and EC keys the private key
+// structure holds the public key as well, so a version 2 file says it
+// twice; the two must agree, as for Ed25519. The forms read are
+// RSAPublicKey (RFC 8017, A.1.1) and the uncompressed point; anything else
+// in the field is refused, not passed over. (OpenSSL 4.1.1 ignores the
+// field for these two key types, also when it is three arbitrary bytes;
+// LibreSSL 3.3.6 refuses every version 2 file. Tried with `openssl pkey`
+// and `ssh-keygen -y` on the files this test builds.)
+#[test]
+fn pkcs8_public_key_must_be_the_private_keys() {
+    let fields = |name: &str| der_parts(&der_items(&unarmor(&data(name)).1)[0].1);
+
+    // RSA: SEQUENCE { n, e } of the key, taken from RSAPrivateKey.
+    let name = "openssl_pkcs8_rsa_2048";
+    let rsa = fields(name);
+    let private = der_parts(&der_items(&der_items(&rsa[2])[0].1)[0].1);
+    let (n, e) = (private[1].clone(), private[2].clone());
+    let key = PrivateKey::from_bytes(&pkcs8_v2(&rsa, &seq(&[n.clone(), e.clone()])), None).unwrap();
+    assert_eq!(key.public_key(), &public(name).0);
+    let mut other_n = n.clone();
+    *other_n.last_mut().unwrap() ^= 2;
+    let other_e = tlv(INTEGER, &[3]);
+    let cases = [
+        ("another modulus", seq(&[other_n, e.clone()])),
+        ("another exponent", seq(&[n.clone(), other_e])),
+        (
+            "the numbers in the other order",
+            seq(&[e.clone(), n.clone()]),
+        ),
+        ("a third number", seq(&[n.clone(), e.clone(), e.clone()])),
+        (
+            "bytes after the structure",
+            [seq(&[n.clone(), e.clone()]), vec![0]].concat(),
+        ),
+        ("not a structure", vec![1, 2, 3]),
+        ("nothing", vec![]),
+    ];
+    for (what, public_key) in cases {
+        let file = pkcs8_v2(&rsa, &public_key);
+        assert_eq!(kind_of(&file, None), ErrorKind::Malformed, "RSA: {what}");
+    }
+
+    // EC with the point inside ECPrivateKey as well.
+    let name = "openssl_pkcs8_ecdsa_p256";
+    let ec = fields(name);
+    let point = point_of(name);
+    let other_point = point_of("openssl_sec1_p256_with_params");
+    assert_ne!(point, other_point);
+    let key = PrivateKey::from_bytes(&pkcs8_v2(&ec, &point), None).unwrap();
+    assert_eq!(key.public_key(), &public(name).0);
+    // EC without it (a SEC1 file without [1], wrapped): the field of the
+    // wrapper is then the only copy and must be the scalar's point.
+    let bare_name = "openssl_sec1_p256_no_public";
+    let bare = vec![
+        tlv(INTEGER, &[0]),
+        ec[1].clone(),
+        tlv(OCTET_STRING, &unarmor(&data(bare_name)).1),
+    ];
+    let bare_point = point_of(bare_name);
+    assert_ne!(bare_point, other_point);
+    let key = PrivateKey::from_bytes(&armor("PRIVATE KEY", &seq(&bare)), None).unwrap();
+    assert_eq!(key.public_key(), &public(bare_name).0);
+    let key = PrivateKey::from_bytes(&pkcs8_v2(&bare, &bare_point), None).unwrap();
+    assert_eq!(key.public_key(), &public(bare_name).0);
+    for (which, fields, point) in [("with", &ec, &point), ("without", &bare, &bare_point)] {
+        let mut compressed = point[..33].to_vec();
+        compressed[0] = 2 | (point[64] & 1);
+        let cases = [
+            ("another key's point", other_point.clone()),
+            ("the compressed point", compressed),
+            ("a shorter point", point[..64].to_vec()),
+            ("not a point", vec![1, 2, 3]),
+            ("nothing", vec![]),
+        ];
+        for (what, public_key) in cases {
+            let file = pkcs8_v2(fields, &public_key);
+            assert_eq!(
+                kind_of(&file, None),
+                ErrorKind::Malformed,
+                "EC {which} an inner point: {what}"
+            );
+        }
+    }
+}
+
 const ENCRYPTED_PKCS8: &[(&str, KeyAlgorithm)] = &[
     ("pkcs8_rsa_2048_enc", KeyAlgorithm::Rsa),
     ("pkcs8_ecdsa_p256_enc", KeyAlgorithm::EcdsaP256),
@@ -773,13 +878,112 @@ fn the_label_selects_the_parser() {
 
 // spec: RFC7468:2:15
 // RFC 7468, 2: a file may hold several blocks. We read the first (a key
-// file followed by its certificate is common).
+// file followed by its certificate is common); the one kind of block that
+// may come before it is EC PARAMETERS (the next test). A block of another
+// kind in front is not skipped: the file is Unsupported and the message
+// names that block's label, not the key's. (OpenSSL and ssh-keygen search
+// for the first private key block and would read such a file.)
 #[test]
 fn only_the_first_block_is_read() {
     let mut file = data("openssl_pkcs8_ed25519");
     file.extend_from_slice(&data("pem_rsa_2048"));
     let key = PrivateKey::from_bytes(&file, None).unwrap();
     assert_eq!(key.public_key(), &public("openssl_pkcs8_ed25519").0);
+
+    let (_, der) = unarmor(&data("pem_rsa_2048"));
+    for label in [
+        "CERTIFICATE",
+        "DSA PARAMETERS",
+        "EC PARAMETER",
+        "PUBLIC KEY",
+    ] {
+        let mut file = armor(label, &der);
+        file.extend_from_slice(&data("openssl_sec1_p384"));
+        assert_eq!(kind_of(&file, None), ErrorKind::Unsupported, "{label}");
+        assert!(message_of(&file, None).contains(&format!("{label:?}")));
+    }
+}
+
+/// DER of the OBJECT IDENTIFIER secp384r1: what `openssl ecparam -name
+/// secp384r1` puts in its EC PARAMETERS block.
+const SECP384R1_PARAMETERS: &[u8] = &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
+
+// spec: none
+// What `openssl ecparam -name <curve> -genkey` writes (without -noout): an
+// EC PARAMETERS block, then the EC PRIVATE KEY block. `ssh-keygen -y` reads
+// such a file, as did russh, so we do: the public key is the one in the
+// `.pub` file ssh-keygen wrote. The parameters block is passed over and
+// not interpreted, as OpenSSL 4.1.1 and ssh-keygen (OpenSSH 10.6p1 with
+// LibreSSL 3.3.6) do: both read a P-256 key that follows parameters naming
+// secp384r1 (tried with `ssh-keygen -y` and `openssl ec -pubout`; the key
+// block names its own curve). It must be a well-formed block all the same:
+// ssh-keygen answers "invalid format" when its base64 text is not.
+#[test]
+fn ec_parameters_blocks_before_the_key_are_skipped() {
+    for (name, algorithm) in [
+        ("openssl_sec1_p256_with_params", KeyAlgorithm::EcdsaP256),
+        ("openssl_sec1_p384_with_params", KeyAlgorithm::EcdsaP384),
+        ("openssl_sec1_p521_with_params", KeyAlgorithm::EcdsaP521),
+    ] {
+        // What the file is.
+        let file = text(name);
+        assert!(
+            file.starts_with("-----BEGIN EC PARAMETERS-----\n"),
+            "{name}"
+        );
+        assert!(file.contains("-----BEGIN EC PRIVATE KEY-----\n"), "{name}");
+        check(name, algorithm);
+        // The same with CRLF line ends and with an empty line between the
+        // blocks.
+        let crlf = file.replace('\n', "\r\n");
+        let key = PrivateKey::from_bytes(crlf.as_bytes(), None).unwrap();
+        assert_eq!(key.public_key(), &public(name).0, "{name}");
+        let spaced = file.replace("-----BEGIN EC PRIVATE", "\n-----BEGIN EC PRIVATE");
+        let key = PrivateKey::from_bytes(spaced.as_bytes(), None).unwrap();
+        assert_eq!(key.public_key(), &public(name).0, "{name}");
+    }
+
+    // Parameters of another curve than the key's: the key's count.
+    let mut other_curve = armor("EC PARAMETERS", SECP384R1_PARAMETERS);
+    other_curve.extend_from_slice(&data("pem_ecdsa_p256"));
+    let key = PrivateKey::from_bytes(&other_curve, None).unwrap();
+    assert_eq!(key.public_key(), &public("pem_ecdsa_p256").0);
+
+    // In front of an encrypted key, and more than once.
+    let mut twice = armor("EC PARAMETERS", SECP384R1_PARAMETERS);
+    twice.extend_from_slice(&armor("EC PARAMETERS", SECP384R1_PARAMETERS));
+    twice.extend_from_slice(&data("openssl_legacy_ecdsa_p521_aes256"));
+    let key = PrivateKey::from_bytes(&twice, Some(PASSPHRASE)).unwrap();
+    assert_eq!(
+        key.public_key(),
+        &public("openssl_legacy_ecdsa_p521_aes256").0
+    );
+    assert_eq!(kind_of(&twice, None), ErrorKind::PassphraseRequired);
+
+    // The first key block after the parameters is the one read.
+    let mut two_keys = data("openssl_sec1_p256_with_params");
+    two_keys.extend_from_slice(&data("pem_rsa_2048"));
+    let key = PrivateKey::from_bytes(&two_keys, None).unwrap();
+    assert_eq!(key.public_key(), &public("openssl_sec1_p256_with_params").0);
+
+    // Parameters and no key; a parameters block that is not well formed.
+    let alone = armor("EC PARAMETERS", SECP384R1_PARAMETERS);
+    assert_eq!(kind_of(&alone, None), ErrorKind::Malformed);
+    assert!(message_of(&alone, None).contains("EC PARAMETERS"));
+    let key_block = text("pem_ecdsa_p256");
+    for bad in [
+        "-----BEGIN EC PARAMETERS-----\n!!!!\n-----END EC PARAMETERS-----\n",
+        "-----BEGIN EC PARAMETERS-----\nBgUrgQQAIg==\n-----END EC PRIVATE KEY-----\n",
+        "-----BEGIN EC PARAMETERS-----\n-----END EC PARAMETERS-----\n",
+        "-----BEGIN EC PARAMETERS-----\nBgUrgQQAIg==\n",
+    ] {
+        let file = format!("{bad}{key_block}");
+        assert_eq!(
+            kind_of(file.as_bytes(), None),
+            ErrorKind::Malformed,
+            "{bad}"
+        );
+    }
 }
 
 // spec: none

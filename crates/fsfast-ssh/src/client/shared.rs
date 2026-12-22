@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::Waker;
 
+use tokio::sync::Notify;
+
 use super::driver::Incoming;
 use super::error::ClientError;
 use crate::transport::NegotiatedAlgorithms;
@@ -24,8 +26,6 @@ pub(super) struct State {
     pub reader_waker: Option<Waker>,
     /// The driver, waiting for room in the queue or a request below.
     pub driver_waker: Option<Waker>,
-    /// Tasks waiting for the connection to end.
-    pub done_wakers: Vec<Waker>,
     /// The queue is above `recv_queue_bytes`: the driver sends no window
     /// adjustment until the reader has taken it down to half of that.
     pub window_held: bool,
@@ -70,6 +70,10 @@ pub struct BufferPeaks {
 
 pub(super) struct Shared {
     state: Mutex<State>,
+    /// Wakes the tasks that wait for the connection to end. A waiter
+    /// that is dropped takes itself off the list, so waiting again and
+    /// again (a `select!` loop) holds nothing.
+    pub done: Notify,
     /// The driver's part of [`BufferPeaks`]; atomics, so that noting them
     /// once per turn of the driver takes no lock.
     output_peak: AtomicUsize,
@@ -109,7 +113,6 @@ impl Shared {
                 queue_len_peak: 0,
                 reader_waker: None,
                 driver_waker: None,
-                done_wakers: Vec::new(),
                 window_held: false,
                 driver_stalled: false,
                 reader_gone: false,
@@ -121,6 +124,7 @@ impl Shared {
                 kex_count,
                 exit_status: None,
             }),
+            done: Notify::new(),
             output_peak: AtomicUsize::new(0),
             output_capacity_peak: AtomicUsize::new(0),
             held_peak: AtomicUsize::new(0),
@@ -204,22 +208,26 @@ impl Shared {
 
     /// Marks the connection as ended and wakes everyone.
     pub fn finish(&self, error: Option<ClientError>) {
-        let (reader, done) = {
+        let reader = {
             let mut state = self.lock();
             state.finished = true;
             state.error = error;
             state.driver_waker = None;
-            (
-                state.reader_waker.take(),
-                std::mem::take(&mut state.done_wakers),
-            )
+            state.reader_waker.take()
         };
         if let Some(waker) = reader {
             waker.wake();
         }
-        for waker in done {
-            waker.wake();
+        self.done.notify_waiters();
+    }
+
+    /// [`Self::finish`] with `error`, unless the connection has ended
+    /// already.
+    pub fn finish_if_unfinished(&self, error: ClientError) {
+        if self.lock().finished {
+            return;
         }
+        self.finish(Some(error));
     }
 
     /// The error a sender gets once the driver has gone.

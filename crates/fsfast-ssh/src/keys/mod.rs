@@ -469,9 +469,12 @@ impl PrivateKey {
     ///
     /// An encrypted file without a passphrase is `PassphraseRequired`; a
     /// passphrase that does not decrypt it is `WrongPassphrase`. A
-    /// passphrase given for an unencrypted file is ignored. A file that
-    /// asks for something we do not have (a cipher, a key type, a PuTTY
-    /// file) is `Unsupported` and the message names it.
+    /// passphrase given for an unencrypted file is ignored. The key is the
+    /// first block of the file; only `EC PARAMETERS` blocks, which
+    /// `openssl ecparam -genkey` writes in front of an EC key, are passed
+    /// over on the way to it. A file that asks for something we do not
+    /// have (a cipher, a key type, a PuTTY file) is `Unsupported` and the
+    /// message names it.
     pub fn from_bytes(file: &[u8], passphrase: Option<&[u8]>) -> Result<Self> {
         check_file_len(file)?;
         if file.trim_ascii_start().starts_with(b"PuTTY-User-Key-File-") {
@@ -480,7 +483,7 @@ impl PrivateKey {
                 "PuTTY key files (.ppk) are not supported; convert the key with `puttygen key.ppk -O private-openssh-new`",
             ));
         }
-        let block = pem::parse(file)?;
+        let block = pem::parse_key(file)?;
         let (material, comment) = match block.label.as_str() {
             "OPENSSH PRIVATE KEY" => {
                 no_headers(&block)?;

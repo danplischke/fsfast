@@ -7,7 +7,7 @@
 //!
 //! # What is secret and what is public
 //!
-//! * [`mod_exp`] and [`Modulus::pow`]: the **modulus is public**; the base,
+//! * [`Modulus::pow`]: the **modulus is public**; the base,
 //!   the exponent and the result are secret. Everything derived from the
 //!   modulus alone (its limb count, its bit length, `-1/n mod 2^64`,
 //!   `R mod n`, `R^2 mod n`) is public and may be computed in variable
@@ -717,7 +717,8 @@ impl Modulus {
     }
 
     /// Whether the modulus was given as no bytes; never true, as that is
-    /// refused.
+    /// refused. Here because clippy asks for it next to a public `len`
+    /// (`len_without_is_empty`).
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -1074,9 +1075,10 @@ struct CombTable {
 /// each of the 32 bit positions from the top, one squaring and one
 /// multiplication per table by the entry that the four bits at that
 /// position of its four words select. For a 512-bit exponent that is four
-/// tables, 31 squarings and 127 multiplications, against 525 squarings
-/// and 117 multiplications of [`Modulus::pow`] or 512 squarings of
-/// [`Modulus::pow_public_base`]: a third of the time.
+/// tables, 31 squarings and 128 multiplications (32 positions times four
+/// tables; the first multiplies 1 and is done like the others), against 525
+/// squarings and 117 multiplications of [`Modulus::pow`] or 512 squarings
+/// of [`Modulus::pow_public_base`]: a third of the time.
 ///
 /// The price is the tables. Each has 16 numbers as long as the modulus (4
 /// KiB for a 2048-bit modulus, 16 KiB for 8192 bits) and takes 128
@@ -1236,6 +1238,12 @@ impl FixedBase {
 /// This is [`Modulus::new`] and [`Modulus::pow`], which says how it is
 /// computed and what it costs; keep the [`Modulus`] when there is more
 /// than one power to take.
+// Not part of the documented API: the crate itself always keeps a
+// `Modulus`. It stays public for the callers that want one power of
+// arbitrary operands in one call: the tests against Python and the
+// reference (tests/bignum_vectors.rs, bignum_proptest.rs, perf_vectors.rs,
+// dh_timing.rs) and the fuzz targets (fuzz/targets/src/ssh.rs).
+#[doc(hidden)]
 pub fn mod_exp(base: &[u8], exponent: &[u8], modulus: &[u8]) -> Result<Vec<u8>> {
     check_len(base.len(), "the base is longer than 2048 bytes")?;
     check_len(exponent.len(), "the exponent is longer than 2048 bytes")?;

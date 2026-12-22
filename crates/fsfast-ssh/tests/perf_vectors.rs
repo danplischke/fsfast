@@ -15,7 +15,7 @@
 
 use fsfast_ssh::ErrorKind;
 use fsfast_ssh::bignum::{FixedBase, MAX_OPERAND_BYTES, Modulus, mod_exp, reduce_mod_minus_one};
-use fsfast_ssh::kex::{HashAlg, KeyDeriver, KeyUse, MAX_DERIVED_KEY_LEN, derive_key};
+use fsfast_ssh::kex::{HashAlg, KeyDeriver, KeyUse, MAX_DERIVED_KEY_LEN};
 
 fn unhex(field: &str) -> Vec<u8> {
     if field == "-" {
@@ -293,9 +293,8 @@ fn the_long_division_matches_python_in_every_case_of_the_estimate() {
 // RFC 4253, 7.2, computed with Python's hashlib: K1 = HASH(K || H || X ||
 // session_id), K2 = HASH(K || H || K1), K3 = HASH(K || H || K1 || K2), the
 // key the first bytes of K1 || K2 || K3 ... KeyDeriver continues every
-// hash from one that has absorbed K || H, and derive_key takes that hash
-// itself when one digest is enough; both must give what hashing the whole
-// input gives, for keys below, at and above one and two digests and at
+// hash from one that has absorbed K || H; it must give what hashing the
+// whole input gives, for keys below, at and above one and two digests and at
 // the longest key, with a K that ends inside a block and one that spans
 // several.
 #[test]
@@ -334,15 +333,13 @@ fn keys_from_a_kept_hash_state_match_hashlib() {
         let kept = &deriver.as_ref().unwrap().1;
         let got = kept.derive(key_use, &session, len).unwrap();
         assert_eq!(got.as_bytes(), expected, "KeyDeriver, {letter}, {len}");
-        let got = derive_key(hash, &k, &h, key_use, &session, len).unwrap();
-        assert_eq!(got.as_bytes(), expected, "derive_key, {letter}, {len}");
         count += 1;
     }
     assert_eq!(count, 192);
 }
 
 // spec: none
-// Our own limit, as derive_key has it: a derived key has 1 to
+// Our own limit: a derived key has 1 to
 // MAX_DERIVED_KEY_LEN (256) bytes.
 #[test]
 fn a_key_deriver_refuses_lengths_outside_the_limit() {

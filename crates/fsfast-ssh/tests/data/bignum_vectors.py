@@ -20,6 +20,15 @@ def be(n, length=None):
 def odd(bits):
     return rng.getrandbits(bits) | (1 << (bits - 1)) | 1
 
+# Limb counts between the ones above: the boundary cases stop at 5 limbs
+# (257 bits) and the sizes of the groups are multiples of 8 limbs. A loop
+# that handles limbs in blocks, or a carry that only shows with an odd
+# number of them, is first seen here. Appended to each list, so that the
+# lines before them stay as they were.
+LIMBS = (6, 7, 9, 10, 11, 12, 13, 14, 15)
+def ones(limbs): return (1 << (64 * limbs)) - 1
+def top(limbs): return 1 << (64 * limbs - 1)
+
 def modexp():
     out = []
     def case(label, b, e, m):
@@ -68,6 +77,22 @@ def modexp():
     m = odd(16384)
     case("limit-16384", be(rng.getrandbits(16384), 2048), be(rng.getrandbits(128)), be(m))
     case("limit-16384-fullmask", b"\xff" * 2048, b"\0" * 14 + be(65537), b"\xff" * 2048)
+    for limbs in LIMBS:
+        bits = 64 * limbs
+        for _ in range(3):
+            m = odd(bits)
+            for b in (rng.getrandbits(bits), m - 1, ones(limbs), rng.getrandbits(2 * bits + 7)):
+                case("limbs-%d" % limbs, be(b), be(rng.getrandbits(bits)), be(m))
+        m = ones(limbs)
+        for b in (m - 1, m - 2, rng.getrandbits(bits), 2):
+            case("limbs-%d-allones" % limbs, be(b), be(rng.getrandbits(bits)), be(m))
+            case("limbs-%d-allones" % limbs, be(b), be(ones(limbs)), be(m))
+        m = top(limbs) + 1
+        for b in (m - 1, ones(limbs), rng.getrandbits(bits)):
+            case("limbs-%d-topbit" % limbs, be(b), be(ones(limbs)), be(m))
+        # One bit in the top limb: as few bits as this many limbs can hold.
+        m = odd(bits - 63)
+        case("limbs-%d-lowtop" % limbs, be(ones(limbs)), be(rng.getrandbits(bits)), be(m))
     return out
 
 def reduce():
@@ -93,6 +118,21 @@ def reduce():
     p = odd(8192)
     case("limit", be(rng.getrandbits(16384), 2048), be(p))
     case("limit-both", be(rng.getrandbits(16384), 2048), be(odd(16384)))
+    for limbs in LIMBS:
+        bits = 64 * limbs
+        for _ in range(2):
+            p = odd(bits)
+            case("limbs-%d" % limbs, be(rng.getrandbits(2 * bits)), be(p))
+            case("limbs-%d" % limbs, be(ones(2 * limbs)), be(p))
+            case("limbs-%d" % limbs, be(ones(limbs)), be(p))
+            case("limbs-%d" % limbs, be((p - 1) * (rng.getrandbits(bits) + 1) - 1), be(p))
+        # prime - 1 = ff..fe and 80..00: a divisor of all ones but the last
+        # bit, and one that is a single bit.
+        for p in (ones(limbs), top(limbs) + 1):
+            case("limbs-%d-extreme" % limbs, be(ones(2 * limbs)), be(p))
+            case("limbs-%d-extreme" % limbs, be(ones(limbs)), be(p))
+            case("limbs-%d-extreme" % limbs, be(rng.getrandbits(2 * bits)), be(p))
+        case("limbs-%d-lowtop" % limbs, be(ones(2 * limbs)), be(odd(bits - 63)))
     return out
 
 def arith():
@@ -129,6 +169,21 @@ def arith():
                 case("extreme-%d" % limbs, be(a), be(m - 1), be(m))
     m = odd(16384)
     case("limit-16384", be(rng.getrandbits(16384), 2048), be(rng.getrandbits(16384), 2048), be(m))
+    for limbs in LIMBS:
+        bits = 64 * limbs
+        for _ in range(2):
+            m = odd(bits)
+            for a in (rng.getrandbits(bits) % m, m - 1, ones(limbs), rng.getrandbits(2 * bits + 3)):
+                case("limbs-%d" % limbs, be(a), be(rng.getrandbits(bits)), be(m))
+                case("limbs-%d" % limbs, be(a), be(ones(limbs)), be(m))
+        m = ones(limbs)
+        for a in (m - 1, m - 2, 2, top(limbs), rng.getrandbits(bits)):
+            case("limbs-%d-allones" % limbs, be(a), be(m - 1), be(m))
+        m = top(limbs) + 1
+        for a in (m - 1, ones(limbs), rng.getrandbits(bits)):
+            case("limbs-%d-topbit" % limbs, be(a), be(ones(limbs)), be(m))
+        m = odd(bits - 63)
+        case("limbs-%d-lowtop" % limbs, be(ones(limbs)), be(ones(limbs)), be(m))
     return out
 
 HEADERS = {"modexp": "label base exponent modulus pow(base,exponent,modulus)", "reduce": "label value prime value%(prime-1)",

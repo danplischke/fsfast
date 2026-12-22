@@ -178,6 +178,25 @@ proptest! {
     }
 
     // spec: none
+    // The same reference for primes of up to 121 bytes (15 limbs and a
+    // byte), so that every limb count from 1 to 16 is drawn, with values of
+    // up to twice that.
+    #[test]
+    fn reduce_mod_minus_one_agrees_with_the_reference_up_to_16_limbs(
+        value in operand(242),
+        prime in operand(121).prop_filter("prime above 1", |p| {
+            p.iter().rev().skip(1).any(|b| *b != 0) || p.last().is_some_and(|b| *b > 1)
+        }),
+    ) {
+        let width = prime.len() * 8 + 1;
+        let mut one = vec![false; width];
+        one[0] = true;
+        let m = sub(&to_bits(&prime, width), &one);
+        let expected = to_bytes(&reduce(&to_bits(&value, value.len() * 8), &m), prime.len());
+        prop_assert_eq!(reduce_mod_minus_one(&value, &prime).unwrap(), expected);
+    }
+
+    // spec: none
     // Integer order by the reference comparison on bits.
     #[test]
     fn comparisons_agree_with_the_schoolbook_reference(a in operand(20), b in operand(20)) {
@@ -188,5 +207,27 @@ proptest! {
         one[0] = true;
         let inside = less(&one, &x) && less(&one, &y) && less(&x, &sub(&y, &one));
         prop_assert_eq!(bool::from(ct_in_open_interval(&a, &b)), inside);
+    }
+}
+
+proptest! {
+    // The reference multiplies bit by bit: a case with a 960-bit modulus
+    // costs about a hundred times one with 264 bits, so there are fewer
+    // cases and the exponent is short.
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    // spec: none
+    // The schoolbook reference for odd moduli of 34 to 121 bytes: 5 to 16
+    // limbs, the counts the test above does not reach (the known answers
+    // of bignum_vectors.rs cover 6, 7 and 9 to 15 limbs with long
+    // exponents).
+    #[test]
+    fn mod_exp_agrees_with_the_schoolbook_reference_up_to_16_limbs(
+        base in operand(130),
+        exponent in operand(2),
+        modulus in odd_modulus(121).prop_filter("more than 33 bytes", |m| m.len() > 33),
+    ) {
+        let got = mod_exp(&base, &exponent, &modulus).unwrap();
+        prop_assert_eq!(got, reference_mod_exp(&base, &exponent, &modulus));
     }
 }

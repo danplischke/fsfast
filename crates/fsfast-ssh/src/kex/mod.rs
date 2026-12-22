@@ -5,7 +5,7 @@
 //! two messages of the exchanges whose values are `string`s
 //! ([`encode_init`], [`Reply`]), the exchange hash over those values
 //! ([`exchange_hash`]) and the key derivation of RFC 4253, section 7.2
-//! ([`derive_key`]).
+//! ([`KeyDeriver`]).
 //!
 //! What is secret here: the shared secret K ([`SharedSecret`]), every key
 //! derived from it and, by RFC 4253 section 8 ("The exchange hash SHOULD be
@@ -38,7 +38,7 @@ pub const SSH_MSG_KEX_INIT_STRING: u8 = 30;
 /// `SSH_MSG_KEX_HYBRID_REPLY`, both number 31.
 pub const SSH_MSG_KEX_REPLY_STRING: u8 = 31;
 
-/// The longest key [`derive_key`] produces. The longest key an SSH cipher
+/// The longest key [`KeyDeriver::derive`] produces. The longest key an SSH cipher
 /// or MAC of today takes is 64 bytes (chacha20-poly1305, hmac-sha2-512);
 /// the limit leaves room and keeps a wrong length from turning into a long
 /// loop of hashes.
@@ -491,52 +491,6 @@ impl KeyUse {
     }
 }
 
-/// The key derivation of RFC 4253, section 7.2:
-///
-/// ```text
-/// K1 = HASH(K || H || X || session_id)
-/// K2 = HASH(K || H || K1)
-/// K3 = HASH(K || H || K1 || K2)
-/// key = K1 || K2 || K3 || ...   (the first `len` bytes)
-/// ```
-///
-/// `k` is K already encoded as its method says ([`SharedSecret::encoded`]:
-/// an `mpint`, or a `string` for the hybrid), `h` the exchange hash of
-/// this key exchange, `session_id` the exchange hash of the first one,
-/// without a length. `len` is 1 to [`MAX_DERIVED_KEY_LEN`].
-///
-/// The time taken depends on the lengths only.
-///
-/// A connection derives six keys from one K and H: [`KeyDeriver`] hashes
-/// `K || H` once for all of them.
-pub fn derive_key(
-    hash: HashAlg,
-    k: &[u8],
-    h: &[u8],
-    key_use: KeyUse,
-    session_id: &[u8],
-    len: usize,
-) -> Result<Secret> {
-    check_key_len(len)?;
-    let mut start = hash.hasher();
-    start.update(k);
-    start.update(h);
-    // One digest is enough for most keys; then nothing is copied.
-    if len > hash.output_len() {
-        let first = start.clone();
-        Ok(finish_key(
-            hash,
-            first,
-            Some(&start),
-            key_use,
-            session_id,
-            len,
-        ))
-    } else {
-        Ok(finish_key(hash, start, None, key_use, session_id, len))
-    }
-}
-
 fn check_key_len(len: usize) -> Result<()> {
     if len == 0 || len > MAX_DERIVED_KEY_LEN {
         return Err(Error::new(
@@ -547,42 +501,20 @@ fn check_key_len(len: usize) -> Result<()> {
     Ok(())
 }
 
-/// K1 from `first`, a hash that has absorbed `K || H`, and K2, K3, ...
-/// from copies of `prefix`, a hash in the same state. `prefix` may be
-/// left out when one digest covers `len`.
-fn finish_key(
-    hash: HashAlg,
-    mut first: Hasher,
-    prefix: Option<&Hasher>,
-    key_use: KeyUse,
-    session_id: &[u8],
-    len: usize,
-) -> Secret {
-    // Room for whole digests, so the vector never moves while it grows;
-    // what lies past `len` is wiped with the rest when the key is dropped.
-    let digest = hash.output_len();
-    let mut key = Vec::with_capacity(len.div_ceil(digest).saturating_mul(digest));
-    first.update(&[key_use.letter()]);
-    first.update(session_id);
-    first.finish_into(&mut key);
-    if let Some(prefix) = prefix {
-        while key.len() < len {
-            let mut next = prefix.clone();
-            next.update(&key);
-            next.finish_into(&mut key);
-        }
-    }
-    key.truncate(len);
-    Secret::new(key)
-}
-
-/// The key derivation of RFC 4253, section 7.2, for one K and H: what
-/// [`derive_key`] computes, for the six keys of a key exchange.
+/// The key derivation of RFC 4253, section 7.2, for one K and H:
+///
+/// ```text
+/// K1 = HASH(K || H || X || session_id)
+/// K2 = HASH(K || H || K1)
+/// K3 = HASH(K || H || K1 || K2)
+/// key = K1 || K2 || K3 || ...   (the first `len` bytes)
+/// ```
 ///
 /// Every hash of the derivation starts with `K || H`. This value holds the
 /// hash after those bytes and every key continues from a copy, so they are
 /// compressed once and not once per hash: with SHA-256 and a K of 32 bytes
-/// that is one block of two for each key of up to 32 bytes.
+/// that is one block of two for each key of up to 32 bytes. A connection
+/// derives six keys from one K and H.
 ///
 /// Secret: the state has absorbed K. It is wiped on drop, as every copy
 /// made from it is.
@@ -593,8 +525,9 @@ pub struct KeyDeriver {
 }
 
 impl KeyDeriver {
-    /// For `k`, K as its method encoded it ([`SharedSecret::encoded`]),
-    /// and `h`, the exchange hash of this key exchange.
+    /// For `k`, K as its method encoded it ([`SharedSecret::encoded`]: an
+    /// `mpint`, or a `string` for the hybrid), and `h`, the exchange hash
+    /// of this key exchange.
     pub fn new(hash: HashAlg, k: &[u8], h: &[u8]) -> Self {
         let mut prefix = hash.hasher();
         prefix.update(k);
@@ -608,14 +541,21 @@ impl KeyDeriver {
     /// lengths only.
     pub fn derive(&self, key_use: KeyUse, session_id: &[u8], len: usize) -> Result<Secret> {
         check_key_len(len)?;
-        let first = self.prefix.clone();
-        Ok(finish_key(
-            self.hash,
-            first,
-            Some(&self.prefix),
-            key_use,
-            session_id,
-            len,
-        ))
+        // Room for whole digests, so the vector never moves while it
+        // grows; what lies past `len` is wiped with the rest when the key
+        // is dropped.
+        let digest = self.hash.output_len();
+        let mut key = Vec::with_capacity(len.div_ceil(digest).saturating_mul(digest));
+        let mut first = self.prefix.clone();
+        first.update(&[key_use.letter()]);
+        first.update(session_id);
+        first.finish_into(&mut key);
+        while key.len() < len {
+            let mut next = self.prefix.clone();
+            next.update(&key);
+            next.finish_into(&mut key);
+        }
+        key.truncate(len);
+        Ok(Secret::new(key))
     }
 }

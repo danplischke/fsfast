@@ -361,8 +361,15 @@ fn nothing_restarts_authentication_after_success() {
     assert!(auth.request_password(b"pw").is_err());
     assert!(auth.request_none().is_err());
     assert!(auth.service_request().is_err());
-    // A connection protocol message is not ours to take.
-    assert!(auth.receive(&[80]).is_err());
+    // A connection protocol message is not ours to take: the driver that
+    // hands us one gets an error, and the login it has is not undone by
+    // it. Neither by an empty payload.
+    for misrouted in [&[80][..], &[94, 0, 0, 0, 0], &[6], &[21], &[]] {
+        assert!(auth.receive(misrouted).is_err(), "{misrouted:?}");
+        assert!(auth.is_authenticated(), "{misrouted:?}");
+        // And the machine still works as before.
+        assert_eq!(auth.receive(&banner(b"late")).unwrap(), Event::Ignored);
+    }
 }
 
 // spec: RFC4252:5.1:13 RFC4252:5:7
@@ -636,6 +643,80 @@ fn the_key_query_and_its_answer() {
         let mut auth = ready("publickey");
         auth.query_publickey("ecdsa-sha2-nistp256", BLOB).unwrap();
         assert_eq!(kind(auth.receive(&bad)), ErrorKind::Malformed);
+    }
+}
+
+// spec: RFC4252:7:18 RFC4252:7:19
+// RFC 4252, 7: the answer holds the "public key algorithm name from the
+// request" and the "public key blob from the request". Servers exist that
+// answer an "rsa-sha2-512" query with the key's type, "ssh-rsa". OpenSSH's
+// client (sshconnect2.c, input_userauth_pk_ok, V_10_0_P2) takes that: it
+// asks that the name be one of the type of the key in the blob
+// (sshkey_type_from_name gives KEY_RSA for all three RSA names) and that
+// the blob be a key it offered, and then signs with the algorithm of its
+// own choice. So do we: the blob must be the query's byte for byte, the
+// name may be any of the three RSA names when the query's is one, and what
+// is signed afterwards names the algorithm we asked for, never the
+// answer's.
+#[test]
+fn a_pk_ok_may_name_another_rsa_algorithm_for_the_same_key() {
+    const RSA: [&str; 3] = ["ssh-rsa", "rsa-sha2-256", "rsa-sha2-512"];
+    for asked in ["rsa-sha2-256", "rsa-sha2-512"] {
+        for answered in RSA {
+            let mut auth = ready("publickey");
+            auth.query_publickey(asked, BLOB).unwrap();
+            assert_eq!(
+                auth.receive(&two_strings_60(answered.as_bytes(), BLOB))
+                    .unwrap(),
+                Event::PublicKeyOk,
+                "{asked} answered with {answered}"
+            );
+            // The machine holds no algorithm from the answer: the request
+            // that follows is the one the caller builds, and without the
+            // option ssh-rsa cannot even be asked for.
+            let request = auth.signature_request(asked, BLOB).unwrap();
+            assert_eq!(request.algorithm(), asked);
+            assert_eq!(
+                auth.signature_request("ssh-rsa", BLOB).unwrap_err().kind(),
+                ErrorKind::Unsupported
+            );
+        }
+    }
+    // With SHA-1 signatures allowed, a query for ssh-rsa answered with a
+    // SHA-2 name is the same case.
+    let mut auth = ready("publickey");
+    auth.set_allow_ssh_rsa_sha1(true);
+    auth.query_publickey("ssh-rsa", BLOB).unwrap();
+    assert_eq!(
+        auth.receive(&two_strings_60(b"rsa-sha2-256", BLOB))
+            .unwrap(),
+        Event::PublicKeyOk
+    );
+
+    // Still a mismatch: another blob under any RSA name, a name of another
+    // key type for an RSA query, an RSA name for a query of another type,
+    // and names that only look alike.
+    let mut other_blob = BLOB.to_vec();
+    other_blob[0] ^= 1;
+    let mismatches: [(&str, &[u8], &[u8]); 8] = [
+        ("rsa-sha2-512", b"ssh-rsa", &other_blob),
+        ("rsa-sha2-512", b"rsa-sha2-512", &other_blob),
+        ("rsa-sha2-512", b"ssh-ed25519", BLOB),
+        ("rsa-sha2-512", b"ssh-rsa-cert-v01@openssh.com", BLOB),
+        ("rsa-sha2-512", b"rsa-sha2-384", BLOB),
+        ("rsa-sha2-512", b"SSH-RSA", BLOB),
+        ("ssh-ed25519", b"ssh-rsa", BLOB),
+        ("ecdsa-sha2-nistp256", b"rsa-sha2-256", BLOB),
+    ];
+    for (asked, answered, blob) in mismatches {
+        let mut auth = ready("publickey");
+        auth.query_publickey(asked, BLOB).unwrap();
+        assert_eq!(
+            auth.receive(&two_strings_60(answered, blob)).unwrap(),
+            Event::PublicKeyOkMismatch,
+            "{asked} answered with {:?}",
+            String::from_utf8_lossy(answered)
+        );
     }
 }
 

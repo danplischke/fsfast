@@ -89,6 +89,45 @@ fn mod_exp_matches_python_for_extreme_limbs() {
     );
 }
 
+/// The limb counts of the "limbs-" vectors: between the boundary cases (up
+/// to 5 limbs) and the sizes of the groups (multiples of 8 limbs).
+const LIMBS: [usize; 9] = [6, 7, 9, 10, 11, 12, 13, 14, 15];
+
+// spec: none
+// Python's pow(b, e, m): moduli of 6, 7 and 9 to 15 limbs of 64 bits, the
+// counts that are neither small nor a multiple of 8, where a loop working
+// on blocks of limbs has a remainder. For each: random moduli with the
+// base random, m-1, all ones and twice as long; the modulus all ones with
+// the exponent all ones; the modulus 2^(64n-1)+1; and a modulus with one
+// bit in its top limb.
+#[test]
+fn mod_exp_matches_python_for_6_7_and_9_to_15_limbs() {
+    for limbs in LIMBS {
+        let prefix = format!("limbs-{limbs}-");
+        let plain = format!("limbs-{limbs}");
+        assert_eq!(
+            run_modexp(|label| label == plain || label.starts_with(&prefix)),
+            3 * 4 + 4 * 2 + 3 + 1,
+            "{limbs} limbs"
+        );
+    }
+    // The vectors are of the lengths they are said to be, and the all-ones
+    // operands are there.
+    let mut all_ones = 0;
+    for row in rows(include_str!("data/bignum_modexp.txt")) {
+        let Some(rest) = row[0].strip_prefix("limbs-") else {
+            continue;
+        };
+        let limbs: usize = rest.split('-').next().unwrap().parse().unwrap();
+        let modulus = unhex(row[3]);
+        assert_eq!(modulus.len().div_ceil(8), limbs, "{}", row[0]);
+        all_ones += usize::from(modulus.iter().all(|b| *b == 0xff))
+            + usize::from(unhex(row[1]) == vec![0xff; 8 * limbs])
+            + usize::from(unhex(row[2]) == vec![0xff; 8 * limbs]);
+    }
+    assert!(all_ones >= LIMBS.len() * (8 + 3 + 4 + 3), "{all_ones}");
+}
+
 // spec: none
 // Python's pow(b, e, m): 2048-bit moduli, the size of group 14.
 #[test]
@@ -157,7 +196,10 @@ fn mod_exp_refuses_even_and_tiny_moduli() {
 // spec: none
 // Python's %: value mod (prime - 1) for moduli of 1 to 16384 bits, values
 // below, at and above the modulus, multiples of it, and leading zero bytes
-// in either operand.
+// in either operand; and primes of 6, 7 and 9 to 15 limbs (random, all
+// ones, 2^(64n-1)+1, one bit in the top limb) with values that are random,
+// all ones at the prime's length and at twice that, and one below a
+// multiple of the modulus.
 #[test]
 fn reduce_mod_minus_one_matches_python() {
     let mut count = 0;
@@ -171,7 +213,19 @@ fn reduce_mod_minus_one_matches_python() {
         assert_eq!(got, unhex(expected), "{label}: value {value}");
         count += 1;
     }
-    assert_eq!(count, 11 * 13 + 10 * 9 + 2);
+    assert_eq!(
+        count,
+        11 * 13 + 10 * 9 + 2 + LIMBS.len() * (2 * 4 + 2 * 3 + 1)
+    );
+    for limbs in LIMBS {
+        let prefix = format!("limbs-{limbs}-");
+        let plain = format!("limbs-{limbs}");
+        let lengths: Vec<usize> = rows(include_str!("data/bignum_reduce.txt"))
+            .filter(|row| row[0] == plain || row[0].starts_with(&prefix))
+            .map(|row| unhex(row[2]).len().div_ceil(8))
+            .collect();
+        assert_eq!(lengths, vec![limbs; 15], "{limbs} limbs");
+    }
 }
 
 // spec: none
@@ -265,7 +319,9 @@ fn ct_in_open_interval_is_the_definition() {
 // Python's a * b % m, (a + b) % m, (a - b) % m, a % m and pow(a, -1, m)
 // (or its ValueError where a and m share a factor): moduli from one byte to
 // 4096 bits and the 16384-bit limit, operands 0, 1, m-1, m, m+1, longer
-// than m, empty and with leading zero bytes. These are the steps of an RSA
+// than m, empty and with leading zero bytes; and moduli of 6, 7 and 9 to 15
+// limbs (random, all ones, 2^(64n-1)+1, one bit in the top limb) with
+// operands that are random, m-1 and all ones. These are the steps of an RSA
 // signature with the Chinese remainder theorem and blinding
 // (keys::rsa_sha1).
 #[test]
@@ -300,7 +356,16 @@ fn modular_arithmetic_and_inverse_match_python() {
         }
         count += 1;
     }
-    assert_eq!(count, 1002);
+    assert_eq!(count, 1002 + LIMBS.len() * (2 * 4 * 2 + 5 + 3 + 1));
+    for limbs in LIMBS {
+        let prefix = format!("limbs-{limbs}-");
+        let plain = format!("limbs-{limbs}");
+        let lengths: Vec<usize> = rows(include_str!("data/bignum_arith.txt"))
+            .filter(|row| row[0] == plain || row[0].starts_with(&prefix))
+            .map(|row| unhex(row[3]).len().div_ceil(8))
+            .collect();
+        assert_eq!(lengths, vec![limbs; 25], "{limbs} limbs");
+    }
     assert!(without_inverse > 300, "{without_inverse}");
 }
 

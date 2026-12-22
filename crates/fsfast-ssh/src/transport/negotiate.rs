@@ -10,7 +10,7 @@ use crate::wire::{Reader, put_string};
 
 use super::codec::{Cipher, Mac};
 use super::error::{
-    TransportError, TransportErrorKind, TransportResult, kex_failed, printable, protocol,
+    TransportError, TransportErrorKind, TransportResult, no_common_algorithm, printable, protocol,
 };
 use super::msg;
 
@@ -359,7 +359,7 @@ fn first_common<T: Copy>(
         .find(|item| theirs.contains(name(*item)))
         .ok_or_else(|| {
             let mine: Vec<&str> = ours.iter().map(|item| name(*item)).collect();
-            kex_failed(format!(
+            no_common_algorithm(format!(
                 "no common {what} algorithm: we offer {}, the server offers {}",
                 mine.join(","),
                 theirs.describe()
@@ -389,7 +389,7 @@ pub(crate) fn negotiate(
             if server.host_key.contains(SSH_RSA_SHA1)
                 && !preferences.host_key.contains(&SSH_RSA_SHA1)
             {
-                kex_failed(format!(
+                no_common_algorithm(format!(
                     "{}; the server's ssh-rsa host key signatures (RSA with SHA-1, weak) are \
                      accepted only with the option allow_ssh_rsa_sha1",
                     e.message()

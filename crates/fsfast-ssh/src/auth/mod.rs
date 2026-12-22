@@ -101,11 +101,16 @@ pub enum Event<'a> {
         /// The request was right and more authentication is required.
         partial_success: bool,
     },
-    /// `SSH_MSG_USERAUTH_PK_OK` that repeats the algorithm and the key of
-    /// the query: the server would accept a signature of this key.
+    /// `SSH_MSG_USERAUTH_PK_OK` that repeats the key of the query and
+    /// names its algorithm, or, for an RSA key, any of `ssh-rsa`,
+    /// `rsa-sha2-256` and `rsa-sha2-512` (some servers answer with the
+    /// key's type; OpenSSH's client accepts that): the server would accept
+    /// a signature of this key. Sign with the algorithm of the query, not
+    /// with a name from the answer; the machine does not keep that name.
     PublicKeyOk,
-    /// `SSH_MSG_USERAUTH_PK_OK` that names another algorithm or key than
-    /// the query: treat the key as not accepted (and log it).
+    /// `SSH_MSG_USERAUTH_PK_OK` that names another key than the query, or
+    /// an algorithm of another key type: treat the key as not accepted
+    /// (and log it).
     PublicKeyOkMismatch,
     /// `SSH_MSG_USERAUTH_PASSWD_CHANGEREQ`: the password has expired. We
     /// never change a password; the password attempt has ended and another
@@ -272,6 +277,17 @@ impl std::fmt::Debug for Authenticator {
             .field("banners", &self.banners)
             .field("info_rounds", &self.info_rounds)
             .finish()
+    }
+}
+
+/// The key type that a public key algorithm name of a PK_OK belongs to:
+/// the three RSA signature algorithms share one (RFC 8332, section 3: the
+/// rsa-sha2 algorithms use the key format of ssh-rsa); every other name
+/// stands for itself. Names and blobs of a query are public.
+fn key_type_of(algorithm: &[u8]) -> &[u8] {
+    match algorithm {
+        b"rsa-sha2-256" | b"rsa-sha2-512" => b"ssh-rsa",
+        other => other,
     }
 }
 
@@ -688,6 +704,11 @@ impl Authenticator {
 
     /// Consumes one received payload (it starts with the message number).
     ///
+    /// An error before [`Event::Success`] ends authentication: every later
+    /// call is an error. After it, an error (a message that is not an
+    /// authentication message) changes nothing:
+    /// [`Self::is_authenticated`] stays true.
+    ///
     /// Give it `SSH_MSG_SERVICE_ACCEPT` (6) and every message from 50 to
     /// 79 until [`Event::Success`]; transport messages (`SSH_MSG_EXT_INFO`
     /// included) stay below. Any other number is an error here: RFC 4252,
@@ -699,8 +720,12 @@ impl Authenticator {
                 "authentication already failed on a protocol error",
             ));
         }
+        // A machine that is done stays done: a message that is not ours
+        // (the driver handed us one of the connection protocol) is the
+        // driver's error to deal with and does not take the login back.
+        let done = self.state == State::Done;
         let result = self.dispatch(payload);
-        if result.is_err() {
+        if result.is_err() && !done {
             self.state = State::Failed;
         }
         result
@@ -814,7 +839,14 @@ impl Authenticator {
                 let got_algorithm = r.string()?;
                 let got_blob = r.string()?;
                 finish(r, "SSH_MSG_USERAUTH_PK_OK")?;
-                let same = got_algorithm == algorithm.as_bytes() && got_blob == blob.as_slice();
+                // The blob must be the query's. The name may be another
+                // name of the same key type: servers answer an rsa-sha2
+                // query with "ssh-rsa", and OpenSSH's client asks only for
+                // that much (input_userauth_pk_ok in sshconnect2.c). The
+                // answer's name is not kept: the signature is made with
+                // the algorithm the caller asked for.
+                let same = key_type_of(got_algorithm) == key_type_of(algorithm.as_bytes())
+                    && got_blob == blob.as_slice();
                 self.state = State::Ready;
                 Ok(if same {
                     Event::PublicKeyOk

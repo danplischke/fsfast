@@ -122,6 +122,9 @@ impl Drop for Agent {
     }
 }
 
+/// `None` (a skip) only when `ssh-agent` is not installed; an agent that
+/// is started and does not create its socket fails the test (code review
+/// 2026-12-22, item C).
 fn start_agent(dir: &Path) -> Option<Agent> {
     let sock = dir.join("agent.sock");
     let child = Command::new("ssh-agent")
@@ -130,16 +133,23 @@ fn start_agent(dir: &Path) -> Option<Agent> {
         .arg(&sock)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .spawn();
+    let child = match child {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => panic!("cannot run ssh-agent: {e}"),
+    };
     let agent = Agent(child, sock.clone());
-    for _ in 0..100 {
-        if sock.exists() {
-            return Some(agent);
-        }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !sock.exists() {
+        assert!(
+            std::time::Instant::now() <= deadline,
+            "ssh-agent did not create {} in 10 s",
+            sock.display()
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
-    None
+    Some(agent)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

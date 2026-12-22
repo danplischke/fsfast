@@ -3,8 +3,8 @@
 //! and stops again: servers that have nothing but `ssh-rsa` (RSA with
 //! SHA-1) for the user's RSA key, or for their own host key, as OpenSSH
 //! before 7.2 and some appliances do. Skipped with a message where
-//! `/usr/sbin/sshd` or `ssh-keygen` is missing or the server does not
-//! start.
+//! `/usr/sbin/sshd` or `ssh-keygen` is not installed; a server that is
+//! installed and does not start fails the test.
 #![cfg(unix)]
 
 use std::net::TcpListener;
@@ -29,62 +29,96 @@ impl Drop for Sshd {
     }
 }
 
+/// Makes a key pair. `false` (a skip) only when `ssh-keygen` is not
+/// installed; a key that it does not make fails the test.
 fn keygen(path: &Path, key_type: &str) -> bool {
-    Command::new("ssh-keygen")
+    let status = Command::new("ssh-keygen")
         .args(["-q", "-N", "", "-t", key_type, "-b", "2048", "-f"])
         .arg(path)
-        .status()
-        .is_ok_and(|s| s.success())
+        .status();
+    match status {
+        Ok(status) => {
+            assert!(status.success(), "ssh-keygen -t {key_type} failed");
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => panic!("cannot run ssh-keygen: {e}"),
+    }
 }
 
 /// A server with the host key `host_key` that lets `user_key.pub` log in;
 /// `extra` are further lines of its configuration.
-fn start(dir: &Path, name: &str, host_key: &Path, user_key: &Path, extra: &str) -> Option<Sshd> {
+///
+/// As `Sshd::start` in `fsfast-ssh/tests/transport_common` (code review
+/// 2026-12-22, item C): the port is free when we ask and is not ours
+/// until sshd binds it, and the two tests of this file start their
+/// servers at the same time, so two servers can be given the same port.
+/// The loser exits ("Address already in use") while a TCP connection to
+/// the port still succeeds, against the other test's server. So
+/// readiness is this server's own log line, and a server that exits is
+/// started again on another port. A server that does not start at all
+/// fails the test: `setup` has skipped where there is no sshd.
+fn start(dir: &Path, name: &str, host_key: &Path, user_key: &Path, extra: &str) -> Sshd {
     let authorized = dir.join(format!("authorized_{name}"));
-    std::fs::copy(user_key.with_extension("pub"), &authorized).ok()?;
-    let port = TcpListener::bind("127.0.0.1:0")
-        .ok()?
-        .local_addr()
-        .ok()?
-        .port();
-    let config = dir.join(format!("sshd_config_{name}"));
-    std::fs::write(
-        &config,
-        format!(
-            "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nPidFile {}\nUsePAM no\n\
-             StrictModes no\nAuthorizedKeysFile {}\nPubkeyAuthentication yes\n\
-             PasswordAuthentication no\nKbdInteractiveAuthentication no\nLogLevel ERROR\n\
-             MaxStartups 100\nSubsystem sftp internal-sftp\n{extra}",
-            host_key.display(),
-            dir.join(format!("pid_{name}")).display(),
-            authorized.display(),
-        ),
-    )
-    .ok()?;
-    let child = Command::new(SSHD)
-        .args(["-D", "-e", "-f"])
-        .arg(&config)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut sshd = Sshd { child, port };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Some(sshd);
+    std::fs::copy(user_key.with_extension("pub"), &authorized).unwrap();
+    let log_path = dir.join(format!("sshd_{name}.log"));
+    let log = || std::fs::read_to_string(&log_path).unwrap_or_default();
+    let mut last_log = String::new();
+    for _attempt in 0..8 {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config = dir.join(format!("sshd_config_{name}"));
+        // LogLevel INFO: "Server listening on" is what tells that this
+        // server has the port.
+        std::fs::write(
+            &config,
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nPidFile {}\nUsePAM no\n\
+                 StrictModes no\nAuthorizedKeysFile {}\nPubkeyAuthentication yes\n\
+                 PasswordAuthentication no\nKbdInteractiveAuthentication no\nLogLevel INFO\n\
+                 MaxStartups 100\nSubsystem sftp internal-sftp\n{extra}",
+                host_key.display(),
+                dir.join(format!("pid_{name}")).display(),
+                authorized.display(),
+            ),
+        )
+        .unwrap();
+        let child = Command::new(SSHD)
+            .args(["-D", "-e", "-f"])
+            .arg(&config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log_path).unwrap())
+            .spawn()
+            .unwrap_or_else(|e| panic!("{SSHD} could not be started: {e}"));
+        let mut sshd = Sshd { child, port };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if log().contains("Server listening on") {
+                return sshd;
+            }
+            if sshd.child.try_wait().unwrap().is_some() {
+                // Lost the port to another server: try the next one.
+                break;
+            }
+            assert!(
+                Instant::now() <= deadline,
+                "sshd did not start as this user in 10 s: {}",
+                log()
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
-        if sshd.child.try_wait().ok()?.is_some() || Instant::now() > deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+        last_log = log();
     }
+    panic!("sshd exited in each of eight attempts to start it; the last said: {last_log}");
 }
 
-fn user() -> Option<String> {
-    let out = Command::new("id").arg("-un").output().ok()?;
-    Some(String::from_utf8(out.stdout).ok()?.trim().to_owned())
+fn user() -> String {
+    let out = Command::new("id").arg("-un").output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
 /// Options that depend on nothing of the machine but the key file.
@@ -129,14 +163,14 @@ fn setup() -> Option<Setup> {
         eprintln!("skipped: {SSHD} is not installed");
         return None;
     }
-    let dir = tempfile::tempdir().ok()?;
+    let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| dir.path().join(name);
     let (rsa_user, rsa_host, ed25519_host) = (path("user_rsa"), path("host_rsa"), path("host_ed"));
     if !(keygen(&rsa_user, "rsa") && keygen(&rsa_host, "rsa") && keygen(&ed25519_host, "ed25519")) {
         eprintln!("skipped: ssh-keygen is not installed");
         return None;
     }
-    let user = user()?;
+    let user = user();
     Some(Setup {
         dir,
         user,
@@ -157,16 +191,13 @@ fn setup() -> Option<Setup> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_user_key_signs_as_ssh_rsa_only_with_the_option() {
     let Some(s) = setup() else { return };
-    let Some(sshd) = start(
+    let sshd = start(
         s.dir.path(),
         "user",
         &s.ed25519_host,
         &s.rsa_user,
         "PubkeyAcceptedAlgorithms ssh-rsa\n",
-    ) else {
-        eprintln!("skipped: sshd did not start as this user");
-        return;
-    };
+    );
     let home = s.dir.path().display().to_string();
     let o = |more: &[(&str, Value)]| options(&s.user, sshd.port, &s.rsa_user, more);
 
@@ -207,16 +238,13 @@ async fn a_user_key_signs_as_ssh_rsa_only_with_the_option() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ssh_rsa_host_key_is_accepted_only_with_the_option() {
     let Some(s) = setup() else { return };
-    let Some(sshd) = start(
+    let sshd = start(
         s.dir.path(),
         "host",
         &s.rsa_host,
         &s.rsa_user,
         "HostKeyAlgorithms ssh-rsa\n",
-    ) else {
-        eprintln!("skipped: sshd did not start as this user");
-        return;
-    };
+    );
     let home = s.dir.path().display().to_string();
     let o = |more: &[(&str, Value)]| options(&s.user, sshd.port, &s.rsa_user, more);
 

@@ -30,11 +30,15 @@ adjusted.
 | `openssl_pkcs8_*` | `openssl genpkey`, `openssl pkcs8 -topk8` | PKCS#8, and PBES2 with the PRF and cipher in the name; `des3` and `scrypt` are ones we refuse |
 | `openssl_legacy_*` | `openssl rsa -traditional -aes...`, `openssl ec -aes256` | legacy encryption; `des3` is one we refuse |
 | `openssl_sec1_*` | `openssl ecparam -genkey`, `openssl ec` | SEC1 with a named curve, without the public key, with explicit parameters |
+| `openssl_sec1_<curve>_with_params` | `openssl ecparam -name <curve> -genkey` (without `-noout`) | SEC1 with an `EC PARAMETERS` block in front of the key block; not in the tests' `LOADABLE` list, whose helpers take one block a file (`keys_pem.rs`, `ec_parameters_blocks_before_the_key_are_skipped`) |
+| `pem_rsa_2048_p_lt_q`, `openssh_rsa_2048_p_lt_q` | `swap_primes.py pem_rsa_2048` (in this directory), then `ssh-keygen -p` on a copy | the key pair of `pem_rsa_2048` with the smaller prime first, in PKCS#1 and in OpenSSH's format (both programs write the larger first) |
+| `openssl_pkcs8_rsa_2048_e3`, `openssh_rsa_2048_e3` | `openssl genpkey -pkeyopt rsa_keygen_pubexp:3`, then `ssh-keygen -p` on a copy | an RSA key with the public exponent 3, in PKCS#8 and in OpenSSH's format |
 | `<key>.pub` | `ssh-keygen` (when it made the key) or `ssh-keygen -y` | the public key line; for `openssl_pkcs8_ed25519*` it is put together from the last 32 bytes of `openssl pkey -pubout -outform DER`, as this ssh-keygen cannot read Ed25519 in PKCS#8 |
 | `message.txt` | `printf` | the signed message |
 | `<key>.sshsig` | `ssh-keygen -Y sign -n fsfast-test message.txt` | the signature file (OpenSSH PROTOCOL.sshsig) without its armour |
 | `pem_rsa_2048.rsa-sha2-256.sig`, `.rsa-sha2-512.sig` | `openssl dgst -sha256 -sign`, `-sha512` | bare RSASSA-PKCS1-v1_5 signatures of `message.txt` |
 | `pem_rsa_2048.ssh-rsa.sig`, `openssh_rsa_<2048,3072,4096>.ssh-rsa.sig` | `openssl dgst -sha1 -sign` (the OpenSSH keys rewritten as PKCS#1 with `ssh-keygen -p -m PEM` on a copy) | bare RSASSA-PKCS1-v1_5 signatures of `message.txt` with SHA-1: what `ssh-rsa` signs |
+| `<key>.ssh-rsa.sig`, `.rsa-sha2-256.sig`, `.rsa-sha2-512.sig` of the four keys above | `openssl dgst -sha1 -sign`, `-sha256`, `-sha512` (for the OpenSSH files with the file they were copied from) | the same three kinds of bare signature of `message.txt` |
 | `message_leading_zero.txt`, `pem_rsa_2048.ssh-rsa.leading-zero.sig` | a search loop over `openssl dgst -sha1 -sign` | a message whose SHA-1 signature begins with a zero byte, and that signature |
 | `openssl_pkcs8_ed25519.ed25519.sig` | `openssl pkeyutl -sign -rawin` | bare Ed25519 signature of `message.txt` |
 | `ecparams_<curve>.der` | `openssl ecparam -name <curve> -param_enc explicit -outform DER` | the explicit parameters of the three curves |

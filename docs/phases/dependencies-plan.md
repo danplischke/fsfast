@@ -819,8 +819,12 @@ documentation):
 
 - `ssh-rsa` (SHA-1) is neither signed nor accepted as a host key
   signature unless `allow_ssh_rsa_sha1` is set (D13).
-- Refused key files: PuTTY `.ppk`, triple-DES encrypted keys, DSA, and
-  more than 1,024 bcrypt rounds.
+- Refused key files: PuTTY `.ppk`, triple-DES encrypted keys, DSA, more
+  than 1,024 bcrypt rounds, **RSA keys under 2,048 bits** (user keys and
+  host keys; OpenSSH's default minimum is 1,024 and russh had none for
+  private keys, so 1,024 to 2,047 bit keys worked before), and a PKCS#8
+  file whose public key field disagrees with its private key (OpenSSL
+  ignores the field).
 - The negotiated MAC is reported as `none` for an AEAD cipher; russh
   named one.
 - A host key that changes in a later key exchange disconnects.
@@ -985,3 +989,34 @@ Still open: `transport::Event::Payload` and `client::Incoming` derive
 `Debug` over received file data (not key material); the deflater's window
 holds plaintext when compression is on and is not wiped; the live SFTP
 tests have not run against a real sshd.
+
+## 17. Code review of the pull request (2026-12-22)
+
+Four reviewers that had not written the code read the diff by area
+(transport and client; keys, key exchange, big numbers and
+authentication; the deflate codec and its fuzz targets; the SFTP switch,
+HTTP fixes, scripts and documents). No critical finding. Fixed, each with
+a test seen failing first unless noted:
+
+- A write error hid the server's DISCONNECT and its reason.
+- An EC key file from `openssl ecparam -genkey` (a parameters block before
+  the key) was refused; russh and `ssh-keygen` load it.
+- `forgecheck deps check` ran in neither the gate nor CI, against step 0.1
+  and exit criterion E0.
+- Tests that could not fail or ran on real time with margins of 30 to
+  150 ms; sshd helpers that picked a port, released it and treated a
+  failed start as a skip.
+- Smaller: a keepalive count above 64, wakers kept by `closed()`, waiters
+  hanging when the driver is dropped, two orderly ends reported as
+  errors, a reused agent connection after a cancelled request, the
+  advertised channel packet size, error kinds told by message text, the
+  SSH disconnect reason missing from `fsfast-sftp` errors and a refused
+  login being retried, gzip zero padding, a fuzz oracle that could fail
+  on correct behaviour, PEM white space, a PKCS#8 public key field that
+  was not checked, and the documents' own numbers.
+
+Not read by any reviewer: the three large SSH fuzz target files, about
+half of the SSH test files (searched only), `ssh_secret_wipe.rs`. Not
+verified: the Windows named-pipe retry (never compiled), the AVX2
+checksum kernel (never run), the live SFTP tests.
+

@@ -246,14 +246,24 @@ impl Drop for Agent {
 }
 
 impl Agent {
+    /// `None` (with a message) when ssh-agent is not installed. An agent
+    /// that is there and does not work is a failure, not a skip (code
+    /// review 2026-12-22, item C).
     fn start(tag: &str, keys: &[&Path]) -> Option<Self> {
-        // A short name: a Unix socket address holds about 100 bytes.
-        let dir = std::env::temp_dir().join(format!("fsc-{}-{tag}", std::process::id()));
-        let socket = dir.join("a.sock");
-        if socket.as_os_str().len() > 100 {
-            eprintln!("skipped: the temporary directory's path is too long for a socket");
-            return None;
+        // A short name: a Unix socket address holds about 100 bytes. A
+        // temporary directory with a long path (TMPDIR of a CI runner)
+        // is replaced by /tmp.
+        let name = format!("fsc-{}-{tag}", std::process::id());
+        let mut dir = std::env::temp_dir().join(&name);
+        if dir.join("a.sock").as_os_str().len() > 100 {
+            dir = Path::new("/tmp").join(&name);
         }
+        let socket = dir.join("a.sock");
+        assert!(
+            socket.as_os_str().len() <= 100,
+            "{} is too long for a socket",
+            socket.display()
+        );
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -265,17 +275,22 @@ impl Agent {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
-        let Ok(child) = child else {
-            eprintln!("skipped: cannot run ssh-agent");
-            return None;
+        let child = match child {
+            Ok(child) => child,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipped: ssh-agent is not installed");
+                let _ = std::fs::remove_dir_all(&dir);
+                return None;
+            }
+            Err(e) => panic!("cannot run ssh-agent: {e}"),
         };
         let agent = Self { child, dir, socket };
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !agent.socket.exists() {
-            if std::time::Instant::now() > deadline {
-                eprintln!("skipped: ssh-agent did not create its socket");
-                return None;
-            }
+            assert!(
+                std::time::Instant::now() <= deadline,
+                "ssh-agent did not create its socket in 10 s"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
         for key in keys {
@@ -285,13 +300,11 @@ impl Agent {
                 .stdin(Stdio::null())
                 .output()
                 .unwrap();
-            if !added.status.success() {
-                eprintln!(
-                    "skipped: ssh-add failed: {}",
-                    String::from_utf8_lossy(&added.stderr)
-                );
-                return None;
-            }
+            assert!(
+                added.status.success(),
+                "ssh-add failed: {}",
+                String::from_utf8_lossy(&added.stderr)
+            );
         }
         Some(agent)
     }
@@ -728,8 +741,11 @@ async fn a_reader_that_pauses_holds_a_real_server_at_the_window() {
         const SIZE: usize = 4 * 1024 * 1024;
         let (path, content) = make_file(&sshd, "paused", SIZE);
         let mut config = Config::new(user());
-        config.keepalive_interval = Some(Duration::from_millis(100));
-        config.keepalive_max = 2;
+        // A second without a byte from the server before it is given up:
+        // a real server on a busy machine gets that long (code review
+        // 2026-12-22, item C; it was 300 ms).
+        config.keepalive_interval = Some(Duration::from_millis(250));
+        config.keepalive_max = 3;
         config.recv_queue_bytes = QUEUE;
         config.channel.initial_window = WINDOW as u32;
         let limit = config.recv_queue_limit();
@@ -781,11 +797,30 @@ async fn a_reader_that_pauses_holds_a_real_server_at_the_window() {
 
 // spec: none
 // OpenSSH's client and server keep a connection alive with
-// "keepalive@openssh.com" global requests. Ours are answered by a real
-// server (an idle connection with a 100 ms interval and a limit of two
-// unanswered requests lives for a second and a half), and the server's
-// own (ClientAliveInterval 1) are answered by us in order: it would
-// disconnect after ClientAliveCountMax unanswered ones, and does not.
+// "keepalive@openssh.com" global requests (ssh_config(5),
+// ServerAliveInterval; sshd_config(5), ClientAliveInterval), each in its
+// own half of this test (code review 2026-12-22, item C: in one
+// connection our requests arrive more often than the server's interval,
+// and sshd asks only when "no data has been received from the client",
+// so it never asked and our answers were not tested).
+//
+// * Ours are answered by a real server: an idle connection with an
+//   interval of 250 ms and a limit of three unanswered requests lives
+//   for two and a half seconds. Unanswered, it would end after one.
+// * The server's are answered by us: with our own keepalive off, sshd
+//   (ClientAliveInterval 1, ClientAliveCountMax 1) asks after each
+//   second of silence and ends the connection at the second timeout
+//   when its request went unanswered ("Timeout, client not responding").
+//   The connection is idle for three and a half seconds and lives.
+//   While a channel is open sshd asks on the channel (a channel request
+//   "keepalive@openssh.com" that wants a reply: serverloop.c,
+//   client_alive_check), and SSH_MSG_CHANNEL_FAILURE is our answer.
+//   Seen to fail in this half, and only in this half, with a client
+//   that does not answer such a request.
+//
+// The times are real and a real server's. A machine that stops this
+// process or sshd for a whole second can fail the test; one that is
+// slower than that only makes sshd ask more often.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keepalives_are_sent_and_answered() {
     let Some(sshd) = Sshd::start(&SshdOptions {
@@ -795,22 +830,40 @@ async fn keepalives_are_sent_and_answered() {
         return;
     };
     within(async {
-        let mut config = Config::new(user());
-        config.keepalive_interval = Some(Duration::from_millis(100));
-        config.keepalive_max = 2;
-        let (mut sftp, handle) = sftp_with(&sshd, config).await;
-        assert_eq!(sftp.init().await, 3);
-        tokio::time::sleep(Duration::from_millis(3500)).await;
-        assert!(!handle.is_closed(), "{:?}\n{}", handle.error(), sshd.log());
-        // Still a working SFTP session.
         let (path, content) = make_file(&sshd, "small", 100_000);
-        let file = sftp.open(&path, 1).await;
-        let got = sftp
-            .read_pipelined(&file, content.len(), 32 * 1024, 4, |_| {})
-            .await
-            .unwrap();
-        assert_eq!(got, content);
-        handle.disconnect().await;
+        for (ours, idle) in [
+            (
+                Some(Duration::from_millis(250)),
+                Duration::from_millis(2500),
+            ),
+            (None, Duration::from_millis(3500)),
+        ] {
+            let mut config = Config::new(user());
+            config.keepalive_interval = ours;
+            config.keepalive_max = 3;
+            let (mut sftp, handle) = sftp_with(&sshd, config).await;
+            assert_eq!(sftp.init().await, 3);
+            tokio::time::sleep(idle).await;
+            assert!(
+                !handle.is_closed(),
+                "our keepalive {ours:?}: {:?}\n{}",
+                handle.error(),
+                sshd.log()
+            );
+            assert!(
+                !sshd.log().contains("client not responding"),
+                "our keepalive {ours:?}: {}",
+                sshd.log()
+            );
+            // Still a working SFTP session.
+            let file = sftp.open(&path, 1).await;
+            let got = sftp
+                .read_pipelined(&file, content.len(), 32 * 1024, 4, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(got, content);
+            handle.disconnect().await;
+        }
     })
     .await;
 }

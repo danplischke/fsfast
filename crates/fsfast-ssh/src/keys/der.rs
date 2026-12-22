@@ -10,6 +10,12 @@
 //! only at tags and lengths, and at the first two bytes of an INTEGER to
 //! check its sign and minimal form, which shows how many leading zero bytes
 //! a secret number has and nothing else.
+//!
+//! The writer ([`put_unsigned`]) branches on the same two things of a
+//! secret number (d, p and q of an RSA key written for aws-lc): its leading
+//! zero bytes are removed and a zero byte is put in front when its top bit
+//! is set. That is DER itself, whose output has the number's length in it;
+//! nothing below the top byte is looked at.
 
 use zeroize::Zeroizing;
 

@@ -90,10 +90,15 @@ pub enum TransportErrorKind {
     Integrity,
     /// A payload did not inflate, or inflates beyond the limit.
     Compression,
-    /// The key exchange failed: no common algorithm, an invalid value
-    /// from the server, a signature that does not verify, a violation of
-    /// strict key exchange.
+    /// The key exchange failed: an invalid value from the server, a
+    /// signature that does not verify, a violation of strict key
+    /// exchange, a key exchange that took too long.
     KeyExchange,
+    /// The key exchange failed because the two sides have no algorithm
+    /// of some kind in common (RFC 4253, section 7.1); the message names
+    /// the kind and both lists. Nothing a retry changes: the
+    /// configuration of one side has to.
+    NoCommonAlgorithm,
     /// The server speaks a protocol version other than 2.0 (or 1.99).
     VersionUnsupported,
     /// The caller rejected the server's host key.
@@ -195,7 +200,9 @@ impl From<TransportError> for Error {
                 ErrorKind::InvalidInput
             }
             TransportErrorKind::VersionUnsupported => ErrorKind::Unsupported,
-            TransportErrorKind::KeyExchange => ErrorKind::InvalidPeerValue,
+            TransportErrorKind::KeyExchange | TransportErrorKind::NoCommonAlgorithm => {
+                ErrorKind::InvalidPeerValue
+            }
             TransportErrorKind::Crypto | TransportErrorKind::Integrity => ErrorKind::Crypto,
             _ => ErrorKind::Malformed,
         };
@@ -213,6 +220,11 @@ pub(crate) fn protocol(message: impl Into<String>) -> TransportError {
 
 pub(crate) fn kex_failed(message: impl Into<String>) -> TransportError {
     TransportError::new(TransportErrorKind::KeyExchange, message)
+        .with_reason(DisconnectReason::KEY_EXCHANGE_FAILED)
+}
+
+pub(crate) fn no_common_algorithm(message: impl Into<String>) -> TransportError {
+    TransportError::new(TransportErrorKind::NoCommonAlgorithm, message)
         .with_reason(DisconnectReason::KEY_EXCHANGE_FAILED)
 }
 

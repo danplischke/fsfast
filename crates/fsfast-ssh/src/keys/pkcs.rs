@@ -271,11 +271,19 @@ pub(super) fn parse_pkcs8(input: &[u8]) -> Result<Material> {
             algorithm.null()?;
         }
         algorithm.finish()?;
-        parse_rsa_private_key(private_key)
+        let material = parse_rsa_private_key(private_key)?;
+        match public {
+            Some(public) => same_rsa_public_key(material, public),
+            None => Ok(material),
+        }
     } else if oid == OID_EC {
         let curve = curve_of_parameters(&mut algorithm)?;
         algorithm.finish()?;
-        parse_ec_private_key(private_key, Some(curve))
+        let material = parse_ec_private_key(private_key, Some(curve))?;
+        match public {
+            Some(public) => same_ec_public_key(material, public),
+            None => Ok(material),
+        }
     } else if oid == OID_ED25519 {
         // RFC 8410, section 3: "the parameters MUST be absent".
         algorithm.finish()?;
@@ -301,6 +309,53 @@ pub(super) fn parse_pkcs8(input: &[u8]) -> Result<Material> {
         Err(unsupported(
             "PKCS#8 key of a type other than RSA, EC and Ed25519",
         ))
+    }
+}
+
+fn other_public_key() -> Error {
+    malformed("PKCS#8: the public key is not the private key's")
+}
+
+/// Checks the `publicKey` of a version 2 structure (RFC 5958, section 2)
+/// around an RSA key: it must be `RSAPublicKey` (RFC 8017, A.1.1) with the
+/// modulus and the exponent of the private key. The field is redundant
+/// here, and a file whose two copies differ is not one to pick from. All
+/// that is compared is public.
+fn same_rsa_public_key(material: Material, public: &[u8]) -> Result<Material> {
+    let numbers = |public: &[u8]| -> Result<bool> {
+        let mut outer = der::Reader::new(public);
+        let mut key = outer.sequence()?;
+        outer.finish()?;
+        let (n, e) = (key.unsigned()?, key.unsigned()?);
+        key.finish()?;
+        Ok(matches!(&material, Material::Rsa { n: ours, e: our_e, .. } if ours == n && our_e == e))
+    };
+    match numbers(public) {
+        Ok(true) => Ok(material),
+        _ => Err(other_public_key()),
+    }
+}
+
+/// The same for an EC key: the field must be the uncompressed point. When
+/// `ECPrivateKey` has the point too, the two must be equal bytes; when it
+/// does not, this is the point handed to aws-lc, which checks that it is
+/// the scalar's.
+fn same_ec_public_key(material: Material, public: &[u8]) -> Result<Material> {
+    match material {
+        Material::Ecdsa {
+            curve,
+            scalar,
+            point,
+        } if public.len() == 1 + 2 * curve.field_len()
+            && point.as_deref().is_none_or(|inner| inner == public) =>
+        {
+            Ok(Material::Ecdsa {
+                curve,
+                scalar,
+                point: Some(public.to_vec()),
+            })
+        }
+        _ => Err(other_public_key()),
     }
 }
 

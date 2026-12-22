@@ -161,7 +161,9 @@ fn keygen(path: &Path, key_type: &str, bits: Option<u32>) {
 
 impl Sshd {
     /// Starts the server, or returns `None` (after printing why) when
-    /// OpenSSH is not installed or does not start as this user.
+    /// OpenSSH is not installed. A server that is installed and does not
+    /// start is a failure, not a skip: a skip would pass every test of
+    /// this file without running it (code review 2026-12-22, item C).
     pub fn start(options: &SshdOptions) -> Option<Self> {
         if !sshd_available() {
             return None;
@@ -181,6 +183,7 @@ impl Sshd {
         // this server's own log line, and a server that exits is started
         // again on another port.
         let dir = std::sync::Arc::new(dir);
+        let mut last_log = String::new();
         for _attempt in 0..8 {
             let port = TcpListener::bind("127.0.0.1:0")
                 .unwrap()
@@ -222,10 +225,7 @@ impl Sshd {
                 .stdout(Stdio::null())
                 .stderr(log)
                 .spawn();
-            let Ok(child) = child else {
-                eprintln!("skipped: {SSHD} could not be started");
-                return None;
-            };
+            let child = child.unwrap_or_else(|e| panic!("{SSHD} could not be started: {e}"));
             let mut sshd = Self {
                 port,
                 dir: dir.clone(),
@@ -240,15 +240,16 @@ impl Sshd {
                     // Lost the port to another server: try the next one.
                     break;
                 }
-                if Instant::now() > deadline {
-                    eprintln!("skipped: sshd did not start as this user: {}", sshd.log());
-                    return None;
-                }
+                assert!(
+                    Instant::now() <= deadline,
+                    "sshd did not start as this user in 10 s: {}",
+                    sshd.log()
+                );
                 std::thread::sleep(Duration::from_millis(20));
             }
+            last_log = sshd.log();
         }
-        eprintln!("skipped: sshd found no free port in eight attempts");
-        None
+        panic!("sshd exited in each of eight attempts to start it; the last said: {last_log}");
     }
 
     pub fn log(&self) -> String {

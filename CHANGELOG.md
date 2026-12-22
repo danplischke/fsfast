@@ -21,6 +21,8 @@
   - Keyboard-interactive answers the password only to a single prompt that
     does not echo; other shapes are refused (stricter than paramiko).
   - An encrypted OpenSSH key with more than 1,024 bcrypt rounds is refused.
+  - **Breaking: RSA keys under 2,048 bits are refused**, as user keys and
+    as host keys (OpenSSH's default minimum is 1,024).
   - A `Match` line in `ssh_config` with a criterion we do not implement
     never matches.
   - A key re-exchange that takes over 120 s ends the connection, as does a

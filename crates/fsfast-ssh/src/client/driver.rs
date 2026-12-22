@@ -18,7 +18,8 @@ use super::error::{ClientError, ClientErrorKind, ClientResult};
 use super::handshake::flush_last;
 use super::shared::{BufferPeaks, Fill, Shared};
 use super::{
-    Config, OUTPUT_HIGH_WATER, OUTPUT_REPLY_BUDGET, RECV_ITEM_OVERHEAD, SEND_QUEUE_LEN, now,
+    CLOSE_FLUSH_TIMEOUT, Config, OUTPUT_HIGH_WATER, OUTPUT_REPLY_BUDGET, RECV_ITEM_OVERHEAD,
+    SEND_QUEUE_LEN, now,
 };
 use crate::channel::{self, Connection, DATA_HEADER_LEN};
 use crate::transport::codec::{HEADER_LEN, MAX_TRAILER_LEN};
@@ -155,6 +156,14 @@ impl ChannelWriter {
     /// `SSH_MSG_CHANNEL_CLOSE`). When the server has closed it too, the
     /// connection is ended in good order. Dropping every writer does the
     /// same.
+    ///
+    /// **Data the server still sends is discarded from then on**: after
+    /// our close (this call, or the last writer dropped) the
+    /// [`ChannelReader`] gets what it was given before and then
+    /// `Ok(None)`, also when the server had more on the way (RFC 4254,
+    /// section 5.3: a closed channel takes no data). A caller that wants
+    /// the server's last bytes sends [`eof`](Self::eof), reads until the
+    /// reader ends, and closes then.
     pub async fn close(&self) -> ClientResult<()> {
         self.shared.write_ended.store(true, Ordering::Release);
         self.command(Command::Close).await
@@ -178,6 +187,10 @@ impl ChannelReader {
     /// connection died; the error says how, and is the one the writer
     /// and the handle report. Everything received before the end is
     /// delivered first.
+    ///
+    /// After our own close ([`ChannelWriter::close`], or every writer
+    /// dropped) what the server sends is discarded, not delivered: the
+    /// reader ends with `Ok(None)` without it.
     pub async fn recv(&mut self) -> ClientResult<Option<Incoming>> {
         poll_fn(|cx| self.poll_recv(cx)).await
     }
@@ -300,16 +313,25 @@ impl ConnectionHandle {
 
     /// Waits until the connection has ended and returns the error that
     /// ended it (`None`: in good order).
+    ///
+    /// Cheap to call again and again (in a `select!` loop): a call that
+    /// is dropped before the end leaves nothing behind.
     pub async fn closed(&self) -> Option<ClientError> {
-        poll_fn(|cx| {
-            let mut state = self.shared.lock();
-            if state.finished {
-                return Poll::Ready(state.error.clone());
+        loop {
+            // Registered before the state is looked at, so that an end
+            // between the look and the wait is not missed; a dropped
+            // `Notified` takes itself off the list.
+            let ended = self.shared.done.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            {
+                let state = self.shared.lock();
+                if state.finished {
+                    return state.error.clone();
+                }
             }
-            state.done_wakers.push(cx.waker().clone());
-            Poll::Pending
-        })
-        .await
+            ended.await;
+        }
     }
 
     /// Ends the connection: `SSH_MSG_DISCONNECT` (reason "by
@@ -346,6 +368,12 @@ where
         .max_send_payload
         .saturating_sub(DATA_HEADER_LEN);
     let mut channel_config = config.channel;
+    // What we advertise as our maximum packet size is what the transport
+    // accepts: a server that fills it must not be cut off for a packet
+    // that is too long.
+    channel_config.max_packet = channel_config
+        .max_packet
+        .min(max_receivable_data(&config.transport));
     channel_config.max_send_data = channel_config
         .max_send_data
         .min(u32::try_from(room).unwrap_or(u32::MAX));
@@ -394,6 +422,7 @@ where
             .saturating_add(OUTPUT_REPLY_BUDGET),
     );
     let driver = Driver {
+        _guard: FinishGuard(shared.clone()),
         stream,
         transport,
         conn,
@@ -411,7 +440,8 @@ where
         got_bytes: false,
         last_rx: start,
         keepalive: config.keepalive_interval.filter(|d| !d.is_zero()),
-        keepalive_max: config.keepalive_max,
+        // The channel counts at most this many (see `Config::keepalive_max`).
+        keepalive_max: config.keepalive_max.min(channel::MAX_PENDING_KEEPALIVES),
         keepalive_due: config
             .keepalive_interval
             .filter(|d| !d.is_zero())
@@ -424,6 +454,42 @@ where
         Ok(Ok(())) => Ok(channel),
         Ok(Err(e)) => Err(e),
         Err(_) => Err(channel.handle.error().unwrap_or_else(ClientError::closed)),
+    }
+}
+
+/// The longest data string of a channel data message that the transport
+/// takes from the server under `config`: the payload of the longest
+/// packet with the longest padding a sender may need (`packet_length`
+/// counts the padding length byte and at least four bytes of padding, up
+/// to a cipher block more: RFC 4253, section 6), and no more than a
+/// payload may be after decompression, less the header of
+/// `SSH_MSG_CHANNEL_EXTENDED_DATA`, the longer of the two data messages.
+fn max_receivable_data(config: &crate::transport::Config) -> u32 {
+    /// The padding length byte and the most padding that the smallest
+    /// padded length of a payload has: 4 + (block size 16 - 1).
+    const PACKET_OVERHEAD: u32 = 1 + 19;
+    /// Message number, recipient channel, data type code, string length.
+    const EXTENDED_DATA_HEADER_LEN: u32 = 13;
+    let by_packet = config.max_packet_length.saturating_sub(PACKET_OVERHEAD);
+    let by_payload = u32::try_from(config.max_inflated_payload).unwrap_or(u32::MAX);
+    by_packet
+        .min(by_payload)
+        .saturating_sub(EXTENDED_DATA_HEADER_LEN)
+}
+
+/// Marks the connection as ended when the driver goes without having
+/// said how: its task was cancelled (the runtime was shut down) or it
+/// panicked. Without it the reader and [`ConnectionHandle::closed`]
+/// would wait for ever.
+struct FinishGuard(Arc<Shared>);
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        self.0.finish_if_unfinished(ClientError::new(
+            ClientErrorKind::Aborted,
+            "the task that runs the connection stopped before the connection ended \
+             (its runtime was shut down, or it panicked)",
+        ));
     }
 }
 
@@ -445,6 +511,9 @@ enum After {
 }
 
 struct Driver<S> {
+    /// The first field: dropped first, so that whoever waits for
+    /// [`start`] finds the error when `opened` goes.
+    _guard: FinishGuard,
     stream: S,
     transport: Transport,
     conn: Connection,
@@ -489,9 +558,65 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Driver<S> {
         self.deliver_received();
         let error = result.err();
         if let Some(opened) = self.opened.take() {
-            let _ = opened.send(Err(error.clone().unwrap_or_else(ClientError::closed)));
+            let _ = opened.send(Err(match &error {
+                Some(error) => error.clone(),
+                // The server closed the channel instead of answering the
+                // open or the subsystem request: it is its doing, not
+                // ours.
+                None if self.conn.is_closed() => ClientError::new(
+                    ClientErrorKind::ChannelClosed,
+                    format!(
+                        "the server closed the channel before the {} subsystem started",
+                        self.subsystem
+                    ),
+                ),
+                // `start` was dropped (a timeout) and its handle with it.
+                None => ClientError::closed(),
+            }));
         }
         self.shared.finish(error);
+    }
+
+    /// After the socket failed with `error`: looks at what the server
+    /// sent before that. A server that sends `SSH_MSG_DISCONNECT` and
+    /// closes makes our next write fail (EPIPE, ECONNRESET) while its
+    /// reason is still unread; the reason is what the caller needs.
+    /// Nothing is written any more. Returns how the connection ended:
+    /// `Ok` when the channel turns out to have been closed in good order,
+    /// the server's disconnect when it sent one, `error` otherwise.
+    async fn last_words(&mut self, error: ClientError) -> ClientResult<()> {
+        // The server has gone, so what it sent is there or arrives at
+        // once; the time is for a socket that says nothing at all.
+        let deadline = tokio::time::Instant::now() + CLOSE_FLUSH_TIMEOUT;
+        loop {
+            match self.process_events(now()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ClientErrorKind::Disconnected => return Err(e),
+                Err(_) => return Err(error),
+            }
+            if self.conn.is_closed() {
+                return Ok(());
+            }
+            if self.stalled || self.transport.is_input_paused() {
+                return Err(error);
+            }
+            let read = poll_fn(|cx| {
+                let room = self.transport.recv_buf();
+                if room.is_empty() {
+                    return Poll::Ready(0);
+                }
+                let mut buf = ReadBuf::new(room);
+                match Pin::new(&mut self.stream).poll_read(cx, &mut buf) {
+                    Poll::Ready(Ok(())) => Poll::Ready(buf.filled().len()),
+                    Poll::Ready(Err(_)) => Poll::Ready(0),
+                    Poll::Pending => Poll::Pending,
+                }
+            });
+            match tokio::time::timeout_at(deadline, read).await {
+                Ok(n) if n > 0 => self.transport.received(n),
+                _ => return Err(error),
+            }
+        }
     }
 
     async fn run_inner(&mut self) -> ClientResult<()> {
@@ -520,7 +645,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Driver<S> {
                 self.transport.output_buffer_capacity(),
                 self.transport.held_payload_bytes(),
             );
-            self.wait().await?;
+            if let Err(error) = self.wait().await {
+                return match error.kind() {
+                    ClientErrorKind::Io | ClientErrorKind::ConnectionClosed => {
+                        self.last_words(error).await
+                    }
+                    _ => Err(error),
+                };
+            }
         }
     }
 
@@ -590,7 +722,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Driver<S> {
         if self.stalled {
             return Ok(());
         }
-        while let Some(event) = self.transport.poll_event(now)? {
+        // Once the channel is closed both ways the connection has served
+        // its purpose: what the server sends after its close (OpenSSH
+        // may follow it with SSH_MSG_DISCONNECT) does not turn a good
+        // end into an error.
+        while !self.conn.is_closed()
+            && let Some(event) = self.transport.poll_event(now)?
+        {
             let mut reply = None;
             let after = match event {
                 Event::Payload { sequence, payload } => match payload.first() {
