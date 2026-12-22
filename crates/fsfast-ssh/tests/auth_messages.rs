@@ -1238,3 +1238,25 @@ proptest! {
         prop_assert_eq!(parsed, borrowed);
     }
 }
+
+// spec: none
+// Security review 2026-12-22, note on `Debug`: the session identifier is
+// the exchange hash, which the keys are derived from and every signature
+// of the user covers; it is not for logs (the brief's rule for secrets:
+// never logged, never in an error message). `{:?}` of the authenticator
+// shows its length.
+#[test]
+fn debug_output_does_not_show_the_session_identifier() {
+    let id: Vec<u8> = (0..32u8).map(|i| 0xa0 + i).collect();
+    let auth = Authenticator::new(USER, &id, true).unwrap();
+    for text in [format!("{auth:?}"), format!("{auth:#?}")] {
+        // As a list of numbers (what `Vec<u8>` prints) and as hex.
+        assert!(!text.contains("160, 161"), "{text}");
+        assert!(!text.contains("161,\n"), "{text}");
+        assert!(!text.to_lowercase().contains("a0a1"), "{text}");
+        assert!(text.contains("session_id"), "{text}");
+        assert!(text.contains("32 bytes"), "{text}");
+        // The rest is still there to debug with.
+        assert!(text.contains(USER), "{text}");
+    }
+}

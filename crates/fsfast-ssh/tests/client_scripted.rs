@@ -17,8 +17,9 @@ use bytes::Bytes;
 use client_common::*;
 use fsfast_ssh::client::{
     AuthOutcome, Channel, Client, ClientError, ClientErrorKind, Config, Incoming,
+    OUTPUT_HIGH_WATER, OUTPUT_REPLY_BUDGET, RECV_ITEM_OVERHEAD,
 };
-use fsfast_ssh::transport::DisconnectReason;
+use fsfast_ssh::transport::{DisconnectReason, KEX_TIMEOUT, MAX_HELD_PAYLOAD_BYTES};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use transport_common::{Server, ServerLists};
 
@@ -40,6 +41,9 @@ const CHANNEL_OPEN_CONFIRMATION: u8 = 91;
 const CHANNEL_OPEN_FAILURE: u8 = 92;
 const CHANNEL_WINDOW_ADJUST: u8 = 93;
 const CHANNEL_DATA: u8 = 94;
+const CHANNEL_EXTENDED_DATA: u8 = 95;
+const PING: u8 = 192;
+const PONG: u8 = 193;
 const CHANNEL_EOF: u8 = 96;
 const CHANNEL_CLOSE: u8 = 97;
 const CHANNEL_REQUEST: u8 = 98;
@@ -1294,6 +1298,427 @@ async fn the_clients_option_offers_ssh_rsa_host_keys_last() {
             drop(peer);
             assert!(client.await.unwrap().is_err());
         }
+    })
+    .await;
+}
+
+/// Writes `bytes` to the client until it takes no more for [`QUIET`];
+/// how many went. A `write` on the pipe takes bytes or waits, so giving
+/// up on one loses nothing.
+async fn write_until_stuck(io: &mut DuplexStream, bytes: &[u8]) -> usize {
+    let mut at = 0;
+    while at < bytes.len() {
+        match tokio::time::timeout(QUIET, io.write(&bytes[at..])).await {
+            Ok(n) => at += n.unwrap(),
+            Err(_) => break,
+        }
+    }
+    at
+}
+
+/// The largest packet of the client's data in these tests, with room for
+/// the packet's own bytes.
+const PACKET: usize = 32_768 + 1024;
+/// Where the driver stops reading: see `OUTPUT_REPLY_BUDGET`.
+const READ_PAUSE: usize = OUTPUT_HIGH_WATER + PACKET + OUTPUT_REPLY_BUDGET;
+
+// spec: none
+// Security review 2026-12-22, finding 3: a server that sends messages
+// that are answered (here SSH2_MSG_PING, whose answer is as long as the
+// message) and does not read the answers made the client's output buffer
+// grow without end. The client module's "Back-pressure": the driver
+// stops reading while more than OUTPUT_HIGH_WATER, one packet and
+// OUTPUT_REPLY_BUDGET wait for the socket, and goes on, with nothing
+// lost, when the server reads.
+#[tokio::test]
+async fn answers_that_the_server_does_not_read_stop_the_reading() {
+    within(async {
+        const PINGS: usize = 400;
+        const UPLOAD: usize = 2 << 20;
+        let (mut channel, mut peer) = session(4096, Config::new("u"), u32::MAX, 32_768).await;
+        // An upload runs at the same time: it has to get through.
+        let upload = pattern(UPLOAD, 7);
+        let writer = channel.writer.clone();
+        let chunks = Bytes::from(upload.clone());
+        let send = tokio::spawn(async move {
+            for at in (0..UPLOAD).step_by(1 << 16) {
+                writer.send(chunks.slice(at..at + (1 << 16))).await?;
+            }
+            Ok::<_, ClientError>(())
+        });
+
+        let mut ping = vec![PING];
+        put_string(&mut ping, &pattern(32_000, 3));
+        let mut flood = Vec::new();
+        for _ in 0..PINGS {
+            flood.extend_from_slice(&peer.server.packet(&ping));
+        }
+        // The server writes and reads nothing.
+        let written = write_until_stuck(&mut peer.io, &flood).await;
+        assert!(
+            written < flood.len(),
+            "the client read {written} bytes of messages whose answers nobody reads"
+        );
+        // The mark, and the answer that crossed it.
+        let bound = READ_PAUSE + PACKET;
+        let peaks = channel.handle.buffer_peaks();
+        assert!(
+            peaks.output <= bound,
+            "{} bytes wait for the socket; the bound is {bound}",
+            peaks.output
+        );
+        assert!(peaks.output_capacity <= 2 * bound, "{peaks:?}");
+        // What was read is what made those answers, one receive buffer and
+        // the pipe.
+        assert!(written <= bound + 2 * (1 << 16) + 4096, "{written}");
+        assert_eq!(channel.handle.error(), None);
+
+        // The server reads: every answer comes, in order, the rest of its
+        // messages is taken, and the upload arrives whole.
+        let mut at = written;
+        let mut pongs = 0;
+        let mut data = Vec::with_capacity(UPLOAD);
+        let mut buf = vec![0; 1 << 16];
+        let short = Duration::from_millis(2);
+        while pongs < PINGS || data.len() < UPLOAD {
+            if at < flood.len()
+                && let Ok(n) = tokio::time::timeout(short, peer.io.write(&flood[at..])).await
+            {
+                at += n.unwrap();
+            }
+            let Ok(n) = tokio::time::timeout(short, peer.io.read(&mut buf)).await else {
+                continue;
+            };
+            let n = n.unwrap();
+            assert!(n > 0, "the client left: {:?}", channel.handle.error());
+            for p in peer.server.read(&buf[..n]) {
+                match p[0] {
+                    PONG => {
+                        assert!(p[1..] == ping[1..], "an answer with other data");
+                        pongs += 1;
+                    }
+                    CHANNEL_DATA => data.extend_from_slice(string_at(&p, 5).0),
+                    CHANNEL_WINDOW_ADJUST => {}
+                    other => panic!("unexpected message {other}"),
+                }
+            }
+        }
+        assert_eq!(at, flood.len());
+        assert_eq!(pongs, PINGS);
+        assert_eq!(sha256(&data), sha256(&upload));
+        send.await.unwrap().unwrap();
+        // The connection works as before.
+        peer.window = 1 << 20;
+        peer.data(b"after").await;
+        match channel.reader.recv().await.unwrap() {
+            Some(Incoming::Data(chunk)) => assert_eq!(&chunk[..], b"after"),
+            other => panic!("unexpected {other:?}"),
+        }
+        let peaks = channel.handle.buffer_peaks();
+        assert!(peaks.output <= bound, "{peaks:?}");
+    })
+    .await;
+}
+
+// spec: none
+// Security review 2026-12-22, finding 3, the other side of it: the mark
+// that stops the reading must not stop a server that is only slow. Our
+// own data fills the output up to OUTPUT_HIGH_WATER and one packet, which
+// is below the mark, so an upload to a server that reads and writes a few
+// hundred bytes at a time, and asks for answers all along, never stops
+// the reading: both directions arrive whole, and the output never came
+// near the mark.
+#[tokio::test]
+async fn a_slow_server_that_asks_for_answers_does_not_stop_an_upload() {
+    within(async {
+        const UPLOAD: usize = 3 << 20;
+        const PIECE: usize = 200;
+        let (channel, mut peer) = session(1024, Config::new("u"), u32::MAX, 32_768).await;
+        let Channel {
+            writer,
+            mut reader,
+            handle,
+        } = channel;
+        let upload = pattern(UPLOAD, 11);
+        let chunks = Bytes::from(upload.clone());
+        let send = tokio::spawn(async move {
+            for at in (0..UPLOAD).step_by(1 << 16) {
+                writer.send(chunks.slice(at..at + (1 << 16))).await?;
+            }
+            // The writer stays: dropping it would close the channel.
+            Ok::<_, ClientError>(writer)
+        });
+        let (count_tx, mut count_rx) = tokio::sync::watch::channel(0usize);
+        let read = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while let Ok(Some(Incoming::Data(chunk))) = reader.recv().await {
+                got.extend_from_slice(&chunk);
+                let _ = count_tx.send(got.len());
+            }
+            got
+        });
+
+        let mut ping = vec![PING];
+        put_string(&mut ping, &pattern(64, 5));
+        let mut data = Vec::with_capacity(UPLOAD);
+        let mut small = [0u8; 700];
+        let mut reads = 0usize;
+        let mut pings = 0usize;
+        let mut pongs = 0usize;
+        let mut sent = Vec::new();
+        peer.window = u64::MAX;
+        while data.len() < UPLOAD || pongs < pings {
+            let n = peer.io.read(&mut small).await.unwrap();
+            assert!(n > 0, "the client left: {:?}", handle.error());
+            for p in peer.server.read(&small[..n]) {
+                match p[0] {
+                    PONG => {
+                        assert!(p[1..] == ping[1..]);
+                        pongs += 1;
+                    }
+                    CHANNEL_DATA => data.extend_from_slice(string_at(&p, 5).0),
+                    CHANNEL_WINDOW_ADJUST => {}
+                    other => panic!("unexpected message {other}"),
+                }
+            }
+            reads += 1;
+            if reads.is_multiple_of(16) && data.len() < UPLOAD {
+                // Written while the client writes to us: it has to read
+                // this although its own bytes do not get out.
+                peer.send(&ping).await;
+                pings += 1;
+                let piece = pattern(PIECE, pings as u64);
+                peer.data(&piece).await;
+                sent.extend_from_slice(&piece);
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(pings > 100, "{pings}");
+        assert_eq!(sha256(&data), sha256(&upload));
+        let _writer = send.await.unwrap().unwrap();
+        count_rx.wait_for(|n| *n == sent.len()).await.unwrap();
+        let peaks = handle.buffer_peaks();
+        assert!(
+            peaks.output < OUTPUT_HIGH_WATER + 2 * PACKET,
+            "the output came to {} bytes, the reading stops at {READ_PAUSE}",
+            peaks.output
+        );
+        assert_eq!(handle.error(), None);
+        handle.disconnect().await;
+        assert_eq!(sha256(&read.await.unwrap()), sha256(&sent));
+    })
+    .await;
+}
+
+// spec: none
+// Security review 2026-12-22, finding 4, in the driver: answers that wait
+// for a key exchange which the server does not go on with are limited
+// (MAX_HELD_PAYLOAD_BYTES); a server that asks for more of them has
+// broken the connection.
+#[tokio::test]
+async fn answers_that_wait_for_a_key_exchange_are_limited() {
+    within(async {
+        let (channel, mut peer) = session(1 << 16, Config::new("u"), 1 << 20, 32_768).await;
+        channel.handle.rekey();
+        peer.expect(KEXINIT).await;
+        // No SSH_MSG_KEXINIT of the server: requests that want an answer.
+        let mut request = vec![GLOBAL_REQUEST];
+        put_string(&mut request, b"no-such-request@example.com");
+        request.push(1);
+        let mut flood = Vec::new();
+        for _ in 0..40_000 {
+            flood.extend_from_slice(&peer.server.packet(&request));
+        }
+        let mut at = 0;
+        while at < flood.len() {
+            match peer.io.write(&flood[at..]).await {
+                Ok(n) if n > 0 => at += n,
+                _ => break,
+            }
+        }
+        let error = channel.handle.closed().await.expect("an error");
+        assert_eq!(error.kind(), ClientErrorKind::Protocol, "{error}");
+        assert!(error.message().contains("key exchange"), "{error}");
+        assert!(at < flood.len() || channel.handle.is_closed());
+        let peaks = channel.handle.buffer_peaks();
+        assert!(peaks.held <= MAX_HELD_PAYLOAD_BYTES, "{peaks:?}");
+        assert!(
+            peaks.output <= READ_PAUSE + MAX_HELD_PAYLOAD_BYTES,
+            "{peaks:?}"
+        );
+    })
+    .await;
+}
+
+// spec: none
+// Security review 2026-12-22, finding 4: a key exchange has KEX_TIMEOUT
+// to complete. The driver's timer wakes it for that. OpenSSH's client has
+// no such limit of its own (its ServerAliveInterval ends a silent
+// connection, and sshd's LoginGraceTime of 120 s the first key exchange
+// of a client that does not log in); the paused clock makes the two
+// minutes pass at once.
+#[tokio::test(start_paused = true)]
+async fn a_key_exchange_the_server_does_not_finish_ends_the_connection() {
+    let (channel, mut peer) = session(1 << 16, Config::new("u"), 1 << 20, 32_768).await;
+    // The server starts a key exchange and says nothing more.
+    let kexinit = peer.server.lists.payload();
+    peer.send(&kexinit).await;
+    peer.expect(KEXINIT).await;
+    peer.expect(KEX_ECDH_INIT).await;
+    let started = tokio::time::Instant::now();
+    let error = tokio::time::timeout(KEX_TIMEOUT * 2, channel.handle.closed())
+        .await
+        .expect("the connection is open after twice the time of a key exchange")
+        .expect("an error");
+    assert_eq!(error.kind(), ClientErrorKind::KeyExchange, "{error}");
+    assert!(error.message().contains("120 s"), "{error}");
+    let took = started.elapsed();
+    assert!(
+        took >= KEX_TIMEOUT - Duration::from_secs(1)
+            && took <= KEX_TIMEOUT + Duration::from_secs(1),
+        "{took:?}"
+    );
+    // The server is told why.
+    let mut last = None;
+    while let Some(p) = peer.recv().await {
+        last = Some(p);
+    }
+    let last = last.unwrap();
+    assert_eq!(last[0], DISCONNECT);
+    assert_eq!(u32_at(&last, 1), DisconnectReason::KEY_EXCHANGE_FAILED.0);
+}
+
+/// `SSH_MSG_CHANNEL_EXTENDED_DATA` (stderr) packets with `data`, `count`
+/// times.
+fn extended_data(peer: &mut Peer, data: &[u8], count: usize) -> Vec<u8> {
+    let mut p = vec![CHANNEL_EXTENDED_DATA];
+    put_u32(&mut p, peer.client_channel);
+    put_u32(&mut p, 1);
+    put_string(&mut p, data);
+    let mut out = Vec::new();
+    for _ in 0..count {
+        out.extend_from_slice(&peer.server.packet(&p));
+    }
+    out
+}
+
+// spec: none
+// Security review 2026-12-22, finding 8: the reader's queue counted the
+// data bytes of an item only, so extended data without bytes was free
+// (neither the queue's limit nor the window saw it) and a byte at a time
+// cost a byte for an item of some forty. Now an item without data is not
+// queued, and every item costs RECV_ITEM_OVERHEAD on top of its bytes.
+#[tokio::test]
+async fn small_pieces_of_extended_data_fill_the_readers_queue() {
+    within(async {
+        const QUEUE: usize = 64 * 1024;
+        const PIECES: usize = 60_000;
+        let mut config = Config::new("u");
+        config.recv_queue_bytes = QUEUE;
+        let (mut channel, mut peer) = session(4096, config, 1 << 20, 32_768).await;
+
+        // Nothing in them: nothing to queue. The ping tells when the
+        // client has seen them all.
+        let empty = extended_data(&mut peer, b"", 20_000);
+        peer.io.write_all(&empty).await.unwrap();
+        let mut ping = vec![PING];
+        put_string(&mut ping, b"seen");
+        peer.send(&ping).await;
+        peer.expect(PONG).await;
+        let peaks = channel.handle.buffer_peaks();
+        assert_eq!(peaks.recv_queue_items, 0, "empty items were queued");
+
+        // One byte each, and nobody reads them.
+        let flood = extended_data(&mut peer, b"e", PIECES);
+        let written = write_until_stuck(&mut peer.io, &flood).await;
+        assert!(
+            written < flood.len(),
+            "{PIECES} items wait for the reader of a queue of {QUEUE} bytes"
+        );
+        // The queue's limit in items, and what one receive buffer adds
+        // (a packet is at least 16 bytes and its tag).
+        let items = QUEUE / (RECV_ITEM_OVERHEAD + 1) + 1 + (1 << 16) / 24;
+        let peaks = channel.handle.buffer_peaks();
+        assert!(
+            peaks.recv_queue_items <= items,
+            "{peaks:?}; the bound is {items}"
+        );
+        assert!(
+            peaks.recv_queue_cost <= items * (RECV_ITEM_OVERHEAD + 1),
+            "{peaks:?}"
+        );
+
+        // The reader reads: every piece arrives.
+        let rest = flood[written..].to_vec();
+        let write = tokio::spawn(async move {
+            peer.io.write_all(&rest).await.unwrap();
+            peer
+        });
+        let mut got = 0;
+        while got < PIECES {
+            match channel.reader.recv().await.unwrap() {
+                Some(Incoming::ExtendedData { code: 1, data }) => {
+                    assert_eq!(&data[..], b"e");
+                    got += 1;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let _peer = write.await.unwrap();
+        assert_eq!(channel.handle.error(), None);
+    })
+    .await;
+}
+
+// spec: none
+// Security review 2026-12-22, the note on keepalives: while the reader's
+// queue is full the driver does not read the socket, so it cannot see
+// the server's answers to its keepalive requests, and took a server that
+// answered every one of them for dead. OpenSSH's ServerAliveInterval
+// (ssh_config(5)) counts messages "received from the server": what we do
+// not read we cannot count, so the keepalive rests while the reader is
+// behind and starts again when it has caught up.
+#[tokio::test]
+async fn a_reader_that_is_behind_does_not_make_the_server_look_dead() {
+    within(async {
+        let interval = Duration::from_millis(40);
+        let mut config = keepalive_config(interval, 2);
+        config.recv_queue_bytes = 1024;
+        let (mut channel, mut peer) = session(1 << 16, config, 1 << 20, 32_768).await;
+        for i in 0..4 {
+            peer.data(&pattern(16_384, i)).await;
+        }
+        // Twelve intervals with a server that answers whatever is asked.
+        let end = tokio::time::Instant::now() + interval * 12;
+        loop {
+            match tokio::time::timeout_at(end, peer.recv()).await {
+                Ok(Some(p)) if p[0] == GLOBAL_REQUEST => peer.send(&[REQUEST_FAILURE]).await,
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the client left: {:?}", channel.handle.error()),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(channel.handle.error(), None);
+        assert!(!channel.handle.is_closed());
+
+        // The reader catches up: the data is there.
+        let mut got = 0;
+        while got < 4 * 16_384 {
+            match channel.reader.recv().await.unwrap() {
+                Some(Incoming::Data(chunk)) => got += chunk.len(),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        // And a server that now falls silent is found out as before.
+        let mut requests = 0;
+        while let Some(p) = peer.recv().await {
+            if p[0] == GLOBAL_REQUEST {
+                requests += 1;
+            }
+        }
+        assert_eq!(requests, 2);
+        let (_, _, end) = drain(&mut channel).await;
+        assert_eq!(end.unwrap_err().kind(), ClientErrorKind::KeepaliveTimeout);
     })
     .await;
 }

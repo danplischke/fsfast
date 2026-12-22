@@ -1,6 +1,7 @@
 //! Host key policy against the real server key: known_hosts with the right
 //! key (plain, hashed, wildcard, HostKeyAlias), a wrong key, a revoked key,
-//! only other key types, and an empty file, under each `host_key_policy`.
+//! only keys of other types (a mismatch too), and an empty file, under each
+//! `host_key_policy`.
 //! Gated on `FSFAST_TEST_SFTP_HOST`; needs the server's public host key at
 //! `$FSFAST_TEST_STATE/sftp/hostkey.pub`.
 //!
@@ -103,10 +104,18 @@ async fn host_key_policies() {
         }
     }
 
-    // A conflicting key for the host is rejected in every mode.
+    // A host with keys on record that presents none of them is rejected in
+    // every mode, also when the recorded key is of another type than the
+    // presented one (security review 2026-12-22, finding 1).
+    let other_type = if ktype == "ecdsa-sha2-nistp256" {
+        format!("ssh-ed25519 {OTHER_ED25519}")
+    } else {
+        format!("ecdsa-sha2-nistp256 {OTHER_ECDSA}")
+    };
     for text in [
         format!("{name} {ktype} {OTHER_ED25519}\n"),
         format!("{} {ktype} {OTHER_ED25519}\n", hashed(&name)),
+        format!("{name} {other_type}\n"),
     ] {
         write(text);
         for policy in ["auto_add", "warning", "reject"] {
@@ -130,13 +139,9 @@ async fn host_key_policies() {
         assert_eq!(code(&e).as_deref(), Some("HostKeyRevoked"), "{policy}: {e}");
     }
 
-    // Unknown host (empty file, or only another key type, or the entry is
-    // for the default port): reject refuses, warning and auto_add accept.
-    for text in [
-        String::new(),
-        format!("{name} ecdsa-sha2-nistp256 {OTHER_ECDSA}\n"),
-        format!("{} {ktype} {key}\n", env.host),
-    ] {
+    // Unknown host (empty file, or the entry is for the default port):
+    // reject refuses, warning and auto_add accept.
+    for text in [String::new(), format!("{} {ktype} {key}\n", env.host)] {
         write(text);
         forget_learned_keys();
         let e = try_connect(&env, &kh, "reject", &[]).await.unwrap_err();

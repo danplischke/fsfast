@@ -107,9 +107,14 @@
 //!
 //! `host_key_policy` keeps fsspec's values and default (`auto_add`), but
 //! unlike paramiko (which fsspec gives no known hosts at all) the
-//! known-hosts files are consulted, and a key that conflicts with a
-//! recorded one, or is `@revoked`, is rejected in every mode. See
-//! [`ssh::known_hosts`].
+//! known-hosts files are consulted. A key that is `@revoked` is rejected
+//! in every mode, and so is the key of a host that has keys on record
+//! (in the files, or accepted earlier by this process) when it is none of
+//! them, whatever its type: a host recorded with an Ed25519 key that
+//! presents an ECDSA key is a mismatch, not a new key (paramiko's
+//! `BadHostKeyException`). A known-hosts file that exists and cannot be
+//! read fails the connection; a line in it that cannot be parsed is
+//! skipped with a warning. See [`ssh::known_hosts`].
 //!
 //! # `info()` records
 //!

@@ -221,7 +221,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Handshake<S> {
                     }
                 }
             }
+            // Above its limit of unsent output the transport leaves the
+            // input unprocessed: then it has to be polled again once the
+            // output is written, not given more bytes to wait for.
+            let input_waits = self.transport.is_input_paused();
             flush(&mut self.stream, &mut self.transport).await?;
+            if input_waits {
+                continue;
+            }
             read_more(&mut self.stream, &mut self.transport).await?;
         }
     }
@@ -464,7 +471,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
                     After::Fail(message) => return Err(self.protocol_failure(message).await),
                 }
             }
+            // Above its limit of unsent output the transport leaves the
+            // input unprocessed: then it has to be polled again once the
+            // output is written, not given more bytes to wait for.
+            let input_waits = self.transport.is_input_paused();
             flush(&mut self.stream, &mut self.transport).await?;
+            if input_waits {
+                continue;
+            }
             read_more(&mut self.stream, &mut self.transport).await?;
         }
     }

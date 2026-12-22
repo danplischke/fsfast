@@ -2,7 +2,7 @@
 //! share: the queue of received data and the state of the connection.
 
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::Waker;
 
@@ -15,8 +15,11 @@ use crate::transport::NegotiatedAlgorithms;
 pub(super) struct State {
     /// Received and not yet taken by the reader.
     pub queue: VecDeque<Incoming>,
-    /// The data bytes in `queue`.
+    /// What `queue` costs: see [`Incoming::cost`].
     pub queued_bytes: usize,
+    /// The most `queued_bytes` and `queue.len()` have been.
+    pub queued_bytes_peak: usize,
+    pub queue_len_peak: usize,
     /// The reader, waiting for an item or the end.
     pub reader_waker: Option<Waker>,
     /// The driver, waiting for room in the queue or a request below.
@@ -43,8 +46,31 @@ pub(super) struct State {
     pub exit_status: Option<u32>,
 }
 
+/// The most the buffers of a connection have held: what the tests of the
+/// bounds read ([`ConnectionHandle::buffer_peaks`](super::ConnectionHandle::buffer_peaks)).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BufferPeaks {
+    /// Bytes waiting for the socket in the transport's output buffer.
+    pub output: usize,
+    /// The capacity of that buffer.
+    pub output_capacity: usize,
+    /// Bytes of payloads held back by a key exchange.
+    pub held: usize,
+    /// The cost of the items waiting for the reader: their data bytes
+    /// and [`RECV_ITEM_OVERHEAD`](super::RECV_ITEM_OVERHEAD) for each.
+    pub recv_queue_cost: usize,
+    /// The number of items waiting for the reader.
+    pub recv_queue_items: usize,
+}
+
 pub(super) struct Shared {
     state: Mutex<State>,
+    /// The driver's part of [`BufferPeaks`]; atomics, so that noting them
+    /// once per turn of the driver takes no lock.
+    output_peak: AtomicUsize,
+    output_capacity_peak: AtomicUsize,
+    held_peak: AtomicUsize,
     /// A writer has sent EOF or closed the channel: data after that is
     /// the caller's mistake. Outside the mutex so that a send does not
     /// take the lock.
@@ -63,6 +89,8 @@ impl Shared {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
                 queued_bytes: 0,
+                queued_bytes_peak: 0,
+                queue_len_peak: 0,
                 reader_waker: None,
                 driver_waker: None,
                 done_wakers: Vec::new(),
@@ -76,8 +104,30 @@ impl Shared {
                 kex_count,
                 exit_status: None,
             }),
+            output_peak: AtomicUsize::new(0),
+            output_capacity_peak: AtomicUsize::new(0),
+            held_peak: AtomicUsize::new(0),
             write_ended: AtomicBool::new(false),
             recv_queue_bytes,
+        }
+    }
+
+    /// Notes what the transport's buffers hold now.
+    pub fn note_transport(&self, output: usize, output_capacity: usize, held: usize) {
+        self.output_peak.fetch_max(output, Ordering::Relaxed);
+        self.output_capacity_peak
+            .fetch_max(output_capacity, Ordering::Relaxed);
+        self.held_peak.fetch_max(held, Ordering::Relaxed);
+    }
+
+    pub fn buffer_peaks(&self) -> BufferPeaks {
+        let state = self.lock();
+        BufferPeaks {
+            output: self.output_peak.load(Ordering::Relaxed),
+            output_capacity: self.output_capacity_peak.load(Ordering::Relaxed),
+            held: self.held_peak.load(Ordering::Relaxed),
+            recv_queue_cost: state.queued_bytes_peak,
+            recv_queue_items: state.queue_len_peak,
         }
     }
 
@@ -94,11 +144,16 @@ impl Shared {
         let full;
         {
             let mut state = self.lock();
-            if state.reader_gone {
-                return false;
+            if state.reader_gone || item.is_empty_data() {
+                // Nobody to read it, or nothing in it: an empty piece of
+                // data costs the server no window, so it must not cost
+                // us a place in the queue either.
+                return state.driver_stalled;
             }
-            state.queued_bytes += item.data_len();
+            state.queued_bytes += item.cost();
             state.queue.push_back(item);
+            state.queued_bytes_peak = state.queued_bytes_peak.max(state.queued_bytes);
+            state.queue_len_peak = state.queue_len_peak.max(state.queue.len());
             full = state.queued_bytes > self.recv_queue_bytes;
             if full {
                 state.driver_stalled = true;

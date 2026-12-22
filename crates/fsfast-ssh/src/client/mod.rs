@@ -65,10 +65,72 @@
 //!   [`OUTPUT_HIGH_WATER`] bytes wait for the socket, so nothing is
 //!   buffered without bound.
 //! * The driver stops reading the socket while more than
-//!   [`Config::recv_queue_bytes`] of data wait for the reader; TCP then
+//!   [`Config::recv_queue_bytes`] wait for the reader (the data bytes,
+//!   and [`RECV_ITEM_OVERHEAD`] for each piece, so that pieces of one
+//!   byte are not cheap; a piece without bytes is not queued); TCP then
 //!   slows the server down. The window itself is re-opened by the policy
 //!   of [`crate::channel`] (one `SSH_MSG_CHANNEL_WINDOW_ADJUST` per half
-//!   window).
+//!   window). While it does not read, the driver cannot know whether the
+//!   server is alive: the keepalive rests and starts again when the
+//!   reader has caught up.
+//! * The driver stops reading the socket, too, while the server does
+//!   not take our **answers**: see below.
+//!
+//! # What a server can make the client hold
+//!
+//! Every buffer of a connection has a limit that does not depend on
+//! what the server sends:
+//!
+//! | buffer | limit |
+//! |---|---|
+//! | input | one receive buffer ([`transport::RECV_BUFFER_LEN`]) or one packet ([`transport::Config::max_packet_length`]) |
+//! | data for the reader | [`Config::recv_queue_bytes`], plus what one read of the socket delivers |
+//! | payloads held back by a key exchange | [`transport::MAX_HELD_PAYLOAD_BYTES`], for at most [`transport::KEX_TIMEOUT`] |
+//! | output | [`OUTPUT_HIGH_WATER`], one packet, [`OUTPUT_REPLY_BUDGET`], one more answer and, when a key exchange completes, the held payloads |
+//!
+//! The output is the one that needs an argument. Some of the server's
+//! messages are answered (an `SSH2_MSG_PING` with as many bytes as it
+//! has, a request that wants a reply, an unknown message, a window that
+//! has to be re-opened), and nothing makes the server read the answers.
+//! So the driver stops reading, and the transport stops processing what
+//! was read, while more than `OUTPUT_HIGH_WATER + one packet +
+//! OUTPUT_REPLY_BUDGET` bytes wait for the socket
+//! ([`transport::Transport::set_unsent_output_limit`]); it keeps
+//! writing, and goes on when enough was written.
+//!
+//! Stopping to read can deadlock two peers that both do it: each waits
+//! for the other to take its bytes. It cannot happen here with a server
+//! that follows the protocol, because of what is counted:
+//!
+//! * **Our own data never stops the reading.** The driver takes data
+//!   from the senders only while less than [`OUTPUT_HIGH_WATER`] waits,
+//!   so data fills the output to that mark and one packet, which is below
+//!   the limit by the whole [`OUTPUT_REPLY_BUDGET`]. An upload to a
+//!   server that reads slowly, or not at all for a while, is read from
+//!   as before, so the server is never stuck writing to us.
+//! * **Only unread answers do**, 768 KiB of them. An answer is about as
+//!   long as the message it answers, except a window adjustment (some 40
+//!   bytes for half a window of data, 32 MiB by default). A server that
+//!   is stopped here has sent that many messages that want an answer,
+//!   or hundreds of gigabytes of data, without reading a byte from us: no server
+//!   that works through its input does that, and for one that does there
+//!   is no other way to keep the memory bounded. As soon as it reads,
+//!   both directions go on (tests
+//!   `answers_that_the_server_does_not_read_stop_the_reading` and
+//!   `a_slow_server_that_asks_for_answers_does_not_stop_an_upload`).
+//!
+//! While the reading is stopped for this, a write that the server
+//! accepts counts as its sign of life for the keepalive; a server that
+//! takes nothing is ended by the keepalive, if one is set, and otherwise
+//! stays, as any server that stops reading does, with its memory
+//! bounded.
+//!
+//! A key exchange (after the first, which the caller of
+//! [`Client::connect`] limits with a timeout of its own) has
+//! [`transport::KEX_TIMEOUT`] to complete; the time does not run while
+//! the driver does not read. Between its `SSH_MSG_KEXINIT` and its
+//! `SSH_MSG_NEWKEYS` a server may send nothing but key exchange
+//! messages (RFC 4253, section 7.1): anything else ends the connection.
 //!
 //! # Key exchange on the runtime
 //!
@@ -120,6 +182,8 @@ pub use agent::{AgentClient, AgentError, AgentIdentity};
 pub use driver::{Channel, ChannelReader, ChannelWriter, ConnectionHandle, Incoming};
 pub use error::{ClientError, ClientErrorKind, ClientResult};
 pub use handshake::{AuthOutcome, Client, HostKeyVerifier, KeyboardInteractive};
+#[doc(hidden)]
+pub use shared::BufferPeaks;
 
 use std::time::Duration;
 
@@ -131,6 +195,20 @@ use crate::transport;
 /// that one `write` call carries a whole burst, and little enough that a
 /// stalled server shows up as back-pressure at once.
 pub const OUTPUT_HIGH_WATER: usize = 256 * 1024;
+
+/// How many bytes of **answers** to the server's messages may wait for
+/// the socket, on top of [`OUTPUT_HIGH_WATER`] and one packet of our own
+/// data, before the driver stops reading from the server: 768 KiB. See
+/// "What a server can make the client hold" in the module documentation
+/// for why this does not stop a server that is merely slow.
+pub const OUTPUT_REPLY_BUDGET: usize = 768 * 1024;
+
+/// What an item that waits for the [`ChannelReader`] counts against
+/// [`Config::recv_queue_bytes`] on top of its data bytes: more than the
+/// memory the item itself takes (its place in the queue and the header
+/// of its buffer), so that a flood of tiny pieces of extended data fills
+/// the queue's limit, not the machine.
+pub const RECV_ITEM_OVERHEAD: usize = 128;
 
 /// Commands (data chunks, EOF, close) that may wait for the driver.
 pub const SEND_QUEUE_LEN: usize = 32;
@@ -165,7 +243,8 @@ pub struct Config {
     /// this many keepalive requests in a row went unanswered.
     pub keepalive_max: u32,
     /// The driver stops reading the socket while more than this many
-    /// bytes of channel data wait for the [`ChannelReader`].
+    /// bytes of channel data wait for the [`ChannelReader`]; each piece
+    /// counts with [`RECV_ITEM_OVERHEAD`] on top of its bytes.
     pub recv_queue_bytes: usize,
     /// Allows `ssh-rsa`, the RSA signature algorithm with **SHA-1** (RFC
     /// 4253, section 6.6), in both directions. Off by default.

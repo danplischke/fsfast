@@ -926,3 +926,38 @@ Two things the fuzzing agent saw and no target asserts, both open:
   OpenSSH sends, would save 2 to 3 bytes per packet.
 - Ruled on by the owner on 2026-12-22 (D11 to D14); both `ssh-rsa`
   behind an option and the hardware checksum module were built that day.
+
+## 16. Security review of the SSH client (2026-12-22)
+
+One agent that had not written the code read all non-test source of
+`fsfast-ssh` and the SSH part of `fsfast-sftp` (not: the inflate code, the
+constant tables, most tests; no timing measurement). It found no way
+around host key verification, strict key exchange, packet authentication
+or the authentication state machine. Its findings, each reproduced by a
+test before the fix:
+
+| | Finding | Now |
+|---|---|---|
+| high | A host recorded in `known_hosts` with one key type was accepted with an unknown key of another type under `auto_add` and `warning` | A mismatch in every policy, as in paramiko (owner's decision) |
+| medium | One non-UTF-8 byte or a permission error dropped a whole `known_hosts` file silently | Bytes are parsed line by line; a file that exists and cannot be read fails the connection (stricter than OpenSSH, which skips it) |
+| medium | A server that sends and never reads made the client hold every answer | Input waits while more than about 1 MiB of answers is unsent |
+| medium | The same during a key exchange the server never finishes | Other messages between the server's KEXINIT and NEWKEYS are a protocol error (RFC 4253 7.1); held payloads are capped at 1 MiB; a key exchange has 120 s |
+| medium | The output buffer kept what was already sent for a whole upload | Compacted, amortised; shrunk when empty |
+| low | A wrongly guessed key-exchange packet was dropped without inflating it | Inflated, then dropped |
+| low | Two transport buffers that can hold a password were not wiped | Wiped; a test scans freed memory |
+| low | Empty extended data did not count against the reader's queue | Not queued; every item has a fixed cost |
+| low | SHA-1 `ssh-rsa` host key signatures were accepted by default | Behind `allow_ssh_rsa_sha1` (D13) |
+| low | `Match !exec` and other negated unsupported criteria matched | A line with an unsupported criterion never matches |
+
+Also: the authenticator's `Debug` no longer prints the session
+identifier; a reader that is behind no longer makes a live server look
+dead to the keepalive (a dead server is then not noticed while the
+application does not read); `fsfast-sftp` warns when a cipher open to
+prefix truncation is negotiated without strict key exchange. Packet-layer
+throughput before and after is equal within noise (one run each, loaded
+machine).
+
+Open: `SignatureRequest` still derives `Debug` over data that contains
+the session identifier; `send_payload_with` could leave plaintext in a
+freed block if a future caller extends without reserving; the live SFTP
+tests, one of which changed, have not run against a real sshd.

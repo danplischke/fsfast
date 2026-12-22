@@ -319,6 +319,23 @@ impl Target {
     }
 }
 
+/// The warning for a connection whose server does not offer strict key
+/// exchange and whose cipher mode is open to prefix truncation
+/// ("Terrapin", CVE-2023-48795): see
+/// [`NegotiatedAlgorithms::prefix_truncation_exposure`](fsfast_ssh::transport::NegotiatedAlgorithms::prefix_truncation_exposure).
+/// The connection is made all the same, as OpenSSH makes it.
+fn prefix_truncation_warning(
+    desc: &str,
+    negotiated: Option<&fsfast_ssh::transport::NegotiatedAlgorithms>,
+) -> Option<String> {
+    let mode = negotiated?.prefix_truncation_exposure()?;
+    Some(format!(
+        "the SSH server {desc} does not support strict key exchange and the connection uses \
+         {mode}: it is open to the prefix truncation attack (Terrapin, CVE-2023-48795); \
+         update the server, or take that mode out with `disabled_algorithms` (`ciphers`, `macs`)"
+    ))
+}
+
 /// Algorithms negotiated by the key exchange (diagnostics).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Negotiated {
@@ -550,7 +567,7 @@ impl SshConnection {
         let desc = t.describe();
         // Known hosts are re-read for every connection, so edits apply
         // without recreating the filesystem.
-        let known = KnownHosts::load(&t.known_hosts_files);
+        let known = KnownHosts::load(&t.known_hosts_files)?;
         let verifier = HostKeyVerifier::new(t.policy, known, &t.key_host, t.key_port);
         let mut config = client::Config::new(t.user.clone());
         config.transport = t.transport_config(&verifier.preferred_algorithms());
@@ -602,6 +619,9 @@ impl SshConnection {
                 return Err(e);
             }
         };
+        if let Some(warning) = prefix_truncation_warning(&desc, client.negotiated()) {
+            tracing::warn!("{warning}");
+        }
         let negotiated = client
             .negotiated()
             .map(Negotiated::from)
@@ -716,6 +736,46 @@ impl SshConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: none
+    // Security review 2026-12-22, note on Terrapin (CVE-2023-48795): a
+    // connection without strict key exchange in a mode the attack works
+    // on is made, and the log says so, naming the server and the mode.
+    #[test]
+    fn a_mode_open_to_prefix_truncation_is_warned_about() {
+        let strict = fsfast_ssh::transport::NegotiatedAlgorithms {
+            kex: "curve25519-sha256",
+            host_key: "ssh-ed25519",
+            cipher_client_to_server: "chacha20-poly1305@openssh.com",
+            cipher_server_to_client: "chacha20-poly1305@openssh.com",
+            mac_client_to_server: None,
+            mac_server_to_client: None,
+            compression_client_to_server: "none",
+            compression_server_to_client: "none",
+            strict_kex: true,
+        };
+        assert_eq!(prefix_truncation_warning("u@old:22", Some(&strict)), None);
+        assert_eq!(prefix_truncation_warning("u@old:22", None), None);
+        let open = fsfast_ssh::transport::NegotiatedAlgorithms {
+            strict_kex: false,
+            ..strict
+        };
+        let warning = prefix_truncation_warning("u@old:22", Some(&open)).expect("a warning");
+        for part in [
+            "u@old:22",
+            "chacha20-poly1305@openssh.com",
+            "strict key exchange",
+            "CVE-2023-48795",
+        ] {
+            assert!(warning.contains(part), "{warning}");
+        }
+        let gcm = fsfast_ssh::transport::NegotiatedAlgorithms {
+            cipher_client_to_server: "aes128-gcm@openssh.com",
+            cipher_server_to_client: "aes128-gcm@openssh.com",
+            ..open
+        };
+        assert_eq!(prefix_truncation_warning("u@old:22", Some(&gcm)), None);
+    }
 
     #[test]
     fn identity_agent_env_vars() {

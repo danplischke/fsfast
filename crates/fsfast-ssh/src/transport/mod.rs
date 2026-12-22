@@ -54,8 +54,10 @@
 //!             _ => {}
 //!         }
 //!     }
-//!     if progressed {
-//!         continue; // an event may have produced output
+//!     if progressed || ssh.is_input_paused() {
+//!         // An event may have produced output; and while too much of it
+//!         // is unsent, the input waits for step 1.
+//!         continue;
 //!     }
 //!     // 3. Read more, straight into the transport's buffer.
 //!     let n = socket.read(ssh.recv_buf())?;
@@ -83,6 +85,31 @@
 //! session identifier, in a buffer that is wiped on drop; the keys live
 //! inside aws-lc. None of them is ever part of an error or of `Debug`
 //! output.
+//!
+//! A payload is plaintext and may be a secret (a password request). Where
+//! the transport keeps one as it is (held back by a key exchange, or on
+//! its way through the deflater) the buffer is wiped when the payload has
+//! left it, when it grows, and on drop. The output buffer holds
+//! ciphertext only: a payload is encrypted where it was written before
+//! the buffer is touched again.
+//!
+//! # What a server can make the transport hold
+//!
+//! * **Input**: one receive buffer, [`RECV_BUFFER_LEN`] or one packet of
+//!   at most [`Config::max_packet_length`].
+//! * **Held payloads**: at most [`MAX_HELD_PAYLOAD_BYTES`], for at most
+//!   [`KEX_TIMEOUT`]. Between its `SSH_MSG_KEXINIT` and its
+//!   `SSH_MSG_NEWKEYS` the server may send nothing that is answered or
+//!   delivered (RFC 4253, section 7.1); anything else ends the connection.
+//! * **Output**: the transport writes a reply for some messages
+//!   (`SSH2_MSG_PONG`, `SSH_MSG_UNIMPLEMENTED`, key exchange messages),
+//!   each at most a little longer than the message it answers. It cannot
+//!   make the server read them, so it stops processing input while more
+//!   than a limit is unsent ([`Transport::set_unsent_output_limit`],
+//!   [`Transport::is_input_paused`]): the output is at most that limit,
+//!   one reply and, when a key exchange completes, the held payloads.
+//!   The caller writes the output and polls again. The buffer itself
+//!   does not outgrow what is unsent: see [`Transport::consume_output`].
 
 pub mod codec;
 mod error;
@@ -94,6 +121,7 @@ use std::time::{Duration, Instant};
 
 use fsfast_deflate::Level;
 use fsfast_deflate::ssh::{SshCompressor, SshDecompressor};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::kex::dh::{self, DhClient, GexRequest};
 use crate::kex::ecdh::{self, EcdhClient};
@@ -203,6 +231,53 @@ pub const MAX_DISCONNECT_DESCRIPTION: usize = 1024;
 /// packet that is longer, up to [`Config::max_packet_length`] plus the
 /// length field and the MAC, never further.
 pub const RECV_BUFFER_LEN: usize = 64 * 1024;
+
+/// The most the transport holds back while a key exchange is in flight
+/// on the sending side ([`Transport::held_payload_bytes`] never exceeds
+/// it): 1 MiB, each payload counted with [`HELD_PAYLOAD_OVERHEAD`]. A
+/// payload that does not fit is refused: one of the caller's with
+/// [`TransportErrorKind::Usage`], the reply to a server's
+/// `SSH2_MSG_PING` with [`TransportErrorKind::Protocol`], which ends the
+/// connection. What can be held does not depend on what the server
+/// sends: OpenSSH's unbounded queue of such replies was CVE-2025-26466.
+pub const MAX_HELD_PAYLOAD_BYTES: usize = 1024 * 1024;
+
+/// What a payload that is held back counts on top of its bytes: the most
+/// its packet adds to it (without compression). So
+/// [`MAX_HELD_PAYLOAD_BYTES`] is also the most the output buffer grows by
+/// when the key exchange completes and the held payloads go out at once,
+/// however small they are.
+pub const HELD_PAYLOAD_OVERHEAD: usize = HEADER_LEN + MAX_TRAILER_LEN;
+
+/// The default of [`Transport::set_unsent_output_limit`]: 1 MiB.
+pub const DEFAULT_UNSENT_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+/// How long a key exchange may take, from the first `SSH_MSG_KEXINIT` of
+/// either side to the server's `SSH_MSG_NEWKEYS`: two minutes. After that
+/// [`Transport::poll_event`] fails with
+/// [`TransportErrorKind::KeyExchange`]. While a key exchange runs the
+/// caller's payloads are held back, so one that never ends must not be
+/// allowed to hold a connection for ever.
+///
+/// The number is that of OpenSSH's `LoginGraceTime`, the server's limit
+/// for the whole phase before authentication. OpenSSH itself has no
+/// limit for a later key exchange (its client's only timeouts there are
+/// those of `ServerAliveInterval`).
+pub const KEX_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// [`Transport::consume_output`] moves the unsent bytes to the front of
+/// the output buffer once the sent bytes in front of them are at least
+/// this many **and** at least as many as the unsent ones. The second
+/// condition makes the move cheap (each byte is moved at most once for
+/// each byte that was sent), the first keeps it from happening on every
+/// small write.
+pub const OUTPUT_COMPACT_MIN: usize = 64 * 1024;
+
+/// An output buffer that has grown beyond this is given back when it
+/// becomes empty (kept: 1 MiB, or four packets of
+/// [`Config::max_send_payload`] if that is more), so that one burst does
+/// not hold its memory for the life of the connection.
+pub const OUTPUT_KEEP_CAPACITY: usize = 1024 * 1024;
 
 /// A source of random bytes: the cookie of `SSH_MSG_KEXINIT` and the
 /// packet padding come from it. The ephemeral keys of the key exchange
@@ -355,6 +430,40 @@ pub struct NegotiatedAlgorithms {
     /// Whether strict key exchange is on for the connection (OpenSSH's
     /// `PROTOCOL`, section 1.10).
     pub strict_kex: bool,
+}
+
+impl NegotiatedAlgorithms {
+    /// Says whether the connection can be attacked by prefix truncation
+    /// ("Terrapin", CVE-2023-48795), and if so, names the mode in use
+    /// that allows it.
+    ///
+    /// The attack drops messages from the start of the encrypted stream.
+    /// Strict key exchange prevents it. Without it (the server does not
+    /// offer it) the modes that do not notice are ChaCha20-Poly1305 and
+    /// a CBC or CTR cipher with an encrypt-then-MAC code (for CTR the
+    /// authors found no practical attack, but the mode is affected);
+    /// AES-GCM and a MAC over the plaintext are not. These modes stay
+    /// negotiable, as in OpenSSH, because servers without strict key
+    /// exchange often offer nothing else that is fast: a caller that
+    /// wants to refuse them takes them out of [`Config::ciphers`] and
+    /// [`Config::macs`], and one that does not should warn.
+    pub fn prefix_truncation_exposure(&self) -> Option<&'static str> {
+        if self.strict_kex {
+            return None;
+        }
+        [
+            (self.cipher_client_to_server, self.mac_client_to_server),
+            (self.cipher_server_to_client, self.mac_server_to_client),
+        ]
+        .into_iter()
+        .find_map(|(cipher, mac)| {
+            if cipher == "chacha20-poly1305@openssh.com" {
+                return Some(cipher);
+            }
+            let block_or_counter = cipher.ends_with("-cbc") || cipher.ends_with("-ctr");
+            mac.filter(|mac| block_or_counter && mac.ends_with("-etm@openssh.com"))
+        })
+    }
 }
 
 /// What [`Transport::poll_event`] reports. Slices borrow the transport's
@@ -526,33 +635,84 @@ impl Padding {
     }
 }
 
+/// Makes room for `additional` more bytes in a buffer of plaintext that
+/// may hold a secret, without leaving a copy of it behind: a `Vec` grows
+/// by moving to a new allocation and frees the old one as it is. Here
+/// the old one is wiped first. Doubling keeps the copying amortised.
+fn grow_wiped(buf: &mut Vec<u8>, additional: usize) {
+    if buf.capacity() - buf.len() >= additional {
+        return;
+    }
+    let wanted = buf
+        .len()
+        .saturating_add(additional)
+        .max(buf.capacity().saturating_mul(2));
+    let mut bigger = Vec::with_capacity(wanted);
+    bigger.extend_from_slice(buf);
+    std::mem::swap(buf, &mut bigger);
+    // `bigger` is now the old allocation: all of it is wiped.
+    bigger.zeroize();
+}
+
+/// Wipes the bytes in use and empties the buffer; the allocation stays.
+/// What lies beyond the length was never written or was wiped before.
+fn wipe(buf: &mut Vec<u8>) {
+    buf.as_mut_slice().zeroize();
+    buf.clear();
+}
+
 /// The payload of a message being built in place: see
 /// [`Transport::send_payload_with`].
-#[derive(Debug)]
 pub struct PayloadBuf<'a> {
     buf: &'a mut Vec<u8>,
     start: usize,
+    /// The buffer keeps the plaintext for a while (it is not the output
+    /// buffer, where the payload is encrypted at once): it must not
+    /// leave a copy behind when it grows.
+    wiped: bool,
+}
+
+impl std::fmt::Debug for PayloadBuf<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The payload may be a secret: its length only.
+        f.debug_struct("PayloadBuf")
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PayloadBuf<'_> {
+    fn room(&mut self, additional: usize) {
+        if self.wiped {
+            grow_wiped(self.buf, additional);
+        }
+    }
+
     /// Appends bytes to the payload.
     pub fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.room(bytes.len());
         self.buf.extend_from_slice(bytes);
     }
 
     /// Appends one byte.
     pub fn push(&mut self, byte: u8) {
+        self.room(1);
         self.buf.push(byte);
     }
 
     /// Appends a `uint32`.
     pub fn put_u32(&mut self, value: u32) {
+        self.room(4);
         self.buf.extend_from_slice(&value.to_be_bytes());
     }
 
     /// Makes room for `additional` more bytes.
     pub fn reserve(&mut self, additional: usize) {
-        self.buf.reserve(additional);
+        if self.wiped {
+            grow_wiped(self.buf, additional);
+        } else {
+            self.buf.reserve(additional);
+        }
     }
 
     /// The number of payload bytes written so far.
@@ -605,19 +765,30 @@ pub struct Transport {
     drop_next_packet: bool,
 
     // Sending.
+    /// Ciphertext on its way to the socket; `out_start..` is unsent.
     out: Vec<u8>,
     out_start: usize,
+    /// The capacity `out` may keep when it is empty.
+    out_keep: usize,
     sealer: Sealer,
     send_sequence: u32,
     sent_packets: u64,
     sent_bytes: u64,
     compression_out: Compression,
     compressor: Option<SshCompressor>,
-    scratch: Vec<u8>,
+    /// A payload built by the caller that cannot be built in `out`.
+    /// Plaintext: wiped after each use and on drop.
+    scratch: Zeroizing<Vec<u8>>,
     padding: Padding,
     /// Payloads held back during a key exchange: `uint32` length and
-    /// bytes, one after the other.
-    queued: Vec<u8>,
+    /// bytes, one after the other, at most [`MAX_HELD_PAYLOAD_BYTES`].
+    /// Plaintext (a password request can wait here): wiped when it has
+    /// gone out, when it is dropped unsent, when the buffer grows.
+    queued: Zeroizing<Vec<u8>>,
+    /// What `queued` counts against [`MAX_HELD_PAYLOAD_BYTES`].
+    held_cost: usize,
+    /// No input is processed while this many bytes are unsent.
+    unsent_limit: usize,
 
     kex: Kex,
     /// The exchange hash of the first key exchange. Secret.
@@ -630,6 +801,14 @@ pub struct Transport {
     strict: bool,
     authenticated: bool,
     last_kex: Instant,
+    /// When the key exchange in flight started, for [`KEX_TIMEOUT`].
+    /// `None` while none runs, and while one runs whose time has not
+    /// started or was stopped (it was started without a clock, or the
+    /// caller was deciding about the host key): then the next
+    /// [`Self::poll_event`] starts it.
+    kex_started: Option<Instant>,
+    /// The latest time the caller gave.
+    last_now: Instant,
     accepted_host_key: Option<Vec<u8>>,
     server_sig_algs: Option<Vec<String>>,
     failed: Option<TransportError>,
@@ -719,18 +898,21 @@ impl Transport {
             drop_next_packet: false,
             out: Vec::with_capacity(4096),
             out_start: 0,
+            out_keep: OUTPUT_KEEP_CAPACITY.max(config.max_send_payload.saturating_mul(4)),
             sealer: Sealer::clear(),
             send_sequence: 0,
             sent_packets: 0,
             sent_bytes: 0,
             compression_out: Compression::None,
             compressor: None,
-            scratch: Vec::new(),
+            scratch: Zeroizing::new(Vec::new()),
             padding: Padding {
                 pool: [0; 256],
                 used: 256,
             },
-            queued: Vec::new(),
+            queued: Zeroizing::new(Vec::new()),
+            held_cost: 0,
+            unsent_limit: DEFAULT_UNSENT_OUTPUT_LIMIT,
             kex: Kex::Idle,
             session_id: None,
             negotiated: None,
@@ -739,6 +921,9 @@ impl Transport {
             strict: false,
             authenticated: false,
             last_kex: now,
+            // The first key exchange starts here.
+            kex_started: Some(now),
+            last_now: now,
             accepted_host_key: None,
             server_sig_algs: None,
             failed: None,
@@ -813,10 +998,29 @@ impl Transport {
 
     /// Says that the first `count` bytes of [`Self::output`] were written
     /// to the socket.
+    ///
+    /// The buffer does not keep what was written. When everything is
+    /// written it is empty again (and given back if a burst made it
+    /// larger than [`OUTPUT_KEEP_CAPACITY`]). When the socket takes the
+    /// output in pieces while more is added, so that it is never empty,
+    /// the unsent bytes are moved to the front as soon as the written
+    /// ones in front of them are as many as they are (and at least
+    /// [`OUTPUT_COMPACT_MIN`]). So the buffer's length is at most twice
+    /// the unsent bytes (or [`OUTPUT_COMPACT_MIN`] more than them), and a
+    /// byte is moved at most once for every byte written: a write of the
+    /// whole output, the usual case, moves nothing.
     pub fn consume_output(&mut self, count: usize) {
         self.out_start = self.out_start.saturating_add(count).min(self.out.len());
-        if self.out_start == self.out.len() {
+        let unsent = self.out.len() - self.out_start;
+        if unsent == 0 {
             self.out.clear();
+            self.out_start = 0;
+            if self.out.capacity() > self.out_keep {
+                self.out.shrink_to(self.out_keep);
+            }
+        } else if self.out_start >= OUTPUT_COMPACT_MIN && self.out_start >= unsent {
+            self.out.copy_within(self.out_start.., 0);
+            self.out.truncate(unsent);
             self.out_start = 0;
         }
     }
@@ -866,11 +1070,111 @@ impl Transport {
             )
     }
 
-    /// The bytes of payloads held back by a key exchange in flight. A
-    /// caller that produces data faster than a key exchange completes
-    /// should stop while this is large: the transport does not limit it.
+    /// The bytes of payloads held back by a key exchange in flight, each
+    /// counted with [`HELD_PAYLOAD_OVERHEAD`]: at most
+    /// [`MAX_HELD_PAYLOAD_BYTES`]. A caller that produces data should
+    /// stop while [`Self::is_holding_payloads`]: a payload that does not
+    /// fit is refused.
     pub fn held_payload_bytes(&self) -> usize {
-        self.queued.len()
+        self.held_cost
+    }
+
+    /// Sets how many bytes may wait in [`Self::output`] before the
+    /// transport stops processing input
+    /// ([`DEFAULT_UNSENT_OUTPUT_LIMIT`] if never called).
+    ///
+    /// The transport answers some of the server's messages itself (an
+    /// `SSH2_MSG_PING` with a reply of the same length, an unknown
+    /// message, key exchange messages), and with compression a few
+    /// received bytes can be a long message. A server that sends such
+    /// messages faster than it reads the answers must not make the
+    /// output grow, so above the limit [`Self::poll_event`] returns
+    /// `None` and leaves its input where it is, until the caller has
+    /// written output ([`Self::is_input_paused`]). The output is then at
+    /// most the limit and one answer.
+    ///
+    /// The limit has to be above what the caller itself lets wait there,
+    /// or its own data stops the input and, with a peer that does the
+    /// same, the connection.
+    pub fn set_unsent_output_limit(&mut self, limit: usize) {
+        self.unsent_limit = limit;
+    }
+
+    /// Whether so much output is unsent that [`Self::poll_event`] does
+    /// not process input ([`Self::set_unsent_output_limit`]). The caller
+    /// writes output, does not read more from the server meanwhile, and
+    /// polls again when some was written: `None` from `poll_event` does
+    /// not mean that more input is needed while this is true.
+    pub fn is_input_paused(&self) -> bool {
+        self.out.len() - self.out_start >= self.unsent_limit
+    }
+
+    /// The bytes the output buffer has room for, sent or not: what the
+    /// buffer costs in memory. For tests of the bounds.
+    #[doc(hidden)]
+    pub fn output_buffer_capacity(&self) -> usize {
+        self.out.capacity()
+    }
+
+    /// When a key exchange in flight is given up
+    /// ([`KEX_TIMEOUT`] after it started): the moment to call
+    /// [`Self::poll_event`] again if nothing else happens. `None` while
+    /// no key exchange runs.
+    pub fn kex_deadline(&self) -> Option<Instant> {
+        if !self.kex_clock_runs() {
+            return None;
+        }
+        // A key exchange whose time has not started yet starts it at the
+        // next `poll_event`: by then at the latest.
+        self.kex_started
+            .unwrap_or(self.last_now)
+            .checked_add(KEX_TIMEOUT)
+    }
+
+    /// Starts the time of a key exchange in flight again at `now`
+    /// ([`KEX_TIMEOUT`]). For a caller that did not read from the server
+    /// for a while for reasons of its own (its consumer was slow): the
+    /// server cannot have completed a key exchange whose messages were
+    /// not read. Does nothing while no key exchange runs.
+    pub fn restart_kex_deadline(&mut self, now: Instant) {
+        self.last_now = now;
+        if self.kex_clock_runs() {
+            self.kex_started = Some(now);
+        }
+    }
+
+    /// Whether a key exchange is in flight and it is the server's turn:
+    /// not while the caller decides about the host key.
+    fn kex_clock_runs(&self) -> bool {
+        self.failed.is_none() && !matches!(self.kex, Kex::Idle | Kex::AwaitDecision(_))
+    }
+
+    /// Fails when the key exchange in flight has run out of time. Called
+    /// when no input is left to process, so that what the server sent in
+    /// time counts even if it is looked at late.
+    fn check_kex_deadline(&self, now: Instant) -> TransportResult<()> {
+        match self.kex_started {
+            Some(started)
+                if self.kex_clock_runs()
+                    && now.saturating_duration_since(started) >= KEX_TIMEOUT =>
+            {
+                Err(kex_failed(format!(
+                    "the key exchange did not complete within {} s",
+                    KEX_TIMEOUT.as_secs()
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the server is between its `SSH_MSG_KEXINIT` and its
+    /// `SSH_MSG_NEWKEYS` of a key exchange after the first.
+    fn server_in_rekey(&self) -> bool {
+        !self.initial_kex
+            && matches!(
+                self.kex,
+                Kex::Running(_) | Kex::AwaitDecision(_) | Kex::AwaitNewKeys(_)
+            )
     }
 
     /// Whether the caller owes a decision about the host key.
@@ -932,6 +1236,9 @@ impl Transport {
     fn start_rekey(&mut self) -> TransportResult<()> {
         let client_kexinit = self.send_kexinit(false)?;
         self.kex = Kex::Sent { client_kexinit };
+        // Not every way here has a clock: the next `poll_event` starts
+        // the time of this key exchange.
+        self.kex_started = None;
         Ok(())
     }
 
@@ -986,7 +1293,8 @@ impl Transport {
             // Best effort: the connection is going down anyway.
             let _ = self.write_packet(&payload);
         }
-        self.queued.clear();
+        wipe(&mut self.queued);
+        self.held_cost = 0;
         self.failed = Some(error.clone());
         error
     }
@@ -1006,7 +1314,8 @@ impl Transport {
         self.check_usable()?;
         let payload = negotiate::build_disconnect(reason.0, description);
         let written = self.write_packet(&payload);
-        self.queued.clear();
+        wipe(&mut self.queued);
+        self.held_cost = 0;
         self.failed = Some(
             TransportError::new(TransportErrorKind::Closed, "the transport was closed")
                 .with_reason(reason),
@@ -1095,11 +1404,24 @@ impl Transport {
         Ok(())
     }
 
-    fn queue(&mut self, payload: &[u8]) {
-        // The length was checked against max_send_payload.
-        self.queued
-            .extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    /// Holds a payload back until our `SSH_MSG_NEWKEYS` is out. Returns
+    /// whether it fits under [`MAX_HELD_PAYLOAD_BYTES`]; if not, nothing
+    /// was taken.
+    #[must_use]
+    fn queue(&mut self, payload: &[u8]) -> bool {
+        let Ok(len) = u32::try_from(payload.len()) else {
+            return false;
+        };
+        let cost = payload.len().saturating_add(HELD_PAYLOAD_OVERHEAD);
+        if cost > MAX_HELD_PAYLOAD_BYTES.saturating_sub(self.held_cost) {
+            return false;
+        }
+        self.held_cost += cost;
+        // Not `Vec`'s own growth: that would free the old buffer unwiped.
+        grow_wiped(&mut self.queued, payload.len().saturating_add(4));
+        self.queued.extend_from_slice(&len.to_be_bytes());
         self.queued.extend_from_slice(payload);
+        true
     }
 
     /// Sends one message of the caller's: `SSH_MSG_SERVICE_REQUEST` (5),
@@ -1113,14 +1435,22 @@ impl Transport {
     /// key exchange messages may be sent in between). When a byte or
     /// packet limit is reached the transport starts a key exchange here.
     ///
-    /// A payload the transport owns, an empty one and one longer than
-    /// [`Config::max_send_payload`] are [`TransportErrorKind::Usage`];
-    /// that error is not final and nothing was sent.
+    /// A payload the transport owns, an empty one, one longer than
+    /// [`Config::max_send_payload`] and one that would have to be held
+    /// back beyond [`MAX_HELD_PAYLOAD_BYTES`] are
+    /// [`TransportErrorKind::Usage`]; that error is not final and
+    /// nothing was sent or kept.
     pub fn send_payload(&mut self, payload: &[u8]) -> TransportResult<()> {
         self.check_usable()?;
         self.check_payload(payload)?;
         if self.is_holding_payloads() {
-            self.queue(payload);
+            if !self.queue(payload) {
+                return Err(usage(format!(
+                    "a key exchange is in flight and already holds back {} bytes of payloads; \
+                     the limit is {MAX_HELD_PAYLOAD_BYTES}",
+                    self.held_cost
+                )));
+            }
             return Ok(());
         }
         let result = self.write_packet(payload).and_then(|()| self.after_send());
@@ -1139,12 +1469,15 @@ impl Transport {
         self.check_usable()?;
         if self.is_holding_payloads() || self.compressor.is_some() {
             let mut scratch = std::mem::take(&mut self.scratch);
-            scratch.clear();
             build(&mut PayloadBuf {
                 buf: &mut scratch,
                 start: 0,
+                wiped: true,
             });
             let result = self.send_payload(&scratch);
+            // The payload has been copied to where it waits, or went
+            // through the deflater: this copy is not needed any more.
+            wipe(&mut scratch);
             self.scratch = scratch;
             return result;
         }
@@ -1153,6 +1486,7 @@ impl Transport {
         build(&mut PayloadBuf {
             buf: &mut self.out,
             start: start + HEADER_LEN,
+            wiped: false,
         });
         let checked = match self.out.get(start + HEADER_LEN..) {
             Some(payload) => self.check_payload(payload),
@@ -1293,7 +1627,8 @@ impl Transport {
         self.newkeys_sent = true;
         self.kex = Kex::AwaitNewKeys(Box::new(Incoming { chosen, opener }));
         // RFC 4253, 9: what was held back goes out under the new keys.
-        let queued = std::mem::take(&mut self.queued);
+        let mut queued = std::mem::take(&mut self.queued);
+        self.held_cost = 0;
         let mut reader = Reader::new(&queued);
         let mut result = Ok(());
         while !reader.is_empty() && result.is_ok() {
@@ -1302,18 +1637,23 @@ impl Transport {
                 Err(_) => Err(crypto("the queue of held payloads is damaged")),
             };
         }
-        // Keep the allocation for the next key exchange.
-        self.queued = queued;
-        self.queued.clear();
+        // The payloads are in the output now, encrypted: this copy of
+        // their plaintext is wiped. A small allocation is kept for the
+        // next key exchange; a large one is dropped (and wiped by that).
+        if queued.capacity() <= RECV_BUFFER_LEN {
+            wipe(&mut queued);
+            self.queued = queued;
+        }
         result
     }
 
     // ----- events --------------------------------------------------------
 
     /// The next event that the bytes received so far give, or `None`
-    /// when more bytes are needed (or a host key decision is pending).
+    /// when more bytes are needed (or a host key decision is pending, or
+    /// output has to be written first: [`Self::is_input_paused`]).
     /// Call it until it returns `None` after every read, and after
-    /// [`Self::rekey_deadline`] has passed.
+    /// [`Self::rekey_deadline`] or [`Self::kex_deadline`] has passed.
     ///
     /// Handling input can produce output (key exchange messages, a reply
     /// to an unrecognised message), so look at [`Self::output`] after a
@@ -1371,19 +1711,28 @@ impl Transport {
     }
 
     fn step(&mut self, now: Instant) -> TransportResult<Option<Raw>> {
+        self.last_now = now;
         loop {
-            if matches!(self.kex, Kex::AwaitDecision(_)) {
+            if matches!(self.kex, Kex::AwaitDecision(_)) || self.is_input_paused() {
                 return Ok(None);
             }
             if self.server_id.is_none() {
                 match self.read_identification()? {
                     Some(Some(line)) => return Ok(Some(Raw::PreIdentificationLine(line))),
                     Some(None) => continue,
-                    None => return Ok(None),
+                    None => {
+                        self.check_kex_deadline(now)?;
+                        return Ok(None);
+                    }
                 }
             }
             if self.needs_rekey(now) {
                 self.start_rekey()?;
+            }
+            if self.kex_started.is_none() && self.kex_clock_runs() {
+                // A key exchange that was started without a clock, or
+                // whose host key the caller has just accepted.
+                self.kex_started = Some(now);
             }
             let available = self
                 .inbuf
@@ -1396,6 +1745,9 @@ impl Transport {
                 {
                     Opened::NeedMore(need) => {
                         self.in_need = need;
+                        // Everything the server sent in time has been
+                        // looked at: now the deadline counts.
+                        self.check_kex_deadline(now)?;
                         return Ok(None);
                     }
                     Opened::Packet { wire_len, payload } => (wire_len, payload),
@@ -1423,7 +1775,8 @@ impl Transport {
                 self.in_start = 0;
                 self.in_end = 0;
             }
-            if std::mem::take(&mut self.drop_next_packet) {
+            let dropped = std::mem::take(&mut self.drop_next_packet);
+            if dropped && self.decompressor.is_none() {
                 // RFC 4253, 7: the packet of a wrong guess is ignored.
                 continue;
             }
@@ -1443,6 +1796,11 @@ impl Transport {
                         )
                         .with_reason(DisconnectReason::COMPRESSION_ERROR)
                     })?;
+                if dropped {
+                    // Ignored, but not skipped: the packet is part of the
+                    // deflate stream, and what follows refers back to it.
+                    continue;
+                }
                 if self.inflated.is_empty() {
                     return Err(protocol("a packet with an empty payload"));
                 }
@@ -1573,7 +1931,7 @@ impl Transport {
                     _ => Err(protocol("malformed SSH_MSG_UNIMPLEMENTED")),
                 }
             }
-            msg::KEXINIT => self.on_kexinit(sequence, payload),
+            msg::KEXINIT => self.on_kexinit(sequence, payload, now),
             msg::NEWKEYS => self.on_newkeys(payload, now),
             msg::KEX_FIRST..=msg::KEX_LAST => {
                 match std::mem::replace(&mut self.kex, Kex::Idle) {
@@ -1611,19 +1969,30 @@ impl Transport {
                     );
                 }
                 let mut r = Reader::new(payload.get(1..).unwrap_or_default());
+                if self.server_in_rekey() {
+                    return Err(forbidden_in_rekey(number));
+                }
                 let data = match r.string() {
                     Ok(data) if r.is_empty() => data,
                     _ => return Err(protocol("malformed SSH2_MSG_PING")),
                 };
                 // OpenSSH PROTOCOL 1.9: the reply copies the data;
                 // replies are sent in order, after NEWKEYS when a key
-                // exchange is running.
+                // exchange is running. That is the time between our
+                // KEXINIT and the server's, when its messages are still
+                // in flight; what can wait is limited (OpenSSH, since
+                // CVE-2025-26466, does not answer a ping then at all).
                 let mut pong = Vec::with_capacity(5 + data.len());
                 pong.push(msg::PONG);
                 pong.extend_from_slice(&(data.len() as u32).to_be_bytes());
                 pong.extend_from_slice(data);
                 if self.is_holding_payloads() {
-                    self.queue(&pong);
+                    if !self.queue(&pong) {
+                        return Err(protocol(format!(
+                            "the replies to SSH2_MSG_PING that wait for the key exchange to \
+                             complete exceed {MAX_HELD_PAYLOAD_BYTES} bytes"
+                        )));
+                    }
                 } else {
                     self.write_packet(&pong)?;
                 }
@@ -1635,6 +2004,9 @@ impl Transport {
                         self.unexpected("SSH2_MSG_PONG before the first key exchange is done")
                     );
                 }
+                if self.server_in_rekey() {
+                    return Err(forbidden_in_rekey(number));
+                }
                 Ok(Outcome::Continue)
             }
             msg::SERVICE_REQUEST | msg::SERVICE_ACCEPT | 50..=255 => {
@@ -1642,6 +2014,9 @@ impl Transport {
                     return Err(self.unexpected(
                         "a message of a higher layer before the first key exchange is done",
                     ));
+                }
+                if self.server_in_rekey() {
+                    return Err(forbidden_in_rekey(number));
                 }
                 if number == msg::USERAUTH_SUCCESS {
                     // The next packet from the server is compressed if
@@ -1662,11 +2037,19 @@ impl Transport {
         }
     }
 
-    fn on_kexinit(&mut self, sequence: u32, payload: &[u8]) -> TransportResult<Outcome> {
+    fn on_kexinit(
+        &mut self,
+        sequence: u32,
+        payload: &[u8],
+        now: Instant,
+    ) -> TransportResult<Outcome> {
         let client_kexinit = match std::mem::replace(&mut self.kex, Kex::Idle) {
             // RFC 4253, 9: the server starts a key exchange; we answer
             // with our KEXINIT before anything else.
-            Kex::Idle if !self.initial_kex => self.send_kexinit(false)?,
+            Kex::Idle if !self.initial_kex => {
+                self.kex_started = Some(now);
+                self.send_kexinit(false)?
+            }
             Kex::Sent { client_kexinit } => client_kexinit,
             other => {
                 self.kex = other;
@@ -1928,6 +2311,9 @@ impl Transport {
             return Ok(Outcome::Continue);
         }
         self.kex = Kex::AwaitDecision(Box::new(finished));
+        // The caller's time to decide is not the server's: the time of
+        // the key exchange starts again when input is processed again.
+        self.kex_started = None;
         Ok(Outcome::Event(Raw::HostKey))
     }
 
@@ -1970,8 +2356,22 @@ impl Transport {
         });
         self.initial_kex = false;
         self.last_kex = now;
+        self.kex_started = None;
         Ok(Outcome::Event(Raw::KexDone))
     }
+}
+
+/// The error for a message that RFC 4253, section 7.1, forbids the server
+/// to send between its `SSH_MSG_KEXINIT` and its `SSH_MSG_NEWKEYS`: all
+/// but the generic messages (1 to 19, without the service messages), 20
+/// to 29 and the key exchange method's 30 to 49. Processing it would let
+/// a server that never completes the key exchange be answered and
+/// delivered to without end while our own payloads are held back.
+fn forbidden_in_rekey(number: u8) -> TransportError {
+    protocol(format!(
+        "message {number} between the server's SSH_MSG_KEXINIT and its SSH_MSG_NEWKEYS \
+         (RFC 4253, section 7.1)"
+    ))
 }
 
 /// Shows an algorithm name or other short text from the peer in a

@@ -16,11 +16,15 @@ use tokio::time::Sleep;
 
 use super::error::{ClientError, ClientErrorKind, ClientResult};
 use super::handshake::flush_last;
-use super::shared::Shared;
-use super::{Config, OUTPUT_HIGH_WATER, SEND_QUEUE_LEN, now};
+use super::shared::{BufferPeaks, Shared};
+use super::{
+    Config, OUTPUT_HIGH_WATER, OUTPUT_REPLY_BUDGET, RECV_ITEM_OVERHEAD, SEND_QUEUE_LEN, now,
+};
 use crate::channel::{self, Connection, DATA_HEADER_LEN};
+use crate::transport::codec::{HEADER_LEN, MAX_TRAILER_LEN};
 use crate::transport::{
-    DisconnectReason, Event, NegotiatedAlgorithms, Transport, escape_for_message,
+    DisconnectReason, Event, MAX_HELD_PAYLOAD_BYTES, NegotiatedAlgorithms, Transport,
+    TransportErrorKind, escape_for_message,
 };
 
 /// Channel data of one socket read is collected in blocks of this size:
@@ -49,10 +53,24 @@ pub enum Incoming {
 }
 
 impl Incoming {
-    pub(super) fn data_len(&self) -> usize {
+    /// What the item counts against [`Config::recv_queue_bytes`] while it
+    /// waits for the reader.
+    pub(super) fn cost(&self) -> usize {
+        // The item itself is charged too: a server may send its data a
+        // byte at a time.
+        RECV_ITEM_OVERHEAD
+            + match self {
+                Self::Data(data) | Self::ExtendedData { data, .. } => data.len(),
+                Self::Eof => 0,
+            }
+    }
+
+    /// Whether the item is data without a byte: nothing a reader could
+    /// use, and nothing the window pays for, so it is not queued.
+    pub(super) fn is_empty_data(&self) -> bool {
         match self {
-            Self::Data(data) | Self::ExtendedData { data, .. } => data.len(),
-            Self::Eof => 0,
+            Self::Data(data) | Self::ExtendedData { data, .. } => data.is_empty(),
+            Self::Eof => false,
         }
     }
 }
@@ -170,7 +188,7 @@ impl ChannelReader {
         let result = {
             let mut state = self.shared.lock();
             if let Some(item) = state.queue.pop_front() {
-                state.queued_bytes = state.queued_bytes.saturating_sub(item.data_len());
+                state.queued_bytes = state.queued_bytes.saturating_sub(item.cost());
                 // Resume the driver's reading at half the limit, so
                 // that it is not woken for every chunk taken.
                 if state.driver_stalled && state.queued_bytes <= self.shared.recv_queue_bytes / 2 {
@@ -254,6 +272,12 @@ impl ConnectionHandle {
     /// The exit status of the subsystem, if the server reported one.
     pub fn exit_status(&self) -> Option<u32> {
         self.shared.lock().exit_status
+    }
+
+    /// The most the connection's buffers have held so far.
+    #[doc(hidden)]
+    pub fn buffer_peaks(&self) -> BufferPeaks {
+        self.shared.buffer_peaks()
     }
 
     /// Asks for a key exchange now. The limits of the transport's
@@ -343,6 +367,16 @@ where
         },
     };
     let start = now();
+    // See "Back-pressure" in the module documentation: our own data takes
+    // the output up to the high-water mark and one packet; what is above
+    // that are answers.
+    let mut transport = transport;
+    transport.set_unsent_output_limit(
+        OUTPUT_HIGH_WATER
+            .saturating_add(config.transport.max_send_payload)
+            .saturating_add(HEADER_LEN + MAX_TRAILER_LEN)
+            .saturating_add(OUTPUT_REPLY_BUDGET),
+    );
     let driver = Driver {
         stream,
         transport,
@@ -447,7 +481,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Driver<S> {
                 self.last_rx = now;
             }
             self.process_events(now)?;
-            if self.control()? || self.conn.is_closed() {
+            if self.control(now)? || self.conn.is_closed() {
                 // Asked to leave, or the channel is closed both ways:
                 // nothing else can happen on this connection.
                 let _ = self
@@ -457,6 +491,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Driver<S> {
             }
             self.keepalive_check(now)?;
             self.fill_output()?;
+            // The buffers are at their fullest now: nothing leaves them
+            // before the socket is written.
+            self.shared.note_transport(
+                self.transport.output().len(),
+                self.transport.output_buffer_capacity(),
+                self.transport.held_payload_bytes(),
+            );
             self.wait().await?;
         }
     }
@@ -467,6 +508,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Driver<S> {
             .transport
             .disconnect(DisconnectReason::PROTOCOL_ERROR, &message);
         ClientError::protocol(message)
+    }
+
+    /// Sends what a message of the server made necessary. While a key
+    /// exchange is in flight it waits in the transport, which holds a
+    /// limited amount ([`MAX_HELD_PAYLOAD_BYTES`]): a server that leaves
+    /// the key exchange open and asks for more answers than that has
+    /// broken the connection.
+    fn answer(&mut self, payload: &[u8]) -> ClientResult<()> {
+        match self.transport.send_payload(payload) {
+            Err(e)
+                if e.kind() == TransportErrorKind::Usage
+                    && self.transport.is_holding_payloads() =>
+            {
+                Err(self.protocol_failure(format!(
+                    "the server asks for more answers than can wait for the key exchange \
+                     ({MAX_HELD_PAYLOAD_BYTES} bytes) and does not go on with it"
+                )))
+            }
+            other => Ok(other?),
+        }
     }
 
     /// Hands the channel data collected from the last read to the reader
@@ -563,13 +624,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Driver<S> {
                 _ => After::Nothing,
             };
             if let Some(reply) = reply {
-                self.transport.send_payload(reply.as_bytes())?;
+                self.answer(reply.as_bytes())?;
             }
             match after {
                 After::Nothing => {}
                 After::RequestSubsystem => {
                     let request = self.conn.request_subsystem(&self.subsystem)?;
-                    self.transport.send_payload(&request)?;
+                    self.answer(&request)?;
                 }
                 After::Opened => {
                     if let Some(opened) = self.opened.take() {
@@ -606,10 +667,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Driver<S> {
 
     /// Looks at what the halves and the handle asked for. Returns
     /// whether the connection is to be ended.
-    fn control(&mut self) -> ClientResult<bool> {
+    fn control(&mut self, now: Instant) -> ClientResult<bool> {
         let (disconnect, rekey) = {
             let mut state = self.shared.lock();
-            self.stalled = state.driver_stalled;
+            let was_stalled = std::mem::replace(&mut self.stalled, state.driver_stalled);
+            if was_stalled && !self.stalled {
+                // We did not read while the reader was behind, so nothing
+                // is known about the server for that time: its silence
+                // and the time of a key exchange count from now.
+                self.last_rx = now;
+                self.keepalive_due = self.keepalive.and_then(|d| now.checked_add(d));
+                self.transport.restart_kex_deadline(now);
+            }
             (state.disconnect, std::mem::take(&mut state.rekey))
         };
         if rekey && !disconnect {
@@ -624,6 +693,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Driver<S> {
         let (Some(interval), Some(due)) = (self.keepalive, self.keepalive_due) else {
             return Ok(());
         };
+        if self.stalled {
+            // The socket is not read while the reader is behind: the
+            // server's answers, and anything else it sends, cannot be
+            // seen, and a request would only count against a server that
+            // may well be answering. `control` starts the interval again
+            // when the reader has caught up.
+            return Ok(());
+        }
         if now < due {
             return Ok(());
         }
@@ -737,14 +814,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Driver<S> {
         Ok(())
     }
 
-    /// Sets the timer to the earlier of the rekey deadline and the
-    /// keepalive. Returns whether there is one.
+    /// Sets the timer to the earliest of the rekey deadline, the end of
+    /// a key exchange's time and the keepalive. Returns whether there is
+    /// one.
     fn arm_timer(&mut self) -> bool {
-        // While the reader's queue is full no event is taken, so the
-        // transport cannot start the key exchange its deadline asks for:
-        // do not wake up for it.
-        let rekey = self.transport.rekey_deadline().filter(|_| !self.stalled);
-        let deadline = [rekey, self.keepalive_due].into_iter().flatten().min();
+        // While the reader's queue is full, or the server does not take
+        // our answers, no event is taken: the transport can neither start
+        // the key exchange its deadline asks for nor find that one has
+        // run out of time, and the keepalive rests. Do not wake up for
+        // them.
+        let reading = !self.stalled && !self.transport.is_input_paused();
+        let rekey = self.transport.rekey_deadline().filter(|_| reading);
+        let kex = self.transport.kex_deadline().filter(|_| reading);
+        let keepalive = self.keepalive_due.filter(|_| !self.stalled);
+        let deadline = [rekey, kex, keepalive].into_iter().flatten().min();
         if deadline != self.timer_deadline {
             if let Some(deadline) = deadline {
                 self.timer
@@ -770,6 +853,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Driver<S> {
             match Pin::new(&mut self.stream).poll_write(cx, self.transport.output()) {
                 Poll::Ready(Ok(0)) => return Poll::Ready(Err(ClientError::connection_closed())),
                 Poll::Ready(Ok(n)) => {
+                    if self.transport.is_input_paused() {
+                        // We do not read now, so this is the only sign of
+                        // life there can be: the server takes our bytes.
+                        self.got_bytes = true;
+                    }
                     self.transport.consume_output(n);
                     self.need_flush = true;
                     progressed = true;
@@ -785,8 +873,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Driver<S> {
                 Poll::Pending => {}
             }
         }
-        // Read, unless the reader has to catch up first.
-        if !self.stalled {
+        // Read, unless the reader has to catch up first, or the server
+        // has to take our answers first (the transport would not process
+        // what is read: see `Transport::is_input_paused`).
+        if !self.stalled && !self.transport.is_input_paused() {
             let room = self.transport.recv_buf();
             if !room.is_empty() {
                 let mut buf = ReadBuf::new(room);

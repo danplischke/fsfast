@@ -226,7 +226,6 @@ impl SignatureRequest {
 }
 
 /// The client side of the `ssh-userauth` service for one connection.
-#[derive(Debug)]
 pub struct Authenticator {
     user: String,
     session_id: Vec<u8>,
@@ -238,6 +237,27 @@ pub struct Authenticator {
     requests: usize,
     banners: usize,
     info_rounds: usize,
+}
+
+impl std::fmt::Debug for Authenticator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The session identifier is the exchange hash: not for logs.
+        f.debug_struct("Authenticator")
+            .field("user", &self.user)
+            .field(
+                "session_id",
+                &format_args!("<{} bytes>", self.session_id.len()),
+            )
+            .field("confidential", &self.confidential)
+            .field("state", &self.state)
+            .field("methods", &self.methods)
+            .field("server_sig_algs", &self.server_sig_algs)
+            .field("allow_ssh_rsa_sha1", &self.allow_ssh_rsa_sha1)
+            .field("requests", &self.requests)
+            .field("banners", &self.banners)
+            .field("info_rounds", &self.info_rounds)
+            .finish()
+    }
 }
 
 fn invalid(message: &str) -> Error {
