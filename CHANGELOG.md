@@ -26,6 +26,9 @@
     named by the `known_hosts` option or by `UserKnownHostsFile` or
     `GlobalKnownHostsFile` in `ssh_config` is never left out, and neither
     is a default file that is there and cannot be read.
+  - Without a home directory (Windows without `HOME`), an `ssh_config` that
+    sets only `UserKnownHostsFile` no longer drops the system's
+    `known_hosts` files and the keys pinned in them.
   - Keyboard-interactive answers the password only to a single prompt that
     does not echo; other shapes are refused (stricter than paramiko).
   - An encrypted OpenSSH key with more than 1,024 bcrypt rounds is refused.

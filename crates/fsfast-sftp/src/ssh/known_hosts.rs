@@ -834,14 +834,25 @@ impl HostKeyVerifier {
 
 /// Default known-hosts files: the user's, then the system's.
 pub fn default_files(home: Option<&Path>) -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    if let Some(h) = home {
-        v.push(h.join(".ssh/known_hosts"));
-        v.push(h.join(".ssh/known_hosts2"));
-    }
-    v.push(PathBuf::from("/etc/ssh/ssh_known_hosts"));
-    v.push(PathBuf::from("/etc/ssh/ssh_known_hosts2"));
-    v
+    let mut files = default_user_files(home);
+    files.extend(default_global_files());
+    files
+}
+
+/// The user's default files (`UserKnownHostsFile`); none without a home
+/// directory.
+pub(super) fn default_user_files(home: Option<&Path>) -> Vec<PathBuf> {
+    home.map_or_else(Vec::new, |h| {
+        vec![h.join(".ssh/known_hosts"), h.join(".ssh/known_hosts2")]
+    })
+}
+
+/// The system's default files (`GlobalKnownHostsFile`).
+pub(super) fn default_global_files() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/etc/ssh/ssh_known_hosts"),
+        PathBuf::from("/etc/ssh/ssh_known_hosts2"),
+    ]
 }
 
 /// Forget every key accepted by `auto_add` (for tests).

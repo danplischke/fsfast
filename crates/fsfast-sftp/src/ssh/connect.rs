@@ -85,6 +85,28 @@ pub struct Target {
     pub allow_ssh_rsa_sha1: bool,
 }
 
+/// The known-hosts files of ssh_config: those `UserKnownHostsFile` and
+/// `GlobalKnownHostsFile` name, and the default files of the user or of the
+/// system in the place of the one that is not set.
+fn configured_known_hosts(
+    user: Option<Vec<PathBuf>>,
+    global: Option<Vec<PathBuf>>,
+    home: Option<&std::path::Path>,
+) -> Vec<KnownHostsFile> {
+    let choose = |named: Option<Vec<PathBuf>>, defaults: Vec<PathBuf>| -> Vec<KnownHostsFile> {
+        match named {
+            Some(files) => files.into_iter().map(KnownHostsFile::named).collect(),
+            None => defaults
+                .into_iter()
+                .map(KnownHostsFile::default_location)
+                .collect(),
+        }
+    };
+    let mut files = choose(user, known_hosts::default_user_files(home));
+    files.extend(choose(global, known_hosts::default_global_files()));
+    files
+}
+
 impl Target {
     /// Resolve `cfg` against ssh_config and the environment.
     pub fn resolve(cfg: &SftpConfig) -> Result<Target> {
@@ -157,33 +179,20 @@ impl Target {
         let known_hosts_files: Vec<KnownHostsFile> = match &cfg.known_hosts {
             Some(v) => v.iter().map(KnownHostsFile::named).collect(),
             None => {
-                let user_files = hc.user_known_hosts_files.clone();
-                let global_files = hc.global_known_hosts_files.clone();
-                let defaults = known_hosts::default_files(home.as_deref());
-                let default = |files: &mut dyn Iterator<Item = &PathBuf>| -> Vec<KnownHostsFile> {
-                    files.map(KnownHostsFile::default_location).collect()
+                let named = |files: &Option<Vec<String>>| -> Option<Vec<PathBuf>> {
+                    files.as_ref().map(|files| {
+                        files
+                            .iter()
+                            .filter(|f| !f.eq_ignore_ascii_case("none"))
+                            .map(|f| expand(f))
+                            .collect()
+                    })
                 };
-                let named = |files: &[String]| -> Vec<KnownHostsFile> {
-                    files
-                        .iter()
-                        .filter(|f| !f.eq_ignore_ascii_case("none"))
-                        .map(|f| KnownHostsFile::named(expand(f)))
-                        .collect()
-                };
-                if user_files.is_none() && global_files.is_none() {
-                    default(&mut defaults.iter())
-                } else {
-                    let mut v = Vec::new();
-                    match user_files {
-                        Some(f) => v.extend(named(&f)),
-                        None => v.extend(default(&mut defaults.iter().take(2))),
-                    }
-                    match global_files {
-                        Some(f) => v.extend(named(&f)),
-                        None => v.extend(default(&mut defaults.iter().skip(2))),
-                    }
-                    v
-                }
+                configured_known_hosts(
+                    named(&hc.user_known_hosts_files),
+                    named(&hc.global_known_hosts_files),
+                    home.as_deref(),
+                )
             }
         };
         let policy = cfg
@@ -1026,6 +1035,24 @@ mod tests {
             t.known_hosts_files,
             [KnownHostsFile::named("/etc/ssh/ssh_known_hosts")]
         );
+    }
+
+    // spec: none
+    // ssh_config(5): UserKnownHostsFile and GlobalKnownHostsFile are
+    // independent, each with a default of its own. Without a home directory
+    // there are no default user files, and the system's stay the system's:
+    // naming a user file must not drop the keys pinned in them.
+    #[test]
+    fn the_system_known_hosts_stay_without_a_home_directory() {
+        let system = ["/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"]
+            .map(KnownHostsFile::default_location);
+        let named = KnownHostsFile::named("/named/kh");
+        let one = || Some(vec![PathBuf::from("/named/kh")]);
+
+        let files = configured_known_hosts(one(), None, None);
+        assert_eq!(files, [&[named.clone()][..], &system[..]].concat());
+        assert_eq!(configured_known_hosts(None, one(), None), [named]);
+        assert_eq!(configured_known_hosts(None, None, None), system);
     }
 
     #[test]
