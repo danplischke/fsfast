@@ -46,11 +46,11 @@ regressions, so a crasher found once is checked on every pull request.
 | `s3_paths` | s3fs path splitting (access-point and outposts ARNs), virtual-host checks, addressing names, endpoint URL building for untrusted keys and query values, SigV4 signing and presigning of the result | String | `url_decode_plus(uri_encode(s)) == s` |
 | `paths` | SMB, GCS and core path helpers (`strip_protocol`, `parent`, kwargs, `join`, `ancestors`, dialect names) | String | Ancestors bounded by length |
 | `cli_args` | `fsf` argument parsing (`parse_args`), `parse_location`, `parse_opt`, `auto_value`, `parse_size`, `scheme`, `redact_url` | Arguments separated by NUL | A size that parses re-parses from its decimal form; `redact_url` never keeps the password |
-| `deflate_inflate` | `fsfast_deflate::inflate`, `Inflater` | Bytes 0-1 seed the chunking (0, 0: one piece), byte 2 selects the output limit, rest = raw DEFLATE | Never more than `max_out` per call; one-call and streaming results equal for any chunking of input and output room; errors stick; **differential** against flate2 (miniz_oxide): same accept/reject, same bytes, same end of stream (allow-list: HDIST 31/32) |
+| `deflate_inflate` | `fsfast_deflate::inflate`, `Inflater` | Bytes 0-1 seed the chunking (0, 0: one piece), byte 2 selects the output limit, rest = raw DEFLATE | Never more than `max_out` per call; one-call and streaming results equal for any chunking of input and output room; errors stick; **differential** against flate2 (miniz_oxide): same accept/reject, same bytes, same end of stream (allow-list: a dynamic block announcing 31 or 32 distance codes, which we read and zlib refuses, in any block: the decoder reports that it read one) |
 | `deflate_zlib` | `zlib::decompress`, `ZlibDecoder` | as above, zlib stream | as above; trailer is the Adler-32 of the output; flate2 differential |
-| `deflate_gzip` | `gzip::decompress`, `GzipDecoder` (multi-member, header fields, FHCRC) | as above, gzip file | as above; header strings bounded and without NUL; member count and header independent of chunking; differential against flate2's `MultiGzDecoder` |
+| `deflate_gzip` | `gzip::decompress`, `GzipDecoder` (multi-member, header fields, FHCRC) | as above, gzip file | as above; header strings bounded and without NUL; member count and header independent of chunking; differential against flate2's `MultiGzDecoder`, which gets the file without the zero padding after members that we skip (as GNU gzip and CPython do) and flate2 refuses; the HDIST allow-list applies in every member |
 | `deflate_ssh` | `ssh::SshDecompressor` | Byte 0 selects the per-packet limit, then packets (16-bit LE length + bytes) | Per-packet limit holds; an error is final; payload and error independent of packet boundaries; equal to what `ZlibDecoder` makes of the concatenation |
-| `deflate_roundtrip` | `Deflater`, `ZlibEncoder`, `GzipEncoder`, `ssh::SshCompressor` at levels 1-9, with fuzzer-chosen pieces and sync flushes | Byte 0 level, 1 container, 2 how the rest is expanded (up to 128 KiB), 3 seed; rest = data | Our decoder returns the data with a limit of exactly its length and refuses one byte less; flate2 returns the data; sync flush marker; nothing after `Finish` |
+| `deflate_roundtrip` | `Deflater`, `ZlibEncoder`, `GzipEncoder`, `ssh::SshCompressor` at levels 1-9, with fuzzer-chosen pieces and sync flushes | Byte 0 level, 1 container, 2 how the rest is expanded (up to 128 KiB; five modes: as is, runs, repeated, copies, spread over pseudo-random bytes seeded by the input), 3 seed; rest = data | Our decoder returns the data with a limit of exactly its length and refuses one byte less; flate2 returns the data; sync flush marker; nothing after `Finish` |
 | `ssh_private_key` | `keys::PrivateKey::from_bytes` (no passphrase, the test passphrase, a wrong one), `public_key_from_openssh_file`; through them the PEM, base64, DER, PKCS#1/SEC1/PKCS#8 and OpenSSH readers | Key file | A key that loads signs, and the signature verifies with its public key; its blob reads back equal through `from_blob`; the clear-text public key equals the private key's; a passphrase does not change the result of a file that needs none; parsing under 3 s. Key derivations above 4 bcrypt rounds / 16384 PBKDF2 iterations are not run |
 | `ssh_public_key` | `PublicKey::from_blob`, `from_openssh_line`, `keys::verify::verify` with five committed keys | Blob, `.pub` line or signature blob | Blob round trip, blob to line to key; a signature that verifies names the algorithm |
 | `ssh_wire` | `wire::Reader`, `kex::Reply::parse`, `dh::parse_kexdh_reply`, `parse_gex_reply`, `parse_gex_group`, `Group::from_peer`, the encoders of messages 30, 32, 34, `SharedSecret` | Payload | Whatever is read re-encodes to the bytes it was read from (one encoding per mpint); group within the request, odd, `1 < g < p - 1`, validates again |
@@ -86,7 +86,12 @@ next step as a batch replay of the corpus through one Python process.
   and check `decode(encode(v)) == v`.
 * **Differential**: two implementations of the same contract must agree
   (see the table). The DEFLATE decoders are compared with flate2
-  (miniz_oxide), a dependency of the targets package only.
+  (miniz_oxide), a dependency of the targets package only. Where we
+  decide differently from zlib on purpose, the comparison is kept exact
+  instead of being switched off for the input: the decoder says whether
+  it read the one header zlib refuses (a hidden accessor,
+  `announced_more_than_30_distance_codes`), and a gzip file is given to
+  flate2 without the zero padding (`without_gzip_padding`).
 * **Model**: the state machines of `fsfast-ssh` (`ssh_auth`,
   `ssh_channel`, `ssh_transport`) run next to a model in the target that
   is written from their documentation; `ssh_transport`'s is a server that
@@ -265,3 +270,31 @@ Oracle false positive fixed during triage (not a bug):
   packet's bytes as such a line, and the payload the oracle expected is
   never delivered. The oracle now takes such a script as a raw stream.
   Input: `fuzz/regressions/ssh_transport/oracle-packet-before-identification`.
+
+### After the review of the DEFLATE targets (2026-12-22)
+
+Changes to the oracles and inputs, none of them from a fuzzer finding:
+
+- The allow-list for HDIST 31/32 looked at the first block of a raw or
+  zlib stream only. A stream with such a block later, or in a gzip member,
+  is read by us and refused by flate2, and the target reported it. Inputs:
+  the seeds with the block after an empty stored block and inside gzip
+  members; `tests/replay.rs`,
+  `hdist_31_is_allowed_in_any_block_and_any_container`.
+- `gzip::decompress` and `GzipDecoder` now skip zero bytes after a member
+  (tar's padding). `deflate_gzip` compares with flate2 on the file without
+  that padding; `tests/replay.rs`, `gzip_zero_padding_is_not_a_finding`.
+- `deflate_roundtrip` has a fifth way to make its input, pseudo-random
+  bytes with the fuzzer's bytes spread over them. With `-max_len=16384`
+  the encoder otherwise never sees more than 16 KiB that do not compress:
+  less than one block (32 768 tokens) and a quarter of its buffer. The
+  unit test `random_mode_gives_the_encoder_incompressible_data_beyond_its_buffer`
+  shows from the output that blocks are closed by the token count and that
+  more stored data than the buffer holds goes through. One path stays
+  unreached, by this mode and by the tests: a single block of more than
+  65 535 bytes written as two stored blocks (`write_stored`'s loop for one
+  block). Such a block holds at most 32 768 tokens, so at least half of
+  them are references, and no input was found for which stored is then
+  the smallest encoding.
+- `tests/replay.rs`, `the_nightly_workflow_runs_every_target`: the matrix
+  of `.github/workflows/fuzz.yml` and the registry name the same targets.

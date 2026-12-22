@@ -363,32 +363,119 @@ mod tests {
         (sums.1 << 16) | sums.0
     }
 
+    /// What a kernel of `simd.rs` needs, written down a second time on
+    /// purpose: whether this CPU has the features it asks for, and the
+    /// shortest input it takes. `None` for a name this table does not know.
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    fn kernel_needs(name: &str) -> Option<(bool, usize)> {
+        use std::arch::is_aarch64_feature_detected as detected;
+        let pmull = detected!("neon") && detected!("aes") && detected!("crc");
+        match name {
+            "aarch64 crc" => Some((detected!("crc"), 0)),
+            "aarch64 pmull, 4 lanes" => Some((pmull, 64)),
+            "aarch64 pmull, 16 lanes" => Some((pmull, 256)),
+            "aarch64 neon" => Some((detected!("neon"), 32)),
+            _ => None,
+        }
+    }
+
+    /// As above, for x86-64.
+    #[cfg(target_arch = "x86_64")]
+    fn kernel_needs(name: &str) -> Option<(bool, usize)> {
+        use std::arch::is_x86_feature_detected as detected;
+        let clmul = detected!("pclmulqdq") && detected!("sse2");
+        match name {
+            "x86_64 pclmulqdq, 4 lanes" => Some((clmul, 64)),
+            "x86_64 pclmulqdq, 8 lanes" => Some((clmul, 128)),
+            "x86_64 ssse3" => Some((detected!("ssse3"), 16)),
+            "x86_64 avx2" => Some((detected!("avx2"), 32)),
+            _ => None,
+        }
+    }
+
+    /// Other architectures have no kernels.
+    #[cfg(not(any(
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ),
+        target_arch = "x86_64"
+    )))]
+    fn kernel_needs(_name: &str) -> Option<(bool, usize)> {
+        None
+    }
+
+    /// The lengths a kernel with the shortest input `min` is asked about:
+    /// exactly `min`, one more, some whole blocks more, and 4096.
+    fn lengths_from(min: usize) -> [usize; 4] {
+        [min, min + 1, min + 191, 4096]
+    }
+
     // spec: none
-    // Which kernels a run tested depends on the CPU. Apple silicon has
-    // NEON, PMULL and the CRC-32 instructions in every model (they are
-    // target features of aarch64-apple-darwin), so there every aarch64
-    // kernel must run; elsewhere the test prints what ran, and the
-    // differential tests below compare whatever did.
+    // The dispatch is ours (plan decision D14): a kernel runs when the CPU
+    // has its features and the input is long enough, and says `None`
+    // otherwise, and then the portable code does the work. A kernel that
+    // never runs (a threshold too high, the name of another feature) gives
+    // the right checksums all the same, so that it runs is asserted here:
+    // for every kernel of this architecture, if the CPU has its features
+    // (asked again here with `is_*_feature_detected!`), an input of the
+    // kernel's shortest length or more gets `Some`, equal to the portable
+    // result; a shorter input, or a CPU without the features, gets `None`.
+    // Apple silicon has NEON, PMULL and the CRC-32 instructions in every
+    // model (they are target features of aarch64-apple-darwin), so there
+    // every aarch64 kernel must have run.
     #[test]
     fn kernels_of_this_cpu_run() {
         let data = pattern(4096);
-        let crc: Vec<_> = simd::crc_kernels()
-            .iter()
-            .map(|(name, kernel)| (*name, kernel(0, &data).is_some()))
-            .collect();
-        let adler: Vec<_> = simd::adler_kernels()
-            .iter()
-            .map(|(name, kernel)| (*name, kernel(1, 0, &data).is_some()))
-            .collect();
-        println!("CRC-32 kernels: {crc:?}\nAdler-32 kernels: {adler:?}");
+        let mut ran = Vec::new();
+        for (name, kernel) in simd::crc_kernels() {
+            let (detected, min) =
+                kernel_needs(name).unwrap_or_else(|| panic!("no expectations for {name}"));
+            for len in lengths_from(min) {
+                let data = &data[..len];
+                let expected = detected.then(|| crc32_portable(0x1234_5678, data));
+                assert_eq!(
+                    kernel(0x1234_5678, data),
+                    expected,
+                    "{name}, {len} bytes, features detected: {detected}"
+                );
+            }
+            if min > 0 {
+                assert_eq!(kernel(0, &data[..min - 1]), None, "{name}, below {min}");
+            }
+            ran.push((*name, detected));
+        }
+        for (name, kernel) in simd::adler_kernels() {
+            let (detected, min) =
+                kernel_needs(name).unwrap_or_else(|| panic!("no expectations for {name}"));
+            for len in lengths_from(min) {
+                let data = &data[..len];
+                let expected = detected.then(|| adler32_portable(1, 0, data));
+                assert_eq!(
+                    adler_with(*kernel, 1, 0, data),
+                    expected,
+                    "{name}, {len} bytes, features detected: {detected}"
+                );
+            }
+            assert!(
+                kernel(1, 0, &data[..min - 1]).is_none(),
+                "{name}, below {min}"
+            );
+            ran.push((*name, detected));
+        }
+        println!("kernels (name, ran): {ran:?}");
+        let (crc, adler) = (simd::crc_kernels().len(), simd::adler_kernels().len());
         if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) {
-            assert_eq!(crc.len(), 3);
-            assert_eq!(adler.len(), 1);
-            assert!(crc.iter().chain(&adler).all(|(_, ran)| *ran));
+            assert_eq!((crc, adler), (3, 1));
+            assert!(ran.iter().all(|(_, ran)| *ran), "{ran:?}");
         }
         if cfg!(target_arch = "x86_64") {
-            assert_eq!(crc.len(), 2);
-            assert_eq!(adler.len(), 2);
+            assert_eq!((crc, adler), (2, 2));
         }
     }
 

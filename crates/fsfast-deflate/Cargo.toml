@@ -16,11 +16,17 @@ proptest = "1.5"
 flate2 = "1"
 
 # The workspace lints (root Cargo.toml, [workspace.lints]), repeated here
-# with one difference: `unsafe_code` is "deny" instead of "forbid". A
-# forbidden lint cannot be allowed anywhere, and plan decision D14 allows
-# `unsafe` in exactly one module, `src/simd.rs` (the hardware checksums),
-# which says `#![allow(unsafe_code)]`. Everywhere else in the crate `unsafe`
-# is still an error. Keep this table equal to the workspace's otherwise.
+# with two differences:
+#
+# * `unsafe_code` is "deny" instead of "forbid". A forbidden lint cannot be
+#   allowed anywhere, and plan decision D14 allows `unsafe` in exactly one
+#   module, `src/simd.rs` (the hardware checksums), which says
+#   `#![allow(unsafe_code)]`. Everywhere else in the crate `unsafe` is still
+#   an error.
+# * `clippy::undocumented_unsafe_blocks = "deny"` is added, which the
+#   workspace does not need while it forbids `unsafe` altogether.
+#
+# Keep this table equal to the workspace's otherwise.
 [lints.rust]
 missing_docs = "deny"
 unsafe_code = "deny"

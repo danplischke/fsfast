@@ -146,6 +146,14 @@ enum State {
 /// the optional fields (verifying the header CRC if there is one), decodes
 /// the data and verifies CRC32 and ISIZE. The output of all members is
 /// concatenated, as `gzip -d` does.
+///
+/// Zero bytes after a member are skipped, up to the next member or the end
+/// of the input: files are padded this way by `tar` and by tapes, GNU gzip
+/// reads them ("trailing zero bytes ignored") and so does CPython's gzip
+/// module, which this follows where the two differ (a member after the
+/// zeros is read). RFC 1952 has no such padding; any other byte that is
+/// not the start of a member is [`Error::GzipMagic`], and so are zero
+/// bytes before the first member.
 #[derive(Debug)]
 pub struct GzipDecoder {
     state: State,
@@ -193,8 +201,18 @@ impl GzipDecoder {
         self.members
     }
 
+    /// Whether a dynamic block of any member read so far announced 31 or
+    /// 32 distance codes: see
+    /// [`Inflater::announced_more_than_30_distance_codes`]. For the
+    /// differential tests; not part of the API.
+    #[doc(hidden)]
+    pub fn announced_more_than_30_distance_codes(&self) -> bool {
+        self.inflater.announced_more_than_30_distance_codes()
+    }
+
     /// To be called at the end of the input: an error unless the input
-    /// ended exactly after the trailer of a member.
+    /// ended after the trailer of a member or in the zero padding that
+    /// follows one.
     pub fn finish(&self) -> Result<()> {
         if let Some(e) = &self.failed {
             return Err(e.clone());
@@ -207,8 +225,8 @@ impl GzipDecoder {
 
     /// Decodes `input`, appending at most `max_out` bytes to `out`; see
     /// [`Inflater::inflate`] for the return value. [`Status::Done`] means
-    /// the input ended exactly after a member; more input starts the next
-    /// member.
+    /// the input ended after a member or in the zero padding behind it;
+    /// more input is more padding or starts the next member.
     pub fn read(
         &mut self,
         input: &[u8],
@@ -250,6 +268,19 @@ impl GzipDecoder {
         loop {
             match &mut self.state {
                 State::Start => {
+                    // Zero bytes after a member are padding (tar's blocks,
+                    // a tape's records): skipped, however many and in
+                    // however many calls they come, as GNU gzip ("trailing
+                    // zero bytes ignored") and CPython's gzip module do.
+                    // The first other byte starts a member, as in CPython.
+                    // Before the first member there is no padding.
+                    if self.members > 0 {
+                        let zeros = input.iter().position(|&b| b != 0);
+                        let (_, rest) = input
+                            .split_at_checked(zeros.unwrap_or(input.len()))
+                            .unwrap_or((input, &[]));
+                        *input = rest;
+                    }
                     if input.is_empty() {
                         return Ok(if self.members > 0 {
                             Status::Done
@@ -401,7 +432,8 @@ pub fn compress(input: &[u8], level: Level) -> Vec<u8> {
 }
 
 /// Decodes a complete gzip file (all its members) that must produce at
-/// most `max_out` bytes.
+/// most `max_out` bytes. Zero bytes after a member are padding and are
+/// skipped (see [`GzipDecoder`]).
 pub fn decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
     // As the one-call `inflate`: room for the usual three-fold expansion,
     // never more than the caller allows. Without it the output of an

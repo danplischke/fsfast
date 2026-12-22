@@ -444,19 +444,142 @@ fn wrong_crc32_and_isize_are_rejected() {
     );
 }
 
+// spec: none
+// Zero bytes after a member are padding, not garbage: tar pads its output
+// to a multiple of the block size, and a tape or block device gives the
+// file back with it. RFC 1952 has no padding (2.2: "no additional
+// information before, between, or after them"); the expectations are those
+// of the tools. gzip(1), GNU: "decompression OK, trailing zero bytes
+// ignored" (the gzip FAQ's advice for tapes, https://www.gzip.org/#faq8).
+// CPython's gzip module skips zero bytes after every member and then reads
+// on. Verified with Python 3.15.3 on this machine, `a = gzip.compress(b"hi")`
+// and `b = gzip.compress(b"there")`, for gzip.decompress and GzipFile.read:
+//
+//   a + 512 zeros, a + 1 zero          -> b"hi"
+//   a + 5 zeros + b, a + 1 zero + b    -> b"hithere"
+//   a + 5 zeros + b + 7 zeros          -> b"hithere"
+//   a + 5 zeros + b"xyz..."            -> BadGzipFile (not a gzip file)
+//   a + 5 zeros + b[:5]                -> EOFError
+//   5 zeros + a, zeros alone           -> BadGzipFile
+//
+// (Where the two tools differ, zeros between two members, we do what
+// CPython does and read the second member: GNU gzip stops with "trailing
+// garbage ignored" and drops it, which for us would be an error.)
+#[test]
+fn zero_padding_after_a_member_is_skipped() {
+    let a = gzip::compress(b"hi", Level::DEFAULT);
+    let b = gzip::compress(b"there", Level::DEFAULT);
+    let z = |n: usize| vec![0u8; n];
+    let cat = |parts: &[&[u8]]| parts.concat();
+    let accepted: [(Vec<u8>, &[u8], u64); 5] = [
+        (cat(&[&a, &z(512)]), b"hi", 1),
+        (cat(&[&a, &z(1)]), b"hi", 1),
+        (cat(&[&a, &z(5), &b]), b"hithere", 2),
+        (cat(&[&a, &z(1), &b]), b"hithere", 2),
+        (cat(&[&a, &z(5), &b, &z(7)]), b"hithere", 2),
+    ];
+    for (file, expected, members) in &accepted {
+        assert_eq!(&gzip::decompress(file, 100).unwrap(), expected);
+        // Byte by byte: the zeros arrive one per call, and every call that
+        // ends after a member or inside its padding is `Done`.
+        let mut decoder = GzipDecoder::new();
+        let mut out = Vec::new();
+        for (i, byte) in file.iter().enumerate() {
+            let (used, status) = decoder.read(&[*byte], &mut out, usize::MAX).unwrap();
+            assert_eq!(used, 1, "byte {i}");
+            // In the padding after the first member.
+            if i + 1 >= a.len() && file[a.len()..=i].iter().all(|&b| b == 0) {
+                assert_eq!(status, Status::Done, "byte {i}");
+            }
+        }
+        assert_eq!(&out, expected);
+        assert_eq!(decoder.members(), *members);
+        decoder.finish().unwrap();
+        // Split inside the padding, with the next member in the same call
+        // as the rest of the zeros.
+        let cut = a.len() + 1;
+        let mut decoder = GzipDecoder::new();
+        let mut out = Vec::new();
+        let (used, status) = decoder.read(&file[..cut], &mut out, usize::MAX).unwrap();
+        assert_eq!((used, status), (cut, Status::Done));
+        let (used, status) = decoder.read(&file[cut..], &mut out, usize::MAX).unwrap();
+        assert_eq!((used, status), (file.len() - cut, Status::Done));
+        assert_eq!(&out, expected);
+        decoder.finish().unwrap();
+    }
+
+    // What follows the zeros must be a member.
+    let garbage = b"xyz, and no member";
+    for file in [
+        cat(&[&a, &z(5), garbage]),
+        cat(&[&a, garbage]),
+        cat(&[&a, &z(5), &b, &z(3), garbage]),
+    ] {
+        assert_eq!(gzip::decompress(&file, 100).unwrap_err(), Error::GzipMagic);
+    }
+    // The same when the zeros and the garbage come in different calls: the
+    // error is found in the call that brings the garbage, and it sticks.
+    let mut decoder = GzipDecoder::new();
+    let mut out = Vec::new();
+    decoder.read(&a, &mut out, 100).unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            decoder.read(&[0, 0], &mut out, 100).unwrap(),
+            (2, Status::Done)
+        );
+    }
+    assert_eq!(
+        decoder.read(garbage, &mut out, 100).unwrap_err(),
+        Error::GzipMagic
+    );
+    assert_eq!(decoder.finish().unwrap_err(), Error::GzipMagic);
+    assert_eq!(out, b"hi");
+    // A member cut short after padding is a truncated file.
+    assert_eq!(
+        gzip::decompress(&cat(&[&a, &z(5), &b[..5]]), 100).unwrap_err(),
+        Error::UnexpectedEof
+    );
+    assert_eq!(
+        gzip::decompress(&cat(&[&a, &z(5), &b[..b.len() - 1]]), 100).unwrap_err(),
+        Error::UnexpectedEof
+    );
+    // Padding is what follows a member: zeros before the first one, or
+    // alone, are not a gzip file.
+    assert_eq!(
+        gzip::decompress(&cat(&[&z(5), &a]), 100).unwrap_err(),
+        Error::GzipMagic
+    );
+    assert_eq!(
+        gzip::decompress(&z(512), 100).unwrap_err(),
+        Error::GzipMagic
+    );
+    let mut decoder = GzipDecoder::new();
+    assert_eq!(
+        decoder.read(&z(3), &mut Vec::new(), 100).unwrap(),
+        (3, Status::NeedInput)
+    );
+    assert_eq!(decoder.finish().unwrap_err(), Error::UnexpectedEof);
+    // The output limit is not spent on padding.
+    assert_eq!(gzip::decompress(&cat(&[&a, &z(512)]), 2).unwrap(), b"hi");
+}
+
 // spec: RFC1952:2.2:2
 // RFC 1952, 2.2: members follow each other "with no additional
 // information before, between, or after them": bytes that are not a
-// member are an error, and so is a file that ends inside a member or has
-// no member at all.
+// member are an error (except zero bytes, which the tools take as padding
+// and so do we), and so is a file that ends inside a member or has no
+// member at all.
 #[test]
 fn garbage_and_truncation_are_rejected() {
     let good = hex(FULL);
     let mut bad = good.clone();
     bad.extend_from_slice(b"garbage after the member");
     assert_eq!(gzip::decompress(&bad, 100).unwrap_err(), Error::GzipMagic);
+    // One byte that is not zero (zeros are padding: see
+    // `zero_padding_after_a_member_is_skipped`) is the start of a member
+    // that the file ends in.
     let mut bad = good.clone();
-    bad.push(0);
+    bad.push(0x1f);
     assert_eq!(
         gzip::decompress(&bad, 100).unwrap_err(),
         Error::UnexpectedEof

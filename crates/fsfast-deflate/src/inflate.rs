@@ -760,6 +760,9 @@ pub struct Inflater {
     /// The least by which a call extends the output buffer: see
     /// [`make_room`].
     step: usize,
+    /// A dynamic block announced 31 or 32 distance codes: see
+    /// [`Inflater::announced_more_than_30_distance_codes`].
+    wide_hdist: bool,
 }
 
 impl Default for Inflater {
@@ -788,6 +791,7 @@ impl Inflater {
             failed: None,
             total_out: 0,
             step: 0,
+            wide_hdist: false,
         }
     }
 
@@ -805,6 +809,18 @@ impl Inflater {
     /// True once the final block has been decoded completely.
     pub fn is_done(&self) -> bool {
         self.state == State::Done
+    }
+
+    /// Whether a dynamic block header read by this decoder since it was
+    /// made (in any stream: [`Inflater::reset`] keeps the answer) announced
+    /// 31 or 32 distance codes, the one header we accept and zlib refuses.
+    ///
+    /// For the differential tests against zlib-compatible decoders, which
+    /// must know that a stream they refuse was refused for this reason; not
+    /// part of the API.
+    #[doc(hidden)]
+    pub fn announced_more_than_30_distance_codes(&self) -> bool {
+        self.wide_hdist
     }
 
     /// The number of bytes produced since the start of the stream.
@@ -954,6 +970,9 @@ impl Inflater {
                     if self.hlit > 286 {
                         return Err(Error::TooManyLengthCodes(self.hlit as u16));
                     }
+                    // Accepted (see the type's documentation), and noted
+                    // for the differential tests.
+                    self.wide_hdist |= self.hdist > 30;
                     self.lens.fill(0);
                     self.index = 0;
                     self.state = State::CodeLengthLengths;

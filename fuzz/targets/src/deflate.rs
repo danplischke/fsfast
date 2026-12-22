@@ -13,7 +13,9 @@
 //! * **differential against flate2** (miniz_oxide, the oracle of plan
 //!   decision D4 that `fsfast-deflate`'s own tests use): a stream one of
 //!   the two decodes, the other decodes to the same bytes, except for the
-//!   documented differences in [`allowed_difference`];
+//!   documented differences in [`allowed_difference`]; of a gzip file
+//!   flate2 gets the members without the zero padding we skip
+//!   ([`without_gzip_padding`]);
 //! * **round trip**: what our encoder writes at any level, with any flush
 //!   points, our decoder and flate2 both read back as the input.
 
@@ -65,6 +67,39 @@ impl Rng {
             2 => 1 + n % 300,
             _ => 1 + n % 70_000,
         }
+    }
+}
+
+/// Pseudo-random bytes (xorshift64*, as [`Rng`]) from a seed that is a hash
+/// (FNV-1a) of some bytes: noise that is a function of the fuzzer's input.
+struct Noise {
+    rng: Rng,
+    word: u64,
+    left: u8,
+}
+
+impl Noise {
+    fn new(seed: &[u8]) -> Self {
+        let hash = seed.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        // Never the all-zero state, which xorshift does not leave.
+        Noise {
+            rng: Rng(hash | 1),
+            word: 0,
+            left: 0,
+        }
+    }
+
+    fn byte(&mut self) -> u8 {
+        if self.left == 0 {
+            self.word = self.rng.next();
+            self.left = 8;
+        }
+        self.left -= 1;
+        let b = self.word as u8;
+        self.word >>= 8;
+        b
     }
 }
 
@@ -255,8 +290,15 @@ enum Format {
 ///   distance codes (RFC 1951 gives the field's range as 1 - 32); zlib
 ///   refuses it ("too many length or distance symbols"). Using symbol 30
 ///   or 31 is an error everywhere. `fsfast-deflate/tests/inflate_format.rs`,
-///   `hdist_31_and_32_are_accepted_but_the_symbols_are_not`.
+///   `hdist_31_and_32_are_accepted_but_the_symbols_are_not`. Allowed when
+///   we decode the stream, flate2 refuses it, and our decoder read such a
+///   header in it: in any block, in any container, in any gzip member
+///   ([`read_more_than_30_distance_codes`]).
 /// * **The Adler-32 in a fuzzing build**: see the comment below.
+///
+/// A third decision, zero padding after a gzip member, is not in this list:
+/// [`differential`] takes the padding out before flate2 sees the file, so
+/// everything else about a padded file is still compared.
 fn allowed_difference(
     format: Format,
     stream: &[u8],
@@ -264,9 +306,7 @@ fn allowed_difference(
     theirs: &Theirs,
 ) -> Option<&'static str> {
     match (ours, theirs) {
-        (Ok(_), Theirs::Rejected | Theirs::Truncated)
-            if announces_31_distance_codes(format, stream) =>
-        {
+        (Ok(_), Theirs::Rejected) if read_more_than_30_distance_codes(format, stream) => {
             Some("HDIST 31 and 32 are accepted by us")
         }
         // Not a difference of the formats but of the oracle's build:
@@ -281,26 +321,80 @@ fn allowed_difference(
     }
 }
 
-/// Whether a dynamic block header with HDIST 30 or 31 (31 or 32 distance
-/// codes) occurs where the first block of the stream starts. Later blocks
-/// are not at a known bit position without decoding, so a stream that
-/// differs only for a later block is reported; the fuzzer's inputs that
-/// reach this have it in the first block.
-fn announces_31_distance_codes(format: Format, stream: &[u8]) -> bool {
-    let body = match format {
-        Format::Raw => stream,
-        Format::Zlib => stream.get(2..).unwrap_or_default(),
-        // Not located inside a gzip member: the header has variable length.
-        Format::Gzip => return false,
-    };
-    let (Some(&b0), Some(&b1)) = (body.first(), body.get(1)) else {
-        return false;
-    };
-    // BFINAL (1 bit), BTYPE (2 bits, 10 = dynamic), HLIT (5), HDIST (5).
-    let bits = u16::from(b0) | u16::from(b1) << 8;
-    let btype = (bits >> 1) & 3;
-    let hdist = (bits >> 8) & 31;
-    btype == 2 && hdist >= 30
+/// Whether our decoder, reading `stream` once more, comes past a dynamic
+/// block header with HDIST 30 or 31 (31 or 32 distance codes). The decoder
+/// says so itself (a hidden accessor made for this): where a later block
+/// or a gzip member's body starts is not known without decoding, and a
+/// second block walker here would be a second decoder to keep right.
+///
+/// Only asked about streams that we decode and flate2 refuses. flate2
+/// stops at the first such header; that the blocks before it are the same
+/// to both is what the fuzzer's other inputs compare.
+fn read_more_than_30_distance_codes(format: Format, stream: &[u8]) -> bool {
+    let mut out = Vec::new();
+    match format {
+        Format::Raw | Format::Zlib => {
+            // The zlib header is two bytes (no dictionary, or we would
+            // have refused the stream).
+            let body = match format {
+                Format::Zlib => stream.get(2..).unwrap_or_default(),
+                _ => stream,
+            };
+            let mut d = Inflater::new();
+            let _ = d.inflate(body, &mut out, DIFF_CAP);
+            d.announced_more_than_30_distance_codes()
+        }
+        Format::Gzip => {
+            let mut d = GzipDecoder::new();
+            let _ = d.read(stream, &mut out, DIFF_CAP);
+            d.announced_more_than_30_distance_codes()
+        }
+    }
+}
+
+/// A gzip file without the zero bytes that follow its members.
+///
+/// Zero padding after a member is read by us, as by GNU gzip and CPython
+/// (`fsfast-deflate/tests/gzip.rs`,
+/// `zero_padding_after_a_member_is_skipped`); flate2 refuses it. Instead of
+/// allowing every disagreement about a padded file, the differential gives
+/// flate2 the file without the padding and compares as usual.
+///
+/// Where a member ends is what our decoder says, byte by byte: a byte after
+/// which the member count has grown is the last of a member, and the zero
+/// bytes that follow it are the padding. (If the decoder is wrong about the
+/// end of a member, flate2 gets a damaged file and the comparison fails.)
+/// From an error on, the bytes are kept as they are.
+pub fn without_gzip_padding(stream: &[u8]) -> Vec<u8> {
+    let mut kept = Vec::with_capacity(stream.len());
+    let mut d = GzipDecoder::new();
+    let mut sink = Vec::new();
+    let mut after_member = false;
+    let mut failed = false;
+    for &byte in stream {
+        if failed || !(after_member && byte == 0) {
+            kept.push(byte);
+        }
+        if failed {
+            continue;
+        }
+        let members = d.members();
+        let mut input = &[byte][..];
+        loop {
+            sink.clear();
+            match d.read(input, &mut sink, DIFF_CAP) {
+                // Room for output was all that was missing.
+                Ok((used, Status::OutputFull)) => input = &input[used..],
+                Ok(_) => break,
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        after_member = d.members() > members || (after_member && byte == 0);
+    }
+    kept
 }
 
 /// Compares what we and flate2 make of `stream`.
@@ -316,7 +410,7 @@ fn differential(format: Format, stream: &[u8]) {
     let theirs = match format {
         Format::Raw => flate2_stream(stream, false),
         Format::Zlib => flate2_stream(stream, true),
-        Format::Gzip => flate2_gzip(stream),
+        Format::Gzip => flate2_gzip(&without_gzip_padding(stream)),
     };
     if theirs == Theirs::TooBig {
         return;
@@ -618,12 +712,40 @@ pub fn deflate_ssh(data: &[u8]) {
 }
 
 /// Makes up to 128 KiB of input for the encoder out of the fuzzer's bytes:
-/// as they are, as runs, repeated beyond the window, or as copies from
-/// earlier output (what an LZ77 encoder is built to find).
+/// as they are, as runs, repeated beyond the window, as copies from
+/// earlier output (what an LZ77 encoder is built to find), or spread over
+/// pseudo-random bytes (what it cannot compress).
+///
+/// The last mode is the only one that gives the encoder a long input
+/// without matches: libFuzzer's inputs are at most 16 KiB (`-max_len` in
+/// `fuzz/run.sh`), less than one block of the encoder and a quarter of its
+/// buffer. The first two bytes are the length, (n + 1) * 2 bytes, up to
+/// 128 KiB; the other bytes are spread evenly over noise whose generator
+/// is seeded with all of the input, so the same input always expands to
+/// the same bytes.
 fn expand(mode: u8, data: &[u8]) -> Vec<u8> {
     const CAP: usize = 128 * 1024;
     let mut out = Vec::new();
-    match mode % 4 {
+    match mode % 5 {
+        4 => {
+            let (head, body) = data.split_at(data.len().min(2));
+            let n = head
+                .iter()
+                .rev()
+                .fold(0usize, |n, &b| n << 8 | usize::from(b));
+            let want = (n + 1) * 2;
+            let mut noise = Noise::new(data);
+            let gap = want.saturating_sub(body.len()) / (body.len() + 1);
+            for &b in body {
+                out.extend(std::iter::repeat_with(|| noise.byte()).take(gap));
+                out.push(b);
+                if out.len() >= CAP {
+                    break;
+                }
+            }
+            let rest = want.saturating_sub(out.len());
+            out.extend(std::iter::repeat_with(|| noise.byte()).take(rest));
+        }
         0 => out.extend_from_slice(data),
         1 => {
             for pair in data.chunks(2) {
@@ -662,8 +784,9 @@ fn expand(mode: u8, data: &[u8]) -> Vec<u8> {
 }
 
 /// `deflate_roundtrip`: byte 0 is the level, byte 1 the container (raw,
-/// zlib, gzip, SSH packets), byte 2 how the rest becomes the input (see
-/// [`expand`]), byte 3 seeds the pieces and flush points; the rest is data.
+/// zlib, gzip, SSH packets), byte 2 how the rest becomes the input (one of
+/// the five modes of [`expand`]), byte 3 seeds the pieces and flush points;
+/// the rest is data.
 pub fn deflate_roundtrip(data: &[u8]) {
     let Some((&[level, container, mode, seed], rest)) = data.split_first_chunk::<4>() else {
         return;
@@ -957,6 +1080,66 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         .concat();
         out.push(("deflate_zlib", with([3, 1, 7], &stream)));
     }
+    // The same block (31 distance codes) where the old allow-list of the
+    // differential did not look: after another block (an empty stored
+    // one), and in a gzip member, first and later block.
+    let wide = [
+        0x05, 0xde, 0x01, 0x09, 0, 0, 0, 0, 0x90, 0x6d, 0xfe, 0x9f, 0xe2, 0x89,
+    ];
+    let later = [&[0x00, 0x00, 0x00, 0xff, 0xff][..], &wide].concat();
+    out.push(("deflate_inflate", with([0, 0, 7], &later)));
+    out.push((
+        "deflate_zlib",
+        with(
+            [0, 0, 7],
+            &[
+                &[0x78, 0x9c][..],
+                &later,
+                &fsfast_deflate::adler32(b"A").to_be_bytes(),
+            ]
+            .concat(),
+        ),
+    ));
+    let member = |body: &[u8]| {
+        [
+            &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255][..],
+            body,
+            &fsfast_deflate::crc32(b"A").to_le_bytes(),
+            &1u32.to_le_bytes(),
+        ]
+        .concat()
+    };
+    out.push(("deflate_gzip", with([0, 0, 7], &member(&wide))));
+    out.push((
+        "deflate_gzip",
+        with(
+            [2, 5, 7],
+            &[gzip::compress(b"first", Level::DEFAULT), member(&later)].concat(),
+        ),
+    ));
+    // gzip with zero padding (tar's blocks): after the only member, and
+    // between and after two members, in one piece and in pieces; then
+    // padding followed by what is not a member.
+    let a = gzip::compress(b"hi", Level::DEFAULT);
+    let b = gzip::compress(b"there", Level::DEFAULT);
+    out.push((
+        "deflate_gzip",
+        with([0, 0, 7], &[&a[..], &[0; 512]].concat()),
+    ));
+    for head in [[0, 0, 7], [3, 9, 7]] {
+        out.push((
+            "deflate_gzip",
+            with(head, &[&a[..], &[0; 5], &b, &[0; 7]].concat()),
+        ));
+    }
+    out.push((
+        "deflate_gzip",
+        with(
+            [3, 9, 7],
+            &[&a[..], &[0; 5], b"xyz, and no member"].concat(),
+        ),
+    ));
+
     // zlib: a preset dictionary (FDICT), a window above 32 KiB, a wrong
     // header check, a wrong Adler-32.
     for body in [
@@ -1012,5 +1195,109 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
             [&[i * 2, i, i + 1, 17 * i][..], body].concat(),
         ));
     }
+    // The pseudo-random mode of `expand` with the largest length: 128 KiB
+    // that do not compress, at level 1 (its own tokenizer), 6 and 9, raw
+    // and as gzip.
+    for (level, container) in [(0, 0), (5, 0), (8, 2)] {
+        out.push(("deflate_roundtrip", random_seed(level, container)));
+    }
     out
+}
+
+/// An input of `deflate_roundtrip` that selects the pseudo-random mode of
+/// [`expand`] at its largest length, with a few bytes of text mixed in.
+fn random_seed(level: u8, container: u8) -> Vec<u8> {
+    [
+        &[level, container, 4, 0x5a, 0xff, 0xff][..],
+        b"mixed into the noise",
+    ]
+    .concat()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The data lengths of the blocks of a stream of stored blocks only.
+    fn stored_blocks(mut stream: &[u8]) -> Vec<usize> {
+        let mut lens = Vec::new();
+        loop {
+            let header = stream[0];
+            assert_eq!(header & 0b110, 0, "not a stored block");
+            let len = u16::from_le_bytes([stream[1], stream[2]]);
+            assert_eq!(!len, u16::from_le_bytes([stream[3], stream[4]]));
+            lens.push(usize::from(len));
+            stream = &stream[5 + usize::from(len)..];
+            if header & 1 == 1 {
+                assert!(stream.is_empty());
+                return lens;
+            }
+        }
+    }
+
+    /// What the pseudo-random mode of `expand` is for: with libFuzzer's
+    /// `-max_len` of 16 KiB the other modes give the encoder long inputs
+    /// only as repetitions, which compress. This one gives it up to
+    /// 128 KiB that do not, which is the only way to
+    ///
+    /// * a run of stored blocks longer than one stored block can be
+    ///   (65 535 bytes);
+    /// * a block closed because it holds `BLOCK_TOKENS` (32 768) literals
+    ///   and references, not because of a flush or the end of the input;
+    /// * the encoder's buffer (64 KiB) sliding over data without matches.
+    ///
+    /// The observables are in the output; the encoder has no hooks. See the
+    /// comments at the assertions for what each one shows and does not.
+    #[test]
+    fn random_mode_gives_the_encoder_incompressible_data_beyond_its_buffer() {
+        let seed = random_seed(0, 0);
+        let input = expand(seed[2], &seed[4..]);
+        assert_eq!(input.len(), 128 * 1024);
+        // Deterministic, and the fuzzer's bytes are in it, in order.
+        assert_eq!(input, expand(seed[2], &seed[4..]));
+        let mut text = b"mixed into the noise".iter().peekable();
+        for b in &input {
+            text.next_if_eq(&b);
+        }
+        assert!(text.peek().is_none(), "the input bytes are not all there");
+        // Another input gives other noise.
+        assert_ne!(input[..64], expand(4, b"\xff\xffother")[..64]);
+        // The length is the fuzzer's choice, from one byte up.
+        assert_eq!(expand(4, &[]).len(), 2);
+        assert_eq!(expand(4, &[9, 0]).len(), 20);
+        assert_eq!(expand(4, &[0, 0x80, b'x']).len(), 65_538);
+        assert_eq!(expand(4, &[0xff; 3000]).len(), 128 * 1024);
+
+        for level in [Level::FAST, Level::DEFAULT, Level::BEST] {
+            let packed = fsfast_deflate::deflate(&input, level);
+            // The data does not compress: every block is a stored block.
+            let blocks = stored_blocks(&packed);
+            assert_eq!(blocks.iter().sum::<usize>(), input.len());
+            // Stored data longer than one stored block, and longer than the
+            // encoder's buffer of 64 KiB, which therefore slid (it is the
+            // only way more input gets in) over data without matches.
+            assert!(input.len() > 65_535 + 65_536);
+            // Blocks that are not the last one were closed by the token
+            // count: nothing else ends a block here (one call, no flush),
+            // and each holds 32 768 tokens, almost all of them literals (a
+            // few three-byte repetitions occur by chance in 128 KiB, so a
+            // block can be a little longer than 32 768 bytes).
+            let (_, full) = blocks.split_last().expect("blocks");
+            assert!(full.len() >= 3, "{blocks:?}");
+            assert!(
+                full.iter().all(|len| (32_768..33_100).contains(len)),
+                "{blocks:?}"
+            );
+            // Not reached, by this mode or any other: one block of more
+            // than 65 535 bytes written as two stored blocks. Such a block
+            // has at most 32 768 tokens, so half of them are references,
+            // and then the Huffman encodings are smaller than stored.
+            assert!(blocks.iter().all(|&len| len < 65_535));
+        }
+        // And the target itself runs on it (the replay test does the same
+        // from the corpus file).
+        for (level, container) in [(0, 0), (5, 0), (8, 2)] {
+            deflate_roundtrip(&random_seed(level, container));
+        }
+    }
 }
