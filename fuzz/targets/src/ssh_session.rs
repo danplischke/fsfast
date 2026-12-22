@@ -573,7 +573,7 @@ impl Channel {
 
     /// Whether the channel may carry anything of ours.
     fn usable(&self) -> bool {
-        self.open.is_some() && !self.close_sent && !self.closed
+        self.open.is_some() && !self.close_sent && !self.closed && !self.failed
     }
 
     fn refused<T: std::fmt::Debug>(result: Result<T, Error>, what: &str) {
