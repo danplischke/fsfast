@@ -974,7 +974,8 @@ Closed later the same day (owner: "fix all of it"):
   stops can have its queue plus one channel window buffered (72 MiB with
   `fsfast-sftp`'s 8 MiB queue and 64 MiB window; about 8 MiB before), and
   any server is cut off at queue + two windows (136 MiB). A smaller
-  default window is the knob; not changed.
+  default window is the knob; the owner keeps 64 MiB for now
+  (2026-12-22).
 - A `known_hosts` line with a key type we do not implement warns once per
   process.
 
