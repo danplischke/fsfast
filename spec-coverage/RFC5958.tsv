@@ -1,0 +1,18 @@
+# id	quote	status	note
+RFC5958:2:1	An asymmetric key package MAY be encapsulated in one or more CMS protecting content types	not-applicable	CMS is not implemented; key files hold a bare OneAsymmetricKey.
+RFC5958:2:2	generators SHOULD use DER [X.690] and receivers MUST support BER [X.690], which also includes DER [X.690]	deviation	only DER is read (see RFC7468:10:2 for the evidence). Pinned by keys_pem.rs, der_that_is_not_minimal_is_refused.
+RFC5958:2:3	AsymmetricKeyPackage ::= SEQUENCE SIZE (1..MAX) OF OneAsymmetricKey	not-applicable	the package (a CMS content type) is not what key files hold: a PRIVATE KEY block is one OneAsymmetricKey (RFC 7468, section 10).
+RFC5958:2:4	Version ::= INTEGER { v1(0), v2(1) } (v1, ..., v2)	tested	0 and 1 are read, anything else is malformed (keys_pem.rs, pkcs8_fields_are_checked).
+RFC5958:2:5	If publicKey is present, then version is set to v2 else version is set to v1	tested	a public key in a version 0 structure is malformed (keys_pem.rs, pkcs8_fields_are_checked); a version 1 structure with a public key is read (the example of RFC 8410, ed25519_examples_of_rfc_8410).
+RFC5958:2:6	privateKeyAlgorithm identifies the private-key algorithm	tested	rsaEncryption, id-ecPublicKey and id-Ed25519 are read; another algorithm is unsupported (keys_pem.rs, pkcs8_keys_are_read, pkcs8_fields_are_checked).
+RFC5958:2:7	an RSA key is represented as RSAPrivateKey as defined in [RFC3447], and an Elliptic Curve Cryptography (ECC) key is represented as ECPrivateKey as defined in [RFC5915]	tested	keys_pem.rs, pkcs8_keys_are_read.
+RFC5958:2:8	attributes is OPTIONAL	tested	attributes are skipped (the second example of RFC 8410 has one: keys_pem.rs, ed25519_examples_of_rfc_8410).
+RFC5958:2:9	Attributes from [RFC2985] MAY be supported	tested	the MAY is not taken: attributes are skipped without being interpreted (ed25519_examples_of_rfc_8410).
+RFC5958:2:10	publicKey is OPTIONAL	tested	for Ed25519 a public key that is present must be the seed's (keys_pem.rs, ed25519_examples_of_rfc_8410); for RSA and EC the field is not looked at, as the public key is inside the private key structure.
+RFC5958:3:1	EncryptedPrivateKeyInfo ::= SEQUENCE { encryptionAlgorithm EncryptionAlgorithmIdentifier, encryptedData EncryptedData }	tested	keys_pem.rs, encrypted_pkcs8_keys_are_read.
+RFC5958:3:2	encryptionAlgorithm identifies the algorithm under which the private-key information is encrypted	tested	PBES2 (RFC 8018 rows); other schemes are unsupported (keys_pem.rs, unsupported_pkcs8_encryption_is_named).
+RFC5958:3:3	encryptedData is the result of encrypting the private-key information (i.e., the PrivateKeyInfo)	tested	the decrypted bytes are parsed as OneAsymmetricKey (keys_pem.rs, encrypted_pkcs8_keys_are_read).
+RFC5958:3:4	Generators SHOULD use DER [X.690] and receivers MUST support BER [X.690], which also includes DER [X.690]. 2.	deviation	only DER is read (see RFC7468:10:2). Pinned by keys_pem.rs, der_that_is_not_minimal_is_refused.
+RFC5958:7.1:1	The PKCS #8 object inside this media type MUST be DER-encoded PrivateKeyInfo	not-applicable	registration of a media type; fsfast reads key files, not typed media.
+RFC5958:8.2:1	DEFINITIONS IMPLICIT TAGS ::=	tested	the ASN.1 module of the appendix repeats section 2; what matters of it is that the tags are implicit: attributes are [0] constructed (0xa0) and publicKey is [1] primitive (0x81), which is how they are read (keys_pem.rs, ed25519_examples_of_rfc_8410).
+RFC5958:8.2:2	PrivateKeyAlgorithms needs to be commented out	not-applicable	a note for compiling the ASN.1 module with older tools.

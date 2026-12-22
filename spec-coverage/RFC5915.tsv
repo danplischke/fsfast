@@ -1,0 +1,16 @@
+# id	quote	status	note
+RFC5915:3:1	EC private key information SHALL have ASN.1 type ECPrivateKey	tested	keys_pem.rs, sec1_keys_are_read: keys written by ssh-keygen -m PEM and by openssl give the public key ssh-keygen -y prints.
+RFC5915:3:2	version INTEGER { ecPrivkeyVer1(1) } (ecPrivkeyVer1)	tested	keys_pem.rs, sec1_fields_are_checked.
+RFC5915:3:3	it SHALL be set to ecPrivkeyVer1, which is of type INTEGER and whose value is one (1)	tested	any other version is malformed (keys_pem.rs, sec1_fields_are_checked).
+RFC5915:3:4	privateKey OCTET STRING	tested	keys_pem.rs, sec1_keys_are_read.
+RFC5915:3:5	It is an octet string of length ceiling (log2(n)/8)	tested	a shorter string is padded with zero bytes in front (some writers drop them), a longer one is malformed (keys_pem.rs, sec1_fields_are_checked).
+RFC5915:3:6	parameters [0] ECParameters {{ NamedCurve }} OPTIONAL	tested	the three curves P-256, P-384, P-521 by name (keys_pem.rs, sec1_keys_are_read); another curve is unsupported (sec1_fields_are_checked).
+RFC5915:3:7	only the namedCurve CHOICE is permitted	deviation	explicit parameters (SpecifiedECDomain) are also read when they are exactly those of P-256, P-384 or P-521. Evidence: LibreSSL writes them, and with it the ssh-keygen of macOS (OpenSSH 10.6p1, LibreSSL 3.3.6) for -m PEM and -m PKCS8; the russh code this replaces reads them too. Pinned by keys_pem.rs, sec1_keys_are_read (the pem_ecdsa_* files) and src/keys/pkcs.rs, changed_explicit_parameters_are_no_known_curve.
+RFC5915:3:8	implementations that conform to this document MUST always include the parameters field	tested	a writer's duty; as a reader we need the curve, so an EC PRIVATE KEY block without parameters is malformed (keys_pem.rs, sec1_fields_are_checked). Inside PKCS#8 the curve of the outer algorithm identifier is used and the inner parameters, if present, must agree.
+RFC5915:3:9	publicKey [1] BIT STRING OPTIONAL	tested	when present it must be the point of the private key (aws-lc checks), keys_pem.rs, sec1_fields_are_checked.
+RFC5915:3:10	implementations that conform to this document SHOULD always include the publicKey field	tested	a writer's duty; a file without it is read (keys_pem.rs, sec1_keys_are_read: openssl_sec1_p256_no_public).
+RFC5915:3:11	the public key can always be recomputed	tested	computed with aws-lc-rs from the scalar when the field is absent; the result equals ssh-keygen -y's (keys_pem.rs, sec1_keys_are_read).
+RFC5915:4:1	generators SHOULD use Distinguished Encoding Rules (DER) [X.690] and receivers SHOULD be prepared to handle Basic Encoding Rules (BER) [X.690] and DER [X.690]	deviation	the SHOULD for receivers is not taken: only DER is read (see RFC7468:10:2 for the evidence). Pinned by keys_pem.rs, der_that_is_not_minimal_is_refused.
+RFC5915:4:2	It is the PEM encoding, which is the Base64 encoding (see Section 4 of [RFC4648]), of the DER-encoded ECPrivateKey object	tested	keys_pem.rs, sec1_keys_are_read.
+RFC5915:4:3	"Proc-Type:" and "DEK-INFO:" fields [RFC1421]	tested	the legacy encryption of this block: keys_pem.rs, legacy_encrypted_keys_are_read.
+RFC5915:7.2:1	DEFINITIONS EXPLICIT TAGS ::=	tested	the ASN.1 module of the appendix repeats section 3; what matters of it is that the tags [0] and [1] are explicit (constructed, around the value), which is how they are read (keys_pem.rs, sec1_keys_are_read).

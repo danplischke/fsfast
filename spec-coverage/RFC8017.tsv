@@ -1,0 +1,13 @@
+# id	quote	status	note
+RFC8017:A.1.2:1	An RSA private key should be represented with the ASN.1 type RSAPrivateKey	tested	registered for appendix A.1.2 (RSAPrivateKey) only; signing itself (section 8.2, 9.2) is done by aws-lc-rs. keys_pem.rs, pkcs1_keys_are_read: keys written by ssh-keygen -m PEM give the public key of ssh-keygen -y; and the structure is what we build from the six numbers of an OpenSSH-format key (keys_openssh.rs, rsa_keys_are_read).
+RFC8017:A.1.2:2	It SHALL be 0 for this version of the document, unless multi-prime is used; in which case, it SHALL be 1	tested	version 0 is read; version 1 is unsupported; another value is malformed (keys_pem.rs, pkcs1_fields_are_checked).
+RFC8017:A.1.2:3	modulus INTEGER, -- n	tested	the public key blob has this n (pkcs1_keys_are_read); 2048 to 8192 bits (MIN_RSA_MODULUS_BITS, MAX_RSA_MODULUS_BITS).
+RFC8017:A.1.2:4	publicExponent INTEGER, -- e	tested	pkcs1_keys_are_read.
+RFC8017:A.1.2:5	privateExponent INTEGER, -- d	tested	pkcs1_keys_are_read; the signing tests prove it against openssl (keys_sign.rs).
+RFC8017:A.1.2:6	prime1 INTEGER, -- p	tested	as for d.
+RFC8017:A.1.2:7	prime2 INTEGER, -- q	tested	as for d.
+RFC8017:A.1.2:8	exponent1 INTEGER, -- d mod (p-1)	tested	read from PEM files; computed for OpenSSH-format keys (crate::bignum::reduce_mod_minus_one) and accepted by aws-lc, whose signatures then equal openssl's (keys_sign.rs, rsa_signatures_equal_ssh_keygens).
+RFC8017:A.1.2:9	exponent2 INTEGER, -- d mod (q-1)	tested	as exponent1.
+RFC8017:A.1.2:10	coefficient INTEGER, -- (inverse of q) mod p	tested	the iqmp of OpenSSH's format (keys_openssh.rs, rsa_keys_are_read).
+RFC8017:A.1.2:11	otherPrimeInfos OtherPrimeInfos OPTIONAL	tested	not implemented: a structure with more fields than the nine is refused (keys_pem.rs, pkcs1_fields_are_checked).
+RFC8017:A.1.2:12	It SHALL be omitted if version is 0 and SHALL contain at least one instance of OtherPrimeInfo if version is 1	tested	version 0 with a tenth field is malformed (pkcs1_fields_are_checked).
