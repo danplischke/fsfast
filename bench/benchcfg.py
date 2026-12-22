@@ -12,6 +12,7 @@ import json
 import os
 import resource
 import sys
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
@@ -51,6 +52,15 @@ class Params:
     concurrency: int = 32
     #: W1 seed of the W6 offsets.
     seed: int = 0x5EED
+    #: C1: small objects read at once by a new filesystem object.
+    cold_count: int = 64
+    #: C2: number and size of the objects, and requests in flight. C1 reads
+    #: objects of the same size.
+    many_count: int = 10_000
+    many_size: int = 1 * KiB
+    many_concurrency: int = 64
+    #: C3/C4: size of the object that goes over one connection.
+    stream_size: int = 4 * GiB
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -77,6 +87,10 @@ PROFILES: dict[str, Params] = {
         repeat=2,
         warmup=1,
         concurrency=8,
+        cold_count=16,
+        many_count=200,
+        many_concurrency=16,
+        stream_size=8 * MiB,
     ),
     # The task's workloads (docs/BENCHMARKS.md): 256 MiB objects, 1000 small
     # files, a 10k-entry directory, 64 x 4 MiB copies, 5000 deletes.
@@ -146,8 +160,66 @@ WORKLOADS: list[tuple[str, str, str]] = [
     ("W8", "delete", "rm() of delete_count files"),
 ]
 
+#: The cells that isolate the HTTP client (docs/phases/http-client-plan.md,
+#: 9.2). Not part of ``-w all``: ``-w cells`` selects them. Each one runs in
+#: a process of its own, because peak memory is a figure of a process.
+CLIENT_CELLS: list[tuple[str, str, str]] = [
+    ("C1", "cold-start", "a new filesystem object reads cold_count small objects"),
+    (
+        "C2",
+        "many-small",
+        "cat() of many_count objects of many_size, many_concurrency in flight, warm",
+    ),
+    ("C3", "stream-read", "download stream_size bytes over one connection"),
+    ("C4", "stream-write", "upload stream_size bytes over one connection"),
+]
+
 #: Every named target (``bench/run.py --targets``).
 TARGETS = ["local", "memory", "s3", "gcs", "azure", "smb", "smb-enc", "sftp", "http"]
+
+#: The same services over TLS, through the servers of ``scripts/test-services.sh
+#: start web front bench``: ``-h2`` lets fsfast negotiate HTTP/2, ``-h1`` is
+#: ``http2=false``. The other implementations run with their own defaults on
+#: both (aiohttp has no HTTP/2, and object_store leaves it off).
+TLS_TARGETS = ["http-h1", "http-h2", "gcs-h1", "gcs-h2", "azure-h1", "azure-h2"]
+
+
+def base(target: str) -> str:
+    """The service of a target: ``gcs`` for ``gcs-h2``."""
+    return target.rsplit("-", 1)[0] if target in TLS_TARGETS else target
+
+
+#: Where the web servers of the script answer with nginx's ``stub_status``.
+STATUS_PATH = "/_fsfast_status"
+
+#: The variable that will choose fsfast's HTTP client.
+HTTP_CLIENT_ENV = "FSFAST_HTTP_CLIENT"
+#: No fsfast reads the variable yet (step 3.3a of the plan makes it do so),
+#: and the native client does not exist (step 3.3d). Whoever builds them
+#: changes these two, and nothing else here.
+HTTP_CLIENT_IS_READ = False
+HTTP_CLIENT_NATIVE = False
+
+
+def http_client(requested: str | None) -> dict[str, Any]:
+    """What a document says about the client: what was asked for, and what
+    runs. ``ValueError`` for a client that would not be the one that runs."""
+    if requested not in (None, "reqwest", "native"):
+        raise ValueError(
+            f"{HTTP_CLIENT_ENV}={requested!r}: the client is reqwest or native"
+        )
+    if requested == "native" and not HTTP_CLIENT_NATIVE:
+        raise ValueError(
+            "the native HTTP client is not built yet (step 3.3d of "
+            "docs/phases/http-client-plan.md): the run would measure reqwest "
+            "and call it native"
+        )
+    return {
+        "requested": requested,
+        "used": requested or "reqwest",
+        "read_by_client": HTTP_CLIENT_IS_READ,
+    }
+
 
 #: Public data sets on the real services, read without an account
 #: (``--targets s3-public gcs-public``): (bucket, prefix with large objects,
@@ -206,6 +278,7 @@ def real_root(target: str) -> str | None:
     or ``azure`` (``FSFAST_BENCH_S3_ROOT`` and so on), or None for the local
     test service. The bucket has to exist; the benchmark works below a
     unique prefix and removes only that."""
+    target = base(target)
     if target not in ("s3", "gcs", "azure"):
         return None
     root = os.environ.get(f"FSFAST_BENCH_{target.upper()}_ROOT", "").strip("/")
@@ -217,6 +290,7 @@ def real_options(target: str) -> dict[str, Any]:
     JSON object: region, account name). Credentials do not belong there:
     every implementation finds them itself, from the usual environment
     variables, profiles or instance roles."""
+    target = base(target)
     opts = json.loads(os.environ.get(f"FSFAST_BENCH_{target.upper()}_OPTIONS") or "{}")
     secret = {"key", "secret", "token", "account_key", "connection_string", "sas_token"}
     if bad := sorted(secret & opts.keys()):
@@ -247,6 +321,23 @@ TARGET_ENV: dict[str, list[str]] = {
         "FSFAST_TEST_SFTP_PASSWORD",
     ],
 }
+
+TARGET_ENV.update(
+    {
+        t: [
+            "FSFAST_TEST_WEB_CA",
+            *{
+                "http": ["FSFAST_TEST_WEB_BENCH_HTTPS", "FSFAST_TEST_WEB_BENCH_ROOT"],
+                "gcs": ["FSFAST_TEST_WEB_GCS_ENDPOINT"],
+                "azure": [
+                    "FSFAST_TEST_WEB_AZURE_ENDPOINT",
+                    "FSFAST_TEST_WEB_AZURE_CONNECTION_STRING",
+                ],
+            }[base(t)],
+        ]
+        for t in TLS_TARGETS
+    }
+)
 
 #: Python implementations per target: impl name -> reference description.
 #: ``fsfast`` is always available; the others are the reference
@@ -308,6 +399,10 @@ for _name in PUBLIC:
     }
 
 
+for _name in TLS_TARGETS:
+    PY_IMPLS[_name] = dict(PY_IMPLS[base(_name)])
+
+
 def smb_share(target: str) -> str:
     if target == "smb-enc":
         return os.environ.get("FSFAST_TEST_SMB_ENC_SHARE", "enc")
@@ -317,11 +412,23 @@ def smb_share(target: str) -> str:
 def storage_options(target: str) -> dict[str, Any]:
     """``storage_options`` for the target, identical for fsfast and the
     reference (option names match the reference implementations)."""
-    e = os.environ
+    e: Mapping[str, str] = os.environ
     if target in PUBLIC:
         return dict(PUBLIC[target][3])
     if real_root(target):
         return real_options(target)
+    if target in TLS_TARGETS:
+        # The same service at another address.
+        front = {
+            "gcs": {"FSFAST_TEST_GCS_ENDPOINT": "FSFAST_TEST_WEB_GCS_ENDPOINT"},
+            "azure": {
+                "FSFAST_TEST_AZURE_CONNECTION_STRING": (
+                    "FSFAST_TEST_WEB_AZURE_CONNECTION_STRING"
+                )
+            },
+        }.get(base(target), {})
+        e = {**e, **{k: e[v] for k, v in front.items()}}
+        target = base(target)
     if target == "s3":
         return {
             "key": e["FSFAST_TEST_S3_KEY"],
@@ -350,4 +457,47 @@ def storage_options(target: str) -> dict[str, Any]:
             "username": e["FSFAST_TEST_SFTP_USER"],
             "password": e["FSFAST_TEST_SFTP_PASSWORD"],
         }
+    return {}
+
+
+def fsfast_options(target: str) -> dict[str, Any]:
+    """Options that only fsfast gets: the protocol a target over TLS stands
+    for, and the test CA (the others find it through ``tls_env``)."""
+    if target not in TLS_TARGETS:
+        return {}
+    opts: dict[str, Any] = {"http2": target.endswith("-h2")}
+    if not real_root(target):
+        opts["ca_bundle"] = os.environ["FSFAST_TEST_WEB_CA"]
+    return opts
+
+
+def tls_env(target: str) -> dict[str, str]:
+    """Environment that makes OpenSSL (aiohttp), requests and rustls trust
+    the test CA."""
+    if target not in TLS_TARGETS or real_root(target):
+        return {}
+    ca = os.environ["FSFAST_TEST_WEB_CA"]
+    return {"SSL_CERT_FILE": ca, "REQUESTS_CA_BUNDLE": ca}
+
+
+#: Requests of a large download that has to come in pieces: fsfast reads
+#: with ranged requests that it holds in memory, so 4 GiB cannot be one
+#: request. Large enough that a receive window still shows.
+STREAM_SEGMENT = 64 * MiB
+
+
+def one_connection(target: str, impl: str) -> dict[str, Any]:
+    """Options that keep a transfer on one connection (C3, C4)."""
+    kind = base(target)
+    if impl == "fsfast" and kind == "http":
+        return {"limit_per_host": 1, "block_size": STREAM_SEGMENT}
+    if impl == "fsfast" and kind in ("s3", "gcs", "azure"):
+        return {
+            "limit_per_host": 1,
+            "max_concurrency": 1,
+            "request_size": STREAM_SEGMENT,
+            **({"upload_concurrency": 1} if kind == "azure" else {}),
+        }
+    if impl == "reference" and kind in ("s3", "azure"):
+        return {"max_concurrency": 1}
     return {}

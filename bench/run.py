@@ -49,7 +49,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -59,6 +59,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 from benchcfg import (
+    CLIENT_CELLS,
+    HTTP_CLIENT_ENV,
     PROFILES,
     PUBLIC,
     PUBLIC_SMALL,
@@ -66,13 +68,17 @@ from benchcfg import (
     PY_IMPLS,
     TARGET_ENV,
     TARGETS,
+    TLS_TARGETS,
     Params,
+    base,
+    http_client,
     mount_var,
     pick_large,
     profile,
     real_options,
     real_root,
     smb_share,
+    tls_env,
 )
 
 IMPLS = [
@@ -104,17 +110,35 @@ NEEDS: dict[str, dict[str, str]] = {
     "smb-enc": {"reference": "smbprotocol"},
     "sftp": {"reference": "paramiko", "sshfs": "sshfs"},
 }
+for _t in TLS_TARGETS:
+    NEEDS[_t] = NEEDS[base(_t)]
 ALL_WORKLOADS = ["W1", "W2", "W3", "W4", "W5", "W6", "W7", "W8"]
+CELLS = [w for w, _, _ in CLIENT_CELLS]
+#: The backends that have an HTTP client to isolate.
+HTTP_BACKENDS = ("http", "s3", "gcs", "azure")
+
+
+def parse_workloads(text: str) -> list[str]:
+    """``-w``: W1..W8, C1..C4, ``all`` (the W ones) or ``cells`` (the C ones)."""
+    out: list[str] = []
+    for w in (x.strip().upper() for x in text.split(",") if x.strip()):
+        out += {"ALL": ALL_WORKLOADS, "CELLS": CELLS}.get(w, [w])
+    if bad := [w for w in out if w not in ALL_WORKLOADS + CELLS]:
+        sys.exit(f"unknown workload(s) {', '.join(bad)}")
+    return list(dict.fromkeys(out))
 
 
 def workloads_for(target: str, impl: str, wanted: list[str]) -> list[str]:
     """The wanted workloads that make sense for the pair."""
+    if base(target) not in HTTP_BACKENDS or impl in ("awscrt", "fsf"):
+        wanted = [w for w in wanted if w not in CELLS]
+    target = base(target)
     if target in PUBLIC:
         can = ["W1"] if impl in S3_TOOLS else PUBLIC_WORKLOADS
         return [w for w in wanted if w in can]
     if (target, impl) == ("http", "obstore"):
         # Its listing speaks WebDAV, and it has no upload from a file.
-        return [w for w in wanted if w in ("W1", "W3", "W6")]
+        return [w for w in wanted if w in ("W1", "W3", "W6", "C1", "C2", "C3")]
     return wanted
 
 
@@ -126,6 +150,8 @@ def missing_for(target: str, impl: str, pkgs: dict[str, str | None]) -> str | No
             return ""
         tool = S3_TOOLS[impl]
         return None if shutil.which(tool) else f"{tool} is not installed"
+    if impl == "fsf" and target in TLS_TARGETS:
+        return "fsf takes neither http2=false nor the test CA"
     if impl in ("fsf", "native"):
         return "" if target in PUBLIC else None
     if impl not in PY_IMPLS[target]:
@@ -162,6 +188,16 @@ def transfer_bytes(p: Params, workloads: list[str], rounds: int) -> tuple[int, i
         up += p.copy_count * p.copy_size * rounds
     if "W8" in workloads:
         up += p.delete_count * p.small_size * n
+    for w, count, size in (
+        ("C1", p.cold_count, p.many_size),
+        ("C2", p.many_count, p.many_size),
+        ("C3", 1, p.stream_size),
+    ):
+        if w in workloads:
+            up += count * size * rounds
+            down += count * size * n
+    if "C4" in workloads:
+        up += p.stream_size * n
     return up, down
 
 
@@ -294,6 +330,8 @@ def service_versions(nginx: str | None) -> dict[str, Any]:
         "s3 (RustFS)": docker_image("fsfast-s3", ["rustfs", "--version"]),
         "gcs (fake-gcs-server)": docker_image("fsfast-gcs", None),
         "azure (Azurite)": docker_image("fsfast-azure", ["azurite", "--version"]),
+        "web bench (nginx)": docker_image("fsfast-web-bench", ["nginx", "-v"]),
+        "web front (nginx)": docker_image("fsfast-web-front", ["nginx", "-v"]),
         "smb (Samba smbd)": out_of(["smbd", "--version"]),
         "sftp (OpenSSH sshd)": out_of(["/usr/sbin/sshd", "-V"])
         or out_of(["ssh", "-V"]),
@@ -318,6 +356,17 @@ def machine() -> dict[str, Any]:
 
 # ---------------------------------------------------------------------------
 # HTTP server (nginx with WebDAV PUT/DELETE and autoindex listings)
+
+
+class HttpServer:
+    """A server that somebody else started: ``start web bench``. ``docroot``
+    is its document directory on this machine."""
+
+    def __init__(self, base_url: str, docroot: Path) -> None:
+        self.base, self.docroot = base_url, docroot
+
+    def stop(self) -> None:
+        """It goes on for others."""
 
 
 class Nginx:
@@ -396,6 +445,24 @@ http {{
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
+def http_server(
+    name: str, nginx: str | None, local_dir: Path, shaped: bool
+) -> HttpServer | Nginx | str:
+    """The server of an http target, or why there is none. That of ``start
+    web bench`` if it is up, else a private nginx (no TLS). A private one
+    under a network profile would run inside the namespace, where the client
+    reaches it without the delay: refused."""
+    e = os.environ
+    var = f"FSFAST_TEST_WEB_BENCH_{'HTTP' if name == 'http' else 'HTTPS'}"
+    if e.get(var) and e.get("FSFAST_TEST_WEB_BENCH_ROOT"):
+        return HttpServer(e[var], Path(e["FSFAST_TEST_WEB_BENCH_ROOT"]))
+    if shaped or name != "http":
+        return f"{var} is not set (scripts/test-services.sh start web bench)"
+    if not nginx:
+        return "nginx not found (apt-get download nginx && dpkg -x nginx_*.deb DIR; --nginx DIR/usr/sbin/nginx)"
+    return Nginx(nginx, Path(tempfile.mkdtemp(prefix="fsbench-www-", dir=local_dir)))
+
+
 # ---------------------------------------------------------------------------
 # targets
 
@@ -404,7 +471,11 @@ class Target:
     """Where each implementation works for one named target."""
 
     def __init__(
-        self, name: str, unique: str, local_dir: Path, nginx: Nginx | None
+        self,
+        name: str,
+        unique: str,
+        local_dir: Path,
+        nginx: HttpServer | Nginx | None,
     ) -> None:
         self.name, self.unique, self.local_dir, self.nginx = (
             name,
@@ -416,7 +487,7 @@ class Target:
     def py_root(self, impl: str) -> tuple[str, str | None]:
         """(root path for the Python implementation, http disk root)."""
         u = f"{self.unique}-{impl}"
-        n = self.name
+        n = base(self.name)
         if n in PUBLIC:
             return PUBLIC[n][0], None
         if root := real_root(n):
@@ -473,6 +544,12 @@ def available(name: str) -> str | None:
     if name in PUBLIC or real_root(name):
         return None
     missing = [v for v in TARGET_ENV[name] if not os.environ.get(v)]
+    if missing and name in TLS_TARGETS:
+        what = "bench" if base(name) == "http" else "front"
+        return (
+            f"{', '.join(missing)} not set (scripts/test-services.sh start web {what}, "
+            'then eval "$(scripts/test-services.sh env web)")'
+        )
     if missing:
         return f'{", ".join(missing)} not set (eval "$(scripts/test-services.sh env)")'
     return None
@@ -558,6 +635,37 @@ def run_python(
     workloads: list[str],
     timeout: float,
     full: bool = False,
+    isolate: bool = False,
+    http_client: str | None = None,
+) -> dict[str, Any]:
+    """The workloads in one fresh interpreter; every C cell in one of its
+    own, and with ``isolate`` every workload, so that peak memory belongs to
+    it."""
+    alone = [w for w in workloads if isolate or w in CELLS]
+    together = [w for w in workloads if w not in alone]
+    doc: dict[str, Any] = {}
+    for group in [*([together] if together else []), *([w] for w in alone)]:
+        part = run_worker(python, target, impl, p, group, timeout, full, http_client)
+        if not doc:
+            doc = part
+            continue
+        doc.setdefault("results", []).extend(part.get("results", []))
+        doc["wall_s"] = round(doc["wall_s"] + part["wall_s"], 3)
+        for k in ("error", "traceback"):
+            if part.get(k):
+                doc.setdefault(k, part[k])
+    return doc
+
+
+def run_worker(
+    python: str,
+    target: Target,
+    impl: str,
+    p: Params,
+    workloads: list[str],
+    timeout: float,
+    full: bool,
+    http_client: str | None,
 ) -> dict[str, Any]:
     over = (
         {}
@@ -594,6 +702,9 @@ def run_python(
         cmd += ["--disk-root", disk]
     env = dict(os.environ)
     env.setdefault("GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT", "false")
+    env.update(tls_env(target.name))
+    if http_client is not None:
+        env[HTTP_CLIENT_ENV] = http_client
     t0 = time.monotonic()
     doc, _ = run_json(cmd, timeout, env, stream=True)
     doc["wall_s"] = round(time.monotonic() - t0, 3)
@@ -827,6 +938,36 @@ def timed(
     return t
 
 
+class Usage(float):
+    """Seconds, with the CPU seconds and the peak memory (MiB) of the
+    process that took them."""
+
+    cpu: float
+    rss: float
+
+    def __new__(cls, wall: float, cpu: float, rss: float) -> Usage:
+        self = super().__new__(cls, wall)
+        self.cpu, self.rss = cpu, rss
+        return self
+
+
+def timed_usage(cmd: list[str], env: dict[str, str] | None = None) -> Usage:
+    """Run a command whose output is thrown away."""
+    with tempfile.TemporaryFile() as err:
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, env=env)
+        _, status, used = os.wait4(proc.pid, 0)
+        wall = time.perf_counter() - t0
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        if proc.returncode != 0:
+            err.seek(0)
+            text = err.read().decode(errors="replace")[-500:]
+            raise RuntimeError(f"{' '.join(cmd)}: exit {proc.returncode}: {text}")
+    # macOS reports bytes, Linux KiB.
+    rss = used.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1 << 10)
+    return Usage(wall, used.ru_utime + used.ru_stime, round(rss, 1))
+
+
 class Native:
     """Native-tool runs: ``(workload, name, tool, setup, body, teardown,
     bytes, ops, items)`` per workload, all timed like the Python ones."""
@@ -838,6 +979,10 @@ class Native:
     ) -> None:
         self.t, self.p, self.scratch, self.fsf = target, p, scratch, fsf
         self.results: list[dict[str, Any]] = []
+        #: What C4 uploads: a file that is one hole.
+        self.hole = scratch / "native-hole.bin"
+        with open(self.hole, "wb") as f:
+            f.truncate(p.stream_size)
         self.src = scratch / "native-src.bin"
         self.dst = scratch / "native-dst.bin"
         if not self.src.exists():
@@ -877,6 +1022,10 @@ class Native:
                 if it >= self.p.warmup and t is not None:
                     times.append(t)
             res.update(summarize(times, nbytes, ops, items))
+            if used := [t for t in times if isinstance(t, Usage)]:
+                cpu = [u.cpu for u in used]
+                res["cpu_s"] = {"best": min(cpu), "median": statistics.median(cpu)}
+                res["max_rss_mib"] = max(u.rss for u in used)
             log(f"{self.impl} {wid} {name} ({tool}): best {min(times):.4f}s")
         except Exception as e:  # noqa: BLE001
             res["error"] = f"{type(e).__name__}: {e}"[:2000]
@@ -886,7 +1035,7 @@ class Native:
     # -- per target ----------------------------------------------------------
 
     def run(self, workloads: list[str]) -> dict[str, Any]:
-        n = self.t.name
+        n = base(self.t.name)
         fn = {
             "local": self.local,
             "smb": self.smb,
@@ -894,7 +1043,11 @@ class Native:
             "sftp": self.sftp,
             "http": self.http,
         }.get(n)
-        doc: dict[str, Any] = {"impl": "native", "target": n, "results": self.results}
+        doc: dict[str, Any] = {
+            "impl": "native",
+            "target": self.t.name,
+            "results": self.results,
+        }
         if fn is None:
             doc["unsupported"] = (
                 "no native tool installed for this service (aws-cli/gcloud/azcopy are not used)"
@@ -1201,13 +1354,17 @@ class Native:
         disk.mkdir(parents=True)
         url = f"{self.t.nginx.base}/{u}/large.bin"
         p = self.p
+        curl = ["curl", "-sSf"]
+        if self.t.name in TLS_TARGETS:
+            curl += ["--cacert", os.environ["FSFAST_TEST_WEB_CA"]]
+            curl += ["--http2" if self.t.name.endswith("-h2") else "--http1.1"]
         try:
             if {"W1", "W2"} & set(workloads):
                 self.measure(
                     "W2",
                     "seq-write",
                     "curl -T (PUT)",
-                    lambda it: timed(["curl", "-sSf", "-T", str(self.src), url]),
+                    lambda it: timed([*curl, "-T", str(self.src), url]),
                     p.size,
                     1,
                 )
@@ -1216,12 +1373,68 @@ class Native:
                     "W1",
                     "seq-read",
                     "curl",
-                    lambda it: timed(["curl", "-sSf", "-o", "/dev/null", url]),
+                    lambda it: timed([*curl, "-o", "/dev/null", url]),
                     p.size,
                     1,
                 )
+            self.http_cells(workloads, curl, disk, f"{self.t.nginx.base}/{u}")
         finally:
             shutil.rmtree(disk, ignore_errors=True)
+
+    def http_cells(
+        self, workloads: list[str], curl: list[str], disk: Path, url: str
+    ) -> None:
+        p = self.p
+        for wid, name, n, limit in (
+            ("C1", "cold-start", p.cold_count, p.cold_count),
+            ("C2", "many-small", p.many_count, p.many_concurrency),
+        ):
+            if wid not in workloads:
+                continue
+            d = disk / name
+            d.mkdir()
+            names = [f"f{i:06d}" for i in range(n)]
+            for f in names:
+                (d / f).write_bytes(b"x" * p.many_size)
+            cfg = self.scratch / f"curl-{name}.cfg"
+            cfg.write_text(
+                "".join(
+                    f'url = "{url}/{name}/{f}"\noutput = "/dev/null"\n' for f in names
+                )
+            )
+            many = ["--parallel", "--parallel-max", str(limit), "-K", str(cfg)]
+            self.measure(
+                wid,
+                name,
+                "curl --parallel",
+                lambda it, many=many: timed_usage([*curl, *many]),
+                n * p.many_size,
+                n,
+                note="one process per iteration: its connections are always new",
+            )
+        if "C3" in workloads:
+            data = os.urandom(p.chunk)
+            with open(disk / "stream.bin", "wb") as f:
+                f.writelines(data for _ in range(p.stream_size // p.chunk))
+                f.write(data[: p.stream_size % p.chunk])
+            self.measure(
+                "C3",
+                "stream-read",
+                "curl",
+                lambda it: timed_usage([*curl, "-o", "/dev/null", f"{url}/stream.bin"]),
+                p.stream_size,
+                1,
+            )
+            (disk / "stream.bin").unlink()
+        if "C4" in workloads:
+            self.measure(
+                "C4",
+                "stream-write",
+                "curl -T (PUT)",
+                lambda it: timed_usage([*curl, "-T", str(self.hole), f"{url}/up.bin"]),
+                p.stream_size,
+                1,
+            )
 
 
 class S3Tool(Native):
@@ -1347,6 +1560,7 @@ class S3Tool(Native):
                 self.read(f"{base}/large.bin", p.size, note)
             if self.impl == "s5cmd":  # the AWS CLI is far slower on many files
                 self.many(base, workloads, note)
+                self.cells(base, workloads, note)
         finally:
             s5 = self.impl == "s5cmd"
             rm = ["rm", f"{base}/*"] if s5 else ["rm", "--recursive", base]
@@ -1376,8 +1590,61 @@ class S3Tool(Native):
                 (d / f"f{i:06d}").write_bytes(data)
         return f"{d}/"
 
+    def cells(self, base: str, workloads: list[str], note: str) -> None:
+        p = self.p
+        out = self.scratch / "s3-cells"
+        for wid, name, n, limit in (
+            ("C1", "cold-start", p.cold_count, p.cold_count),
+            ("C2", "many-small", p.many_count, p.many_concurrency),
+        ):
+            if wid not in workloads:
+                continue
+            d = name.split("-")[0]
+            self.call("cp", self.files(d, n, p.many_size), f"{base}/{d}/")
+
+            def read(_it: int, d: str = d, n: int = n, limit: int = limit) -> Usage:
+                cmd = ["s5cmd", *self.flags, "--numworkers", str(limit)]
+                t = timed_usage([*cmd, "cp", f"{base}/{d}/*", f"{out}/"], env=self.env)
+                self.arrived(out, n)
+                return t
+
+            size = n * p.many_size
+            self.measure(wid, name, self.impl, read, size, n, note=note)
+        one = ["--concurrency", "1"]
+        if "C3" in workloads:
+            obj = f"{base}/stream.bin"
+            self.call("cp", str(self.hole), obj)
+            self.measure(
+                "C3",
+                "stream-read",
+                self.impl,
+                lambda it: timed_usage(self.cmd("cat", *one, obj), env=self.env),
+                p.stream_size,
+                1,
+                note=note,
+            )
+        if "C4" in workloads:
+            up = self.cmd("cp", *one, str(self.hole), f"{base}/up.bin")
+            self.measure(
+                "C4",
+                "stream-write",
+                self.impl,
+                lambda it: timed_usage(up, env=self.env),
+                p.stream_size,
+                1,
+                note=note,
+            )
+
+    def arrived(self, d: Path, n: int) -> None:
+        """All files are there; remove them."""
+        if len(list(d.iterdir())) != n:
+            raise RuntimeError("files are missing")
+        shutil.rmtree(d)
+
     def many(self, base: str, workloads: list[str], note: str) -> None:
         p = self.p
+        if not {"W3", "W4", "W5", "W8"} & set(workloads):
+            return
         small = self.files("small", p.small_count, p.small_size)
         nbytes = p.small_count * p.small_size
         if "W3" in workloads:
@@ -1463,7 +1730,11 @@ def service_addr(name: str) -> tuple[str, int] | None:
     """(host, port) of a target's service, None for local/memory/http."""
     if real_root(name):
         return None
-    e = os.environ
+    e: Mapping[str, str] = os.environ
+    if name in TLS_TARGETS:
+        web = f"FSFAST_TEST_WEB_{base(name).upper()}_ENDPOINT"
+        e = {f"FSFAST_TEST_{base(name).upper()}_ENDPOINT": e.get(web, "")}
+        name = base(name)
     url = {
         "s3": e.get("FSFAST_TEST_S3_ENDPOINT"),
         "gcs": e.get("FSFAST_TEST_GCS_ENDPOINT"),
@@ -1492,7 +1763,7 @@ def service_problem(name: str, timeout: float = 5.0) -> str | None:
             return None
     except OSError as e:
         why = f"{name} service at {addr[0]}:{addr[1]} is not answering ({e})"
-    container = CONTAINERS.get(name)
+    container = CONTAINERS.get(base(name))
     if container:
         state = out_of(
             [
@@ -1518,7 +1789,7 @@ def service_problem(name: str, timeout: float = 5.0) -> str | None:
 def sweep(fsf: str | None, target: Target, impls: list[str]) -> list[str]:
     """Remove scratch roots a crashed worker left behind (fsf rm -r)."""
     left = []
-    if not fsf or target.name in ("memory", "http", *PUBLIC):
+    if not fsf or base(target.name) in ("memory", "http", *PUBLIC):
         return left
     for impl in impls:
         if impl not in ("fsfast", "reference", "sshfs", "obstore", "opendal"):
@@ -1532,7 +1803,7 @@ def sweep(fsf: str | None, target: Target, impls: list[str]) -> list[str]:
             "smb": f"smb://{os.environ.get('FSFAST_TEST_SMB_HOST')}{root}",
             "smb-enc": f"smb://{os.environ.get('FSFAST_TEST_SMB_HOST')}{root}",
             "sftp": f"sftp://{os.environ.get('FSFAST_TEST_SFTP_HOST')}{root}",
-        }[target.name]
+        }[base(target.name)]
         plain = target.name == "local" or real_root(target.name)
         args = [fsf] + ([] if plain else ["--test-services"])
         info = subprocess.run(
@@ -1553,7 +1824,7 @@ def sweep(fsf: str | None, target: Target, impls: list[str]) -> list[str]:
 
 def metric(r: dict[str, Any]) -> tuple[str, dict[str, float]] | None:
     """(unit, {best, median}) shown for one result."""
-    if r.get("workload") in ("W1", "W2", "W6", "W7") and r.get("mb_per_s"):
+    if r.get("workload") in ("W1", "W2", "W6", "W7", "C3", "C4") and r.get("mb_per_s"):
         return "MB/s", r["mb_per_s"]
     if r.get("items_per_s"):
         return "entries/s", r["items_per_s"]
@@ -1582,7 +1853,50 @@ ROWS = [
     ("W6", "random-read"),
     ("W7", "copy"),
     ("W8", "delete"),
+    *((w, n) for w, n, _ in CLIENT_CELLS),
 ]
+
+
+def cpu_cost(r: dict[str, Any]) -> tuple[str, float] | None:
+    """(unit, value): CPU seconds per GiB where a workload moves data, per
+    1,000 operations elsewhere."""
+    m, cpu = metric(r), (r.get("cpu_s") or {}).get("median")
+    if m is None or cpu is None:
+        return None
+    if m[0] == "MB/s":
+        return "s/GiB", cpu / (r["bytes_per_iter"] / (1 << 30))
+    n = r.get("items_per_iter") or r["ops_per_iter"]
+    return f"s/1000 {m[0].split('/')[0]}", cpu / (n / 1000)
+
+
+def client_cells(doc: dict[str, Any]) -> str:
+    """The cells of the HTTP client: the three measures of
+    docs/phases/http-client-plan.md, 9.1, and what the server counted."""
+    lines = [
+        "| target | cell | implementation | median | CPU | peak memory, MiB | requests | connections |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+
+    def count(v: Any) -> str:
+        return "" if v is None else f"{v:,}"
+
+    for run in doc.get("runs", []):
+        for r in run.get("results", []):
+            m, cpu = metric(r), cpu_cost(r)
+            if r["workload"] not in CELLS or m is None or r.get("error"):
+                continue
+            cells = [
+                run.get("target", "?"),
+                f"{r['workload']} {r['name']}",
+                run.get("impl", ""),
+                f"{fmt_num(m[1]['median'])} {m[0]}",
+                f"{cpu[1]:.3f} {cpu[0]}" if cpu else "",
+                f"{r['max_rss_mib']:,.0f}" if r.get("max_rss_mib") else "",
+                count(r.get("server_requests", r.get("requests"))),
+                count(r.get("server_connections")),
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n" if len(lines) > 2 else ""
 
 
 def speedups(doc: dict[str, Any], other: str = "reference") -> str:
@@ -1703,6 +2017,9 @@ def merge_rounds(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         "best": min(c["best"] for c in cpu),
                         "median": round(statistics.mean(c["median"] for c in cpu), 6),
                     }
+                if r.get("max_rss_mib"):
+                    peak = max(r["max_rss_mib"], mine.get("max_rss_mib", 0))
+                    mine["max_rss_mib"] = peak
                 if r.get("method") and r["method"] not in mine.get("method", ""):
                     mine["method"] = f"{mine.get('method', '')}; {r['method']}"
     return list(out.values())
@@ -1726,6 +2043,9 @@ def report(doc: dict[str, Any]) -> str:
                 f"{run.get('impl')}: run with {run['params_override']} (too slow for the profile's sizes)"
             )
     lines: list[str] = []
+    if client := doc.get("meta", {}).get("http_client"):
+        asked = client["requested"] or "nothing asked for"
+        lines.append(f"fsfast's HTTP client: {client['used']} ({asked}).\n")
     if real := doc.get("meta", {}).get("real_services"):
         where = doc["meta"].get("location") or "an unnamed place"
         lines.append(f"Real services ({', '.join(real)}), measured from {where}\n")
@@ -1788,6 +2108,9 @@ def report(doc: dict[str, Any]) -> str:
             lines.append(f"Peak memory of the process in MiB: {text}.\n")
         for n in notes.get(target, []):
             lines.append(f"Note: {n}.\n")
+    if table := client_cells(doc):
+        lines.append("### The cells of the HTTP client\n")
+        lines.append(table)
     if table := fastest(doc):
         lines.append("### Against the fastest competitor (medians)\n")
         lines.append(table)
@@ -1837,9 +2160,14 @@ def parse_set(items: list[str]) -> dict[str, int]:
 
 
 #: Targets a network emulation profile applies to (bench/netem): the ones
-#: that reach a shared test service over TCP. local, memory, the private
-#: nginx of ``http`` and URL targets are not shaped.
-NET_TARGETS = ["s3", "gcs", "azure", "smb", "smb-enc", "sftp"]
+#: that reach a shared test service over TCP. local, memory and URL targets
+#: are not shaped; the http ones need the server of ``start web bench``.
+NET_TARGETS = ["s3", "gcs", "azure", "smb", "smb-enc", "sftp", "http", *TLS_TARGETS]
+
+
+def default_targets(shaped: bool) -> list[str]:
+    """``--targets all``: what ``scripts/test-services.sh start`` serves."""
+    return [t for t in TARGETS if t in NET_TARGETS[:6]] if shaped else TARGETS
 
 
 def net_profile_wrap(a: argparse.Namespace, argv: list[str]) -> int | None:
@@ -1894,7 +2222,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--profile", choices=sorted(PROFILES), default="tiny")
     ap.add_argument(
-        "-w", "--workloads", default="all", help="comma-separated W1..W8 (default all)"
+        "-w",
+        "--workloads",
+        default="all",
+        help="comma-separated W1..W8 (all of them: all, the default) and C1..C4 "
+        "(all of them: cells), the cells that isolate the HTTP client",
+    )
+    ap.add_argument(
+        "--http-client",
+        metavar="NAME",
+        default=os.environ.get(HTTP_CLIENT_ENV),
+        help=f"fsfast's HTTP client, passed on as {HTTP_CLIENT_ENV} and recorded: "
+        "reqwest (native is refused until it is built)",
     )
     ap.add_argument(
         "--set",
@@ -1993,6 +2332,10 @@ def main(argv: list[str] | None = None) -> int:
         print(report(merged))
         return 0
 
+    try:
+        client = http_client(a.http_client)
+    except ValueError as e:
+        sys.exit(str(e))
     net: dict[str, Any] | None = None
     if a.net_profile:
         rc = net_profile_wrap(a, argv)
@@ -2012,17 +2355,13 @@ def main(argv: list[str] | None = None) -> int:
     bad = [i for i in impls if i not in IMPLS]
     if bad:
         sys.exit(f"unknown implementation(s) {bad} (known: {IMPLS})")
-    workloads = (
-        ALL_WORKLOADS
-        if a.workloads == "all"
-        else [w.strip().upper() for w in a.workloads.split(",")]
-    )
+    workloads = parse_workloads(a.workloads)
     p = profile(a.profile, parse_set(a.set))
     fsf = find_fsf(a.fsf)
     if "fsf" in impls and not fsf:
         log("fsf not found (cargo build --release -p fsfast-cli): skipping fsf runs")
     if a.targets == ["all"]:
-        targets = NET_TARGETS if net else TARGETS
+        targets = default_targets(shaped=bool(net))
     else:
         targets = a.targets
     pkgs = py_versions(a.python)
@@ -2071,6 +2410,7 @@ def main(argv: list[str] | None = None) -> int:
             "fsf_extra_args": extra,
             "local_dir": str(local_dir),
             "rounds": a.rounds,
+            "http_client": client,
             **(
                 {"real_services": real_targets, "location": a.location}
                 if real_targets
@@ -2111,24 +2451,28 @@ def main(argv: list[str] | None = None) -> int:
                 doc["runs"].append(rep)
                 failed |= bool(rep.get("error"))
                 continue
-            if name not in TARGETS and name not in PUBLIC:
+            if name not in [*TARGETS, *TLS_TARGETS, *PUBLIC]:
                 sys.exit(
-                    f"unknown target {name!r} (known: {', '.join([*TARGETS, *PUBLIC])}, or a URL)"
+                    f"unknown target {name!r} (known: {', '.join([*TARGETS, *TLS_TARGETS, *PUBLIC])}, or a URL)"
                 )
             why = available(name)
-            if name == "http" and why is None:
-                if not nginx_bin:
-                    why = "nginx not found (apt-get download nginx && dpkg -x nginx_*.deb DIR; --nginx DIR/usr/sbin/nginx)"
-                elif nginx is None:
-                    docroot = Path(
-                        tempfile.mkdtemp(prefix="fsbench-www-", dir=local_dir)
-                    )
-                    nginx = Nginx(nginx_bin, docroot)
+            server: HttpServer | Nginx | None = None
+            if base(name) == "http" and why is None:
+                got = (
+                    nginx
+                    if name == "http" and nginx is not None
+                    else http_server(name, nginx_bin, local_dir, bool(net))
+                )
+                if isinstance(got, str):
+                    why = got
+                else:
+                    server = got
+                    nginx = got if isinstance(got, Nginx) else nginx
             if why:
                 log(f"skipping {name}: {why}")
                 doc["runs"].append({"target": name, "skipped": why})
                 continue
-            target = Target(name, unique, local_dir, nginx)
+            target = Target(name, unique, local_dir, server)
             problem = service_problem(name)
             if problem:
                 # Not a skip: the services are supposed to be up.
@@ -2144,6 +2488,8 @@ def main(argv: list[str] | None = None) -> int:
                     why = "the mount would bypass the network profile"
                 if why:
                     log(f"skipping {name}/{impl}: {why}")
+                elif not workloads_for(name, impl, workloads):
+                    log(f"skipping {name}/{impl}: it has none of the workloads")
                 elif why is None and (impl != "fsf" or fsf):
                     runnable.append(impl)
             order = [
@@ -2162,7 +2508,14 @@ def main(argv: list[str] | None = None) -> int:
                 wanted = workloads_for(name, impl, workloads)
                 if impl in PY_IMPLS[name]:
                     run = run_python(
-                        a.python, target, impl, p, wanted, a.timeout, a.full_size
+                        a.python,
+                        target,
+                        impl,
+                        p,
+                        wanted,
+                        a.timeout,
+                        a.full_size,
+                        http_client=a.http_client,
                     )
                     failed |= impl == "fsfast" and bool(
                         run.get("error")
@@ -2219,7 +2572,7 @@ def main(argv: list[str] | None = None) -> int:
                     break
             doc["runs"] += merge_rounds(runs)
     finally:
-        if nginx is not None:
+        if isinstance(nginx, Nginx):
             nginx.stop()
             shutil.rmtree(nginx.docroot, ignore_errors=True)
         shutil.rmtree(scratch, ignore_errors=True)

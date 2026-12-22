@@ -25,6 +25,14 @@
 #          nghttpd https :18445
 #          squid   http proxy :13128, Basic auth fsfast / fsfastpw
 #          envoy   https proxy speaking HTTP/2 :13129
+#          front   TLS with HTTP/2 in front of the emulators, which speak
+#                  neither: GCS https :18446, Azure https :18447. It only
+#                  forwards; the emulators are started by `start` and are
+#                  neither changed nor restarted. FSFAST_WEB_GCS_UPSTREAM
+#                  and FSFAST_WEB_AZURE_UPSTREAM name other ports of theirs
+#          bench   nginx for bench/run.py, without the limits of `nginx`:
+#                  http :18448, https :18449, PUT and DELETE, serving
+#                  $FSFAST_TEST_STATE/web-bench
 #          The images are pinned by digest. nghttpd and squid have no image
 #          from Docker's official set or their own project, so none is named
 #          here: FSFAST_NGHTTPD_IMAGE and FSFAST_SQUID_IMAGE take one
@@ -32,7 +40,7 @@
 #          and then fails.
 #            start web             start all          env web   the settings
 #            start web nginx envoy start only these
-#            stop web              stop these five and nothing else (a bare
+#            stop web              stop this group and nothing else (a bare
 #                                  `stop` leaves them alone)
 #   status prints which services are listening
 #   diagnose prints status, container states (exit code, OOM kill) and the
@@ -47,10 +55,14 @@ PROXIES="s3:19000:9000 smb:10445:445 sftp:12222:2222 gcs:14443:4443 azure:20000:
 
 # The group `web`: name:port to probe. Tag and digest of each image; the
 # digest is of the multi-architecture index, and it is what counts.
-WEB_SERVICES="nginx:18443 caddy:18444 nghttpd:18445 squid:13128 envoy:13129"
+WEB_SERVICES="nginx:18443 caddy:18444 nghttpd:18445 squid:13128 envoy:13129 front:18446 bench:18449"
 NGINX_IMAGE="nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce"
 CADDY_IMAGE="caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
 ENVOY_IMAGE="envoyproxy/envoy:distroless-v1.39.6@sha256:1cac8b3a2f72d5a0918f54d7b49e68aae0b0ba325c2d50c8a9a3fff7a4d1f994"
+# Azurite's published key, the same for everybody.
+AZURITE_KEY="Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
+GCS_UPSTREAM="${FSFAST_WEB_GCS_UPSTREAM:-4443}"
+AZURE_UPSTREAM="${FSFAST_WEB_AZURE_UPSTREAM:-10000}"
 # No official image: see the head of this file.
 NGHTTPD_IMAGE="${FSFAST_NGHTTPD_IMAGE:-}"
 SQUID_IMAGE="${FSFAST_SQUID_IMAGE:-}"
@@ -253,6 +265,102 @@ http {
   }
 }
 CONF
+  # Shared by the two servers of the benchmarks. The status page counts
+  # requests and connections for bench/pyworker.py. Neither limit may end a
+  # connection in the middle of a run.
+  cat >"$d/conf/bench-common.conf" <<'CONF'
+access_log off;
+sendfile on;
+tcp_nopush on;
+tcp_nodelay on;
+http2 on;
+keepalive_requests 1000000;
+keepalive_timeout 120s;
+client_max_body_size 0;
+ssl_certificate /web/tls/server.pem;
+ssl_certificate_key /web/tls/server.key;
+CONF
+  cat >"$d/conf/bench.conf" <<'CONF'
+# The harness makes the directories, as whoever runs it.
+user root;
+worker_processes 2;
+events { worker_connections 4096; }
+http {
+  default_type application/octet-stream;
+  include /web/conf/bench-common.conf;
+  client_body_buffer_size 1m;
+  # On the file system of the document root: a finished PUT is a rename.
+  client_body_temp_path /srv/bench/.body;
+  server {
+    listen 18448;
+    listen 18449 ssl;
+    root /srv/bench;
+    location = /_fsfast_status { stub_status; }
+    location / {
+      autoindex on;
+      dav_methods PUT DELETE MKCOL;
+      create_full_put_path on;
+    }
+  }
+}
+CONF
+  # The front must not change a request: a signature covers the host, the
+  # path as the client encoded it and headers whose names nginx would drop.
+  # `proxy_pass` without a path sends the original one. Bodies are passed on
+  # as they come, in both directions, and the buffer is the HTTP/2 window an
+  # upload gets: 16 MiB, so that it is not the limit at 80 ms and 1 Gbit/s.
+  cat >"$d/conf/front.conf" <<CONF
+worker_processes 2;
+events { worker_connections 4096; }
+http {
+  include /web/conf/bench-common.conf;
+  ignore_invalid_headers off;
+  client_body_buffer_size 16m;
+  large_client_header_buffers 8 32k;
+  proxy_http_version 1.1;
+  proxy_request_buffering off;
+  proxy_buffering off;
+  proxy_buffer_size 64k;
+  proxy_buffers 8 64k;
+  proxy_busy_buffers_size 128k;
+  proxy_read_timeout 300s;
+  proxy_send_timeout 300s;
+  proxy_next_upstream off;
+  proxy_pass_header Date;
+  proxy_pass_header Server;
+  proxy_set_header Connection "";
+  upstream gcs { server host.docker.internal:$GCS_UPSTREAM; keepalive 256; }
+  upstream azure { server host.docker.internal:$AZURE_UPSTREAM; keepalive 256; }
+  # fake-gcs-server serves its XML API (/bucket/object, what obstore and
+  # OpenDAL speak) under its own public host only: with another one it takes
+  # the host for the bucket. It checks no signatures. The JSON API works
+  # under any host and keeps the client's.
+  map \$request_uri \$gcs_host {
+    default 127.0.0.1:4443;
+    ~^/(storage|upload|download|batch)/ \$http_host;
+  }
+  server {
+    listen 18446 ssl;
+    location = /_fsfast_status { stub_status; }
+    location / {
+      proxy_pass http://gcs;
+      proxy_set_header Host \$gcs_host;
+      # The address of a resumable upload: without this the upload itself
+      # would leave the front and go to the emulator in clear text.
+      proxy_redirect http://\$http_host/ https://\$http_host/;
+      proxy_redirect http://127.0.0.1:$GCS_UPSTREAM/ https://\$http_host/;
+    }
+  }
+  server {
+    listen 18447 ssl;
+    location / {
+      proxy_pass http://azure;
+      proxy_set_header Host \$http_host;
+      proxy_redirect off;
+    }
+  }
+}
+CONF
   cat >"$d/conf/Caddyfile" <<'CONF'
 {
   admin off
@@ -351,6 +459,26 @@ start_web_nginx() {
     sh -c 'mkdir -p /tmp/dav && chown nginx /tmp/dav && exec nginx -c /web/conf/nginx.conf -g "daemon off;"'
 }
 
+start_web_front() {
+  # The emulators publish their ports on the host. Docker may give the host
+  # an IPv6 address too, which nginx would try in turn and which leads
+  # nowhere: only the IPv4 address goes into the configuration.
+  # shellcheck disable=SC2016 # for the shell in the container
+  web_run front -p 127.0.0.1:18446:18446 -p 127.0.0.1:18447:18447 \
+    --add-host host.docker.internal:host-gateway "$NGINX_IMAGE" \
+    sh -c 'ip=$(awk "/host.docker.internal/ && !/:/ { print \$1; exit }" /etc/hosts) &&
+      sed "s/host[.]docker[.]internal/${ip:?no address of the host}/" /web/conf/front.conf >/tmp/front.conf &&
+      exec nginx -c /tmp/front.conf -g "daemon off;"'
+}
+
+start_web_bench() {
+  # Like /tmp: the harness may run as another user than this script.
+  mkdir -p "$STATE/web-bench" && chmod 1777 "$STATE/web-bench" || return 1
+  web_run bench -p 127.0.0.1:18448:18448 -p 127.0.0.1:18449:18449 \
+    -v "$STATE/web-bench:/srv/bench" "$NGINX_IMAGE" \
+    nginx -c /web/conf/bench.conf -g "daemon off;"
+}
+
 start_web_caddy() {
   web_run caddy -p 127.0.0.1:18081:18081 -p 127.0.0.1:18444:18444 "$CADDY_IMAGE" \
     caddy run --config /web/conf/Caddyfile --adapter caddyfile
@@ -387,7 +515,7 @@ pinned() {
   esac
 }
 
-# start_web [service...]: all five without arguments. Leaves alone what is
+# start_web [service...]: all of them without arguments. Leaves alone what is
 # up, starts what it can, and fails if anything asked for is not up.
 start_web() {
   local svc name port wanted="$*" failed=""
@@ -424,7 +552,11 @@ web_up() {
 }
 
 web_url() {
-  if [ "$1" = squid ]; then echo "http://127.0.0.1:$2/"; else echo "https://127.0.0.1:$2/"; fi
+  case "$1" in
+    squid) echo "http://127.0.0.1:$2/" ;;
+    front | bench) echo "https://127.0.0.1:$2/_fsfast_status" ;;
+    *) echo "https://127.0.0.1:$2/" ;;
+  esac
 }
 
 case "$cmd" in
@@ -475,10 +607,23 @@ ENV
       done <<ENV
 nginx 18443 FSFAST_TEST_WEB_NGINX_HTTP=http://127.0.0.1:18080 FSFAST_TEST_WEB_NGINX_HTTPS=https://127.0.0.1:18443 FSFAST_TEST_WEB_NGINX_PROXIED=https://nginx.web.test:18443
 caddy 18444 FSFAST_TEST_WEB_CADDY_HTTP=http://127.0.0.1:18081 FSFAST_TEST_WEB_CADDY_HTTPS=https://127.0.0.1:18444 FSFAST_TEST_WEB_CADDY_PROXIED=https://caddy.web.test:18444
+bench 18449 FSFAST_TEST_WEB_BENCH_HTTP=http://127.0.0.1:18448 FSFAST_TEST_WEB_BENCH_HTTPS=https://127.0.0.1:18449 FSFAST_TEST_WEB_BENCH_ROOT=$STATE/web-bench
 nghttpd 18445 FSFAST_TEST_WEB_NGHTTPD_HTTPS=https://127.0.0.1:18445 FSFAST_TEST_WEB_NGHTTPD_PROXIED=https://nghttpd.web.test:18445
 squid 13128 FSFAST_TEST_WEB_SQUID=http://127.0.0.1:13128 FSFAST_TEST_WEB_SQUID_USER=fsfast FSFAST_TEST_WEB_SQUID_PASSWORD=fsfastpw
 envoy 13129 FSFAST_TEST_WEB_ENVOY=https://127.0.0.1:13129
 ENV
+      # The front answers without its emulators, but is of no use then.
+      if web_up front 18446; then
+        if is_up "$GCS_UPSTREAM"; then
+          echo "export FSFAST_TEST_WEB_GCS_ENDPOINT=https://127.0.0.1:18446"
+        fi
+        if is_up "$AZURE_UPSTREAM"; then
+          cat <<ENV
+export FSFAST_TEST_WEB_AZURE_ENDPOINT=https://127.0.0.1:18447/devstoreaccount1
+export FSFAST_TEST_WEB_AZURE_CONNECTION_STRING='DefaultEndpointsProtocol=https;AccountName=devstoreaccount1;AccountKey=$AZURITE_KEY;BlobEndpoint=https://127.0.0.1:18447/devstoreaccount1;'
+ENV
+        fi
+      fi
       exit 0
     fi
     if [ "${2:-}" = "proxy" ]; then
@@ -499,8 +644,8 @@ export FSFAST_TEST_SMB_HOST=127.0.0.1 FSFAST_TEST_SMB_PORT=445 FSFAST_TEST_SMB_U
 export FSFAST_TEST_SFTP_HOST=127.0.0.1 FSFAST_TEST_SFTP_PORT=2222 FSFAST_TEST_SFTP_USER=fsfast FSFAST_TEST_SFTP_PASSWORD=fsfastpw
 export FSFAST_TEST_GCS_ENDPOINT=http://127.0.0.1:4443
 export FSFAST_TEST_AZURE_ACCOUNT=devstoreaccount1 FSFAST_TEST_AZURE_ENDPOINT=http://127.0.0.1:10000/devstoreaccount1
-export FSFAST_TEST_AZURE_KEY='Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=='
-export FSFAST_TEST_AZURE_CONNECTION_STRING='DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;'
+export FSFAST_TEST_AZURE_KEY='$AZURITE_KEY'
+export FSFAST_TEST_AZURE_CONNECTION_STRING='DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=$AZURITE_KEY;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;'
 ENV
     ;;
   status)

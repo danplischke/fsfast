@@ -216,13 +216,27 @@ class ObstoreFS:
             )
         return _Reader(self.obs.open_reader(self.store, key, buffer_size=PART))
 
+    def download(self, path: str, chunk: int) -> int:
+        """One GET whose bytes are thrown away as they arrive."""
+        got = self.obs.get(self.store, self.key(path))
+        return sum(len(b) for b in got.stream(min_chunk_size=chunk))
+
+    def upload(self, local: str, path: str) -> None:
+        """One part after another, over one connection."""
+        if self.large_write_method:  # the emulator takes no parts
+            self.obs.put(self.store, self.key(path), Path(local), use_multipart=False)
+            return
+        self.obs.put(
+            self.store, self.key(path), Path(local), chunk_size=PART, max_concurrency=1
+        )
+
     # -- many objects -------------------------------------------------------
 
-    def cat(self, paths: list[str]) -> dict[str, Any]:
+    def cat(self, paths: list[str], batch_size: int = CONCURRENCY) -> dict[str, Any]:
         async def read(key: str) -> Any:
             return await (await self.obs.get_async(self.store, key)).bytes_async()
 
-        got = self.gather([partial(read, self.key(p)) for p in paths], CONCURRENCY)
+        got = self.gather([partial(read, self.key(p)) for p in paths], batch_size)
         return dict(zip(paths, got))
 
     def pipe(self, data: dict[str, bytes]) -> None:
@@ -415,11 +429,32 @@ class OpendalFS:
             )
         return _Handle(self.op.open(key, "rb", chunk=PART))
 
+    def download(self, path: str, chunk: int) -> int:
+        """One GET whose bytes are thrown away as they arrive."""
+        total = 0
+        with _Handle(self.op.open(self.key(path), "rb")) as f:
+            while b := f.read(chunk):
+                total += len(b)
+        return total
+
+    def upload(self, local: str, path: str) -> None:
+        """One part after another, over one connection."""
+        key = self.key(path)
+        if self.large_write_method:  # the emulator takes no parts
+            self.op.write(key, Path(local).read_bytes())
+            return
+        with (
+            open(local, "rb") as src,
+            _Handle(self.op.open(key, "wb", chunk=PART, concurrent=1)) as dst,
+        ):
+            while b := src.read(PART):
+                dst.write(b)
+
     # -- many objects -------------------------------------------------------
 
-    def cat(self, paths: list[str]) -> dict[str, Any]:
+    def cat(self, paths: list[str], batch_size: int = CONCURRENCY) -> dict[str, Any]:
         got = self.gather(
-            [partial(self.aop.read, self.key(p)) for p in paths], CONCURRENCY
+            [partial(self.aop.read, self.key(p)) for p in paths], batch_size
         )
         return dict(zip(paths, got))
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""One Python implementation against one target: the W1-W8 workloads.
+"""One Python implementation against one target: the W1-W8 workloads and
+the C1-C4 cells of the HTTP client.
 
 ``bench/run.py`` starts this script in a fresh interpreter for every
 (target, implementation) pair so caches, event loops, connection pools and
@@ -27,23 +28,36 @@ import random
 import resource
 import shlex
 import shutil
+import ssl
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
 import traceback
+import urllib.request
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from benchcfg import (
+    CLIENT_CELLS,
+    HTTP_CLIENT_ENV,
     PUBLIC,
     PUBLIC_SMALL,
+    STATUS_PATH,
+    STREAM_SEGMENT,
+    TLS_TARGETS,
     WORKLOADS,
     Params,
+    base,
+    fsfast_options,
+    http_client,
     mount_var,
+    one_connection,
     peak_rss_mib,
     pick_large,
     real_root,
@@ -56,7 +70,7 @@ HIERARCHICAL = {"local", "memory", "smb", "smb-enc", "sftp"}
 #: Targets whose root is a bucket/container.
 BUCKETS = {"s3", "gcs", "azure"}
 
-DESCRIPTIONS = {(w, n): d for w, n, d in WORKLOADS}
+DESCRIPTIONS = {(w, n): d for w, n, d in WORKLOADS + CLIENT_CELLS}
 
 
 class Unsupported(Exception):
@@ -67,9 +81,11 @@ def log(msg: str) -> None:
     print(f"[pyworker] {msg}", file=sys.stderr, flush=True)
 
 
-def make_competitor(target: str, impl: str, root: str) -> Any:
+def make_competitor(target: str, impl: str, root: str, like: Any = None) -> Any:
     """The fast competitors (``competitors.py``), which are made for one
-    root: obstore and OpenDAL for a bucket, a mount for its directory."""
+    root: obstore and OpenDAL for a bucket, a mount for its directory.
+    ``like`` is an earlier one, whose bucket functions are taken over: C1
+    times the making of a store, not that of the reference behind them."""
     from competitors import MountFS, ObstoreFS, OpendalFS
 
     if impl == "mount":
@@ -78,9 +94,11 @@ def make_competitor(target: str, impl: str, root: str) -> Any:
             "sudo -n sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'",
         )
         return MountFS(os.environ[mount_var(target)], shlex.split(drop))
-    base = target.removesuffix("-public")
+    kind = base(target).removesuffix("-public")
     buckets: dict[str, Any] = {}
-    if target in ("s3", "gcs", "azure") and not real_root(target):
+    if like is not None:
+        buckets = {"make_bucket": like.make_bucket, "remove_bucket": like.remove_bucket}
+    elif kind in BUCKETS and target not in PUBLIC and not real_root(target):
         ref = make_fs(target, "reference")
         buckets = {
             "make_bucket": ref.mkdir,
@@ -88,7 +106,7 @@ def make_competitor(target: str, impl: str, root: str) -> Any:
         }
     cls = OpendalFS if impl == "opendal" else ObstoreFS
     return cls(
-        base,
+        kind,
         root,
         storage_options(target),
         target in PUBLIC or bool(real_root(target)),
@@ -102,7 +120,9 @@ def make_fs(target: str, impl: str, extra: dict[str, Any] | None = None) -> Any:
     ``extra`` storage options are added to the target's (``bench/sweep.py``
     sweeps knobs this way)."""
     opts = {**storage_options(target), **(extra or {})}
-    target = target.removesuffix("-public")
+    if impl == "fsfast":
+        opts = {**fsfast_options(target), **opts}
+    target = base(target).removesuffix("-public")
     if impl == "fsfast":
         import fsfast
 
@@ -203,19 +223,68 @@ def cpu_now() -> float:
     return r.ru_utime + r.ru_stime
 
 
+def parse_status(text: str) -> tuple[int, int]:
+    """(connections accepted, requests) of nginx's ``stub_status``."""
+    accepted, _handled, requests = map(int, text.splitlines()[2].split())
+    return accepted, requests
+
+
+class ServerCounter:
+    """Requests and connections as the web server in front of a target counts
+    them, for every implementation alike. ``None`` where no such server is."""
+
+    def __init__(self, target: str, root: str) -> None:
+        self.url: str | None = None
+        origin = root if base(target) == "http" else None
+        if target in TLS_TARGETS and not real_root(target) and origin is None:
+            origin = os.environ[f"FSFAST_TEST_WEB_{base(target).upper()}_ENDPOINT"]
+        if not origin:
+            return
+        u = urlsplit(origin)
+        self.url = f"{u.scheme}://{u.netloc}{STATUS_PATH}"
+        handlers: list[Any] = [urllib.request.ProxyHandler({})]
+        if u.scheme == "https":
+            ctx = ssl.create_default_context(cafile=os.environ["FSFAST_TEST_WEB_CA"])
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        self.open = urllib.request.build_opener(*handlers).open
+        if self.read() is None:
+            self.url = None
+
+    def read(self) -> tuple[int, int] | None:
+        if self.url is None:
+            return None
+        try:
+            with self.open(self.url, timeout=10) as r:
+                return parse_status(r.read().decode())
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def since(self, before: tuple[int, int] | None) -> dict[str, int]:
+        """The counts of what happened after ``before``. This reading is
+        itself one request on one connection."""
+        now = self.read()
+        if before is None or now is None:
+            return {}
+        return {
+            "server_connections": now[0] - before[0] - 1,
+            "server_requests": now[1] - before[1] - 1,
+        }
+
+
 class Worker:
     def __init__(
         self, target: str, impl: str, root: str, p: Params, disk_root: str | None
     ) -> None:
+        #: The target with its protocol; ``target`` below is the service.
+        self.full_target = target
+        self.server = ServerCounter(target, root)
+        target = base(target)
         self.target, self.impl, self.root, self.p = target, impl, root, p
         #: http: the server's document directory for ``root`` (setup writes
         #: go straight to disk, the server has no fast bulk upload).
         self.disk_root = Path(disk_root) if disk_root else None
-        self.fs = (
-            make_competitor(target, impl, root)
-            if impl in ("obstore", "opendal", "mount")
-            else make_fs(target, impl)
-        )
+        self.fs: Any = None
+        self.fs = self.new_fs()
         self.results: list[dict[str, Any]] = []
         self.chunk = random.Random(p.seed).randbytes(p.chunk)
         self.small = (
@@ -230,6 +299,11 @@ class Worker:
                 prefix="fsbench-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None
             )
         )
+
+    def new_fs(self, extra: dict[str, Any] | None = None) -> Any:
+        if self.impl in ("obstore", "opendal", "mount"):
+            return make_competitor(self.full_target, self.impl, self.root, self.fs)
+        return make_fs(self.full_target, self.impl, extra)
 
     # -- paths and setup --------------------------------------------------
 
@@ -362,14 +436,16 @@ class Worker:
                 ctx = prepare(it)
                 self.invalidate()
                 gc.collect()
-                has_stats = hasattr(self.fs, "reset_stats")
-                if has_stats:
+                before = self.server.read()
+                if hasattr(self.fs, "reset_stats"):
                     self.fs.reset_stats()
                 c0, t0 = cpu_now(), time.perf_counter()
                 out = body(ctx)
                 t, c = time.perf_counter() - t0, cpu_now() - c0
-                if has_stats:
+                # C1's body has put a new object here.
+                if hasattr(self.fs, "reset_stats"):
                     stats = self.fs.stats()
+                counts = self.server.since(before)
                 verify(ctx, out)
                 del out
                 teardown(ctx)
@@ -379,6 +455,9 @@ class Worker:
             res.update(summarize(times, cpus, nbytes, ops, items))
             if stats is not None:
                 res["stats_last_iter"] = compact_stats(stats)
+                if isinstance(stats, dict) and stats.get("source") == "wire":
+                    res["requests"] = stats["requests"]
+            res.update(counts)
             log(
                 f"{wid} {name}: best {min(times):.4f}s median {statistics.median(times):.4f}s"
             )
@@ -759,6 +838,198 @@ class Worker:
         )
 
 
+    # -- the cells of the HTTP client --------------------------------------
+
+    def objects(self, d: str, n: int, size: int) -> list[str]:
+        """``n`` objects of ``size`` bytes. A child process writes them to a
+        service, so that neither its connections nor its memory are found in
+        this one."""
+        rels = [f"{d}/f{i:06d}" for i in range(n)]
+        if not self.setup_in_child(d):
+            log(f"setup: {n} objects of {size} B")
+            self.makedirs(d)
+            self.write_many(rels, self.chunk[:size])
+        return [self.path(r) for r in rels]
+
+    def setup_in_child(self, what: str) -> bool:
+        if self.target not in BUCKETS or self.setup_only:
+            return False
+        cmd = [sys.executable, __file__, "--target", self.full_target]
+        cmd += ["--impl", self.impl, "--root", self.root, "--setup-only", what]
+        cmd += ["--params", json.dumps(self.p.to_json())]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+        return True
+
+    #: This process is the child.
+    setup_only = False
+
+    def setup(self, what: str) -> None:
+        """What ``setup_in_child`` asks for."""
+        self.setup_only = True
+        if what == "stream":
+            self.stream_object()
+        else:
+            n = self.p.cold_count if what == "cold" else self.p.many_count
+            self.objects(what, n, self.p.many_size)
+
+    def cell(self, wid: str, name: str, body: Callable[[Any], Any], **kw: Any) -> None:
+        self.measure(wid, name, body, **kw)
+        self.results[-1]["max_rss_mib"] = peak_rss_mib()
+
+    def c1(self) -> None:
+        n, sz = self.p.cold_count, self.p.many_size
+        paths = self.objects("cold", n, sz)
+
+        def close(old: Any) -> None:
+            if hasattr(old, "close"):
+                old.close()
+
+        def body(_: Any) -> dict[str, Any]:
+            self.fs = self.new_fs()
+            return self.fs.cat(paths, batch_size=n)
+
+        def verify(_ctx: Any, out: dict[str, Any]) -> None:
+            expect(len(out), n, "objects")
+            expect(sum(len(v) for v in out.values()), n * sz, "bytes")
+
+        self.cell(
+            "C1",
+            "cold-start",
+            body,
+            nbytes=n * sz,
+            ops=n,
+            # The context keeps the old object, so that it is not torn down
+            # inside the timed call.
+            prepare=lambda _it: self.fs,
+            verify=verify,
+            teardown=close,
+            params={"count": n, "file_size": sz, "concurrency": n},
+        )
+        self.drop("cold", paths)
+
+    def c2(self) -> None:
+        n, sz, c = self.p.many_count, self.p.many_size, self.p.many_concurrency
+        paths = self.objects("many", n, sz)
+
+        def verify(_ctx: Any, out: dict[str, Any]) -> None:
+            expect(len(out), n, "objects")
+            expect(sum(len(v) for v in out.values()), n * sz, "bytes")
+
+        self.cell(
+            "C2",
+            "many-small",
+            lambda _: self.fs.cat(paths, batch_size=c),
+            nbytes=n * sz,
+            ops=n,
+            verify=verify,
+            params={"count": n, "file_size": sz, "concurrency": c},
+        )
+        self.drop("many", paths)
+
+    def stream_object(self) -> str:
+        rel = "stream.bin"
+        if not self.setup_in_child("stream"):
+            log(f"setup: {self.p.stream_size} B object")
+            if self.disk_root is not None:
+                self.disk_root.mkdir(parents=True, exist_ok=True)
+            self.write_large(rel, self.p.stream_size)
+        return self.path(rel)
+
+    def c3(self) -> None:
+        """One download that keeps nothing: every implementation throws the
+        bytes away as they come."""
+        size = self.p.stream_size
+        path = self.stream_object()
+        self.fs = self.new_fs(one_connection(self.full_target, self.impl))
+        if self.impl in ("obstore", "opendal"):
+            method = "one GET, read as a stream"
+
+            def body(_: Any) -> int:
+                return self.fs.download(path, self.p.chunk)
+
+        elif self.impl == "fsfast" and self.target in BUCKETS:
+            seg = STREAM_SEGMENT
+            method = f"ranged GETs of {seg >> 20} MiB, one after another"
+
+            def body(_: Any) -> int:
+                return sum(
+                    len(self.fs.cat_file(path, start=at, end=min(at + seg, size)))
+                    for at in range(0, size, seg)
+                )
+
+        else:
+            method = "get_file to /dev/null"
+            if self.impl == "fsfast":
+                method += f", ranged GETs of {STREAM_SEGMENT >> 20} MiB in turn"
+            kw = {"concurrency": 1} if self.target == "gcs" else {}
+
+            def body(_: Any) -> int:
+                from fsspec.callbacks import Callback
+
+                got = Callback()
+                self.fs.get_file(path, os.devnull, callback=got, **kw)
+                if self.impl == "fsfast" and self.fs.stats()["source"] == "wire":
+                    return self.fs.stats()["bytes_read"]
+                # adlfs reports the size only.
+                return got.value or got.size or 0
+
+        self.cell(
+            "C3",
+            "stream-read",
+            body,
+            nbytes=size,
+            ops=1,
+            verify=lambda _c, n: expect(n, size, "bytes"),
+            params={"size": size},
+            method=method,
+        )
+        self.drop("stream.bin", [path])
+
+    def c4(self) -> None:
+        size = self.p.stream_size
+        # A file with a hole: reading it costs neither disk nor memory.
+        src = self.tmpdir / "stream-src.bin"
+        with open(src, "wb") as f:
+            f.truncate(size)
+        self.makedirs("up")
+        self.fs = self.new_fs(one_connection(self.full_target, self.impl))
+        rel = "up/it{:04d}.bin".format
+
+        def body(it: int) -> None:
+            path = self.path(rel(it))
+            if self.impl in ("obstore", "opendal"):
+                self.fs.upload(str(src), path)
+            elif self.target == "http":
+                self.fs.put_file(str(src), path, method="put")
+            else:
+                self.fs.put_file(str(src), path)
+
+        def verify(it: int, _out: Any) -> None:
+            if self.disk_root is not None:
+                expect((self.disk_root / rel(it)).stat().st_size, size, "bytes")
+            else:
+                expect(self.fs.info(self.path(rel(it)))["size"], size, "bytes")
+
+        def teardown(it: int) -> None:
+            if self.disk_root is not None:
+                (self.disk_root / rel(it)).unlink()
+            else:
+                self.fs.rm_file(self.path(rel(it)))
+
+        self.cell(
+            "C4",
+            "stream-write",
+            body,
+            nbytes=size,
+            ops=1,
+            prepare=lambda it: it,
+            verify=verify,
+            teardown=teardown,
+            params={"size": size},
+            method=getattr(self.fs, "large_write_method", None),
+        )
+
+
 class PublicWorker(Worker):
     """The read workloads on a public data set of a real service."""
 
@@ -849,6 +1120,7 @@ def compact_stats(s: Any) -> Any:
 
 
 ORDER = ["W1", "W2", "W3", "W4", "W5", "W6", "W7", "W8"]
+CELLS = [w for w, _, _ in CLIENT_CELLS]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -865,7 +1137,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--disk-root", help="http: server directory that serves --root")
     ap.add_argument("--params", required=True, help="JSON Params")
     ap.add_argument("--workloads", default=",".join(ORDER))
+    ap.add_argument(
+        "--setup-only",
+        choices=["cold", "many", "stream"],
+        help="write the objects of a cell below --root and leave them there",
+    )
     a = ap.parse_args(argv)
+    try:
+        client = http_client(os.environ.get(HTTP_CLIENT_ENV))
+    except ValueError as e:
+        sys.exit(str(e))
 
     p = Params.from_json(json.loads(a.params))
     wanted = [w.strip().upper() for w in a.workloads.split(",") if w.strip()]
@@ -876,6 +1157,15 @@ def main(argv: list[str] | None = None) -> int:
         "root": a.root,
         "results": [],
     }
+    if a.impl == "fsfast":
+        doc["http_client"] = client
+    if a.setup_only:
+        child = Worker(a.target, a.impl, a.root, p, a.disk_root)
+        try:
+            child.setup(a.setup_only)
+        finally:
+            child.tmpdir.rmdir()
+        return 0
     if a.target in ("smb", "smb-enc"):
         doc["share"] = smb_share(a.target)
     try:
@@ -891,7 +1181,7 @@ def main(argv: list[str] | None = None) -> int:
     doc["class"] = f"{type(w.fs).__module__}.{type(w.fs).__qualname__}"
     try:
         w.create_root()
-        for wid in ORDER:
+        for wid in ORDER + CELLS:
             if wid in wanted:
                 getattr(w, wid.lower())()
     except Exception as e:  # noqa: BLE001 - setup failure: report what ran
