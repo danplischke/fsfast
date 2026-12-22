@@ -203,10 +203,13 @@ impl HeaderMap {
     }
 
     /// The values of `name` as one, joined with `", "` in order: the
-    /// combined field value of RFC 9110, 5.2. Not for `Set-Cookie`, whose
-    /// lines do not form a list (5.3).
+    /// combined field value of RFC 9110, 5.2.
+    ///
+    /// `None` for `Set-Cookie`, however many lines there are: its values
+    /// contain commas (`Expires=Wed, 09 Jun 2021`), so nobody could take
+    /// them apart again (5.3). Use [`HeaderMap::get_all`].
     pub fn get_combined(&self, name: impl AsHeaderName) -> Option<HeaderValue> {
-        let field = self.find(&name)?;
+        let field = self.find(&name).filter(|f| f.name != "set-cookie")?;
         if field.more.is_empty() {
             return Some(field.value.clone());
         }
@@ -334,7 +337,9 @@ impl Extend<(HeaderName, HeaderValue)> for HeaderMap {
 }
 
 /// Takes over another map ([`IntoIter`]): its names replace those here, with
-/// all their values. A value without a name belongs to the name before it.
+/// all their values. A value without a name belongs to the name before it;
+/// one that comes before any name belongs to none and is left out, which
+/// `IntoIter` never gives.
 impl Extend<(Option<HeaderName>, HeaderValue)> for HeaderMap {
     fn extend<I: IntoIterator<Item = (Option<HeaderName>, HeaderValue)>>(&mut self, fields: I) {
         let mut current: Option<HeaderName> = None;

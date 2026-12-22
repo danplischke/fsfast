@@ -8,8 +8,8 @@ macro_rules! exercise {
         mod $module {
             use $header::{
                 self as header, ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION, AsHeaderName,
-                CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ETAG,
-                HeaderMap, HeaderName, HeaderValue, IF_MATCH, IF_NONE_MATCH, LOCATION, RANGE,
+                CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE,
+                ETAG, HeaderMap, HeaderName, HeaderValue, IF_MATCH, IF_NONE_MATCH, LOCATION, RANGE,
                 RETRY_AFTER,
             };
             use $types::{Method, StatusCode, Version};
@@ -33,6 +33,7 @@ macro_rules! exercise {
                     ACCEPT_ENCODING,
                     ACCEPT_RANGES,
                     AUTHORIZATION,
+                    CONNECTION,
                     CONTENT_ENCODING,
                     CONTENT_LENGTH,
                     CONTENT_RANGE,

@@ -47,7 +47,9 @@
   sensitive values stay out of `Debug` output. Code that passes values of the
   `http` crate into the transport, or implements `ErrorParser` with them,
   changes its imports; parts of the `http` API that fsfast does not use are
-  missing. `Url` is still `url::Url`. Python users notice nothing.
+  missing. `Url` is still `url::Url`. One response is read differently: a
+  field that comes over HTTP/2 with a `"` in its name, which is no valid
+  name, is left out instead of delivered.
 
 ### Added
 

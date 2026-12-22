@@ -67,8 +67,9 @@ impl Pair {
             10 => {
                 // A whole map on top: its names replace ours.
                 let mut top = Pair::default();
-                for _ in 0..rng.below(4) {
+                for i in 0..rng.below(4) {
                     let key = rng.pick(&NAMES);
+                    let text = format!("{text}-{i}");
                     top.ours.append(name(key), value(&text));
                     let hk = http::HeaderName::from_bytes(key.as_bytes()).unwrap();
                     top.theirs
@@ -226,6 +227,29 @@ fn b3_set_cookie_lines_stay_apart() {
     let got: Vec<_> = m.get_all("Set-Cookie").iter().collect();
     assert_eq!(got, lines);
     assert_eq!(m.iter().count(), 2);
+    // Neither several lines nor one are offered as a list.
+    assert!(m.get_combined("Set-Cookie").is_none());
+    m.insert("set-cookie", value("c=3"));
+    assert!(m.get_combined("set-cookie").is_none());
+    assert_eq!(m.get("set-cookie").unwrap(), "c=3");
+}
+
+// plan: B3
+// spec: none
+// `Extend` takes what `into_iter` of a map gives, where the first value of a
+// name comes with it. A value before any name belongs to none and is left
+// out (the `http` crate panics); it never lands on a field of the map.
+#[test]
+fn b3_values_before_any_name_are_left_out() {
+    let mut m = HeaderMap::new();
+    m.insert("a", value("1"));
+    m.extend([
+        (None, value("lost")),
+        (Some(name("b")), value("2")),
+        (None, value("3")),
+    ]);
+    let got: Vec<_> = m.iter().map(|(n, v)| format!("{n}={v:?}")).collect();
+    assert_eq!(got, ["a=\"1\"", "b=\"2\"", "b=\"3\""]);
 }
 
 // plan: B3

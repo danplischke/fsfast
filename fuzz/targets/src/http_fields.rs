@@ -2,6 +2,7 @@
 //! status codes and the header map, against the `http` crate.
 
 use ::http as theirs;
+use bytes::Bytes;
 use fsfast_http_proto::header::{HeaderMap, HeaderName, HeaderValue};
 use fsfast_http_proto::{Method, StatusCode};
 
@@ -18,6 +19,8 @@ fn name(s: &[u8]) -> Option<(HeaderName, theirs::HeaderName)> {
         oracle.as_ref().map(theirs::HeaderName::as_str),
         "name {s:x?}"
     );
+    let shared = HeaderName::from_shared(Bytes::copy_from_slice(s)).ok();
+    assert_eq!(shared, ours, "shared name {s:x?}");
     ours.zip(oracle)
 }
 
@@ -105,8 +108,13 @@ pub fn http_fields(data: &[u8]) {
         same_fields(&ours, &oracle);
         for n in ours.keys() {
             let all: Vec<_> = ours.get_all(n).iter().map(HeaderValue::as_bytes).collect();
-            let combined = ours.get_combined(n).expect("a name of the map");
-            assert_eq!(combined.as_bytes(), all.join(&b", "[..]), "{n} combined");
+            let combined = ours.get_combined(n);
+            let list = (*n != "set-cookie").then(|| all.join(&b", "[..]));
+            assert_eq!(
+                combined.as_ref().map(HeaderValue::as_bytes),
+                list.as_deref(),
+                "{n} combined"
+            );
         }
         0
     });

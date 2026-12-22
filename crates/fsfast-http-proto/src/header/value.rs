@@ -95,6 +95,9 @@ impl HeaderValue {
     }
 
     /// The octets of the value, shared with it.
+    ///
+    /// They do not carry the mark of [`HeaderValue::set_sensitive`]: the
+    /// `Debug` form of the `Bytes` prints a secret.
     #[must_use]
     pub fn to_shared(&self) -> Bytes {
         self.octets.clone()

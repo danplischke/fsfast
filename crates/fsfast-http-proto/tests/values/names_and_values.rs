@@ -7,6 +7,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use super::generator::{Rng, tchars};
+use bytes::Bytes;
 use fsfast_http_proto::header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue};
 use fsfast_http_proto::validate;
 
@@ -39,12 +40,15 @@ fn b1_a_name_is_exactly_a_token() {
         for name in [vec![b], vec![b, b'a'], vec![b'a', b, b'z'], vec![b'a', b]] {
             assert_eq!(validate::is_token(&name), ok, "{name:x?}");
             assert_eq!(HeaderName::from_bytes(&name).is_ok(), ok, "{name:x?}");
+            let shared = HeaderName::from_shared(name.clone().into());
+            assert_eq!(shared.is_ok(), ok, "shared {name:x?}");
             let theirs = http::HeaderName::from_bytes(&name);
             assert_eq!(theirs.is_ok(), ok, "the oracle on {name:x?}");
         }
     }
     assert!(!validate::is_token(b""));
     assert!(HeaderName::from_bytes(b"").is_err());
+    assert!(HeaderName::from_shared(Bytes::new()).is_err());
 }
 
 // plan: B1
@@ -58,6 +62,9 @@ fn b1_names_ignore_case_and_are_stored_in_lower_case() {
         let name = HeaderName::from_bytes(a.as_bytes()).unwrap();
         assert_eq!(name.as_str(), "content-length");
         assert_eq!(name.as_bytes(), b"content-length");
+        let shared = HeaderName::from_shared(Bytes::from_static(a.as_bytes())).unwrap();
+        assert_eq!(shared.as_str(), "content-length");
+        assert_eq!(shared, name);
         assert_eq!(name.to_string(), "content-length");
         assert_eq!(name, CONTENT_LENGTH);
         assert_eq!(hash(&name), hash(&CONTENT_LENGTH));
@@ -103,6 +110,7 @@ fn b1_names_agree_with_the_http_crate() {
         let ok = http::HeaderName::from_bytes(&name).is_ok();
         assert_eq!(ok, len == 65_535);
         assert_eq!(HeaderName::from_bytes(&name).is_ok(), ok, "{len}");
+        assert_eq!(HeaderName::from_shared(name.into()).is_ok(), ok, "{len}");
     }
 }
 
