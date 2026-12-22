@@ -8,8 +8,9 @@ mod transport_common;
 use std::time::Instant;
 
 use fsfast_ssh::transport::{
-    Config, MAX_ALGORITHM_NAME_LEN, MAX_IDENTIFICATION_LEN, MAX_PRE_IDENTIFICATION_BYTES,
-    MAX_PRE_IDENTIFICATION_LINE_LEN, Transport, TransportErrorKind, identification, msg,
+    Config, DEFAULT_HOST_KEY_ALGORITHMS, MAX_ALGORITHM_NAME_LEN, MAX_IDENTIFICATION_LEN,
+    MAX_PRE_IDENTIFICATION_BYTES, MAX_PRE_IDENTIFICATION_LINE_LEN, SSH_RSA_SHA1, Transport,
+    TransportErrorKind, identification, msg,
 };
 use fsfast_ssh::wire::Reader;
 use transport_common::{
@@ -247,7 +248,6 @@ fn our_kexinit_has_the_configured_lists_and_the_markers_last() {
             "ecdsa-sha2-nistp521",
             "rsa-sha2-512",
             "rsa-sha2-256",
-            "ssh-rsa"
         ])
     );
     let ciphers = names(&[
@@ -409,6 +409,93 @@ fn each_direction_gets_the_first_of_our_names_that_the_server_has() {
         p.send(&[6, 1, 2, 3]).unwrap(),
         [Ev::Payload(3, vec![6, 1, 2, 3])]
     );
+}
+
+// spec: RFC8332:5.2:1 RFC4253:7.1:4
+// RFC 8332, 5.2: "implementations SHOULD start to disable "ssh-rsa" in
+// their default configurations". Host keys: by default the name is not in
+// our SSH_MSG_KEXINIT, a server that has only it fails the key exchange
+// with an error that names the option, and a configuration that lists it
+// without the option is refused. With `allow_ssh_rsa_sha1` it is offered,
+// last, and the same server's lists are accepted. (User keys:
+// tests/auth_publickey.rs. A real `ssh-rsa` host key signature:
+// tests/transport_openssh.rs.)
+#[test]
+fn ssh_rsa_host_key_signatures_are_off_unless_allowed() {
+    let only_sha1 = || ServerLists {
+        host_key: "ssh-rsa".into(),
+        ..ServerLists::default()
+    };
+    assert!(!Config::default().allow_ssh_rsa_sha1);
+    assert!(!DEFAULT_HOST_KEY_ALGORITHMS.contains(&"ssh-rsa"));
+    assert_eq!(SSH_RSA_SHA1, "ssh-rsa");
+
+    // Off: not offered, and the failure says what would allow it.
+    let mut p = Pipe::new(Config::default(), only_sha1());
+    let offered = &kexinit_lists(&p.client_sent().remove(0))[1];
+    assert!(!offered.contains(&"ssh-rsa".to_owned()), "{offered:?}");
+    let mut p = Pipe::new(Config::default(), only_sha1());
+    let e = p.exchange_kexinit().unwrap_err();
+    assert_eq!(e.kind(), TransportErrorKind::KeyExchange);
+    assert_eq!(e.reason().unwrap().0, 3);
+    assert!(e.message().contains("no common host key algorithm"), "{e}");
+    assert!(e.message().contains("allow_ssh_rsa_sha1"), "{e}");
+    assert!(e.message().contains("SHA-1"), "{e}");
+    // A server without ssh-rsa gets no such hint.
+    let mut p = Pipe::new(
+        Config::default(),
+        ServerLists {
+            host_key: "ssh-dss".into(),
+            ..ServerLists::default()
+        },
+    );
+    let e = p.exchange_kexinit().unwrap_err();
+    assert!(!e.message().contains("allow_ssh_rsa_sha1"), "{e}");
+
+    // Off, but listed: refused before anything is sent, also when only
+    // the flag is missing.
+    let mut listed = Config::default();
+    listed.host_key.push("ssh-rsa".into());
+    let e = Transport::new(listed.clone(), Instant::now()).unwrap_err();
+    assert_eq!(e.kind(), TransportErrorKind::InvalidConfig);
+    assert!(e.message().contains("allow_ssh_rsa_sha1"), "{e}");
+    listed.allow_ssh_rsa_sha1 = true;
+    assert!(Transport::new(listed, Instant::now()).is_ok());
+
+    // The flag alone adds nothing to the list.
+    let mut p = Pipe::new(
+        Config {
+            allow_ssh_rsa_sha1: true,
+            ..Config::default()
+        },
+        only_sha1(),
+    );
+    let offered = &kexinit_lists(&p.client_sent().remove(0))[1];
+    assert!(!offered.contains(&"ssh-rsa".to_owned()), "{offered:?}");
+
+    // On: offered last, once, and negotiated with the server that has
+    // nothing else.
+    let mut on = Config::default();
+    on.enable_ssh_rsa_sha1();
+    on.enable_ssh_rsa_sha1();
+    assert!(on.allow_ssh_rsa_sha1);
+    let mut expected = names(&DEFAULT_HOST_KEY_ALGORITHMS);
+    expected.push("ssh-rsa".into());
+    assert_eq!(on.host_key, expected);
+    let mut p = Pipe::new(on.clone(), only_sha1());
+    assert_eq!(kexinit_lists(&p.client_sent().remove(0))[1], expected);
+    let mut p = Pipe::new(on.clone(), only_sha1());
+    p.exchange_kexinit().unwrap();
+    // A server that has both is not asked for SHA-1.
+    let mut p = Pipe::new(
+        on,
+        ServerLists {
+            host_key: "ssh-rsa,ssh-ed25519".into(),
+            ..ServerLists::default()
+        },
+    );
+    assert!(p.handshake().unwrap().contains(&Ev::KexDone));
+    assert_eq!(p.client.negotiated().unwrap().host_key, "ssh-ed25519");
 }
 
 // spec: RFC4253:6.3:23 RFC4253:6.3:27 RFC4253:6.4:19 RFC4253:6.4:21 RFC4253:6.5:5 RFC4253:7:5 RFC4253:7.1:18 RFC4253:7.1:25 RFC4253:7.1:26 RFC4253:7.1:32 RFC4253:7.1:34 RFC4253:7.1:35 RFC4253:7.1:36 RFC4253:7.1:37 RFC4253:7.1:38 RFC4253:7.1:40 RFC4253:11.1:12 RFC8308:2.1:2 RFC8308:2.2:7 OPENSSH-PROTOCOL:1.6:4 OPENSSH-PROTOCOL:1.10:1 RFC4251:6:4 RFC4251:8:3 RFC4251:9.3.1:3 RFC4251:9.3.2:1 OPENSSH-CHACHA:2:2 OPENSSH-CHACHA:2:3

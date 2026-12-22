@@ -773,3 +773,213 @@ fn a_fingerprint_reads_as_ssh_keygen_prints_it() {
         assert_eq!(load(&path).public_key().fingerprint(), expected);
     }
 }
+
+/// One connection: what offering `key` gives, the server's
+/// `server-sig-algs`, the algorithms the key would be sent with, and
+/// whether SFTP started after a success. Boxed: the futures of several
+/// connections in one test body overflow a test thread's stack in a debug
+/// build.
+type KeyAttempt = (
+    AuthOutcome,
+    Vec<String>,
+    Result<Vec<&'static str>, AlgorithmRefusal>,
+);
+
+fn offer_key<'a>(
+    sshd: &'a Sshd,
+    config: Config,
+    key: &'a PrivateKey,
+    disabled: &'a [String],
+) -> std::pin::Pin<Box<dyn Future<Output = KeyAttempt> + 'a>> {
+    Box::pin(async move {
+        let mut ssh = connect_with(sshd, config).await;
+        let outcome = ssh.authenticate_publickey(key, disabled).await.unwrap();
+        let listed = ssh.server_sig_algs().expect("server-sig-algs").to_vec();
+        let candidates = ssh.signature_algorithms(KeyAlgorithm::Rsa, disabled);
+        if outcome == AuthOutcome::Success {
+            let channel = ssh.open_subsystem("sftp").await.unwrap();
+            let mut sftp = Sftp::new(channel.writer, channel.reader);
+            assert_eq!(sftp.init().await, 3);
+            channel.handle.disconnect().await;
+        }
+        (outcome, listed, candidates)
+    })
+}
+
+fn offer_agent_key<'a>(
+    sshd: &'a Sshd,
+    config: Config,
+    agent: &'a mut AgentClient,
+    key: &'a PublicKey,
+) -> std::pin::Pin<Box<dyn Future<Output = AuthOutcome> + 'a>> {
+    Box::pin(async move {
+        let mut ssh = connect_with(sshd, config).await;
+        let outcome = ssh.authenticate_agent(agent, key, &[]).await.unwrap();
+        if outcome == AuthOutcome::Success {
+            let channel = ssh.open_subsystem("sftp").await.unwrap();
+            channel.handle.disconnect().await;
+        }
+        outcome
+    })
+}
+
+// spec: RFC8332:3.3:2 RFC8332:5.2:1 RFC4253:6.6:20
+// RFC 4253, 6.6: "Signing and verifying using this key format [ssh-rsa]
+// is performed according to the RSASSA-PKCS1-v1_5 scheme ... using the
+// SHA-1 hash." A real OpenSSH server that accepts RSA user keys under
+// "ssh-rsa" only (`PubkeyAcceptedAlgorithms ssh-rsa`, as OpenSSH before
+// 7.2 behaves). Without `allow_ssh_rsa_sha1` nothing is sent for the key
+// and the refusal names the option; with it the login succeeds, with keys
+// of 2048 and 4096 bits in memory and with a key held by a real
+// ssh-agent, and the server's log names the key as accepted.
+#[tokio::test]
+async fn a_server_that_takes_only_ssh_rsa_is_logged_into_with_the_option_alone() {
+    let Some(sshd) = Sshd::start(&SshdOptions {
+        extra: "PubkeyAcceptedAlgorithms ssh-rsa\n".into(),
+        ..SshdOptions::default()
+    }) else {
+        return;
+    };
+    within(async {
+        let small_path = add_user_key(&sshd, "user_rsa_2048", "rsa", Some(2048));
+        let small = load(&small_path);
+        let large = load(&add_user_key(&sshd, "user_rsa_4096", "rsa", Some(4096)));
+        let allowing = || Config {
+            allow_ssh_rsa_sha1: true,
+            ..Config::new(user())
+        };
+        let accepted = || {
+            sshd.log()
+                .matches(&format!("Accepted publickey for {}", user()))
+                .count()
+        };
+
+        // Off (the default): the server's list has "ssh-rsa" and no
+        // rsa-sha2 name, so the key is not offered at all.
+        let (outcome, listed, candidates) =
+            offer_key(&sshd, Config::new(user()), &small, &[]).await;
+        assert_eq!(
+            outcome,
+            AuthOutcome::NotOffered(AlgorithmRefusal::OnlySha1),
+            "{}",
+            sshd.log()
+        );
+        assert_eq!(listed, ["ssh-rsa"]);
+        assert_eq!(candidates, Err(AlgorithmRefusal::OnlySha1));
+        assert!(
+            AlgorithmRefusal::OnlySha1
+                .to_string()
+                .contains("allow_ssh_rsa_sha1")
+        );
+        assert_eq!(accepted(), 0, "{}", sshd.log());
+
+        // On: both key sizes log in and SFTP starts.
+        for key in [&small, &large] {
+            let (outcome, _, candidates) = offer_key(&sshd, allowing(), key, &[]).await;
+            assert_eq!(candidates, Ok(vec!["ssh-rsa"]));
+            assert_eq!(outcome, AuthOutcome::Success, "{}", sshd.log());
+        }
+        assert_eq!(accepted(), 2, "{}", sshd.log());
+        // On, but the caller disabled the name: not offered.
+        let disabled = names(&["ssh-rsa"]);
+        let (outcome, _, _) = offer_key(&sshd, allowing(), &small, &disabled).await;
+        assert_eq!(outcome, AuthOutcome::NotOffered(AlgorithmRefusal::OnlySha1));
+        assert_eq!(accepted(), 2, "{}", sshd.log());
+
+        // The key in an agent: the same rule.
+        let Some(agent) = Agent::start("sha1", &[&small_path]) else {
+            return;
+        };
+        let mut agent_client = AgentClient::connect(&agent.socket).await.unwrap();
+        let identities = agent_client.identities().await.unwrap();
+        let key = PublicKey::from_blob(&identities[0].key_blob).unwrap();
+        assert_eq!(
+            offer_agent_key(&sshd, Config::new(user()), &mut agent_client, &key).await,
+            AuthOutcome::NotOffered(AlgorithmRefusal::OnlySha1)
+        );
+        assert_eq!(
+            offer_agent_key(&sshd, allowing(), &mut agent_client, &key).await,
+            AuthOutcome::Success,
+            "{}",
+            sshd.log()
+        );
+        assert_eq!(accepted(), 3, "{}", sshd.log());
+    })
+    .await;
+}
+
+// spec: RFC8332:5.2:1 RFC4253:6.6:20
+// The other direction of the same option: a real OpenSSH server whose
+// only host key algorithm is "ssh-rsa" (`HostKeyAlgorithms ssh-rsa`).
+// Without `allow_ssh_rsa_sha1` the connection fails as "no common
+// algorithm" and the message names the option; with it the server's
+// SHA-1 signature on the exchange hash verifies, the verifier is told the
+// algorithm is "ssh-rsa", and the login goes through.
+#[tokio::test]
+async fn a_server_with_only_an_ssh_rsa_host_key_needs_the_option() {
+    let Some(sshd) = Sshd::start(&SshdOptions {
+        host_key_type: "rsa",
+        host_key_bits: Some(2048),
+        host_key_algorithms: Some("ssh-rsa".into()),
+        ..SshdOptions::default()
+    }) else {
+        return;
+    };
+    within(async {
+        let tcp = TcpStream::connect(("127.0.0.1", sshd.port)).await.unwrap();
+        let mut never = |_: &[u8], _: &str| -> Result<(), String> {
+            panic!("no host key may be shown without the option")
+        };
+        let error = Client::connect(tcp, Config::new(user()), &mut never)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(error.kind(), ClientErrorKind::NoCommonAlgorithm, "{error}");
+        assert!(error.message().contains("allow_ssh_rsa_sha1"), "{error}");
+        assert!(error.message().contains("ssh-rsa"), "{error}");
+
+        let tcp = TcpStream::connect(("127.0.0.1", sshd.port)).await.unwrap();
+        let expected = sshd.host_public_key_blob();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let mut verifier = move |key: &[u8], algorithm: &str| {
+            record.lock().unwrap().push(algorithm.to_owned());
+            if key == expected {
+                Ok(())
+            } else {
+                Err("not the key of the test server".to_owned())
+            }
+        };
+        let config = Config {
+            allow_ssh_rsa_sha1: true,
+            ..Config::new(user())
+        };
+        let mut ssh = Client::connect(tcp, config, &mut verifier)
+            .await
+            .unwrap_or_else(|e| panic!("connect: {e:?}\n{}", sshd.log()));
+        assert_eq!(*seen.lock().unwrap(), ["ssh-rsa"]);
+        let outcome = ssh
+            .authenticate_publickey(&sshd.client_key(), &[])
+            .await
+            .unwrap();
+        assert_eq!(outcome, AuthOutcome::Success, "{}", sshd.log());
+        let channel = ssh.open_subsystem("sftp").await.unwrap();
+        channel.handle.disconnect().await;
+
+        // A caller that set the transport's own flag keeps its own list:
+        // here one without "ssh-rsa", so the option adds nothing.
+        let tcp = TcpStream::connect(("127.0.0.1", sshd.port)).await.unwrap();
+        let mut config = Config {
+            allow_ssh_rsa_sha1: true,
+            ..Config::new(user())
+        };
+        config.transport.allow_ssh_rsa_sha1 = true;
+        let mut accept = |_: &[u8], _: &str| Ok::<(), String>(());
+        let error = Client::connect(tcp, config, &mut accept)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(error.kind(), ClientErrorKind::NoCommonAlgorithm, "{error}");
+    })
+    .await;
+}

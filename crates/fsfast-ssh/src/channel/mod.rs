@@ -48,6 +48,10 @@
 //! `SSH_DISCONNECT_PROTOCOL_ERROR` and drops the connection. An `Err`
 //! from a sending method is `InvalidInput`: the caller asked for something
 //! the state does not allow, and nothing changed.
+//!
+//! The protocol error is final: after it every method that receives or
+//! sends returns that same error again, [`Connection::sendable`] is 0 and
+//! [`Connection::next_data`] gives nothing.
 
 use crate::wire::{self, Reader};
 use crate::{Error, ErrorKind, Result};
@@ -360,7 +364,9 @@ pub struct Connection {
     eof_received: bool,
     close_sent: bool,
     pending_keepalives: u32,
-    failed: bool,
+    /// The protocol error that ended the connection. It is final: every
+    /// later call returns it.
+    failed: Option<Error>,
 }
 
 fn invalid(message: &str) -> Error {
@@ -413,7 +419,7 @@ impl Connection {
             eof_received: false,
             close_sent: false,
             pending_keepalives: 0,
-            failed: false,
+            failed: None,
         }
     }
 
@@ -424,7 +430,15 @@ impl Connection {
 
     /// Whether the channel is confirmed and we have not closed it.
     pub fn is_open(&self) -> bool {
-        self.state == State::Open && !self.close_sent
+        self.state == State::Open && !self.close_sent && self.failed.is_none()
+    }
+
+    /// The protocol error that ended the connection, if one did.
+    fn check_usable(&self) -> Result<()> {
+        match &self.failed {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
     }
 
     /// Whether the channel is closed on both sides (or was refused).
@@ -460,6 +474,7 @@ impl Connection {
     /// `SSH_MSG_CHANNEL_OPEN` for a `session` channel (RFC 4254, section
     /// 6.1). Once per connection.
     pub fn open(&mut self) -> Result<Vec<u8>> {
+        self.check_usable()?;
         if self.state != State::Unopened {
             return Err(invalid("the session channel was already opened"));
         }
@@ -474,6 +489,7 @@ impl Connection {
     }
 
     fn check_open(&self) -> Result<()> {
+        self.check_usable()?;
         if self.state != State::Open {
             return Err(invalid("the channel is not open"));
         }
@@ -507,6 +523,7 @@ impl Connection {
     /// TRUE. The server answers every global request in order, so
     /// [`Event::KeepaliveReply`] belongs to the oldest one outstanding.
     pub fn keepalive(&mut self) -> Result<Vec<u8>> {
+        self.check_usable()?;
         if self.pending_keepalives >= MAX_PENDING_KEEPALIVES {
             return Err(invalid("too many keepalives without a reply"));
         }
@@ -524,7 +541,7 @@ impl Connection {
     /// channel is not open, after our EOF, and while the window is empty
     /// (wait for [`Event::WindowAdjusted`]).
     pub fn sendable(&self) -> usize {
-        if self.state != State::Open || self.close_sent || self.eof_sent {
+        if self.state != State::Open || self.close_sent || self.eof_sent || self.failed.is_some() {
             return 0;
         }
         let limit = self
@@ -540,6 +557,7 @@ impl Connection {
     /// exactly `len` bytes of the caller's data into its packet buffer.
     /// `len` must be between 1 and [`sendable`](Self::sendable).
     pub fn data_header(&mut self, len: usize) -> Result<[u8; DATA_HEADER_LEN]> {
+        self.check_usable()?;
         if len == 0 || len > self.sendable() {
             return Err(invalid(
                 "channel data: more than the window and packet size allow now",
@@ -605,14 +623,10 @@ impl Connection {
     /// Consumes one received payload (it starts with the message number)
     /// of the connection protocol: numbers 80 to 127.
     pub fn receive<'a>(&mut self, payload: &'a [u8]) -> Result<Received<'a>> {
-        if self.failed {
-            return Err(unexpected(
-                "the connection already failed on a protocol error",
-            ));
-        }
+        self.check_usable()?;
         let result = self.dispatch(payload);
-        if result.is_err() {
-            self.failed = true;
+        if let Err(error) = &result {
+            self.failed = Some(error.clone());
         }
         result
     }

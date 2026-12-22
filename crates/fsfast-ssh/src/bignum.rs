@@ -18,6 +18,17 @@
 //!   group); the exponent and the result are secret. The base steers the
 //!   code (whether it fits a word, how many bits it has) and the comb
 //!   tables made from it are public; no bit of the exponent does.
+//! * [`Modulus::mul`], [`Modulus::add`], [`Modulus::sub`],
+//!   [`Modulus::reduce`] and [`Modulus::invert`]: the operands and the
+//!   result are secret, the modulus is as for [`Modulus::pow`].
+//! * **A modulus that is a secret prime** (the `p` and `q` of an RSA key,
+//!   for a signature with the Chinese remainder theorem in
+//!   `keys::rsa_sha1`): setting up a [`Modulus`] reveals its length in
+//!   bytes and in bits and that it is odd and above 1, and nothing else:
+//!   the set-up doubles and multiplies with masked selects only, a number
+//!   of times fixed by the bit length. The two primes of an RSA key have
+//!   half the bits of the public modulus each, so that length is public.
+//!   What a [`Modulus`] holds is wiped when it is dropped.
 //! * [`reduce_mod_minus_one`]: **both inputs are secret**, the modulus
 //!   included, so it cannot use Montgomery arithmetic set up from a public
 //!   modulus; it is a long division by words in which every step always
@@ -56,7 +67,7 @@ use std::iter;
 use std::sync::OnceLock;
 
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{Error, ErrorKind, Result};
 
@@ -345,6 +356,36 @@ fn select_into(out: &mut [u64], other: &[u64], take_other: Choice) {
     }
 }
 
+/// `out += other & mask` over the common length, for a mask of all ones
+/// or zero; returns the carry out (0 or 1).
+#[inline]
+fn add_masked(out: &mut [u64], other: &[u64], mask: u64) -> u64 {
+    let mut carry = 0;
+    for (o, x) in out.iter_mut().zip(other) {
+        (*o, carry) = add_carry(*o, *x & mask, carry);
+    }
+    carry
+}
+
+/// Exchanges `a` and `b` where `swap` is set, without a branch.
+#[inline]
+fn swap_where(a: &mut [u64], b: &mut [u64], swap: Choice) {
+    for (x, y) in a.iter_mut().zip(b.iter_mut()) {
+        u64::conditional_swap(x, y, swap);
+    }
+}
+
+/// `x = (carry * 2^(64k) + x) / 2`: one bit to the right, with `carry` (0
+/// or 1) coming in at the top. The bit shifted out is dropped.
+#[inline]
+fn shift_right_one(x: &mut [u64], mut carry: u64) {
+    for limb in x.iter_mut().rev() {
+        let out = *limb & 1;
+        *limb = (*limb >> 1) | (carry << 63);
+        carry = out;
+    }
+}
+
 /// A `Choice` from a word that is 0 or 1.
 #[inline]
 fn choice(bit: u64) -> Choice {
@@ -403,8 +444,10 @@ fn table_select(out: &mut [u64], entries: &[u64], k: usize, index: u64) {
 // Montgomery arithmetic for a public, odd modulus
 // ---------------------------------------------------------------------
 
-/// A public odd modulus `n` of `k` limbs with what Montgomery
-/// multiplication needs. `R = 2^(64k)`. All fields are public.
+/// An odd modulus `n` of `k` limbs with what Montgomery multiplication
+/// needs. `R = 2^(64k)`. The modulus is public for Diffie-Hellman and for
+/// an RSA modulus, and secret when it is a prime of an RSA key; the fields
+/// are wiped on drop for that case.
 struct Montgomery {
     /// The modulus, little-endian, without leading zero limbs.
     n: Vec<u64>,
@@ -416,9 +459,20 @@ struct Montgomery {
     rr: Vec<u64>,
 }
 
+impl Drop for Montgomery {
+    fn drop(&mut self) {
+        self.n.zeroize();
+        self.n0_neg_inv.zeroize();
+        self.one.zeroize();
+        self.rr.zeroize();
+    }
+}
+
 impl Montgomery {
-    /// Sets up for `modulus` (big-endian). Variable time in the modulus,
-    /// which is public. Refuses a modulus that is even or not above 1.
+    /// Sets up for `modulus` (big-endian). Refuses a modulus that is even
+    /// or not above 1. What is done depends on the length of the modulus
+    /// in bytes and in bits and on those two refusals, not on its other
+    /// bits: the doublings and multiplications below select with masks.
     fn new(modulus: &[u8]) -> Result<Self> {
         let zeros = modulus.iter().take_while(|byte| **byte == 0).count();
         let digits = modulus.get(zeros..).unwrap_or_default();
@@ -453,7 +507,7 @@ impl Montgomery {
                 *limb = 1 << (top % 64);
             }
         }
-        let mut scratch = vec![0u64; k];
+        let mut scratch = Zeroizing::new(vec![0u64; k]);
         for _ in top..64 * k {
             double_add_bit_mod(&mut one, 0, &n, &mut scratch);
         }
@@ -467,10 +521,10 @@ impl Montgomery {
 
         // R^2 mod n is the Montgomery form of R = 2^(64k): raise the
         // Montgomery form of 2 to the public power 64k, square and multiply.
-        let mut two = this.one.clone();
+        let mut two = Zeroizing::new(this.one.clone());
         double_add_bit_mod(&mut two, 0, &this.n, &mut scratch);
-        let mut acc = this.one.clone();
-        let mut t = vec![0u64; 2 * k];
+        let mut acc = Zeroizing::new(this.one.clone());
+        let mut t = Zeroizing::new(vec![0u64; 2 * k]);
         let power = 64 * k;
         for bit in (0..usize::BITS - power.leading_zeros()).rev() {
             this.sqr(&mut scratch, &acc, &mut t);
@@ -480,7 +534,7 @@ impl Montgomery {
                 std::mem::swap(&mut acc, &mut scratch);
             }
         }
-        this.rr = acc;
+        this.rr = std::mem::take(&mut *acc);
         Ok(this)
     }
 
@@ -624,10 +678,11 @@ fn window(exponent: &[u64], position: usize, width: usize) -> u64 {
     (low | high) & ((1u64 << width) - 1)
 }
 
-/// A public odd modulus greater than 1, prepared for exponentiation: use
-/// it when several powers are taken modulo the same number, as the two of
-/// a Diffie-Hellman exchange are. The modulus and everything in this value
-/// are public.
+/// An odd modulus greater than 1, prepared for exponentiation: use it when
+/// several powers are taken modulo the same number, as the two of a
+/// Diffie-Hellman exchange are. The modulus is public, or a secret prime
+/// of an RSA key (see the module's documentation for what its set-up
+/// reveals); what this value holds is wiped on drop.
 pub struct Modulus {
     montgomery: Montgomery,
     /// The length of the modulus as given, leading zero bytes included:
@@ -645,8 +700,8 @@ impl std::fmt::Debug for Modulus {
 
 impl Modulus {
     /// Prepares `modulus` (big-endian, at most [`MAX_OPERAND_BYTES`]).
-    /// Refuses one that is even or not greater than 1. Variable time in
-    /// the modulus, which is public.
+    /// Refuses one that is even or not greater than 1. The time depends on
+    /// the length of the modulus in bytes and in bits only.
     pub fn new(modulus: &[u8]) -> Result<Self> {
         check_len(modulus.len(), "the modulus is longer than 2048 bytes")?;
         Ok(Self {
@@ -703,6 +758,149 @@ impl Modulus {
         let mut out = vec![0u8; self.len];
         store_be(&mut out, &plain);
         out
+    }
+
+    /// `value mod n` as plain limbs (not Montgomery form). The value is
+    /// secret and may be longer than the modulus; `t` is scratch of `2k`
+    /// limbs.
+    fn reduced_limbs(&self, value: &[u8], t: &mut [u64]) -> Zeroizing<Vec<u64>> {
+        let k = self.montgomery.limbs();
+        let form = self.montgomery_form(value, t);
+        if let Some((low, high)) = t.split_at_mut_checked(k) {
+            low.copy_from_slice(&form);
+            high.fill(0);
+        }
+        let mut plain = Zeroizing::new(vec![0u64; k]);
+        self.montgomery.redc(t, &mut plain);
+        plain
+    }
+
+    /// `value mod n`, big-endian, as long as the modulus was given. The
+    /// value is secret and may be longer than the modulus (at most
+    /// [`MAX_OPERAND_BYTES`]); the time depends on its length only.
+    pub fn reduce(&self, value: &[u8]) -> Result<Vec<u8>> {
+        check_len(value.len(), "the value is longer than 2048 bytes")?;
+        let mut t = Zeroizing::new(vec![0u64; 2 * self.montgomery.limbs()]);
+        let plain = self.reduced_limbs(value, &mut t);
+        let mut out = vec![0u8; self.len];
+        store_be(&mut out, &plain);
+        Ok(out)
+    }
+
+    /// The two operands of [`Self::mul`], [`Self::add`] and [`Self::sub`]
+    /// in Montgomery form, and scratch of `2k` limbs.
+    fn operands(&self, a: &[u8], b: &[u8]) -> Result<[Zeroizing<Vec<u64>>; 3]> {
+        check_len(a.len(), "an operand is longer than 2048 bytes")?;
+        check_len(b.len(), "an operand is longer than 2048 bytes")?;
+        let mut t = Zeroizing::new(vec![0u64; 2 * self.montgomery.limbs()]);
+        let x = self.montgomery_form(a, &mut t);
+        let y = self.montgomery_form(b, &mut t);
+        Ok([x, y, t])
+    }
+
+    /// `a * b mod n`, big-endian, as long as the modulus was given. **Both
+    /// factors and the product are secret**; the time depends on their
+    /// lengths only. Each may be larger or longer than the modulus (at
+    /// most [`MAX_OPERAND_BYTES`]).
+    pub fn mul(&self, a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
+        let [x, y, mut t] = self.operands(a, b)?;
+        let mut product = Zeroizing::new(vec![0u64; self.montgomery.limbs()]);
+        self.montgomery.mul(&mut product, &x, &y, &mut t);
+        Ok(self.plain_bytes(&product, &mut t))
+    }
+
+    /// `a + b mod n`; otherwise as [`Self::mul`].
+    pub fn add(&self, a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
+        let [mut x, y, mut t] = self.operands(a, b)?;
+        let m = &self.montgomery;
+        // Both are below n, so the sum is below 2n: one subtraction of n,
+        // kept when the addition carried out or it does not borrow.
+        let mut carry = 0;
+        for (limb, other) in x.iter_mut().zip(y.iter()) {
+            (*limb, carry) = add_carry(*limb, *other, carry);
+        }
+        let mut diff = Zeroizing::new(vec![0u64; m.limbs()]);
+        let borrow = sub_into(&mut diff, &x, &m.n);
+        select_into(&mut x, &diff, choice(carry | (borrow ^ 1)));
+        Ok(self.plain_bytes(&x, &mut t))
+    }
+
+    /// `a - b mod n`; otherwise as [`Self::mul`].
+    pub fn sub(&self, a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
+        let [x, y, mut t] = self.operands(a, b)?;
+        let m = &self.montgomery;
+        let mut diff = Zeroizing::new(vec![0u64; m.limbs()]);
+        let borrow = sub_into(&mut diff, &x, &y);
+        // Negative by less than n: add n back under a mask.
+        add_masked(&mut diff, &m.n, borrow.wrapping_neg());
+        Ok(self.plain_bytes(&diff, &mut t))
+    }
+
+    /// The inverse of `value` modulo `n`: the `x` below `n` with `value *
+    /// x = 1 (mod n)`, big-endian, as long as the modulus was given; or
+    /// `None` when there is none (`value` and `n` have a common factor;
+    /// zero has none). **The value and the result are secret**: the time
+    /// depends on the length of the value and on the modulus only. That an
+    /// inverse exists is revealed.
+    ///
+    /// Method: the binary extended Euclidean algorithm with a fixed number
+    /// of rounds, `2 * 64k`. It keeps `a = u * value` and `b = v * value`
+    /// (mod `n`), with `b` odd, from `a = value, u = 1, b = n, v = 0`. A
+    /// round makes `a` even (where it is odd: the smaller of the two goes
+    /// to `b`, and `b` is subtracted from `a`, `v` from `u`), then halves
+    /// `a` and `u`. The bits of `a` and `b` together shrink by at least
+    /// one per round while `a` is not zero, so after `2 * 64k` rounds `a`
+    /// is zero, `b` is the greatest common divisor and, where that is 1,
+    /// `v` is the inverse. Every round does all of its steps and selects
+    /// with masks. Cost: `2 * 64k` rounds of some ten passes over `k`
+    /// limbs, far below one exponentiation.
+    pub fn invert(&self, value: &[u8]) -> Result<Option<Vec<u8>>> {
+        check_len(value.len(), "the value is longer than 2048 bytes")?;
+        let m = &self.montgomery;
+        let k = m.limbs();
+        // Secret from here on: everything but n.
+        let mut t = Zeroizing::new(vec![0u64; 2 * k]);
+        let mut a = self.reduced_limbs(value, &mut t);
+        let mut b = Zeroizing::new(m.n.clone());
+        let mut u = Zeroizing::new(vec![0u64; k]);
+        if let Some(lowest) = u.first_mut() {
+            *lowest = 1;
+        }
+        let mut v = Zeroizing::new(vec![0u64; k]);
+        let mut diff = Zeroizing::new(vec![0u64; k]);
+        for _ in 0..2 * 64 * k {
+            let odd = a.first().copied().unwrap_or(0) & 1;
+            // a < b where a - b borrows.
+            let smaller = sub_into(&mut diff, &a, &b);
+            let swap = choice(odd & smaller);
+            swap_where(&mut a, &mut b, swap);
+            swap_where(&mut u, &mut v, swap);
+            // Where a is odd: a -= b (now a >= b, both odd: the
+            // difference is even) and u -= v mod n.
+            let odd = choice(odd);
+            sub_into(&mut diff, &a, &b);
+            select_into(&mut a, &diff, odd);
+            let borrow = sub_into(&mut diff, &u, &v);
+            add_masked(&mut diff, &m.n, borrow.wrapping_neg());
+            select_into(&mut u, &diff, odd);
+            // a /= 2, and u /= 2 mod n: an odd u becomes even by adding
+            // n, and the sum's carry is the top bit after the shift.
+            shift_right_one(&mut a, 0);
+            let low = u.first().copied().unwrap_or(0) & 1;
+            let carry = add_masked(&mut u, &m.n, low.wrapping_neg());
+            shift_right_one(&mut u, carry);
+        }
+        let mut above = 0;
+        for limb in b.iter().skip(1) {
+            above |= *limb;
+        }
+        let is_one = b.first().copied().unwrap_or(0).ct_eq(&1) & above.ct_eq(&0);
+        if !bool::from(is_one) {
+            return Ok(None);
+        }
+        let mut out = vec![0u8; self.len];
+        store_be(&mut out, &v);
+        Ok(Some(out))
     }
 
     /// `base ^ exponent mod n`, big-endian, as long as the modulus was

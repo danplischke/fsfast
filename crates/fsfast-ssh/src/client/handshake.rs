@@ -236,7 +236,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         config: Config,
         verifier: &mut V,
     ) -> ClientResult<Self> {
-        let transport = Transport::new(config.transport.clone(), now())?;
+        let mut transport_config = config.transport.clone();
+        // One switch for both directions. A caller that set the
+        // transport's own flag has arranged its host key list itself.
+        if config.allow_ssh_rsa_sha1 && !transport_config.allow_ssh_rsa_sha1 {
+            transport_config.enable_ssh_rsa_sha1();
+        }
+        let transport = Transport::new(transport_config, now())?;
         let mut handshake = Handshake { stream, transport };
         while let Step::HostKey { key, algorithm } = handshake.next().await? {
             match verifier.verify(&key, algorithm).await {
@@ -262,6 +268,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         })?;
         // Every cipher of the transport encrypts: a password may be sent.
         let mut auth = Authenticator::new(&config.user, session_id, true)?;
+        auth.set_allow_ssh_rsa_sha1(config.allow_ssh_rsa_sha1);
         if let Some(list) = transport.server_sig_algs() {
             auth.set_server_sig_algs(list.join(",").as_bytes())?;
         }
@@ -324,6 +331,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         disabled: &[String],
     ) -> Result<&'static str, AlgorithmRefusal> {
         self.auth.signature_algorithm(key, disabled)
+    }
+
+    /// The signature algorithms a key of this type would be sent with,
+    /// in order: one, or with [`Config::allow_ssh_rsa_sha1`] possibly
+    /// `ssh-rsa` after or instead of it (see
+    /// [`auth::signature_algorithm_candidates`]).
+    pub fn signature_algorithms(
+        &self,
+        key: crate::keys::KeyAlgorithm,
+        disabled: &[String],
+    ) -> Result<Vec<&'static str>, AlgorithmRefusal> {
+        self.auth.signature_algorithms(key, disabled)
     }
 
     /// Ends the connection with `SSH_MSG_DISCONNECT` (reason "by
@@ -532,6 +551,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
     /// [`ClientErrorKind::Usage`]: check [`Self::allows`]. The signature
     /// algorithm follows the server's `server-sig-algs` and `disabled`
     /// (names of signature algorithms that must not be used).
+    ///
+    /// With [`Config::allow_ssh_rsa_sha1`] an RSA key that a server
+    /// without `server-sig-algs` rejected under `rsa-sha2` is sent once
+    /// more, signed as `ssh-rsa`; the outcome is that of the last
+    /// request.
     pub async fn authenticate_publickey(
         &mut self,
         key: &PrivateKey,
@@ -540,18 +564,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         if let Some(done) = self.probe().await? {
             return Ok(done);
         }
-        let algorithm = match self.auth.signature_algorithm(key.algorithm(), disabled) {
-            Ok(algorithm) => algorithm,
+        let algorithms = match self.auth.signature_algorithms(key.algorithm(), disabled) {
+            Ok(algorithms) => algorithms,
             Err(refusal) => return Ok(AuthOutcome::NotOffered(refusal)),
         };
-        let request = self
-            .auth
-            .signature_request(algorithm, key.public_key().blob())?;
-        let signature = request.sign_with(key)?;
-        let payload = self.auth.request_publickey(&request, &signature)?;
-        self.send(&payload).await?;
-        let step = self.verdict(None).await?;
-        Self::outcome(step)
+        let mut outcome = AuthOutcome::Failure {
+            partial_success: false,
+        };
+        for algorithm in algorithms {
+            let request = self
+                .auth
+                .signature_request(algorithm, key.public_key().blob())?;
+            let signature = request.sign_with(key)?;
+            let payload = self.auth.request_publickey(&request, &signature)?;
+            self.send(&payload).await?;
+            let step = self.verdict(None).await?;
+            outcome = Self::outcome(step)?;
+            if !self.retry_with_next_algorithm(&outcome) {
+                break;
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Whether a key that was just refused may be sent again under its
+    /// next signature algorithm: the server said plainly no and still
+    /// takes public keys.
+    fn retry_with_next_algorithm(&self, outcome: &AuthOutcome) -> bool {
+        matches!(
+            outcome,
+            AuthOutcome::Failure {
+                partial_success: false
+            }
+        ) && self.auth.allows(auth::METHOD_PUBLICKEY)
     }
 
     /// Public key authentication with a key held by an agent: the server
@@ -567,16 +612,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         if let Some(done) = self.probe().await? {
             return Ok(done);
         }
-        let algorithm = match self.auth.signature_algorithm(key.algorithm(), disabled) {
-            Ok(algorithm) => algorithm,
+        let algorithms = match self.auth.signature_algorithms(key.algorithm(), disabled) {
+            Ok(algorithms) => algorithms,
             Err(refusal) => return Ok(AuthOutcome::NotOffered(refusal)),
         };
-        let query = self.auth.query_publickey(algorithm, key.blob())?;
-        self.send(&query).await?;
-        match self.verdict(None).await? {
-            AuthStep::PublicKeyOk => {}
-            other => return Self::outcome(other),
+        // The first algorithm the server would take; the agent is asked
+        // only then. More than one only with `allow_ssh_rsa_sha1`.
+        let mut accepted = None;
+        let mut refused = AuthOutcome::Failure {
+            partial_success: false,
+        };
+        for algorithm in algorithms {
+            let query = self.auth.query_publickey(algorithm, key.blob())?;
+            self.send(&query).await?;
+            match self.verdict(None).await? {
+                AuthStep::PublicKeyOk => {
+                    accepted = Some(algorithm);
+                    break;
+                }
+                other => refused = Self::outcome(other)?,
+            }
+            if !self.retry_with_next_algorithm(&refused) {
+                break;
+            }
         }
+        let Some(algorithm) = accepted else {
+            return Ok(refused);
+        };
         let request = self.auth.signature_request(algorithm, key.blob())?;
         let signature = match agent
             .sign(key.blob(), request.data(), request.agent_flags())

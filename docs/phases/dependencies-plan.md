@@ -184,12 +184,22 @@ reference, pinned by its test.
 **D12. The bcrypt rounds limit for key files stays 1,024.** The cost of a
 hostile key file (8 to 9 s with a passphrase) is accepted.
 
-**D13. `ssh-rsa` signatures (SHA-1) are supported behind an option, off
-by default.** Not built yet. It needs RSA PKCS#1 v1.5 signing with SHA-1
-that aws-lc-rs does not offer: on our own `bignum`, with blinding and
-checked against OpenSSL, or by another route found in the kept crates.
-The design and its rows (RFC 8017 section 8.2, RFC 4253 section 6.6, RFC
-8332) come before the code.
+**D13. `ssh-rsa` (SHA-1) is supported behind one option, off by default,
+in both directions**: signing with an RSA user key and accepting an
+`ssh-rsa` host key signature (the second added by the owner the same day,
+after the security review). **Built on 2026-12-22**: option
+`allow_ssh_rsa_sha1` in `fsfast-ssh` and as an `fsfast-sftp` storage
+option (an fsfast extension: paramiko has none and offers `ssh-rsa` by
+default). aws-lc-rs 1.19 has no SHA-1 signing and no raw RSA operation,
+so the signature is ours (`keys/rsa_sha1.rs`): EMSA-PKCS1-v1_5, CRT on
+`bignum` with base blinding, and a check with the public exponent before
+a byte is released; equal byte for byte to `openssl dgst -sha1 -sign` for
+2,048, 3,072 and 4,096 bits. `ssh-rsa` is sent only when the server lists
+it and neither `rsa-sha2` name, or as a second attempt after `rsa-sha2`
+was rejected. 2.2 to 3.0 times slower than aws-lc's `rsa-sha2-256`
+(1.48 ms at 2,048 bits, M1 Max, median of 51). Constant time is argued,
+not measured; the bit length of a secret prime is revealed. `ssh_config`
+`+ssh-rsa` lines are not mapped to the option.
 
 **D14. One audited `unsafe` module in `fsfast-deflate` for hardware
 checksums** (Adler-32 and CRC-32 with SIMD): runtime feature detection, a
@@ -805,8 +815,8 @@ with `PublicKey::from_blob` instead of russh's parser. What behaves
 differently from the russh-based client (also in the crate's
 documentation):
 
-- `ssh-rsa` signatures (SHA-1) are never made: aws-lc-rs cannot sign
-  them. A server that accepts only `ssh-rsa` for an RSA key is refused.
+- `ssh-rsa` (SHA-1) is neither signed nor accepted as a host key
+  signature unless `allow_ssh_rsa_sha1` is set (D13).
 - Refused key files: PuTTY `.ppk`, triple-DES encrypted keys, DSA, and
   more than 1,024 bcrypt rounds.
 - The negotiated MAC is reported as `none` for an AEAD cipher; russh
@@ -914,5 +924,5 @@ Two things the fuzzing agent saw and no target asserts, both open:
   added, two stale russh edges removed); `deps check` passes.
 - The SSH compressor ends a packet with a sync flush; a partial flush, as
   OpenSSH sends, would save 2 to 3 bytes per packet.
-- Ruled on by the owner on 2026-12-22 (D11 to D14); `ssh-rsa` behind an
-  option and the hardware checksum module are still to be built.
+- Ruled on by the owner on 2026-12-22 (D11 to D14); both `ssh-rsa`
+  behind an option and the hardware checksum module were built that day.

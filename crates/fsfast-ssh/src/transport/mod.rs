@@ -113,7 +113,7 @@ pub use ident::{
 };
 pub use negotiate::{
     Compression, DEFAULT_HOST_KEY_ALGORITHMS, EXT_INFO_C, EXT_INFO_S, KEX_STRICT_C, KEX_STRICT_S,
-    MAX_ALGORITHM_NAME_LEN,
+    MAX_ALGORITHM_NAME_LEN, SSH_RSA_SHA1,
 };
 
 use codec::{HEADER_LEN, MAX_TRAILER_LEN, Opened, Opener, Sealer};
@@ -240,7 +240,18 @@ pub struct Config {
     /// Host key algorithms: the signature algorithms accepted on the
     /// exchange hash ([`verify::SIGNATURE_ALGORITHMS`]). A caller that
     /// knows the host's key from `known_hosts` puts its algorithms first.
+    /// `ssh-rsa` may be listed only with
+    /// [`allow_ssh_rsa_sha1`](Self::allow_ssh_rsa_sha1).
     pub host_key: Vec<String>,
+    /// Whether `host_key` may name `ssh-rsa` ([`SSH_RSA_SHA1`]): host key
+    /// signatures made with **SHA-1**, which is weak (chosen-prefix
+    /// collisions have been computed; OpenSSH refuses the algorithm by
+    /// default since 8.8). Off by default, and then a list that names it
+    /// is [`TransportErrorKind::InvalidConfig`], and a server that has
+    /// nothing else fails the key exchange with an error that names this
+    /// option. Setting it does not add the name:
+    /// [`Config::enable_ssh_rsa_sha1`] does both.
+    pub allow_ssh_rsa_sha1: bool,
     /// Ciphers ([`Cipher::name`]), for both directions.
     pub ciphers: Vec<String>,
     /// MACs ([`Mac::name`]), for both directions. Not used with an AEAD
@@ -283,6 +294,7 @@ impl Default for Config {
                 .map(|m| m.name().to_owned())
                 .collect(),
             host_key: names(&DEFAULT_HOST_KEY_ALGORITHMS),
+            allow_ssh_rsa_sha1: false,
             ciphers: Cipher::ALL.iter().map(|c| c.name().to_owned()).collect(),
             macs: Mac::ALL.iter().map(|m| m.name().to_owned()).collect(),
             compression: names(&["none"]),
@@ -298,6 +310,17 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Allows `ssh-rsa` host key signatures (RSA with SHA-1; see
+    /// [`allow_ssh_rsa_sha1`](Self::allow_ssh_rsa_sha1) for why not to)
+    /// and puts the name last in [`host_key`](Self::host_key) if it is
+    /// not there.
+    pub fn enable_ssh_rsa_sha1(&mut self) {
+        self.allow_ssh_rsa_sha1 = true;
+        if !self.host_key.iter().any(|name| name == SSH_RSA_SHA1) {
+            self.host_key.push(SSH_RSA_SHA1.to_owned());
+        }
+    }
+
     /// The compression list of a caller that asked for compression, in
     /// today's order: `zlib@openssh.com`, `zlib`, `none`.
     pub fn compressed() -> Vec<String> {
@@ -646,6 +669,7 @@ impl Transport {
         let preferences = Preferences::new(
             &config.kex,
             &config.host_key,
+            config.allow_ssh_rsa_sha1,
             &config.ciphers,
             &config.macs,
             &config.compression,
@@ -1163,6 +1187,8 @@ impl Transport {
     /// before the first key exchange is done: under strict key exchange
     /// the server would end the connection.
     pub fn send_ignore(&mut self, data: &[u8]) -> TransportResult<()> {
+        // A final error comes before any complaint about this call.
+        self.check_usable()?;
         if !self.newkeys_sent {
             return Err(usage(
                 "SSH_MSG_IGNORE before the first key exchange is done",

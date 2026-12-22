@@ -1133,3 +1133,167 @@ async fn no_flow_control_from_the_server_alone_leaves_the_window_in_force() {
     })
     .await;
 }
+
+/// One `publickey` request with a signature, taken apart: the algorithm
+/// name, and whether the signature verifies over the data RFC 4252,
+/// section 7, says is signed (the session identifier is the exchange
+/// hash the scripted server computed).
+fn signed_request(payload_rest: &[u8], user: &str, session_id: &[u8]) -> (String, bool) {
+    assert_eq!(payload_rest[0], 1, "a signature is present");
+    let (algorithm, at) = string_at(payload_rest, 1);
+    let (blob, at) = string_at(payload_rest, at);
+    let (signature, end) = string_at(payload_rest, at);
+    assert_eq!(end, payload_rest.len());
+    let mut data = Vec::new();
+    put_string(&mut data, session_id);
+    data.push(USERAUTH_REQUEST);
+    put_string(&mut data, user.as_bytes());
+    put_string(&mut data, b"ssh-connection");
+    put_string(&mut data, b"publickey");
+    data.push(1);
+    put_string(&mut data, algorithm);
+    put_string(&mut data, blob);
+    let key = fsfast_ssh::keys::PublicKey::from_blob(blob).unwrap();
+    let algorithm = String::from_utf8(algorithm.to_vec()).unwrap();
+    let ok = fsfast_ssh::keys::verify::verify(&key, &algorithm, &data, signature).is_ok();
+    (algorithm, ok)
+}
+
+fn rsa_test_key() -> fsfast_ssh::keys::PrivateKey {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/keys/openssh_rsa_2048");
+    fsfast_ssh::keys::PrivateKey::from_bytes(&std::fs::read(path).unwrap(), None).unwrap()
+}
+
+// spec: RFC8332:3.3:2 RFC8332:5.2:1
+// RFC 8332, 3.3: "If a server does not send [server-sig-algs], and a
+// client does not have prior knowledge that the server supports this
+// algorithm, clients MAY default to an "ssh-rsa" signature to avoid
+// authentication penalties" or "to one of the new algorithms". We default
+// to the new one. A server that sends no "server-sig-algs" and rejects
+// the RSA key under rsa-sha2-512 (what a server older than the SHA-2
+// names does): without `allow_ssh_rsa_sha1` that is the end, one request
+// and a failure; with it the key is sent once more, as "ssh-rsa", with a
+// signature that verifies, and never before the rsa-sha2 request. Where
+// the server listed an rsa-sha2 name, a rejection is final with the
+// option too.
+#[tokio::test]
+async fn ssh_rsa_is_sent_only_with_the_option_and_only_after_rsa_sha2_was_rejected() {
+    within(async {
+        for (allow, sig_algs) in [
+            (false, None),
+            (true, None),
+            (true, Some(&b"rsa-sha2-256,ssh-rsa"[..])),
+        ] {
+            let (stream, mut peer) = pair(1 << 16);
+            let client = tokio::spawn(async move {
+                let config = Config {
+                    allow_ssh_rsa_sha1: allow,
+                    ..Config::new("u")
+                };
+                let mut ssh = connect(stream, config).await;
+                ssh.authenticate_publickey(&rsa_test_key(), &[])
+                    .await
+                    .unwrap()
+            });
+            peer.handshake().await;
+            if let Some(list) = sig_algs {
+                peer.ext_info(b"server-sig-algs", list).await;
+            }
+            peer.accept_service().await;
+            assert_eq!(peer.auth_request().await.0, "none");
+            peer.auth_failure("publickey").await;
+            let session_id = peer.server.session_id.clone().unwrap();
+
+            let mut algorithms = Vec::new();
+            let (method, rest) = peer.auth_request().await;
+            assert_eq!(method, "publickey");
+            let (algorithm, verifies) = signed_request(&rest, "u", &session_id);
+            assert!(verifies, "{algorithm}");
+            algorithms.push(algorithm);
+            peer.auth_failure("publickey").await;
+            // What follows the rejection.
+            let outcome = if allow && sig_algs.is_none() {
+                let (method, rest) = peer.auth_request().await;
+                assert_eq!(method, "publickey");
+                let (algorithm, verifies) = signed_request(&rest, "u", &session_id);
+                assert!(verifies, "{algorithm}");
+                algorithms.push(algorithm);
+                peer.send(&[USERAUTH_SUCCESS]).await;
+                client.await.unwrap()
+            } else {
+                let outcome = client.await.unwrap();
+                // Nothing more was sent for the key.
+                while let Some(p) = peer.recv_soon().await {
+                    assert_ne!(p[0], USERAUTH_REQUEST, "{p:?}");
+                }
+                outcome
+            };
+            match (allow, sig_algs) {
+                (false, _) => {
+                    assert_eq!(algorithms, ["rsa-sha2-512"]);
+                    assert_eq!(
+                        outcome,
+                        AuthOutcome::Failure {
+                            partial_success: false
+                        }
+                    );
+                }
+                (true, None) => {
+                    assert_eq!(algorithms, ["rsa-sha2-512", "ssh-rsa"]);
+                    assert_eq!(outcome, AuthOutcome::Success);
+                }
+                (true, Some(_)) => {
+                    assert_eq!(algorithms, ["rsa-sha2-256"]);
+                    assert_eq!(
+                        outcome,
+                        AuthOutcome::Failure {
+                            partial_success: false
+                        }
+                    );
+                }
+            }
+        }
+    })
+    .await;
+}
+
+// spec: RFC8332:5.2:1
+// The client's one switch reaches the transport: without it our
+// SSH_MSG_KEXINIT does not name "ssh-rsa" among the host key algorithms,
+// with it the name is the last of the list.
+#[tokio::test]
+async fn the_clients_option_offers_ssh_rsa_host_keys_last() {
+    within(async {
+        for allow in [false, true] {
+            let (stream, mut peer) = pair(1 << 16);
+            let client = tokio::spawn(async move {
+                let config = Config {
+                    allow_ssh_rsa_sha1: allow,
+                    ..Config::new("u")
+                };
+                let mut accept = |_: &[u8], _: &str| Ok(());
+                Client::connect(stream, config, &mut accept)
+                    .await
+                    .map(|_| ())
+            });
+            let mut hello = peer.server.identification.clone();
+            hello.extend_from_slice(b"\r\n");
+            peer.io.write_all(&hello).await.unwrap();
+            let kexinit = peer.expect(KEXINIT).await;
+            // 16 bytes of cookie, then the name-lists; the second is the
+            // server host key algorithms.
+            let (_, at) = string_at(&kexinit, 17);
+            let (host_keys, _) = string_at(&kexinit, at);
+            let host_keys: Vec<&str> = std::str::from_utf8(host_keys).unwrap().split(',').collect();
+            assert_eq!(host_keys.contains(&"ssh-rsa"), allow, "{host_keys:?}");
+            if allow {
+                assert_eq!(host_keys.last(), Some(&"ssh-rsa"));
+                assert_eq!(host_keys.iter().filter(|n| **n == "ssh-rsa").count(), 1);
+            }
+            drop(peer);
+            assert!(client.await.unwrap().is_err());
+        }
+    })
+    .await;
+}

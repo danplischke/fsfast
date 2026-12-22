@@ -58,18 +58,24 @@ impl Compression {
     }
 }
 
-/// The host key algorithms offered by default, in order: russh 0.65.4's
-/// default, which today's `fsfast-sftp` uses. `ssh-rsa` (RSA with SHA-1)
-/// is last and is only ever verified.
-pub const DEFAULT_HOST_KEY_ALGORITHMS: [&str; 7] = [
+/// The host key algorithms offered by default, in order. `ssh-rsa` (RSA
+/// with SHA-1, [`SSH_RSA_SHA1`]) is not among them: OpenSSH has refused it
+/// by default since 8.8, and it is offered only where
+/// [`Config::allow_ssh_rsa_sha1`](super::Config::allow_ssh_rsa_sha1) says
+/// so.
+pub const DEFAULT_HOST_KEY_ALGORITHMS: [&str; 6] = [
     "ssh-ed25519",
     "ecdsa-sha2-nistp256",
     "ecdsa-sha2-nistp384",
     "ecdsa-sha2-nistp521",
     "rsa-sha2-512",
     "rsa-sha2-256",
-    "ssh-rsa",
 ];
+
+/// `ssh-rsa`: the RSA signature algorithm with **SHA-1** (RFC 4253,
+/// section 6.6), as a host key algorithm and as a user authentication
+/// algorithm. Weak; off unless `allow_ssh_rsa_sha1` is set.
+pub const SSH_RSA_SHA1: &str = "ssh-rsa";
 
 /// Our preference lists as algorithms, checked.
 #[derive(Debug, Clone)]
@@ -114,10 +120,17 @@ impl Preferences {
     pub fn new(
         kex: &[String],
         host_key: &[String],
+        allow_ssh_rsa_sha1: bool,
         ciphers: &[String],
         macs: &[String],
         compression: &[String],
     ) -> TransportResult<Self> {
+        if !allow_ssh_rsa_sha1 && host_key.iter().any(|name| name == SSH_RSA_SHA1) {
+            return Err(TransportError::new(
+                TransportErrorKind::InvalidConfig,
+                "host key algorithm \"ssh-rsa\" (RSA with SHA-1) is listed, but allow_ssh_rsa_sha1 is off",
+            ));
+        }
         Ok(Self {
             kex: parse_list("key exchange", kex, Method::from_name)?,
             host_key: parse_list("host key", host_key, |name| {
@@ -370,7 +383,21 @@ pub(crate) fn negotiate(
     // common host key algorithm. No method needs an encryption-capable
     // key.
     let kex = first_common("key exchange", &preferences.kex, Method::name, server.kex)?;
-    let host_key = first_common("host key", &preferences.host_key, |n| n, server.host_key)?;
+    let host_key = first_common("host key", &preferences.host_key, |n| n, server.host_key)
+        .map_err(|e| {
+            // The one algorithm we have and do not offer: say how to.
+            if server.host_key.contains(SSH_RSA_SHA1)
+                && !preferences.host_key.contains(&SSH_RSA_SHA1)
+            {
+                kex_failed(format!(
+                    "{}; the server's ssh-rsa host key signatures (RSA with SHA-1, weak) are \
+                     accepted only with the option allow_ssh_rsa_sha1",
+                    e.message()
+                ))
+            } else {
+                e
+            }
+        })?;
     let cipher_c2s = first_common(
         "client-to-server encryption",
         &preferences.ciphers,

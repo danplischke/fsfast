@@ -77,6 +77,9 @@ pub struct Target {
     pub keepalive: Option<Duration>,
     /// paramiko `disabled_algorithms`.
     pub disabled: Vec<(String, Vec<String>)>,
+    /// fsfast `allow_ssh_rsa_sha1`: `ssh-rsa` (RSA with SHA-1) for user
+    /// keys and the host key.
+    pub allow_ssh_rsa_sha1: bool,
 }
 
 impl Target {
@@ -246,6 +249,7 @@ impl Target {
             compress: cfg.compress || hc.compression.unwrap_or(false),
             keepalive: cfg.keepalive_interval.or(hc.server_alive_interval),
             disabled: cfg.disabled_algorithms.clone(),
+            allow_ssh_rsa_sha1: cfg.allow_ssh_rsa_sha1,
         })
     }
 
@@ -276,10 +280,17 @@ impl Target {
         // so we negotiate a key that known_hosts can vouch for (as OpenSSH
         // does); RSA entries cover every rsa-sha2 signature variant.
         let key_type = |name: &str| fsfast_ssh::keys::verify::key_algorithm_of(name);
-        let (known, unknown): (Vec<String>, Vec<String>) = d
-            .host_key
-            .iter()
-            .cloned()
+        // `allow_ssh_rsa_sha1`: `ssh-rsa` host key signatures (SHA-1) are
+        // offered too, behind the rsa-sha2 names and, like every name,
+        // unless `disabled_algorithms["keys"]` has it. The list is ours,
+        // so the transport's own flag is set (the client then leaves the
+        // list as it is).
+        let mut offered = d.host_key.clone();
+        if self.allow_ssh_rsa_sha1 {
+            offered.push(transport::SSH_RSA_SHA1.to_owned());
+        }
+        let (known, unknown): (Vec<String>, Vec<String>) = offered
+            .into_iter()
             .partition(|a| key_type(a).is_some_and(|t| known_algorithms.contains(&t)));
         let host_key = known.into_iter().chain(unknown).collect();
         let compression = if self.compress {
@@ -293,6 +304,7 @@ impl Target {
                 .to_owned(),
             kex: keep("kex", d.kex),
             host_key: keep("keys", host_key),
+            allow_ssh_rsa_sha1: self.allow_ssh_rsa_sha1,
             ciphers: keep(
                 "ciphers",
                 CIPHERS.iter().map(|c| c.name().to_owned()).collect(),
@@ -545,6 +557,7 @@ impl SshConnection {
         config.channel.initial_window = CHANNEL_WINDOW;
         config.channel.max_packet = MAX_PACKET;
         config.keepalive_interval = t.keepalive;
+        config.allow_ssh_rsa_sha1 = t.allow_ssh_rsa_sha1;
 
         let addr = (t.connect_host.as_str(), t.port);
         let tcp = within(t.connect_timeout, &format!("connecting to {desc}"), async {
@@ -739,6 +752,59 @@ mod tests {
         cfg.username = Some("u".into());
         cfg.ssh_config = SshConfigSource::Files(vec![cfgf]);
         Target::resolve(&cfg).unwrap()
+    }
+
+    // spec: none
+    // `allow_ssh_rsa_sha1` (fsfast's own option): the host key algorithms
+    // we offer name "ssh-rsa" only with it, behind the rsa-sha2 names
+    // also when known_hosts has an RSA key for the host, and never when
+    // `disabled_algorithms["keys"]` names it. Every such configuration is
+    // one the transport accepts.
+    #[test]
+    fn ssh_rsa_host_keys_are_offered_only_with_the_option() {
+        let target = |allow: bool, disabled: &[&str]| {
+            let mut cfg = SftpConfig::new("example.test");
+            cfg.username = Some("u".into());
+            cfg.ssh_config = SshConfigSource::Disabled;
+            cfg.allow_ssh_rsa_sha1 = allow;
+            cfg.disabled_algorithms = vec![(
+                "keys".to_owned(),
+                disabled.iter().map(|n| (*n).to_owned()).collect(),
+            )];
+            Target::resolve(&cfg).unwrap()
+        };
+        let usable = |c: &transport::Config| {
+            fsfast_ssh::transport::Transport::new(c.clone(), std::time::Instant::now()).is_ok()
+        };
+        let default = transport::Config::default().host_key;
+        assert!(!default.iter().any(|n| n == "ssh-rsa"));
+
+        let off = target(false, &[]).transport_config(&[]);
+        assert_eq!(off.host_key, default);
+        assert!(!off.allow_ssh_rsa_sha1);
+        assert!(usable(&off));
+        let off = target(false, &[]).transport_config(&[KeyAlgorithm::Rsa]);
+        assert!(!off.host_key.iter().any(|n| n == "ssh-rsa"));
+        assert!(usable(&off));
+
+        let on = target(true, &[]).transport_config(&[]);
+        assert!(on.allow_ssh_rsa_sha1);
+        assert_eq!(on.host_key.last().map(String::as_str), Some("ssh-rsa"));
+        assert_eq!(on.host_key[..default.len()], default[..]);
+        assert!(usable(&on));
+        // A known RSA key brings the RSA names to the front, SHA-1 last
+        // of them.
+        let on = target(true, &[]).transport_config(&[KeyAlgorithm::Rsa]);
+        assert_eq!(
+            on.host_key[..3],
+            ["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"]
+        );
+        assert_eq!(on.host_key.len(), default.len() + 1);
+        assert!(usable(&on));
+
+        let on = target(true, &["ssh-rsa"]).transport_config(&[KeyAlgorithm::Rsa]);
+        assert!(!on.host_key.iter().any(|n| n == "ssh-rsa"));
+        assert!(usable(&on));
     }
 
     #[test]

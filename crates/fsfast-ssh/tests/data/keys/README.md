@@ -34,6 +34,8 @@ adjusted.
 | `message.txt` | `printf` | the signed message |
 | `<key>.sshsig` | `ssh-keygen -Y sign -n fsfast-test message.txt` | the signature file (OpenSSH PROTOCOL.sshsig) without its armour |
 | `pem_rsa_2048.rsa-sha2-256.sig`, `.rsa-sha2-512.sig` | `openssl dgst -sha256 -sign`, `-sha512` | bare RSASSA-PKCS1-v1_5 signatures of `message.txt` |
+| `pem_rsa_2048.ssh-rsa.sig`, `openssh_rsa_<2048,3072,4096>.ssh-rsa.sig` | `openssl dgst -sha1 -sign` (the OpenSSH keys rewritten as PKCS#1 with `ssh-keygen -p -m PEM` on a copy) | bare RSASSA-PKCS1-v1_5 signatures of `message.txt` with SHA-1: what `ssh-rsa` signs |
+| `message_leading_zero.txt`, `pem_rsa_2048.ssh-rsa.leading-zero.sig` | a search loop over `openssl dgst -sha1 -sign` | a message whose SHA-1 signature begins with a zero byte, and that signature |
 | `openssl_pkcs8_ed25519.ed25519.sig` | `openssl pkeyutl -sign -rawin` | bare Ed25519 signature of `message.txt` |
 | `ecparams_<curve>.der` | `openssl ecparam -name <curve> -param_enc explicit -outform DER` | the explicit parameters of the three curves |
 

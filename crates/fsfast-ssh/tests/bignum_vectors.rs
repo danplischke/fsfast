@@ -1,8 +1,9 @@
 //! `bignum` against Python's integers.
 //!
-//! The vectors of `data/bignum_modexp.txt` and `data/bignum_reduce.txt` were
-//! written by `data/bignum_vectors.py` (Python 3.15.3, `pow(b, e, m)` and
-//! `%`, fixed seed). No specification defines these functions, so the tests
+//! The vectors of `data/bignum_modexp.txt`, `data/bignum_reduce.txt` and
+//! `data/bignum_arith.txt` were written by `data/bignum_vectors.py` (Python
+//! 3.15.3, `pow(b, e, m)`, `pow(a, -1, m)`, `*`, `+`, `-` and `%`, fixed
+//! seeds). No specification defines these functions, so the tests
 //! are tagged `spec: none`; the expectation is integer arithmetic as an
 //! independent implementation computes it.
 
@@ -13,7 +14,7 @@
 
 use fsfast_ssh::ErrorKind;
 use fsfast_ssh::bignum::{
-    MAX_OPERAND_BYTES, ct_in_open_interval, ct_less_than, mod_exp, reduce_mod_minus_one,
+    MAX_OPERAND_BYTES, Modulus, ct_in_open_interval, ct_less_than, mod_exp, reduce_mod_minus_one,
 };
 
 fn unhex(field: &str) -> Vec<u8> {
@@ -258,4 +259,77 @@ fn ct_in_open_interval_is_the_definition() {
     for x in [&[][..], &[0], &[1], &m_minus_1, &m, &m_plus_1] {
         assert!(!bool::from(ct_in_open_interval(x, &m)));
     }
+}
+
+// spec: none
+// Python's a * b % m, (a + b) % m, (a - b) % m, a % m and pow(a, -1, m)
+// (or its ValueError where a and m share a factor): moduli from one byte to
+// 4096 bits and the 16384-bit limit, operands 0, 1, m-1, m, m+1, longer
+// than m, empty and with leading zero bytes. These are the steps of an RSA
+// signature with the Chinese remainder theorem and blinding
+// (keys::rsa_sha1).
+#[test]
+fn modular_arithmetic_and_inverse_match_python() {
+    let mut count = 0;
+    let mut without_inverse = 0;
+    for row in rows(include_str!("data/bignum_arith.txt")) {
+        let [label, a, b, m, product, sum, difference, reduced, inverse] = row[..] else {
+            panic!("malformed vector line");
+        };
+        let (a, b, m) = (unhex(a), unhex(b), unhex(m));
+        let modulus = Modulus::new(&m).unwrap();
+        assert_eq!(modulus.mul(&a, &b).unwrap(), unhex(product), "{label}: mul");
+        assert_eq!(modulus.mul(&b, &a).unwrap(), unhex(product), "{label}: mul");
+        assert_eq!(modulus.add(&a, &b).unwrap(), unhex(sum), "{label}: add");
+        assert_eq!(
+            modulus.sub(&a, &b).unwrap(),
+            unhex(difference),
+            "{label}: sub"
+        );
+        assert_eq!(
+            modulus.reduce(&a).unwrap(),
+            unhex(reduced),
+            "{label}: reduce"
+        );
+        let got = modulus.invert(&a).unwrap();
+        if inverse == "none" {
+            assert_eq!(got, None, "{label}: no inverse");
+            without_inverse += 1;
+        } else {
+            assert_eq!(got, Some(unhex(inverse)), "{label}: inverse");
+        }
+        count += 1;
+    }
+    assert_eq!(count, 1002);
+    assert!(without_inverse > 300, "{without_inverse}");
+}
+
+// spec: none
+// Our own limit: an operand of more than MAX_OPERAND_BYTES is InvalidInput
+// for each of the new functions, and one of exactly that length is taken.
+#[test]
+fn modular_arithmetic_refuses_operands_beyond_the_limit() {
+    let modulus = Modulus::new(&[0xff; 32]).unwrap();
+    let at = vec![1u8; MAX_OPERAND_BYTES];
+    let over = vec![1u8; MAX_OPERAND_BYTES + 1];
+    assert!(modulus.mul(&at, &at).is_ok());
+    assert!(modulus.add(&at, &at).is_ok());
+    assert!(modulus.sub(&at, &at).is_ok());
+    assert!(modulus.reduce(&at).is_ok());
+    assert!(modulus.invert(&at).is_ok());
+    for result in [
+        modulus.mul(&over, &at),
+        modulus.mul(&at, &over),
+        modulus.add(&over, &at),
+        modulus.add(&at, &over),
+        modulus.sub(&over, &at),
+        modulus.sub(&at, &over),
+        modulus.reduce(&over),
+    ] {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+    assert_eq!(
+        modulus.invert(&over).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
 }

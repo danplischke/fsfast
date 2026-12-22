@@ -127,7 +127,10 @@ fn every_cipher_and_mac_carries_packets_both_ways_against_openssh() {
 // RFC 4253, 6.6 and 8: for every host key type and every signature
 // algorithm of it, the signature OpenSSH makes on the exchange hash
 // verifies, and the key blob reported to the caller is the server's host
-// key as ssh-keygen wrote it.
+// key as ssh-keygen wrote it. `ssh-rsa` (SHA-1) with
+// `allow_ssh_rsa_sha1`, without which the name cannot be configured
+// (tests/transport_handshake.rs,
+// ssh_rsa_host_key_signatures_are_off_unless_allowed).
 #[test]
 fn every_host_key_algorithm_verifies_against_openssh() {
     let cases: [(&str, Option<u32>, &[&str]); 5] = [
@@ -153,6 +156,8 @@ fn every_host_key_algorithm_verifies_against_openssh() {
         for algorithm in algorithms {
             let mut conn = sshd.connect(Config {
                 host_key: names(&[algorithm]),
+                // `ssh-rsa` (SHA-1) is accepted only with the option.
+                allow_ssh_rsa_sha1: *algorithm == "ssh-rsa",
                 ..Config::default()
             });
             conn.handshake()

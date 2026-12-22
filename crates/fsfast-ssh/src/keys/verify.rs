@@ -18,8 +18,11 @@ use crate::wire::Reader;
 use crate::{Error, ErrorKind, Result};
 
 /// The signature algorithm names [`verify`] takes, in no particular order.
-/// `ssh-rsa` is RSA with SHA-1 (RFC 4253, section 6.6): verified for
-/// servers that have nothing better, never produced.
+/// `ssh-rsa` is RSA with SHA-1 (RFC 4253, section 6.6), which is weak.
+/// This function verifies it when asked; whether a connection asks is
+/// decided by the option `allow_ssh_rsa_sha1`, off by default
+/// ([`transport::Config::allow_ssh_rsa_sha1`](crate::transport::Config::allow_ssh_rsa_sha1)
+/// for host keys).
 pub const SIGNATURE_ALGORITHMS: [&str; 7] = [
     "ssh-ed25519",
     "ecdsa-sha2-nistp256",

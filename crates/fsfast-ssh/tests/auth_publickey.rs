@@ -10,7 +10,10 @@ mod keys_common;
 
 use auth_common::*;
 use fsfast_ssh::ErrorKind;
-use fsfast_ssh::auth::{AlgorithmRefusal, Authenticator, Event, choose_signature_algorithm};
+use fsfast_ssh::auth::{
+    AlgorithmRefusal, Authenticator, Event, choose_signature_algorithm,
+    signature_algorithm_candidates,
+};
 use fsfast_ssh::keys::KeyAlgorithm;
 use fsfast_ssh::wire::Reader;
 
@@ -199,9 +202,16 @@ fn ssh_rsa_with_sha1_is_never_signed_or_requested() {
     let key = keys_common::load("openssh_rsa_2048");
     let blob = key.public_key().blob();
     let mut auth = ready("publickey");
+    assert!(!auth.allows_ssh_rsa_sha1());
     let error = auth.signature_request("ssh-rsa", blob).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     assert!(error.message().contains("SHA-1"), "{error}");
+    assert!(error.message().contains("allow_ssh_rsa_sha1"), "{error}");
+    // Allowed and forbidden again: refused again.
+    auth.set_allow_ssh_rsa_sha1(true);
+    assert!(auth.signature_request("ssh-rsa", blob).is_ok());
+    auth.set_allow_ssh_rsa_sha1(false);
+    assert!(auth.signature_request("ssh-rsa", blob).is_err());
     assert_eq!(
         auth.query_publickey("ssh-rsa", blob).unwrap_err().kind(),
         ErrorKind::Unsupported
@@ -257,6 +267,93 @@ fn a_signature_request_is_bound_to_its_key() {
     assert_eq!(other.requests_sent(), 1);
     let mut auth = auth;
     auth.request_publickey(&request, &signature).unwrap();
+}
+
+// spec: RFC8332:3.3:2 RFC8332:5.2:1 RFC4252:7:21 RFC4253:6.6:4 RFC8017:8.2.1:1
+// RFC 8332, 3.3: "clients MAY default to an "ssh-rsa" signature"; 5.2:
+// implementations "SHOULD start to disable "ssh-rsa" in their default
+// configurations". With `set_allow_ssh_rsa_sha1(true)`, and only then, a
+// request under "ssh-rsa" is built: the data to sign and the request are
+// the hand-built bytes of RFC 4252, 7, with "ssh-rsa" as the public key
+// algorithm name; the signature names "ssh-rsa", is as long as the
+// modulus and verifies with aws-lc's SHA-1 verifier over the hand-built
+// data; an agent is asked with flags 0 (no SHA-2 flag: it signs with
+// SHA-1). For keys of 2048, 3072 and 4096 bits.
+#[test]
+fn with_the_option_an_rsa_key_signs_as_ssh_rsa() {
+    for (name, bits) in [
+        ("openssh_rsa_2048", 2048),
+        ("openssh_rsa_3072", 3072),
+        ("openssh_rsa_4096", 4096),
+    ] {
+        let key = keys_common::load(name);
+        let blob = key.public_key().blob().to_vec();
+        let mut auth = ready("publickey");
+        auth.set_allow_ssh_rsa_sha1(true);
+        assert!(auth.allows_ssh_rsa_sha1());
+
+        let request_without_signature = cat(&[
+            &head(USER, "publickey"),
+            &[1],
+            &string(b"ssh-rsa"),
+            &string(&blob),
+        ]);
+        let signed_data = cat(&[&string(&SESSION_ID), &request_without_signature]);
+        let request = auth.signature_request("ssh-rsa", &blob).unwrap();
+        assert_eq!(request.data(), signed_data, "{name}");
+        assert_eq!(request.algorithm(), "ssh-rsa");
+        assert_eq!(request.agent_flags(), 0);
+
+        let signature = request.sign_with(&key).unwrap();
+        let mut r = Reader::new(&signature);
+        assert_eq!(r.string().unwrap(), b"ssh-rsa");
+        assert_eq!(r.string().unwrap().len(), bits / 8, "{name}");
+        assert!(r.is_empty());
+        fsfast_ssh::keys::verify::verify(key.public_key(), "ssh-rsa", &signed_data, &signature)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        let payload = auth.request_publickey(&request, &signature).unwrap();
+        assert_eq!(
+            payload,
+            cat(&[&request_without_signature, &string(&signature)]),
+            "{name}"
+        );
+        assert_eq!(auth.receive(SUCCESS).unwrap(), Event::Success);
+
+        // The query for an agent's key carries the name too.
+        let mut auth = ready("publickey");
+        auth.set_allow_ssh_rsa_sha1(true);
+        let query = auth.query_publickey("ssh-rsa", &blob).unwrap();
+        assert_eq!(
+            query,
+            cat(&[
+                &head(USER, "publickey"),
+                &[0],
+                &string(b"ssh-rsa"),
+                &string(&blob),
+            ])
+        );
+        // An rsa-sha2 signature is not sent under the name ssh-rsa, nor
+        // the other way round.
+        let mut auth = ready("publickey");
+        auth.set_allow_ssh_rsa_sha1(true);
+        let sha2 = key.sign("rsa-sha2-256", &signed_data).unwrap();
+        assert_eq!(
+            auth.request_publickey(&request, &sha2).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    // Another key type cannot sign such a request.
+    let ed25519 = keys_common::load("openssh_ed25519");
+    let mut auth = ready("publickey");
+    auth.set_allow_ssh_rsa_sha1(true);
+    let request = auth
+        .signature_request("ssh-rsa", ed25519.public_key().blob())
+        .unwrap();
+    assert_eq!(
+        request.sign_with(&ed25519).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
 }
 
 fn list(names: &[&str]) -> Vec<String> {
@@ -371,4 +468,183 @@ fn the_signature_algorithm_follows_server_sig_algs() {
     assert!(auth.set_server_sig_algs(b"rsa-sha2-512,,x").is_err());
     assert!(auth.set_server_sig_algs(b"rsa sha2").is_err());
     assert_eq!(auth.server_sig_algs().unwrap().len(), 0);
+}
+
+// spec: RFC8332:3.3:2 RFC8332:3.3:3 RFC8332:5.2:1
+// RFC 8332, 3.3: without "server-sig-algs" "clients MAY default to an
+// "ssh-rsa" signature to avoid authentication penalties" or "to one of the
+// new algorithms"; 5.2: "ssh-rsa" is to be disabled by default. The
+// algorithms to try, in order. Without the option: one name, never
+// "ssh-rsa", whatever the server lists. With it: "ssh-rsa" at once only
+// where the server's list has it and neither rsa-sha2 name; without a list
+// only as the attempt after an rsa-sha2 name; never for a server that
+// lists an rsa-sha2 name, also when the caller disabled that name; never
+// when the caller disabled "ssh-rsa"; never for another key type.
+#[test]
+fn ssh_rsa_is_a_candidate_only_with_the_option_and_only_as_the_last_resort() {
+    use AlgorithmRefusal::*;
+    use KeyAlgorithm::*;
+    let none: &[&str] = &[];
+    /// Key type, server-sig-algs, disabled, expected with the option off
+    /// and on.
+    type Case<'a> = (
+        KeyAlgorithm,
+        Option<&'a [&'a str]>,
+        &'a [&'a str],
+        Result<&'a [&'a str], AlgorithmRefusal>,
+        Result<&'a [&'a str], AlgorithmRefusal>,
+    );
+    let cases: &[Case<'_>] = &[
+        // No list from the server.
+        (
+            Rsa,
+            None,
+            none,
+            Ok(&["rsa-sha2-512"]),
+            Ok(&["rsa-sha2-512", "ssh-rsa"]),
+        ),
+        (
+            Rsa,
+            None,
+            &["rsa-sha2-512"],
+            Ok(&["rsa-sha2-256"]),
+            Ok(&["rsa-sha2-256", "ssh-rsa"]),
+        ),
+        (
+            Rsa,
+            None,
+            &["ssh-rsa"],
+            Ok(&["rsa-sha2-512"]),
+            Ok(&["rsa-sha2-512"]),
+        ),
+        (
+            Rsa,
+            None,
+            &["rsa-sha2-512", "rsa-sha2-256"],
+            Err(Disabled),
+            Ok(&["ssh-rsa"]),
+        ),
+        (
+            Rsa,
+            None,
+            &["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"],
+            Err(Disabled),
+            Err(Disabled),
+        ),
+        // The server lists ssh-rsa and no rsa-sha2 name.
+        (
+            Rsa,
+            Some(&["ssh-rsa", "ssh-ed25519"]),
+            none,
+            Err(OnlySha1),
+            Ok(&["ssh-rsa"]),
+        ),
+        (
+            Rsa,
+            Some(&["ssh-rsa"]),
+            &["ssh-rsa"],
+            Err(OnlySha1),
+            Err(OnlySha1),
+        ),
+        // The server lists an rsa-sha2 name: never SHA-1.
+        (
+            Rsa,
+            Some(&["rsa-sha2-256", "rsa-sha2-512", "ssh-rsa"]),
+            none,
+            Ok(&["rsa-sha2-512"]),
+            Ok(&["rsa-sha2-512"]),
+        ),
+        (
+            Rsa,
+            Some(&["rsa-sha2-256", "ssh-rsa"]),
+            none,
+            Ok(&["rsa-sha2-256"]),
+            Ok(&["rsa-sha2-256"]),
+        ),
+        (
+            Rsa,
+            Some(&["rsa-sha2-256", "ssh-rsa"]),
+            &["rsa-sha2-256"],
+            Err(OnlySha1),
+            Err(OnlySha1),
+        ),
+        // The server lists no RSA algorithm at all.
+        (
+            Rsa,
+            Some(&["ssh-ed25519"]),
+            none,
+            Err(NotAccepted),
+            Err(NotAccepted),
+        ),
+        (Rsa, Some(none), none, Err(NotAccepted), Err(NotAccepted)),
+        // Other key types are untouched by the option.
+        (
+            Ed25519,
+            None,
+            none,
+            Ok(&["ssh-ed25519"]),
+            Ok(&["ssh-ed25519"]),
+        ),
+        (
+            Ed25519,
+            Some(&["ssh-rsa"]),
+            none,
+            Ok(&["ssh-ed25519"]),
+            Ok(&["ssh-ed25519"]),
+        ),
+        (
+            EcdsaP256,
+            None,
+            &["ecdsa-sha2-nistp256"],
+            Err(Disabled),
+            Err(Disabled),
+        ),
+    ];
+    for (key, server, disabled, off, on) in cases {
+        let server = server.map(list);
+        for (allow, expected) in [(false, off), (true, on)] {
+            let got =
+                signature_algorithm_candidates(*key, server.as_deref(), &list(disabled), allow);
+            let expected = expected.map(|names| names.to_vec());
+            assert_eq!(
+                got, expected,
+                "{key:?} {server:?} {disabled:?} allow={allow}"
+            );
+            if let (false, Ok(names)) = (allow, &got) {
+                // Off: exactly the choice of choose_signature_algorithm.
+                assert_eq!(names.len(), 1);
+                assert_ne!(names[0], "ssh-rsa");
+                assert_eq!(
+                    choose_signature_algorithm(*key, server.as_deref(), &list(disabled)),
+                    Ok(names[0])
+                );
+            }
+            if let Ok(names) = &got {
+                // SHA-1 never comes before SHA-2.
+                assert!(
+                    names
+                        .iter()
+                        .rposition(|n| *n == "ssh-rsa")
+                        .is_none_or(|i| i == names.len() - 1)
+                );
+            }
+        }
+    }
+
+    // The machine applies its own setting and the list it was given.
+    let mut auth = ready("publickey");
+    assert_eq!(
+        auth.signature_algorithms(Rsa, &[]),
+        Ok(vec!["rsa-sha2-512"])
+    );
+    auth.set_allow_ssh_rsa_sha1(true);
+    assert_eq!(
+        auth.signature_algorithms(Rsa, &[]),
+        Ok(vec!["rsa-sha2-512", "ssh-rsa"])
+    );
+    auth.set_server_sig_algs(b"ssh-ed25519,ssh-rsa").unwrap();
+    assert_eq!(auth.signature_algorithms(Rsa, &[]), Ok(vec!["ssh-rsa"]));
+    auth.set_allow_ssh_rsa_sha1(false);
+    assert_eq!(auth.signature_algorithms(Rsa, &[]), Err(OnlySha1));
+    assert!(OnlySha1.to_string().contains("allow_ssh_rsa_sha1"));
 }

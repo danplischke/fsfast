@@ -44,8 +44,8 @@
 //! `transport_factory` and `auth_strategy` (Python objects) are rejected
 //! when set. fsfast extensions: `known_hosts`, `ssh_config`,
 //! `connections`, `max_inflight`, `read_chunk_size`, `write_chunk_size`,
-//! `request_timeout`, `keepalive_interval`, `fsync_on_close`. See
-//! [`SftpConfig`].
+//! `request_timeout`, `keepalive_interval`, `fsync_on_close`,
+//! `allow_ssh_rsa_sha1`. See [`SftpConfig`].
 //!
 //! Authentication follows paramiko's order (key, key files, agent,
 //! `~/.ssh/id_*`, password, keyboard-interactive with the password); see
@@ -61,10 +61,32 @@
 //!
 //! What the SSH client (`fsfast-ssh`) does not do, by decision:
 //!
-//! * RSA keys sign with `rsa-sha2-512` or `rsa-sha2-256` only. `ssh-rsa`
-//!   signatures (SHA-1) are never made, so a server that accepts RSA keys
-//!   only with SHA-1 (OpenSSH before 7.2) needs another key type; the
-//!   failed login says so.
+//! * RSA keys sign with `rsa-sha2-512` or `rsa-sha2-256`, and the
+//!   server's RSA host key is accepted with those signatures. `ssh-rsa`,
+//!   RSA signatures with **SHA-1**, is neither made nor accepted by
+//!   default: SHA-1 is weak (chosen-prefix collisions have been computed),
+//!   RFC 8332 replaced the algorithm and OpenSSH has refused it by default
+//!   since 8.8. paramiko, the reference, still offers it. A server that
+//!   has nothing else for RSA (OpenSSH before 7.2, some appliances) fails
+//!   with an error that names the option **`allow_ssh_rsa_sha1`**
+//!   (fsfast extension, default `False`; the reference has no such
+//!   option). With `allow_ssh_rsa_sha1=True`:
+//!   * an RSA user key (key file, `pkey` or agent) signs as `ssh-rsa`
+//!     where the server's `server-sig-algs` lists neither `rsa-sha2` name,
+//!     or, for a server that sent no such list, as a second attempt after
+//!     the server rejected the key under `rsa-sha2-512` (two of the
+//!     server's authentication attempts for that key);
+//!   * `ssh-rsa` is offered as a host key algorithm behind every SHA-2
+//!     and elliptic-curve name of the same rank (last, or last of the RSA
+//!     names where `known_hosts` has an RSA key for the host), so it is
+//!     used only with a server that has no better one the client takes.
+//!
+//!   `disabled_algorithms` still wins: `ssh-rsa` under `pubkeys` or `keys`
+//!   switches that direction off again. Prefer another key type, or a
+//!   server upgrade, to this option. The SHA-1 signature is made by
+//!   fsfast's own RSA code (aws-lc-rs has none), which takes two to three
+//!   times as long as an `rsa-sha2` signature (milliseconds, once per
+//!   connection).
 //! * Private keys in PuTTY's `.ppk` format and keys encrypted with
 //!   triple-DES are `Unsupported` with a message that names the format
 //!   (convert them with `ssh-keygen -p` or `puttygen -O private-openssh`).

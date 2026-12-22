@@ -1177,6 +1177,43 @@ fn messages_for_a_channel_that_is_not_open_are_protocol_errors() {
     }
 }
 
+// spec: none
+// Our own contract (the module documentation, "Errors"): a protocol error
+// of the server is final. Found by fuzzing: the sending methods went on
+// answering after a receive error. Each of them now returns the error that
+// `receive` returned, and changes nothing.
+#[test]
+fn nothing_is_sent_after_a_protocol_error() {
+    let mut conn = running();
+    // Data for a channel that is not ours.
+    let error = conn.receive(&data(REMOTE, b"x")).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidPeerValue);
+    let window = conn.send_window();
+
+    assert_eq!(conn.keepalive().unwrap_err(), error);
+    assert_eq!(conn.pending_keepalives(), 0);
+    assert_eq!(conn.sendable(), 0);
+    assert_eq!(conn.data_header(1).unwrap_err(), error);
+    assert!(conn.next_data(b"abc").is_none());
+    assert_eq!(conn.send_window(), window);
+    assert_eq!(conn.eof().unwrap_err(), error);
+    assert_eq!(conn.close().unwrap_err(), error);
+    assert!(!conn.is_open());
+    // Receiving reports the same error again.
+    assert_eq!(conn.receive(&data(0, b"x")).unwrap_err(), error);
+
+    // Before the channel exists: `open` and `request_subsystem`.
+    let mut unopened = Connection::new();
+    let error = unopened.receive(&[]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Malformed);
+    assert_eq!(unopened.open().unwrap_err(), error);
+    assert_eq!(unopened.keepalive().unwrap_err(), error);
+    let mut opened = open();
+    let error = opened.receive(&[94]).unwrap_err();
+    assert_eq!(opened.request_subsystem("sftp").unwrap_err(), error);
+    assert_eq!(opened.open().unwrap_err(), error);
+}
+
 // spec: RFC4254:5.2:15
 // RFC 4254, 5.2: an implementation "MUST NOT advertise a maximum packet
 // size that would result in transport packets larger than its transport

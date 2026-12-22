@@ -61,7 +61,7 @@ use crate::keys::PrivateKey;
 use crate::wire::{self, Reader};
 use crate::{Error, ErrorKind, Result};
 
-pub use algorithm::{AlgorithmRefusal, choose_signature_algorithm};
+pub use algorithm::{AlgorithmRefusal, choose_signature_algorithm, signature_algorithm_candidates};
 pub use message::{
     InfoRequest, MAX_ALGORITHM_NAME_LEN, MAX_BANNERS, MAX_INFO_ROUNDS, MAX_KEY_BLOB_LEN,
     MAX_METHOD_LIST_LEN, MAX_PASSWORD_LEN, MAX_PROMPTS, MAX_REQUESTS, MAX_SESSION_ID_LEN,
@@ -216,6 +216,11 @@ impl SignatureRequest {
                 "the private key is not the key of the signature request",
             ));
         }
+        // A request that names `ssh-rsa` exists only where the
+        // authenticator was told to allow SHA-1.
+        if self.algorithm == "ssh-rsa" {
+            return key.sign_ssh_rsa_sha1(&self.data);
+        }
         key.sign(&self.algorithm, &self.data)
     }
 }
@@ -229,6 +234,7 @@ pub struct Authenticator {
     state: State,
     methods: Option<MethodList>,
     server_sig_algs: Option<Vec<String>>,
+    allow_ssh_rsa_sha1: bool,
     requests: usize,
     banners: usize,
     info_rounds: usize,
@@ -264,6 +270,7 @@ impl Authenticator {
             state: State::Start,
             methods: None,
             server_sig_algs: None,
+            allow_ssh_rsa_sha1: false,
             requests: 0,
             banners: 0,
             info_rounds: 0,
@@ -338,6 +345,44 @@ impl Authenticator {
         disabled: &[String],
     ) -> std::result::Result<&'static str, AlgorithmRefusal> {
         choose_signature_algorithm(key, self.server_sig_algs(), disabled)
+    }
+
+    /// Allows or forbids `ssh-rsa` as the algorithm of a `publickey`
+    /// request: RSA signatures with **SHA-1** (RFC 4253, section 6.6).
+    /// Forbidden at first.
+    ///
+    /// SHA-1 is weak (chosen-prefix collisions have been computed), RFC
+    /// 8332 replaced the algorithm and OpenSSH disabled it in 8.8. Allow
+    /// it only for a server that accepts an RSA key in no other way
+    /// (OpenSSH before 7.2, some appliances). While forbidden,
+    /// [`Self::query_publickey`] and [`Self::signature_request`] refuse
+    /// the name with `Unsupported`, so that no path, an agent's included,
+    /// sends it.
+    pub fn set_allow_ssh_rsa_sha1(&mut self, allow: bool) {
+        self.allow_ssh_rsa_sha1 = allow;
+    }
+
+    /// Whether `ssh-rsa` (SHA-1) may be used: see
+    /// [`Self::set_allow_ssh_rsa_sha1`].
+    pub fn allows_ssh_rsa_sha1(&self) -> bool {
+        self.allow_ssh_rsa_sha1
+    }
+
+    /// The signature algorithms to try for a key of type `key`, the next
+    /// one after the server rejected the one before: see
+    /// [`signature_algorithm_candidates`]. One name unless `ssh-rsa`
+    /// (SHA-1) is allowed.
+    pub fn signature_algorithms(
+        &self,
+        key: crate::keys::KeyAlgorithm,
+        disabled: &[String],
+    ) -> std::result::Result<Vec<&'static str>, AlgorithmRefusal> {
+        signature_algorithm_candidates(
+            key,
+            self.server_sig_algs(),
+            disabled,
+            self.allow_ssh_rsa_sha1,
+        )
     }
 
     /// `SSH_MSG_SERVICE_REQUEST` for `ssh-userauth`: the first payload
@@ -415,14 +460,14 @@ impl Authenticator {
         Ok(out)
     }
 
-    fn check_key(algorithm: &str, key_blob: &[u8]) -> Result<()> {
+    fn check_key(&self, algorithm: &str, key_blob: &[u8]) -> Result<()> {
         if algorithm.is_empty() || algorithm.len() > MAX_ALGORITHM_NAME_LEN {
             return Err(invalid("the algorithm name has an impossible length"));
         }
-        if algorithm == "ssh-rsa" {
+        if algorithm == "ssh-rsa" && !self.allow_ssh_rsa_sha1 {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "ssh-rsa signs with SHA-1, which this client never does; use rsa-sha2-256 or rsa-sha2-512",
+                "ssh-rsa signs with SHA-1 (weak), which this client does only with the option allow_ssh_rsa_sha1; use rsa-sha2-256 or rsa-sha2-512",
             ));
         }
         if key_blob.is_empty() || key_blob.len() > MAX_KEY_BLOB_LEN {
@@ -451,7 +496,7 @@ impl Authenticator {
     /// only for a key the server takes.
     pub fn query_publickey(&mut self, algorithm: &str, key_blob: &[u8]) -> Result<Vec<u8>> {
         self.check_request(METHOD_PUBLICKEY)?;
-        Self::check_key(algorithm, key_blob)?;
+        self.check_key(algorithm, key_blob)?;
         let len = self.head_len(METHOD_PUBLICKEY) + 1 + 8 + algorithm.len() + key_blob.len();
         let mut out = Vec::with_capacity(len);
         self.put_publickey(&mut out, false, algorithm, key_blob)?;
@@ -465,7 +510,7 @@ impl Authenticator {
     /// What to sign for a `publickey` request with this key and algorithm.
     /// Sends nothing and changes nothing.
     pub fn signature_request(&self, algorithm: &str, key_blob: &[u8]) -> Result<SignatureRequest> {
-        Self::check_key(algorithm, key_blob)?;
+        self.check_key(algorithm, key_blob)?;
         let len = 4
             + self.session_id.len()
             + self.head_len(METHOD_PUBLICKEY)

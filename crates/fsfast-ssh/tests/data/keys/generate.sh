@@ -19,6 +19,7 @@ gen openssh_ecdsa_p384   -t ecdsa -b 384 -N "" -C "p384 comment"
 gen openssh_ecdsa_p521   -t ecdsa -b 521 -N "" -C "p521 comment"
 gen openssh_rsa_2048     -t rsa -b 2048 -N "" -C "rsa comment"
 gen openssh_rsa_3072     -t rsa -b 3072 -N "" -C ""
+gen openssh_rsa_4096     -t rsa -b 4096 -N "" -C "rsa 4096"
 gen openssh_rsa_1024     -t rsa -b 1024 -N "" -C "too small"
 
 # 2. OpenSSH format, encrypted (bcrypt, 2 rounds to keep tests fast), every
@@ -130,6 +131,28 @@ openssl dgst -sha256 -sign pem_rsa_2048 -out pem_rsa_2048.rsa-sha2-256.sig messa
 openssl dgst -sha512 -sign pem_rsa_2048 -out pem_rsa_2048.rsa-sha2-512.sig message.txt
 openssl pkeyutl -sign -inkey openssl_pkcs8_ed25519 -rawin -in message.txt \
   -out openssl_pkcs8_ed25519.ed25519.sig
+# RSA PKCS#1 v1.5 with SHA-1 (ssh-rsa) by openssl, for the keys of every
+# size: what our own RSA code (src/keys/rsa_sha1.rs) must produce byte for
+# byte. openssl does not read the OpenSSH format, so those keys are
+# rewritten as PKCS#1 in a temporary directory first.
+openssl dgst -sha1 -sign pem_rsa_2048 -out pem_rsa_2048.ssh-rsa.sig message.txt
+tmp=$(mktemp -d)
+for f in openssh_rsa_2048 openssh_rsa_3072 openssh_rsa_4096; do
+  cp "$f" "$tmp/$f"; chmod 600 "$tmp/$f"
+  ssh-keygen -q -p -m PEM -N "" -f "$tmp/$f"
+  openssl dgst -sha1 -sign "$tmp/$f" -out "$f.ssh-rsa.sig" message.txt
+done
+rm -rf "$tmp"
+# A message whose ssh-rsa signature begins with a zero byte (one in 256
+# does), for the length of the signature: I2OSP keeps the leading zero.
+i=0
+while :; do
+  printf 'fsfast test message %d\n' "$i" > message_leading_zero.txt
+  openssl dgst -sha1 -sign pem_rsa_2048 -out pem_rsa_2048.ssh-rsa.leading-zero.sig \
+    message_leading_zero.txt
+  [ "$(head -c 1 pem_rsa_2048.ssh-rsa.leading-zero.sig | xxd -p)" = 00 ] && break
+  i=$((i + 1))
+done
 # The explicit parameters of the three curves as openssl writes them, for
 # the test of the digests in src/keys/pkcs.rs.
 for c in prime256v1 secp384r1 secp521r1; do

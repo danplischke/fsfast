@@ -122,14 +122,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<'_, S> {
                 format!("{label}: {} disabled by disabled_algorithms", key.name())
             }
             // The server wants `ssh-rsa` (SHA-1) signatures, which are
-            // never made, or lists no RSA algorithm that is enabled.
+            // made only with `allow_ssh_rsa_sha1` (the refusal's text
+            // names the option), or lists no RSA algorithm that is enabled.
             (refusal, _) => format!("{label}: {refusal}"),
         }
     }
 
     async fn try_private_key(&mut self, key: PrivateKey, label: &str) -> Result<Step> {
         // The signature algorithm honours server-sig-algs and
-        // `disabled_algorithms["pubkeys"]`; `ssh-rsa` (SHA-1) is never used.
+        // `disabled_algorithms["pubkeys"]`; `ssh-rsa` (SHA-1) is used only
+        // with `allow_ssh_rsa_sha1`, where the server leaves no SHA-2
+        // choice (`fsfast_ssh::auth::signature_algorithm_candidates`).
         let r = self
             .client
             .authenticate_publickey(&key, &self.p.disabled_pubkeys)

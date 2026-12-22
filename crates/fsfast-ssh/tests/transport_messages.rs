@@ -1390,3 +1390,41 @@ proptest! {
         prop_assert_eq!(payloads, expected);
     }
 }
+
+// spec: none
+// Our own contract (`Transport`'s documentation): "After any `Err` the
+// transport is dead: every later call returns the same error". Found by
+// fuzzing: `send_ignore` on a transport that failed before the first key
+// exchange answered with a usage error instead.
+#[test]
+fn every_send_method_returns_the_final_error_of_a_transport_that_failed_early() {
+    let now = std::time::Instant::now();
+    let mut client = Transport::new(Config::default(), now).unwrap();
+    assert_eq!(client.feed(b"SSH-1.5-old\r\n"), 13);
+    let error = client.poll_event(now).unwrap_err();
+    assert_eq!(error.kind(), TransportErrorKind::VersionUnsupported);
+
+    assert_eq!(client.send_ignore(b"pad").unwrap_err(), error);
+    // Also with data that would be a usage error on a live transport.
+    assert_eq!(
+        client
+            .send_ignore(&vec![0; DEFAULT_MAX_SEND_PAYLOAD])
+            .unwrap_err(),
+        error
+    );
+    assert_eq!(client.send_unimplemented(0).unwrap_err(), error);
+    assert_eq!(client.send_payload(&[80]).unwrap_err(), error);
+    // A payload that would be a usage error on a live transport.
+    assert_eq!(client.send_payload(&[]).unwrap_err(), error);
+    assert_eq!(client.send_payload_with(|p| p.push(80)).unwrap_err(), error);
+    assert_eq!(client.accept_host_key().unwrap_err(), error);
+    assert_eq!(client.rekey().unwrap_err(), error);
+    assert_eq!(
+        client
+            .disconnect(DisconnectReason::BY_APPLICATION, "bye")
+            .unwrap_err(),
+        error
+    );
+    assert_eq!(client.reject_host_key("no"), error);
+    assert_eq!(client.poll_event(now).unwrap_err(), error);
+}

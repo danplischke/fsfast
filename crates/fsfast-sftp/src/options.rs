@@ -144,6 +144,14 @@ pub struct SftpConfig {
     pub keepalive_interval: Option<Duration>,
     /// fsfast: `fsync@openssh.com` before closing written files.
     pub fsync_on_close: bool,
+    /// fsfast: `allow_ssh_rsa_sha1` (default false): allow `ssh-rsa`, RSA
+    /// signatures with **SHA-1**, for RSA user keys and for the server's
+    /// host key. SHA-1 is weak; the option is for servers that have
+    /// nothing else for RSA (OpenSSH before 7.2, some appliances). The
+    /// reference has no option of this name: paramiko offers `ssh-rsa`
+    /// unless `disabled_algorithms` removes it. See the crate
+    /// documentation, "Keys and algorithms".
+    pub allow_ssh_rsa_sha1: bool,
     /// Where each supplied option came from (empty when built in code).
     /// Feeds [`PINS`].
     pub sources: OptionSources,
@@ -188,6 +196,7 @@ impl SftpConfig {
             request_timeout: None,
             keepalive_interval: None,
             fsync_on_close: false,
+            allow_ssh_rsa_sha1: false,
             sources: OptionSources::default(),
         }
     }
@@ -334,6 +343,9 @@ impl SftpConfig {
             .filter(|d| !d.is_zero());
         if let Some(b) = r.bool("fsync_on_close")? {
             c.fsync_on_close = b;
+        }
+        if let Some(b) = r.bool("allow_ssh_rsa_sha1")? {
+            c.allow_ssh_rsa_sha1 = b;
         }
         r.accept_ignored(IGNORED_BASE_OPTIONS);
         c.sources = r.finish_with_sources()?;
@@ -589,6 +601,25 @@ mod tests {
             !format!("{c:?}").contains("pw\""),
             "password leaked in Debug"
         );
+    }
+
+    // spec: none
+    // fsfast's own option (the reference has none): off unless it is set,
+    // and a value that is not a boolean is an error.
+    #[test]
+    fn allow_ssh_rsa_sha1_is_off_by_default() {
+        let parse = |v: Option<Value>| {
+            let mut pairs = vec![("host", Value::Str("h".into()))];
+            if let Some(v) = v {
+                pairs.push(("allow_ssh_rsa_sha1", v));
+            }
+            SftpConfig::from_options(opts(&pairs))
+        };
+        assert!(!SftpConfig::new("h").allow_ssh_rsa_sha1);
+        assert!(!parse(None).unwrap().allow_ssh_rsa_sha1);
+        assert!(!parse(Some(Value::Bool(false))).unwrap().allow_ssh_rsa_sha1);
+        assert!(parse(Some(Value::Bool(true))).unwrap().allow_ssh_rsa_sha1);
+        assert!(parse(Some(Value::Str("perhaps".into()))).is_err());
     }
 
     #[test]

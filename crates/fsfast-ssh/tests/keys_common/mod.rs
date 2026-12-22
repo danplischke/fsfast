@@ -162,6 +162,7 @@ pub const LOADABLE: &[&str] = &[
     "openssh_ecdsa_p521",
     "openssh_rsa_2048",
     "openssh_rsa_3072",
+    "openssh_rsa_4096",
     "openssh_ed25519_enc_aes256-ctr",
     "openssh_ed25519_enc_aes128-ctr",
     "openssh_ed25519_enc_aes192-ctr",

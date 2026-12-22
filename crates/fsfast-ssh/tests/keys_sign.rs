@@ -170,10 +170,137 @@ fn every_test_key_signs() {
     }
 }
 
+// spec: RFC8017:4.1:2 RFC8017:4.1:3 RFC8017:4.1:4 RFC8017:4.2:1 RFC8017:5.2.1:1 RFC8017:5.2.1:2 RFC8017:5.2.1:3 RFC8017:5.2.1:7 RFC8017:5.2.1:9 RFC8017:5.2.1:10 RFC8017:8.2.1:1 RFC8017:8.2.1:2 RFC8017:8.2.1:5 RFC8017:8.2.1:6 RFC8017:8.2.1:7 RFC8017:8.2.1:8 RFC8017:8.2.1:9 RFC8017:9.2:1 RFC8017:9.2:16 RFC4253:6.6:20 RFC4253:6.6:21 RFC4253:6.6:22
+// RFC 4253, 6.6: an "ssh-rsa" signature is `string "ssh-rsa", string
+// rsa_signature_blob`, the blob being s of "the RSASSA-PKCS1-v1_5 scheme
+// ... using the SHA-1 hash". RFC 8017, 8.2.1: S = I2OSP(RSASP1(K,
+// OS2IP(EMSA-PKCS1-V1_5-ENCODE(M, k))), k), k octets. The scheme is
+// deterministic, so our own RSA code must give exactly the bytes `openssl
+// dgst -sha1 -sign` wrote for the same key and message: keys of 2048, 3072
+// and 4096 bits, read from PKCS#1 and from OpenSSH files (for which dP and
+// dQ are computed by us). A second message is checked by aws-lc's
+// verifier (keys::verify), which shares nothing with the signing code.
+#[test]
+fn ssh_rsa_sha1_signatures_equal_openssls() {
+    let message = keys_common::data("message.txt");
+    for (name, bits) in [
+        ("pem_rsa_2048", 2048),
+        ("openssh_rsa_2048", 2048),
+        ("openssh_rsa_3072", 3072),
+        ("openssh_rsa_4096", 4096),
+    ] {
+        let key = load(name);
+        let expected = keys_common::data(&format!("{name}.ssh-rsa.sig"));
+        assert_eq!(expected.len(), bits / 8, "{name}");
+        let blob = key.sign_ssh_rsa_sha1(&message).unwrap();
+        let mut r = Reader::new(&blob);
+        assert_eq!(r.string().unwrap(), b"ssh-rsa", "{name}");
+        assert_eq!(r.string().unwrap(), expected, "{name}");
+        assert!(r.is_empty());
+        // Signing again gives the same bytes (another blinding factor).
+        assert_eq!(key.sign_ssh_rsa_sha1(&message).unwrap(), blob, "{name}");
+
+        for other in [&b""[..], b"a", &[0x5a; 3000]] {
+            let blob = key.sign_ssh_rsa_sha1(other).unwrap();
+            fsfast_ssh::keys::verify::verify(key.public_key(), "ssh-rsa", other, &blob)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            // Not a signature of another message, nor under a SHA-2 name.
+            assert!(
+                fsfast_ssh::keys::verify::verify(key.public_key(), "ssh-rsa", b"else", &blob)
+                    .is_err()
+            );
+            let mut renamed = Vec::new();
+            wire::put_string(&mut renamed, b"rsa-sha2-256").unwrap();
+            let mut r = Reader::new(&blob);
+            r.string().unwrap();
+            wire::put_string(&mut renamed, r.string().unwrap()).unwrap();
+            assert!(
+                fsfast_ssh::keys::verify::verify(key.public_key(), "rsa-sha2-256", other, &renamed)
+                    .is_err()
+            );
+        }
+    }
+    // A signature representative with a leading zero byte keeps it: the
+    // signature is k bytes, not the shortest form of the integer.
+    let message = keys_common::data("message_leading_zero.txt");
+    let expected = keys_common::data("pem_rsa_2048.ssh-rsa.leading-zero.sig");
+    assert_eq!((expected.len(), expected[0]), (256, 0));
+    let blob = load("pem_rsa_2048").sign_ssh_rsa_sha1(&message).unwrap();
+    let mut r = Reader::new(&blob);
+    r.string().unwrap();
+    assert_eq!(r.string().unwrap(), expected);
+
+    // Only an RSA key signs so.
+    for name in ["openssh_ed25519", "openssh_ecdsa_p256"] {
+        let err = load(name).sign_ssh_rsa_sha1(b"x").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{name}");
+    }
+}
+
+// spec: RFC8017:5.2.1:3
+// RFC 8017, 5.2.1: the output is the "signature representative, an
+// integer between 0 and n - 1" of the scheme, which another
+// implementation must accept. An independent verifier for the SHA-1
+// signatures: `openssl dgst -sha1 -verify` with the public key `ssh-keygen -e -m PKCS8` writes accepts
+// what we sign, for a message openssl never signed. Skipped with a message
+// where the two programs are missing.
+#[test]
+fn ssh_rsa_sha1_signatures_verify_with_openssl() {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!("fsfast-ssh-rsa-sha1-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let message = b"a message that openssl did not sign\n";
+    std::fs::write(dir.join("message"), message).unwrap();
+    let mut verified = 0;
+    for name in ["openssh_rsa_2048", "openssh_rsa_3072", "openssh_rsa_4096"] {
+        let public = Command::new("ssh-keygen")
+            .args(["-e", "-m", "PKCS8", "-f"])
+            .arg(keys_common::dir().join(format!("{name}.pub")))
+            .output();
+        let Ok(public) = public else {
+            eprintln!("skipped: ssh-keygen is not installed");
+            break;
+        };
+        assert!(public.status.success(), "{name}");
+        std::fs::write(dir.join("public.pem"), public.stdout).unwrap();
+        let blob = load(name).sign_ssh_rsa_sha1(message).unwrap();
+        let mut r = Reader::new(&blob);
+        r.string().unwrap();
+        std::fs::write(dir.join("signature"), r.string().unwrap()).unwrap();
+        let run = |signature: &str| {
+            Command::new("openssl")
+                .args(["dgst", "-sha1", "-verify"])
+                .arg(dir.join("public.pem"))
+                .arg("-signature")
+                .arg(dir.join(signature))
+                .arg(dir.join("message"))
+                .output()
+        };
+        let Ok(out) = run("signature") else {
+            eprintln!("skipped: openssl is not installed");
+            break;
+        };
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // The check can fail: one changed byte is refused.
+        let mut wrong = std::fs::read(dir.join("signature")).unwrap();
+        wrong[40] ^= 1;
+        std::fs::write(dir.join("wrong"), wrong).unwrap();
+        assert!(!run("wrong").unwrap().status.success(), "{name}");
+        verified += 1;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("verified by openssl: {verified} keys");
+}
+
 // spec: none
 // The names sign() takes. "ssh-rsa" (RSASSA-PKCS1-v1_5 with SHA-1, RFC
-// 4253, 6.6) is Unsupported: aws-lc-rs has no signing with SHA-1. A name
-// that is not the key's is InvalidInput.
+// 4253, 6.6) is Unsupported there, so that no caller gets a SHA-1
+// signature by passing a name on: it has its own method,
+// sign_ssh_rsa_sha1. A name that is not the key's is InvalidInput.
 #[test]
 fn signature_algorithm_names() {
     let rsa = load("pem_rsa_2048");

@@ -17,7 +17,10 @@
 //! What is secret: the passphrase, the decoded text of a private key file,
 //! everything derived from the passphrase, and the private parts of a key.
 //! They live in buffers that are wiped on drop, and after loading only
-//! inside aws-lc (which wipes what it frees). What is public: the kind of
+//! inside aws-lc (which wipes what it frees). The one exception is an
+//! `ssh-rsa` (SHA-1) signature, [`PrivateKey::sign_ssh_rsa_sha1`], which
+//! aws-lc does not make: for the length of that call the numbers of the
+//! RSA key are in buffers of ours, wiped when it returns. What is public: the kind of
 //! file, the names of its cipher and key derivation, salts, IVs, round
 //! counts, the public key, the comment and every length.
 
@@ -27,6 +30,7 @@ mod der;
 mod openssh;
 mod pem;
 mod pkcs;
+mod rsa_sha1;
 pub mod verify;
 
 use std::fmt;
@@ -89,7 +93,8 @@ pub enum KeyAlgorithm {
     /// `ecdsa-sha2-nistp521` (RFC 5656).
     EcdsaP521,
     /// `ssh-rsa` (RFC 4253); it signs as `rsa-sha2-256` or `rsa-sha2-512`
-    /// (RFC 8332).
+    /// (RFC 8332), and as `ssh-rsa` with SHA-1 only through
+    /// [`PrivateKey::sign_ssh_rsa_sha1`].
     Rsa,
 }
 
@@ -106,7 +111,8 @@ impl KeyAlgorithm {
     }
 
     /// The signature algorithm names [`PrivateKey::sign`] takes for a key
-    /// of this type, the preferred one first.
+    /// of this type, the preferred one first. `ssh-rsa` (SHA-1) is not
+    /// among them.
     pub fn signature_algorithms(self) -> &'static [&'static str] {
         match self {
             Self::Rsa => &["rsa-sha2-512", "rsa-sha2-256"],
@@ -439,7 +445,8 @@ enum Signer {
 /// A private key that can sign.
 ///
 /// The private parts are held by aws-lc, which wipes them when the key is
-/// dropped; this type keeps no copy. `Debug` prints the type and the
+/// dropped; this type keeps no copy ([`Self::sign_ssh_rsa_sha1`] takes one
+/// out for the length of the call). `Debug` prints the type and the
 /// comment only.
 pub struct PrivateKey {
     public: PublicKey,
@@ -604,8 +611,10 @@ impl PrivateKey {
     /// 8709, section 6), `ecdsa-sha2-nistp256`, `-nistp384`, `-nistp521`
     /// (RFC 5656, section 3.1.2: the signature is `mpint r, mpint s`), or
     /// for an RSA key `rsa-sha2-256` or `rsa-sha2-512` (RFC 8332, section
-    /// 3). `ssh-rsa`, RSA with SHA-1, is `Unsupported`: aws-lc-rs does not
-    /// sign with SHA-1. A name that does not fit the key is `InvalidInput`.
+    /// 3). `ssh-rsa`, RSA with SHA-1, is `Unsupported` here, so that no
+    /// caller gets a SHA-1 signature by passing a name on: it has its own
+    /// method, [`Self::sign_ssh_rsa_sha1`]. A name that does not fit the
+    /// key is `InvalidInput`.
     pub fn sign(&self, algorithm: &str, data: &[u8]) -> Result<Vec<u8>> {
         let failed = || Error::new(ErrorKind::Crypto, "signing failed");
         let mut signature = Vec::new();
@@ -633,7 +642,7 @@ impl PrivateKey {
                     "ssh-rsa" => {
                         return Err(Error::new(
                             ErrorKind::Unsupported,
-                            "ssh-rsa signatures (RSA with SHA-1) are not supported; use rsa-sha2-256 or rsa-sha2-512",
+                            "sign() does not make ssh-rsa signatures (RSA with SHA-1); use rsa-sha2-256 or rsa-sha2-512, or sign_ssh_rsa_sha1() where the weak algorithm is allowed",
                         ));
                     }
                     _ => return Err(wrong_algorithm(algorithm, self.public.algorithm)),
@@ -648,6 +657,36 @@ impl PrivateKey {
         }
         let mut blob = Vec::with_capacity(signature.len() + algorithm.len() + 8);
         wire::put_string(&mut blob, algorithm.as_bytes())?;
+        wire::put_string(&mut blob, &signature)?;
+        Ok(blob)
+    }
+
+    /// Signs `data` as `ssh-rsa`: RSASSA-PKCS1-v1_5 with **SHA-1** (RFC
+    /// 4253, section 6.6), in SSH wire form (`string "ssh-rsa", string s`,
+    /// `s` as long as the modulus). Only an RSA key can; another key is
+    /// `InvalidInput`.
+    ///
+    /// SHA-1 is weak (chosen-prefix collisions have been computed) and RFC
+    /// 8332 replaced this algorithm. It exists for servers that take an
+    /// RSA key in no other way (OpenSSH before 7.2, some appliances), and
+    /// a caller uses it only where its user allowed that (the client's
+    /// `allow_ssh_rsa_sha1`).
+    ///
+    /// aws-lc-rs has no such signature, so the private operation is our
+    /// own, on [`crate::bignum`], with blinding and a check of the result
+    /// before it is returned. For the length of the call the numbers of
+    /// the key are in buffers of ours, which are wiped. It takes two to
+    /// three times as long as an `rsa-sha2` signature of aws-lc with the
+    /// same key (measured by `tests/rsa_sha1_timing.rs`: about 1.5 ms for
+    /// a 2048-bit and 7 ms for a 4096-bit key on an Apple M1 Max).
+    pub fn sign_ssh_rsa_sha1(&self, data: &[u8]) -> Result<Vec<u8>> {
+        const NAME: &str = "ssh-rsa";
+        let Signer::Rsa(pair) = &self.signer else {
+            return Err(wrong_algorithm(NAME, self.public.algorithm));
+        };
+        let signature = rsa_sha1::sign(&rsa_sha1::Components::from_key_pair(pair)?, data)?;
+        let mut blob = Vec::with_capacity(signature.len() + NAME.len() + 8);
+        wire::put_string(&mut blob, NAME.as_bytes())?;
         wire::put_string(&mut blob, &signature)?;
         Ok(blob)
     }

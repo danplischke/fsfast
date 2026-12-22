@@ -97,6 +97,12 @@
 //! (`Box::pin`), or the handshake's state is allocated and moved with
 //! every such future. `fsfast-sftp` does so.
 //!
+//! # `ssh-rsa` (SHA-1)
+//!
+//! RSA signatures with SHA-1 are neither made (user keys) nor accepted
+//! (host keys) unless [`Config::allow_ssh_rsa_sha1`] is set; see there for
+//! why the option exists and why it is off.
+//!
 //! # Differences from OpenSSH's client
 //!
 //! * One channel per connection.
@@ -161,6 +167,29 @@ pub struct Config {
     /// The driver stops reading the socket while more than this many
     /// bytes of channel data wait for the [`ChannelReader`].
     pub recv_queue_bytes: usize,
+    /// Allows `ssh-rsa`, the RSA signature algorithm with **SHA-1** (RFC
+    /// 4253, section 6.6), in both directions. Off by default.
+    ///
+    /// SHA-1 is weak: chosen-prefix collisions have been computed, RFC
+    /// 8332 replaced the algorithm with `rsa-sha2-256` and `rsa-sha2-512`,
+    /// and OpenSSH has refused it by default since 8.8. The option is for
+    /// servers that have nothing else for RSA keys (OpenSSH before 7.2,
+    /// some appliances). With it
+    ///
+    /// * an RSA **user key** (in memory or in an agent) may sign as
+    ///   `ssh-rsa`, but only where the server's `server-sig-algs` lists
+    ///   neither `rsa-sha2` name, or, when the server sent no such list,
+    ///   after it rejected the key under `rsa-sha2`
+    ///   ([`auth::signature_algorithm_candidates`](crate::auth::signature_algorithm_candidates));
+    /// * the server's **host key** may be proven with an `ssh-rsa`
+    ///   signature: the name is offered last
+    ///   ([`transport::Config::enable_ssh_rsa_sha1`]). A caller that has
+    ///   set [`transport::Config::allow_ssh_rsa_sha1`] itself keeps its
+    ///   own `host_key` list, with or without the name.
+    ///
+    /// Without it a server that needs `ssh-rsa` fails with an error that
+    /// names `allow_ssh_rsa_sha1`.
+    pub allow_ssh_rsa_sha1: bool,
 }
 
 impl Config {
@@ -174,6 +203,7 @@ impl Config {
             keepalive_interval: None,
             keepalive_max: DEFAULT_KEEPALIVE_MAX,
             recv_queue_bytes: DEFAULT_RECV_QUEUE_BYTES,
+            allow_ssh_rsa_sha1: false,
         }
     }
 }
