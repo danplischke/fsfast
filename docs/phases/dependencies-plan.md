@@ -1020,6 +1020,22 @@ half of the SSH test files (searched only), `ssh_secret_wipe.rs`. Not
 verified: the Windows named-pipe retry (never compiled), the AVX2
 checksum kernel (never run), the live SFTP tests.
 
+## 18. Step 1.14 done: `flate2` out of the wheel (2026-12-22)
+
+`fsfast-py/src/record.rs` writes `.gz` traces with `fsfast-deflate`'s gzip
+encoder through a small `Write` adapter (sync flush on `flush`, the
+trailer on close, as before). `cargo tree -p fsfast-py -e normal` no
+longer contains `flate2` or `miniz_oxide`. Both stay in the lockfile: the
+russh test server (a dev-dependency of `fsfast-ssh` and of `fsfast-sim`)
+and the fuzz oracle use them.
+
+Measured (Apple M1 Max, release, best of 5, load average 28): 22.9 MiB of
+trace-shaped JSON lines with a sync flush every 64 lines, level 6: ours
+95.1 MiB/s and 4,809,706 bytes, flate2 44.4 MiB/s and 4,819,759 bytes.
+
+Behaviour: the gzip header's OS byte is 255 (unknown) on every system;
+flate2 wrote the build system's. Readers do not use it.
+
 ## 20. After the merge: review of the SSH tests, and two decisions (2026-12-22)
 
 **Owner's decision: a default known_hosts file that cannot be reached is
