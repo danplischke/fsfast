@@ -194,8 +194,10 @@ The design and its rows (RFC 8017 section 8.2, RFC 4253 section 6.6, RFC
 **D14. One audited `unsafe` module in `fsfast-deflate` for hardware
 checksums** (Adler-32 and CRC-32 with SIMD): runtime feature detection, a
 safe fallback, `// SAFETY:` comments and a differential test against the
-safe code. Not built yet. It closes the zlib and gzip decode gap of
-section 15.
+safe code. **Built on 2026-12-22** (`src/simd.rs`; the crate repeats the
+workspace lints with `unsafe_code = "deny"` and that one module allows
+it). The gap is closed (`docs/BENCHMARKS.md`); the x86-64 kernels ran
+only under Rosetta 2.
 
 ### Open
 

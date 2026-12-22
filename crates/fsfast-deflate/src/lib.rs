@@ -10,13 +10,16 @@
 //!
 //! Every decoder takes a maximum for the output of a call, so that input
 //! from a peer or a file cannot make the process allocate without bound.
-//! The crate has no dependencies and no `unsafe`.
+//! The crate has no dependencies. Its only `unsafe` is in the module of
+//! the hardware checksums (`simd.rs`, which says why it is sound): calls of
+//! functions that need a CPU feature, behind the detection of that feature.
 
 mod checksum;
 mod deflate;
 mod error;
 pub mod gzip;
 mod inflate;
+mod simd;
 pub mod ssh;
 mod util;
 pub mod zlib;

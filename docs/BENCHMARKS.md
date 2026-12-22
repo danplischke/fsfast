@@ -1089,6 +1089,28 @@ competitor.
 | zlib decode of random bytes | **6,600** | 9,700 | 9,400 | |
 | gzip decode of random bytes | **2,560** | 10,200 | 6,900 | |
 
+**Update, later the same day: the two checksum rows are closed.** One
+`unsafe` module (`src/simd.rs`, plan decision D14) computes CRC-32 by
+carry-less folding and Adler-32 with NEON, and the one-call zlib and gzip
+decoders reserve their output up front (the larger part of the gap: the
+output was copied again on every doubling). Same machine and inputs, 9
+interleaved runs, load average 16 to 30, fastest / median MiB/s:
+
+| row | before | after | flate2 |
+|---|---|---|---|
+| CRC-32, 16 MiB at once | 3,645 / 3,496 | 52,373 / 50,328 | 52,423 / 50,190 (crc32fast) |
+| CRC-32, 4 KiB pieces | 3,694 / 3,505 | 50,800 / 45,262 | 51,310 / 43,617 |
+| Adler-32, 16 MiB at once | 24,035 / 23,833 | 33,859 / 33,412 | not exported |
+| gzip decode of random bytes | 2,616 / 2,564 | 23,724 / 19,897 | 9,900 / 7,633 |
+| zlib decode of random bytes | 6,770 / 6,286 | 18,462 / 17,994 | 9,588 / 9,461 |
+| gzip decode of text | 625 / 608 | 707 / 673 | 331 / 326 |
+| zlib decode of text | 723 / 700 | 736 / 719 | 347 / 342 |
+
+CRC-32 is equal to crc32fast, not ahead. The x86-64 kernels (PCLMULQDQ,
+SSSE3, AVX2) pass their tests under Rosetta 2 only: no x86 processor ran
+them and no x86 speed was measured. zlib-rs and libdeflate were not
+measured again. The paragraph below describes the state before this.
+
 Faster than miniz_oxide on every deflate, inflate and SSH row, with a
 ratio at most 1 % worse at the same level. **Slower than miniz_oxide** on
 the two container rows where the checksum is nearly all the work: flate2

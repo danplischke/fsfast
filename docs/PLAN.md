@@ -1792,11 +1792,9 @@ What would close each gap:
   of both clients for the first 10 ms of the burst, to compare how many
   requests go into each TCP segment and when the first window adjustment
   is sent.
-- **zlib and gzip decode of incompressible data, behind miniz_oxide.**
-  Adler-32 with NEON/AVX2 and CRC-32 with PMULL/PCLMULQDQ. Both need
-  `unsafe` for the intrinsics: one audited module with an exemption from
-  the workspace lint (decision for the owner), or keeping a checksum
-  crate.
+- **zlib and gzip decode of incompressible data: closed the same day**
+  by one `unsafe` checksum module (decision D14) and by reserving the
+  decoder's output. Open: a run on a real x86-64 processor.
 - **Inflate and levels 6 and 9, behind zlib-rs and libdeflate.** Those use
   unchecked copies and SIMD compares; libdeflate also has a whole-buffer
   API. In safe code: a whole-buffer inflate entry that skips the

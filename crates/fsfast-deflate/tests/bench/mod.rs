@@ -30,6 +30,15 @@ pub trait Codec {
     fn container_encode(&self, _data: &[u8], _gzip: bool) -> Option<Vec<u8>> {
         None
     }
+    /// The CRC-32 of `data` alone; `None` if the codec does not offer it.
+    fn crc32(&self, _data: &[u8]) -> Option<u32> {
+        None
+    }
+    /// The Adler-32 of `data` alone; `None` if the codec does not offer
+    /// it.
+    fn adler32(&self, _data: &[u8]) -> Option<u32> {
+        None
+    }
     /// Compresses the packets as one zlib stream flushed after each packet
     /// (RFC 4253, 6.2), at level 6; `None` if there is no streaming form.
     fn ssh_compress(&self, _packets: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
@@ -295,6 +304,48 @@ pub fn run(codecs: &[&dyn Codec]) {
         }
     }
 
+    // The checksums alone, over the whole input in one call and in pieces
+    // of 4 KiB (what a decoder with a small output buffer does).
+    type Sum = fn(&dyn Codec, &[u8]) -> Option<u32>;
+    let sums: [(&str, Sum); 2] = [
+        ("crc32", |c, d| c.crc32(d)),
+        ("adler32", |c, d| c.adler32(d)),
+    ];
+    for (what, sum) in sums {
+        let with: Vec<&&dyn Codec> = codecs
+            .iter()
+            .filter(|c| sum(**c, &random).is_some())
+            .collect();
+        let names: Vec<String> = with.iter().map(|c| c.name()).collect();
+        let first = with.first().and_then(|c| sum(**c, &random));
+        for c in &with {
+            assert_eq!(sum(**c, &random), first, "{}", c.name());
+        }
+        for (pieces, piece) in [("whole", size), ("4 KiB pieces", 4 << 10)] {
+            let label = format!("random {what} {pieces}");
+            if !wanted(&label) {
+                continue;
+            }
+            let random = &random;
+            let mut closures: Vec<Box<dyn FnMut()>> = with
+                .iter()
+                .map(|c| {
+                    Box::new(move || {
+                        for part in random.chunks(piece) {
+                            std::hint::black_box(sum(**c, std::hint::black_box(part)));
+                        }
+                    }) as Box<dyn FnMut()>
+                })
+                .collect();
+            let mut refs: Vec<&mut dyn FnMut()> = closures
+                .iter_mut()
+                .map(|c| &mut **c as &mut dyn FnMut())
+                .collect();
+            let times = interleaved(runs, &mut refs);
+            row(&label, size, &names, &times, None);
+        }
+    }
+
     // The containers, whose checksums are part of the work: gzip
     // (CRC-32) and zlib (Adler-32) of the text and of random bytes (where
     // the checksum is nearly all of the work).
@@ -462,6 +513,12 @@ impl Codec for Flate2 {
         }
         Some(out)
     }
+    fn crc32(&self, data: &[u8]) -> Option<u32> {
+        // crc32fast; flate2 does not export an Adler-32.
+        let mut c = flate2::Crc::new();
+        c.update(data);
+        Some(c.sum())
+    }
     fn container_encode(&self, data: &[u8], gzip: bool) -> Option<Vec<u8>> {
         use std::io::Write;
         let out = Vec::with_capacity(data.len() / 2);
@@ -542,6 +599,12 @@ impl Codec for Ours {
                 .ok()
                 .map(|r| r.0)
         }
+    }
+    fn crc32(&self, data: &[u8]) -> Option<u32> {
+        Some(fsfast_deflate::crc32(data))
+    }
+    fn adler32(&self, data: &[u8]) -> Option<u32> {
+        Some(fsfast_deflate::adler32(data))
     }
     fn container_encode(&self, data: &[u8], gzip: bool) -> Option<Vec<u8>> {
         let level = fsfast_deflate::Level::DEFAULT;
