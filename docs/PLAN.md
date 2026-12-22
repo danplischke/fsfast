@@ -175,7 +175,9 @@ crates/
   fsfast-http/   fsfast-s3/  fsfast-gcs/  fsfast-azure/  fsfast-webdav/
   fsfast-smb-proto/       I/O-free codec: MS-SMB2 messages, MS-FSCC info classes, MS-XCA compression
   fsfast-smb/             SMB client: transport, session, tree, credits, crypto, DFS, handles
-  fsfast-sftp/            SFTP v3 codec + client on russh
+  fsfast-ssh/             SSH client: transport, key exchange, authentication, channels, key files, agent
+  fsfast-deflate/         deflate, zlib and gzip (SSH compression today)
+  fsfast-sftp/            SFTP v3 codec + client on fsfast-ssh
   fsfast-ftp/  fsfast-archive/ (zip, tar)  fsfast-reference/  fsfast-hdfs/ (wraps hdfs-native)
   fsfast-testkit/         backend conformance suite, fault injection, golden FileInfo schemas
   fsfast-bench/           macro-benchmark runner (Rust side)
@@ -348,7 +350,7 @@ concurrency below into online control loops.
 | SMB/NTLM/Kerberos | `sspi` (pure Rust SPNEGO/NTLM/Kerberos), optional system GSSAPI | Uses the existing `kinit` ticket cache and keytabs on Linux/macOS |
 | SMB crypto | aws-lc-rs (AES-GCM), RustCrypto `aes`/`ccm`/`cmac` | Hardware AES |
 | SMB compression | Our own MS-XCA implementation (LZ77, LZ77+Huffman, LZNT1, Pattern_V1) | No solid crates exist |
-| SSH | `russh` (pure Rust, async) + our own SFTP codec | Phase 0 spike measures channel throughput against OpenSSH |
+| SSH | Our own client, `fsfast-ssh`, on tokio and aws-lc-rs + our own SFTP codec (russh until 2026-12-22; it stays a test peer) | `docs/BENCHMARKS.md`, "Our own SSH client and deflate codec" |
 | HDFS | `hdfs-native` | Reused, not reimplemented |
 | Checksums | `crc32c`, `crc-fast` (CRC64NVME), `md-5`, `sha2` | |
 | Python | pyo3, pyo3-async-runtimes, maturin | abi3 (3.10+) plus separate free-threaded wheels |
@@ -1779,3 +1781,30 @@ servers and emulators only. Tier 2, the SMB-3/SMB-4 milestones, full ADLS
 Gen2, fuzzing, traceability and interop matrices, and real-network or cloud
 benchmarks are not done. [STATUS.md](STATUS.md) has the per-item status and
 evidence.
+
+## Status note (2026-12-22): where the new SSH client and deflate codec are slower
+
+Measured in `docs/BENCHMARKS.md`, "Our own SSH client and deflate codec".
+What would close each gap:
+
+- **A burst of 1,000 SFTP `info` calls after an idle gap, 5 to 11 % behind
+  the russh-based client.** Cause not found. Next step: a packet capture
+  of both clients for the first 10 ms of the burst, to compare how many
+  requests go into each TCP segment and when the first window adjustment
+  is sent.
+- **zlib and gzip decode of incompressible data, behind miniz_oxide.**
+  Adler-32 with NEON/AVX2 and CRC-32 with PMULL/PCLMULQDQ. Both need
+  `unsafe` for the intrinsics: one audited module with an exemption from
+  the workspace lint (decision for the owner), or keeping a checksum
+  crate.
+- **Inflate and levels 6 and 9, behind zlib-rs and libdeflate.** Those use
+  unchecked copies and SIMD compares; libdeflate also has a whole-buffer
+  API. In safe code: a whole-buffer inflate entry that skips the
+  streaming checks, and a better parser at the lazy levels. Estimate, not
+  measured: closes the zlib-rs gap, not all of libdeflate's.
+- **Diffie-Hellman shared secret, 1.28 times OpenSSL at 2,048 bits.**
+  OpenSSL's Montgomery multiplication is assembly. Not on the default
+  key-exchange path; no work planned.
+- **Loading an unencrypted RSA or ECDSA key, behind `ssh-key`.** aws-lc-rs
+  validates at load. Deferring the parse to the first signature would
+  close it and move a bad-key error from load to first use; not done.

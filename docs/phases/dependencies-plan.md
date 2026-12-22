@@ -1,0 +1,903 @@
+# Phase plan: our own code instead of external dependencies
+
+Status: **draft, not approved.** No code is written before the owner
+approves this file (CLAUDE.md, "Phase gate"). One independent review was
+done on the first draft; it had 15 findings, and section 13 says what was
+done with each. The owner's decisions D1, D3 and D5 and the HTTP/2 work
+that follows from D3 were added after that review started and have not
+been reviewed independently. A change of scope goes into this file first.
+Statements that were not checked against a source or a run are marked
+**(to verify)** and collected in section 12. Sizes of code that does not
+exist yet are **estimates** and say so.
+
+What was read: `CLAUDE.md`; every `Cargo.toml`; `cargo metadata` for the
+locked workspace, for all platforms and for three targets;
+`forgecheck.deps`; `docs/PLAN.md` 4.8; `docs/adr/0002-http-client.md`;
+`crates/fsfast-http-transport` (source and tests); `crates/fsfast-sftp/src/ssh`
+and russh 0.65.4's source; `crates/fsfast-py/src`; the public API of
+`fsfast-core` and `fsfast-engine`; the call sites of every direct dependency.
+
+---
+
+## 1. Goal
+
+The owner's instruction: **replace all external dependencies except tokio
+and cryptography**, later extended: keep tokio's own dependencies and pyo3
+(D1, D5), and write HTTP/2 ourselves (D3).
+
+Stated so that it can be measured:
+
+1. No workspace crate other than the test-only ones (`fsfast-sim`,
+   `fsfast-chaos`, `fsfast-models`, `fsfast-testkit`, `fuzz/targets`) has a
+   direct external dependency outside the kept set: tokio and what tokio
+   needs, pyo3, and the cryptography crates of section 3. This includes
+   `fsfast-ftp`, which neither the wheel nor the CLI links today.
+2. `forgecheck.deps` lists what is left, and `forgecheck deps check` fails
+   on any line a step did not name.
+
+The plan does not know **why** the owner wants this (supply chain, build
+time, control over performance, wheel size). Section 9 lists cheaper ways
+to get each of those; if one of them is the real goal, it should be said
+before step 1, because it changes which tiers are worth their cost.
+
+## 2. Where we are
+
+Measured on 2026-12-21 from `cargo metadata --locked` and
+`forgecheck.deps`, with `tools/spec-coverage` already removed.
+
+| | Packages |
+|---|---|
+| External packages in `Cargo.lock` | 419 |
+| Reached by the non-test crates (normal and build dependencies, all platforms) | 334 |
+| Reached only by tests, benchmarks and test-only crates | 85 |
+| What tokio needs | 16 |
+
+The non-test crates have 48 direct external dependencies. 16 more are used
+only by tests and test-only crates.
+
+**Three dependencies hold almost all of it.** The same graph with our
+direct use of each group removed, and with what our replacement needs
+added (our HTTP client depends directly on `rustls`, `tokio-rustls` and
+`rustls-platform-verifier`, which arrive through reqwest today). "All" is
+every platform `cargo metadata` resolves, including packages no wheel
+links (WebAssembly, Android); the three targets are what a wheel links.
+
+| Graph of the non-test crates | All | Linux x86-64 | macOS arm64 | Windows x86-64 |
+|---|---|---|---|---|
+| Today | 334 | 275 | 274 | 280 |
+| Tiers 1 and 2 done (22 crates) | 302 | 242 | 243 | 249 |
+| and reqwest replaced | 230 | 173 | 174 | 179 |
+| and pyo3-async-runtimes replaced | 229 | 172 | 173 | 178 |
+| and russh replaced (the floor: only the kept set) | 131 | 76 | 79 | 73 |
+
+So the 22 small and medium replacements are most of the count of *direct*
+dependencies and a tenth of the count of *packages*: reqwest and russh
+depend on serde, tracing, futures, base64, percent-encoding, flate2 and
+others themselves, and keep them in the lockfile until they go.
+
+`Cargo.lock` as a whole shrinks less than these rows: the test-only crates
+and the oracles of D4 keep their packages.
+
+## 3. What "cryptography" means here
+
+Kept, because they are cryptographic primitives:
+
+- RustCrypto: `aes`, `aes-gcm`, `ccm`, `cmac`, `ctr`, `ghash`, `hmac`,
+  `md-5`, `md4`, `rc4`, `sha1`, `sha2`, `subtle`, `zeroize`.
+- `aws-lc-rs`, `getrandom`.
+
+TLS is decision D7, russh is decision D2.
+
+## 4. Decisions
+
+### Made by the owner (2026-12-21)
+
+**D1. tokio's own dependencies are kept.** tokio and the 15 packages it
+needs stay, and we may use them directly. Four are direct dependencies
+today: `bytes` (`Bytes` is in `fsfast-core`'s public API), `libc` and
+`windows-sys` (system call declarations), `pin-project-lite`. `socket2` is
+used by one test.
+
+**D3. HTTP/2 is ours.** reqwest negotiates HTTP/2 by ALPN for GCS and
+Azure; S3 turns it off; the option `http2=false`, prior knowledge in clear
+text and the negotiated version are visible to users. Our client keeps all
+of that: HTTP/2 (RFC 9113) with HPACK (RFC 7541). Estimate 5,000 to 8,000
+lines with tests, on top of the HTTP/1.1 client. reqwest is not removed
+before both protocols pass.
+
+**D5. pyo3 is kept**, with the seven packages it needs.
+`pyo3-async-runtimes` is a separate crate by other authors and is still
+replaced (step 4.1).
+
+**D2. russh is replaced, if the spike shows it is possible** (decided by
+the owner on 2026-12-21). Our own SSH client transport on tokio and
+`aws-lc-rs` (section 7.2), estimate 6,000 to 9,000 lines with tests, in a
+plan of its own after tier 3. The spike of section 7.2 comes first; if it
+shows a gap that cannot be closed with the kept crates, the question goes
+back to the owner. We become the ones who fix its security bugs:
+`cargo audit` no longer covers it. Its specification rows are extracted
+now, with the others (step 0.4). **Done ahead of the tier order on
+2026-12-22**, on the owner's instruction "build the SSH transport and
+replace russh": section 15.
+
+**D10. The items of section 14 are built by us** (decided by the owner on
+2026-12-22: "Implement all these things", with leave to read the sources
+of russh and OpenSSH). No further cryptography crate is admitted and the
+set of servers and key files we work with does not get narrower. Read as:
+
+- Items 1 to 3 (finite-field Diffie-Hellman and the big-number arithmetic
+  under it, the ML-KEM hybrid, the elliptic-curve methods, legacy PEM and
+  encrypted private keys with our own `bcrypt_pbkdf`, an inflater) are
+  code now, ahead of the SSH transport that will use them: the crates
+  `fsfast-ssh` and `fsfast-deflate` (section 15). This is the one part of
+  the plan with code before the plan as a whole is approved; nothing in
+  the wheel uses it yet.
+- The six defects in today's code are fixed now (section 15).
+- Item 4 (narrower parsing) and item 6 (HTTP/2 to a proxy, the fallback
+  on HTTP_1_1_REQUIRED, the PING probe, more than one connection per
+  origin) are in scope of the steps that write those parsers and the
+  HTTP/2 client (2.x and 3.x); they are not narrowed and not left out.
+  There is nothing to write for them before those steps exist.
+- Item 5 (the engine's repeated retries against a SHOULD NOT) is not a
+  thing to build; it stays a recorded deviation until the owner says
+  otherwise.
+
+### Open, each with a recommendation
+
+The steps of section 6 are written for the recommended answers.
+
+**D4. Dependencies used only by tests.** Direct: `proptest`, `criterion`,
+`loom`, `shuttle`, `shuttle-tokio`, `arbitrary`, `tempfile`, `axum`,
+`hyper`, `hyper-util`, `http-body-util`, `tower`, `tower-http`,
+`tower-service`, `tokio-rustls`, `socket2`; and the normal dependencies of
+the test-only crates (`fsfast-chaos`: axum, serde_json; `fsfast-sim`:
+russh, hyper; `fuzz/targets`: russh, serde_json, arbitrary).
+- *Recommended:* keep them, and state the rule "never reachable from a
+  non-test crate by a normal edge", enforced by a check (step 0.3).
+  1. The model checkers and the property-testing library are verification
+     tools; our own would be weaker and would itself be unverified.
+  2. Once a codec or a client is ours, **a test peer that is also ours
+     shares its misreadings of the specification.** So the crate we replace
+     stays as a dev-only oracle wherever it checks our output today or in a
+     differential test: `crc32c` in the GCS mocks, `serde_json`, `hex`,
+     `flate2`, axum and hyper as the HTTP server, russh as an SSH peer.
+- Consequence: these stay in `Cargo.lock`. With D2 "replace", russh leaves
+  the wheel and stays in the lockfile through `fsfast-sim` and the fuzz
+  targets.
+
+**D6. Behaviour that gets narrower.** Each becomes a `deviation` or a
+documented limit with a test.
+- *Legacy text encodings.* `encoding_rs` decodes every WHATWG encoding for
+  HTML link extraction in `fsfast-http`. Proposed: UTF-8, ASCII and the
+  single-byte encodings (ISO-8859 family, windows-125x) are ours; pages in
+  multi-byte legacy encodings (Shift_JIS, GBK, Big5, EUC-KR) are scanned as
+  bytes, which finds ASCII links and can miss non-ASCII ones.
+- *International domain names.* The `url` crate maps Unicode host names
+  (UTS 46). Proposed: ASCII and already-encoded `xn--` names are accepted;
+  a non-ASCII host is encoded with Punycode (RFC 3492) after lowercasing,
+  without the full UTS 46 mapping table.
+- *SSH key exchange and key files, if D2 is "replace".* Section 7.2.
+
+**D7. TLS and the operating system's trust store.** `rustls` and
+`tokio-rustls` are a cryptographic protocol; writing our own TLS is not
+proposed under any reading. `rustls-platform-verifier` is what makes the
+OS trust store (and so a company's own certificate authority) work, and it
+brings 28 packages that are not cryptography (`security-framework`,
+`core-foundation`, `schannel`, `jni`, `walkdir`, `log`, bundled roots).
+- *Recommended:* keep all three as part of "cryptography". The alternative
+  is bundled roots only, which breaks users behind an inspecting proxy.
+
+**D8. Two breaking changes to `fsfast-core`'s public API.** CLAUDE.md asks
+that core stay backwards compatible. Step 2.1 removes the re-export of the
+`async_trait` macro (`src/lib.rs:37`); step 2.2 changes the trait behind
+`BoxStream` in `ls_pages`. Both break a backend written outside this
+workspace; the version is 0.1.0 and none is known **(to verify)**.
+- *Recommended:* approve both, stated in the changelog. They cannot be
+  avoided if `async-trait` and `futures` are to go.
+
+**D9. New `unsafe`.** Replacing safe wrappers by our own code adds
+`unsafe` in three places; each gets a `// SAFETY:` comment and the lint of
+`forgecheck.toml` covers it.
+- `rustix` (step 1.7): `utimensat` with `UTIME_NOW` in
+  `fsfast-local/src/ops.rs` and `getuid` in `fsfast-sftp` become `libc`
+  calls. std's `File::set_times` is not a substitute (it must open the
+  file and needs ownership).
+- `crc32c` (step 1.12): hardware CRC through `std::arch`.
+- `arc-swap` (step 1.9), only if the lock-based design fails its fork test.
+- *Recommended:* accept the first two. `rustix` and `arc-swap` are three
+  packages together; if the owner would rather keep a safe wrapper than
+  own the `unsafe`, they become named exceptions.
+
+Not Rust crates, and assumed out of scope unless the owner says otherwise:
+the wheel's runtime dependency `fsspec`, the build tool `maturin`, and
+`libfuzzer-sys` in the separate `fuzz/` workspace.
+
+## 5. Scope
+
+In scope: the direct dependencies of the non-test crates, in four tiers
+(section 6); the checks that keep a removed dependency out; the
+specification rows, tests, fuzz targets and ledger rows for every parser
+and protocol we take over; `docs/PLAN.md` 4.8 and an ADR that supersedes
+ADR-0002.
+
+Out of scope:
+
+- The kept set, and their own dependencies.
+- The Python packages of the test environment and the benchmark
+  competitors.
+- New features. A replacement does what the dependency was used for and no
+  more. A bridge from our logging to Python's `logging` would be easy after
+  step 2.4 and is **not** part of this plan.
+- Changing the behaviour of any backend, other than D6.
+
+## 6. Steps
+
+Every step is one pull request (or a short series), passes
+`scripts/gate.sh` for its crates, and changes `forgecheck.deps` in the same
+change, by the lines the step names. A step that touches a hot path
+records its benchmark in `docs/BENCHMARKS.md`: the build before the step,
+the build after it, and, as CLAUDE.md requires, the strongest real
+competitor and the reference for that backend, on the same input.
+
+Where shared code lives: a new crate **`fsfast-text`** (no dependencies, on
+the workspace lints except the CRC module) for the encodings and formats
+several backends need: base64, hex, HTTP dates, percent-encoding, JSON,
+CRC-32C, gzip, URLs. `fsfast-core` gets only what its own API needs
+(streams, sync, logging). The test-only crates and `fsfast-ftp` implement
+core's traits, so tier 2 migrates them in the same steps.
+
+### Tier 0: the rail (before any replacement)
+
+| Step | What |
+|---|---|
+| 0.1 | Commit `forgecheck.deps`; add `scripts/forgecheck.sh deps check` to `scripts/gate.sh` and CI. From here a line is added or removed only by a step that names it. |
+| 0.2 | Baselines, before anything changes: the benchmarks of section 8 with the thresholds of section 11. |
+| 0.3 | A check that no dependency of D4 is reachable from a non-test crate by a normal edge, with default features and with each backend feature; the `sim` feature of `fsfast-py` is excluded by name, because it links the simulator on purpose. |
+| 0.4 | Register the specification texts of section 7.4 and extract their rows. No row is written from memory. **Done on 2026-12-21 for every tier (section 7.4); the findings are section 14.** |
+
+### Tier 1: small, self-contained (each is hours to a day or two)
+
+15 crates. `thiserror` is already gone from the working tree.
+
+| Step | Dependency | Replacement | Risk |
+|---|---|---|---|
+| 1.1 | `hex`, `base64` | `fsfast-text`, RFC 4648 | Low |
+| 1.2 | `httpdate` | `fsfast-text`, RFC 9110 5.6.7 (all three date forms) | Low |
+| 1.3 | `percent-encoding` | `fsfast-text`, RFC 3986 2; S3 already has its own, which moves here | Low; signing depends on exact output |
+| 1.4 | `bitflags` | plain constants with hand-written impls | Low |
+| 1.5 | `fastrand` | a small seeded generator in `fsfast-core/src/entropy.rs`, seeded from `getrandom` | Low: its uses are retry jitter, tuning seeds and test names; secrets use `fill_secure` (checked by the review) |
+| 1.6 | `tokio-util` | one call (`ReaderStream`); a file-chunk stream of our own | Leaves with reqwest (step 3.5): its stream feeds `reqwest::Body` |
+| 1.7 | `rustix` | `libc` calls (D9) | New `unsafe` at two sites |
+| 1.8 | `memchr` | a word-at-a-time byte search and a substring search (`memmem`) in `fsfast-py/src/file.rs` | Medium: `readline` speed; benchmark decides |
+| 1.9 | `arc-swap` | see below | Medium: fork safety, and it is on every call from Python |
+| 1.10 | `regex` | hand-written matchers: fsspec's two link patterns, four S3 ARN patterns | Medium: Unicode whitespace must match what fsspec's patterns accept |
+| 1.11 | `clap` | an argument parser in `fsfast-cli` | Low; help and error texts change |
+| 1.12 | `crc32c` | `fsfast-text`: hardware CRC through `std::arch` with runtime detection, a table fallback, and `combine` | Medium: GCS checksums every byte; one audited `unsafe` module (D9) |
+| 1.13 | `encoding_rs` | D6 | Behaviour narrows |
+| 1.14 | `flate2` | a gzip **encoder** only (RFC 1952 container, DEFLATE with fixed Huffman codes and matching): its one use is writing `.gz` traces in `fsfast-py/src/record.rs` | Low. A decoder is written only if step 4.2 needs zlib. The crate stays in the lockfile while russh does |
+
+Step 1.9 in detail. The runtime slot is an `ArcSwapOption` on purpose: "so
+no lock can be held across a fork" (`fsfast-py/src/runtime.rs:16`). A
+plain `RwLock` there can deadlock a forked child. Two designs, tried in
+this order, each against a test that forks while other threads read the
+slot: (a) a lock that the existing before-fork hook takes and both
+after-fork hooks release, with the fork-generation counter covering forks
+that bypass Python's hooks **(to verify that this covers them)**; (b) an
+atomic pointer with deferred reclamation in `unsafe`. If neither passes
+and benchmarks as fast, `arc-swap` becomes a named exception (D9).
+
+### Tier 2: cross-cutting (each touches most crates)
+
+| Step | Dependency | Replacement | Sites |
+|---|---|---|---|
+| 2.1 | `async-trait` | the same code written out: methods return a boxed future, impls use `Box::pin(async move { .. })` | 10 trait definitions and 84 impls (94 attributes), three of the traits in test-only crates. The traits are used as trait objects, so native `async fn` in traits does not serve at the minimum supported Rust 1.95 **(to verify)** |
+| 2.2 | `futures` | `fsfast-core::stream`: a `Stream` trait, `BoxStream`, and the combinators in use (`buffered` 17, `buffer_unordered` 15, `FuturesUnordered` 5, `FuturesOrdered` 2, `join_all` 5, `Shared` 1, `abortable` 1, and the small ones); `tokio::join!`, `try_join!`, `select!` and `std::future::poll_fn` where they fit | 171 lines in 77 files |
+| 2.3 | `parking_lot` | `fsfast-core::sync`: std's `Mutex` and `RwLock` behind a wrapper that does not poison | 41 locks. `force_unlock`, which std lacks, is used after `fork` in `fsfast-py/src/owned.rs:140` and in `fsfast-engine/src/tune/registry.rs:573`: both locks need a design of their own (re-creating the lock in the child) and a fork test each |
+| 2.4 | `tracing`, `tracing-subscriber` | `fsfast-core::log`: leveled event macros with fields and targets, one atomic level check when disabled, a sink trait; the CLI's stderr sink with the filter syntax it accepts today | 166 lines in 68 files; events only, no spans are in use |
+| 2.5 | `serde`, `serde_json` | `fsfast-text::json`, RFC 8259: a parser into a borrowed value tree and a writer | 158 lines in 38 files; two derives in `fsfast-engine` become hand-written |
+
+Order: 2.1, 2.3, 2.4, 2.5, 2.2. `futures` is last, because
+`FuturesUnordered` is the one piece where a simple implementation is slower
+(polling every future on every wake-up) and it needs the baselines.
+
+**`fsfast-http-transport` keeps `futures` until reqwest goes.**
+`reqwest::Body::wrap_stream` (`src/request.rs:194`) and `bytes_stream()`
+(`src/response.rs:712`) are bound to the `futures` stream trait. Step 2.2
+converts every other crate and leaves an adapter at that boundary; the
+`futures` and `tokio-util` lines of that one crate are removed in step 3.5.
+
+### Tier 3: the HTTP client (replaces reqwest; a plan of its own)
+
+This tier is larger than a week, so the phase gate applies to it
+separately: `docs/phases/http-client-plan.md`, reviewed and approved before
+its code, with an ADR that supersedes ADR-0002 and an update of
+`docs/PLAN.md` 4.8. This file fixes its inputs and its exit.
+
+| Step | What |
+|---|---|
+| 3.1 | Baselines for `fsfast-http`, S3, GCS and Azure, with HTTP/2 and with `http2=false`, on loopback, under a `bench/netem` profile and against the real service: what our client has to match. |
+| 3.2 | Our own types for what reqwest re-exports today into public signatures: `Method`, `StatusCode`, `Version`, `Url`, `HeaderMap`, `HeaderName`, `HeaderValue`. The backends move to them while reqwest still does the transport. URL parsing is RFC 3986 with D6. |
+| 3.3 | The HTTP/1.1 client on tokio and tokio-rustls, behind the existing `Client` wrapper, selectable by an option so both run the same tests. `forgecheck.deps` gains the direct lines `rustls`, `tokio-rustls` and `rustls-platform-verifier` for `fsfast-http-transport` (D7); no package is new. |
+| 3.4 | HTTP/2 behind the same option: connection preface and settings, streams and their states, flow control in both directions, HPACK, `GOAWAY` and `RST_STREAM` mapped to our retry classes, many requests on one connection. |
+| 3.5 | Make ours the default for both protocols; one release later, remove reqwest, and with it the last `futures` and `tokio-util` lines. |
+
+What 3.3 must do, from the survey of `fsfast-http-transport` (4,830 lines):
+
+- Connections: pooling with idle limits (64 per host, 256 for S3) and a
+  90-second idle timeout; a stale pooled connection is retried; `TCP_NODELAY`;
+  connect timeout; fallback across the addresses of a name, IPv6 to IPv4.
+- Requests and responses: `Content-Length` and chunked bodies both ways;
+  streamed bodies without copies; `Content-Length: 0` on empty
+  PUT/POST/PATCH; no content decoding (deliberate today).
+- Redirects: a limit of 10, none for S3; `Authorization` dropped across
+  origins; 307/308 resend only in-memory bodies up to 16 MiB.
+- Proxies: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` (IP, CIDR,
+  domain, `*`), upper and lower case; `CONNECT` tunnels; Basic proxy
+  authentication; credentials in the proxy URL.
+- TLS: ALPN, the OS trust store, extra CA bundles, the "do not verify"
+  switch. All through rustls.
+- The pluggable resolver (`RotatingResolver`, whose public impl of
+  `reqwest::dns::Resolve` becomes a trait of ours) and the error
+  classification our retry logic depends on.
+- The idle-read timeout in `idle.rs` is tuned to how hyper polls bodies and
+  is redesigned, not ported.
+
+Known gap to close first: a **successful** `CONNECT` tunnel is tested only
+by the environment-gated `live_https.rs`, and no test covers ALPN
+selection. Tier 3 starts by adding both tests against the current client.
+
+### Tier 4: the Python async helper, and russh (D2)
+
+- 4.1 `pyo3-async-runtimes`: our own fallback for event loops without
+  `add_reader` (Windows' proactor loop) and our own lookup of the running
+  loop. Five uses, all in `fsfast-py/src/runtime.rs`. Can run any time
+  after tier 0.
+- 4.2 russh, if D2 is "replace": section 7.2, with its own plan.
+
+## 7. Notes on the two large replacements
+
+### 7.1 Why the HTTP client is tractable
+
+Three things are already ours: retries and the per-host concurrency limit
+(the AIMD limiter), the idle timeout, and the resolver. reqwest is wrapped:
+`Client`, `Response` and `Body` do not leak. What leaks are the value types
+of step 3.2. The safety net is large: 58 transport tests, about 226 backend
+tests against axum mocks and emulators, and the request-count rows of the
+ledger.
+
+### 7.2 What an SSH transport of our own would be
+
+Ours today: the SFTP codec, pipelining, the pool, `known_hosts`,
+`ssh_config`, the order of authentication methods. russh does everything
+below `PacketTx`/`PacketRx`: the binary packet protocol, key exchange,
+rekeying (1 GiB or one hour), channels and flow control, the
+authentication messages, parsing of private key files, the agent protocol,
+zlib.
+
+`aws-lc-rs` has the primitives for the algorithms we pin or default to:
+X25519 and the NIST curves (`agreement`), Ed25519, ECDSA and RSA
+(`signature`, `rsa`), AES-GCM and `chacha20_poly1305_openssh` (`aead`),
+AES-CTR (`cipher`), HMAC, PBKDF2. Read from its module list, not tried
+**(to verify by the spike)**.
+
+Not covered by what is kept, so each is left out or needs a decision:
+
+- Finite-field Diffie-Hellman (group 14 to 18, group exchange) needs
+  big-number arithmetic.
+- OpenSSH-format encrypted private keys need `bcrypt_pbkdf` (Blowfish): one
+  more cryptography crate, or our own.
+- The post-quantum hybrid `mlkem768x25519-sha256` **(to verify against
+  `aws-lc-rs`'s `kem`)**.
+- PuTTY `.ppk` keys: reachable today, no test.
+
+The spike that feeds D2: a client that completes key exchange, verifies an
+Ed25519 host key and authenticates with a password against the test sshd,
+written against the RFC rows, with a count of the lines and of the rows it
+needed. It is thrown away.
+
+### 7.3 What we take on
+
+- **Security maintenance.** Advisories against reqwest, hyper, h2, russh
+  and serde_json reach us through `cargo audit` today. Bugs of the same
+  kinds in our code reach us only through our own tests, fuzzing and users.
+- **Fuzz targets** for every parser that reads bytes from a network or a
+  file, before the parser is used: JSON, URL, HTTP/1.1 response head and
+  chunked bodies, HTTP/2 frames and HPACK, HTTP dates, base64; for tier 4.2
+  SSH packets and key files.
+- **A differential test per replacement**, old against new, kept for as
+  long as the old crate is an oracle under D4.
+
+### 7.4 Specifications and rows
+
+Per CLAUDE.md a protocol change comes with its rows: every MUST, SHOULD and
+MAY, every field, every stated limit of the sections implemented, each
+`tested` or saying why not. **The rows were extracted on 2026-12-21, before
+any code** (step 0.4, widened by the owner to every specification of the
+plan). 31 texts were fetched by `scripts/fetch-specs.sh` and registered in
+`spec-coverage/documents.tsv`; RFC 9110 was already registered and went
+from 8 rows to 1,039.
+
+| Step | Document | Rows | planned | not applicable |
+|---|---|---|---|---|
+| 1.1 | RFC 4648 (base64, hex) | 59 | 49 | 10 |
+| 1.3, 3.2 | RFC 3986 (percent-encoding, URLs) | 279 | 206 | 73 |
+| 1.12 | RFC 7143, sections 13.1 and A.4 only (CRC32C) | 20 | 19 | 1 |
+| 1.14 | RFC 1951 (DEFLATE), RFC 1952 (gzip) | 94, 100 | 64, 87 | 30, 13 |
+| 2.5 | RFC 8259 (JSON) | 100 | 98 | 2 |
+| 3.2 | RFC 3492 (Punycode) | 112 | 91 | 21 |
+| 1.2, 3.2, 3.3 | RFC 9110 (HTTP semantics, all sections) | 1,039 | 707 (+ 8 tested) | 324 |
+| 3.3 | RFC 9112 (HTTP/1.1) | 270 | 201 | 69 |
+| 3.3 | RFC 7617 (Basic), RFC 8305 (address fallback) | 36, 62 | 28, 56 | 8, 6 |
+| 3.4 | RFC 9113 (HTTP/2), RFC 7541 (HPACK) | 722, 143 | 628, 138 | 94, 5 |
+| 4.2 | RFC 4250, 4251, 4252, 4253, 4254, 4256 (SSH) | 111, 144, 153, 359, 189, 82 | 90, 115, 90, 340, 158, 50 | 21, 29, 63, 19, 31, 32 |
+| 4.2 | RFC 4344, 5647, 5656, 6668, 8308, 8332, 8709, 8731, 9142 (SSH algorithms and extensions) | 56, 54, 109, 14, 87, 29, 25, 28, 104 | 54, 53, 81, 11, 52, 25, 19, 24, 88 | 2, 1, 28, 3, 35, 4, 6, 4, 16 |
+| 4.2 | RFC 1950 (zlib) | 67 | 54 | 13 |
+| 4.2 | OpenSSH 10.0p2 `PROTOCOL`, `PROTOCOL.key`; draft-ietf-sshm-ssh-agent-05 | 174, 29, 134 | 134, 28, 77 | 40, 1, 57 |
+
+In all: 4,984 rows in 32 documents (3,915 planned, 1,061 not applicable,
+8 tested before). 74 of the planned rows are marked `planned deviation`:
+places where we intend not to follow the text; each says why.
+
+How completeness was checked: `scripts/forgecheck.sh spec check` accepts
+every quote (it occurs exactly once in the cited section), and
+`scripts/spec-audit.py uncovered <DOC>` finds no sentence with MUST,
+SHOULD, MAY, SHALL, REQUIRED, RECOMMENDED or OPTIONAL that no row quotes
+(lower-case words too for RFC 1950, 1951, 1952 and 3986, which predate the
+capitals). Two sentences of RFC 3986 remain and are not requirements (a
+reference dated "May 1997", the IPR notice). What this cannot prove:
+requirements stated without a keyword (fields, grammar rules, limits) were
+extracted by reading and are not machine-checked; and the notes were
+written by the extractors and state design choices that sections 14 and
+the tier plans must confirm before they become tests.
+
+Texts a row needs that are **not** in the tree: OpenSSH's
+`PROTOCOL.chacha20poly1305`, draft-miller-secsh-compression-delayed,
+bcrypt_pbkdf, RFC 6585 (429, 431), RFC 5789 (PATCH), and for legacy PEM
+keys RFC 7468, 8017, 5915, 5958; the WHATWG Encoding Standard (D6); RFC
+6724 (address sorting). They are fetched by the step that needs them.
+
+The audit also shows gaps in documents extracted earlier (keyword
+sentences without a row: RFC 1123 218, RFC 3659 12, RFC 2428 10, RFC 4217
+7, RFC 2389 3; MS-SMB2 has rows only for what was touched). Those belong
+to the FTP and SMB work, not to this plan.
+
+Behaviour that no specification defines (NO_PROXY matching, pool sizes,
+fsspec's link patterns, the log filter syntax, CLI help texts) is tagged
+`// spec: none` with its source.
+
+## 8. Tests and ledger rows (written before the design)
+
+Tests that exist before the code they test:
+
+1. **Golden vectors** from each RFC's own examples (base64 section 10, the
+   gzip examples, JSON's grammar cases, RFC 3986 section 5.4's
+   reference-resolution table, HTTP date forms, the HPACK examples of
+   RFC 7541 appendix C).
+2. **Differential property tests**, old crate against ours. Inputs come
+   from a generator of the format's grammar and from valid inputs with
+   small mutations, not from arbitrary bytes, which almost never parse and
+   would compare two rejections. Equal output on valid input, equal
+   accept/reject on mutated input, every disagreement fixed or written down
+   as intended. Our gzip output is decoded by `flate2` and by Python.
+3. **The existing suites unchanged.** A replacement that needs an existing
+   test edited (other than imports) stops and is reported: that is a
+   behaviour change. Known in advance and rewritten with the step: CLI help
+   texts (1.11); D6; the two tests that implement `tracing::Subscriber`
+   (`fsfast-http/tests/logging.rs`, `fsfast-smb/tests/common/tla_trace.rs`).
+4. **For 2.2**: order of `buffered` results; `buffer_unordered` reaches its
+   limit and never exceeds it; a wake-up polls only the future that was
+   woken (counted); cancellation drops every pending future; no result is
+   lost when a future completes during a poll of another.
+5. **For 1.9 and 2.3**: a fork test for each of the three places: the
+   runtime slot, `owned.rs`, the tuning registry. A child forked while
+   another thread holds or reads the lock can use it.
+6. **For 2.4**: every filter directive the CLI accepts today
+   (`fsfast-cli/src/cli.rs:397-405`) selects the same events; fields,
+   targets and levels are rendered as before; a disabled event evaluates
+   none of its arguments.
+7. **For tier 3**, against axum, raw sockets and the emulators: every bullet
+   of the list in section 6, plus a response split at every byte position,
+   a successful `CONNECT` tunnel, a server that closes mid-body, pipelining
+   never used, a pooled connection closed by the server while idle.
+   For HTTP/2: ALPN picks `h2` and falls back to HTTP/1.1; a window of zero
+   stalls the sender and an update resumes it; `GOAWAY` retries only the
+   streams the server did not process; a reset stream does not disturb its
+   siblings; frames split at every byte position; a peer that exceeds our
+   limits (header list size, concurrent streams, frame size) is refused.
+8. **Fuzz targets** of section 7.3, run in the existing nightly job.
+
+Tests that would pass on a wrong implementation, and what is done instead:
+a round trip (`decode(encode(x)) == x`) proves nothing about the format, so
+every codec has vectors from the RFC and the old crate as oracle; a client
+tested only against our own server proves agreement, not correctness,
+hence D4.
+
+Ledger rows (`docs/resource-ledger.tsv`). Existing rows must not change:
+the request counts of `s3`, `gcs`, `azure` and `http`, and the engine's
+allocation rows. New rows:
+
+| Key | Guards | Measured how |
+|---|---|---|
+| `core.buffered.16.allocs` | step 2.2 | 16 ready futures through `buffered`; recorded with `futures` first, then held |
+| `core.log.disabled.allocs` | step 2.4 | a disabled event; recorded with `tracing` first, then held |
+| `text.json.gcs_list_page.allocs` | step 2.5 | one stored GCS listing page; recorded with `serde_json` first, then held |
+| `http1.request.small.allocs` | tier 3 | one GET through our client over an in-memory stream with a scripted response, on a current-thread runtime, so no server and no socket timing is counted. reqwest cannot be measured this way; its figure goes to `docs/BENCHMARKS.md` as a measurement, not a row |
+| `http.connections.sequential_100.connects` | tier 3 | 100 sequential requests open one connection |
+| `http1.concurrent_100.connects` | tier 3 | 100 concurrent HTTP/1.1 requests open no more connections than the limiter allows |
+| `http2.concurrent_100.connects` | tier 3 | 100 concurrent requests to one HTTP/2 origin open one connection |
+
+A row that grows is changed in the same commit with the reasons CLAUDE.md
+asks for. Timings go to `docs/BENCHMARKS.md`: `readline` (1.8), small sync
+calls from Python (1.9, 2.3), GCS upload and download checksums (1.12),
+listing a large bucket (2.5), small-range reads on every HTTP backend (2.2,
+tier 3), large-object throughput (tier 3).
+
+## 9. Alternatives
+
+| Alternative | What it gives | Why it is not this plan |
+|---|---|---|
+| Keep the dependencies; `cargo deny`, `cargo audit` and `forgecheck deps check` | Every addition is reviewed; advisories are caught | Already in place, apart from the gate of step 0.1. It is the cheapest answer if the goal is supply-chain control. |
+| `cargo vet` or a vendored tree with reviewed diffs | Reviewed code, no rewrite | Review effort recurs with every update; the amount of foreign code is unchanged. |
+| Trim features only: tokio features, russh features | Fewer packages for a day's work | It does not reach the goal. Dropping reqwest's `http2` feature is ruled out by D3. |
+| Tiers 1 and 2 only | 22 fewer direct dependencies | 32 of 334 packages. This is the fallback if tier 3 misses its exit. |
+| hyper instead of reqwest (PLAN 4.8's original choice) | Control over pool and connector | Still an external HTTP stack, and the one HTTP/2 comes from. |
+| Call `libssh2` or OpenSSH instead of russh | No Rust SSH stack | A C dependency or a child process; worse for wheels on three systems. |
+
+## 10. Risks
+
+| Risk | What is done |
+|---|---|
+| A parser of ours has a security bug the old crate did not | Fuzz targets before use; differential tests against the old crate (D4); new `unsafe` only where D9 names it |
+| HTTP/2 is where clients have had denial-of-service bugs (floods of resets, settings, continuation frames; HPACK table growth) | Limits on every peer-controlled quantity, each with a test and a fuzz target; hyper and h2 stay as the test peer (D4) |
+| Slower than the crate replaced (`FuturesUnordered`, CRC-32C, JSON, locks, the HTTP pool) | Baseline first; benchmark in the same pull request against the threshold of section 11; a slower replacement does not merge without the owner's decision |
+| A forked child deadlocks on a lock that used to be lock-free or force-unlocked | The fork tests of section 8, item 5, on Linux and macOS |
+| Behaviour drift from fsspec (dates, URL quoting, link extraction) | The differential tests against the Python reference implementations already exist and run unchanged |
+| Tier 3 takes much longer than estimated | It is behind an option until it passes everything; reqwest is removed last; the exit gate of section 11 stops the effort instead of letting it grow |
+| Several engineers work in the tree; tier 2 touches most files | One tier 2 step at a time, announced, merged quickly; mechanical steps are split per crate |
+| The root `Cargo.toml` changes in many steps | Each such change is made "for that purpose" (a removed workspace dependency, the new `fsfast-text` member) and says so |
+
+## 11. Exit criteria
+
+Checked with `forgecheck deps list`, `cargo metadata` (all platforms and
+`--filter-platform x86_64-unknown-linux-gnu`) and the gate; each is
+reported as met or not met with the output.
+
+**"Not slower"** means: old and new builds run alternately, at least ten
+runs each, on the machine named in the result; the new median is within
+3% of the old one, or within the spread that two builds of the *old* code
+show against each other in the same session if that is larger.
+
+| | Criterion |
+|---|---|
+| E0 | `forgecheck deps check` runs in the gate and in CI; the check of 0.3 passes; the baselines of 0.2 are in `docs/BENCHMARKS.md`. |
+| E1 | None of the 15 crates of tier 1 is a direct dependency of a non-test crate, except `tokio-util` in `fsfast-http-transport` and any exception granted under D9. Existing tests pass unedited except those named in section 8, item 3. No benchmark of section 8 is slower. |
+| E2 | The same for the 7 crates of tier 2, except `futures` in `fsfast-http-transport`. Existing ledger rows unchanged. At most 302 packages (242 on Linux). |
+| E3 | reqwest, hyper, h2, http, url and tower are not reachable from a non-test crate. At most 229 packages (172 on Linux). Request-count rows unchanged. No HTTP backend is slower, on loopback, under netem and against the real service for S3 and GCS, with HTTP/2 for GCS and Azure. |
+| E4 | With D2 "replace": at most 131 packages (76 on Linux); the full SFTP suite passes against the test sshd and the private sshd. In either case the direct dependencies of the non-test crates are exactly tokio, the four crates of D1, pyo3, the lists of section 3 and D7, any exception under D9, and russh if D2 is "keep". |
+| Stop | A tier that misses its criterion stops and goes back to the owner. Tier 3 stops if, after step 3.3 or 3.4, any HTTP backend is slower and one further round of work does not close it. |
+
+## 12. To verify
+
+- Native `async fn` in traits cannot be used through `dyn` at Rust 1.95,
+  the workspace's minimum (step 2.1).
+- No backend outside this workspace implements `fsfast_core::FileSystem`
+  (D8).
+- The before-fork hook and the fork-generation counter together cover
+  every fork for a lock-based runtime slot (step 1.9).
+- Hardware CRC-32C through `std::arch` needs exactly one `unsafe` module,
+  and is not slower than the `crc32c` crate (1.12).
+- What fsspec's own HTTP implementation does with legacy encodings, so that
+  D6 is stated against the reference (1.13).
+- Which document defines CRC-32C normatively (7.4).
+- `aws-lc-rs` covers every primitive of section 7.2, and whether it has the
+  post-quantum hybrid.
+- The `force_unlock` site in `fsfast-engine/src/tune/registry.rs:573` was
+  reported by the review and not re-read for this revision.
+
+## 13. Review
+
+One independent review, by an agent that did not write the plan, on the
+first draft (before D1, D3 and D5 were decided).
+
+| # | Finding | What was done |
+|---|---|---|
+| 1 | The package targets ignored what our HTTP client itself needs (`tokio-rustls`, `rustls-platform-verifier`), so 210/104/103 could not be reached; "the list only shrinks" was false | Section 2 recomputed with those added, for all platforms and three targets; E2 to E4 use the new numbers; step 0.1 allows lines a step names; step 3.3 names the three |
+| 2 | `futures` and `tokio-util` cannot leave `fsfast-http-transport` before reqwest: its body and response streams are bound to the `futures` trait | Stated under tier 2 and in 1.6; both lines leave in step 3.5; E1 and E2 carry the exception |
+| 3 | Replacing `arc-swap` with a lock breaks the documented fork invariant of the runtime slot | Step 1.9 rewritten with two designs, a fork test, and the fallback of a named exception (D9) |
+| 4 | `force_unlock` is used in two places, not one | Step 2.3 and test 5 name both (not re-read: section 12) |
+| 5 | `rustix` cannot be replaced by std without a behaviour change; the plan's claims about where `unsafe` is forbidden were wrong | Step 1.7 uses `libc`; D9 puts the new `unsafe` to the owner; the wrong claims are removed |
+| 6 | Dropping HTTP/2 would remove a user option and was not listed as narrower behaviour | Superseded by D3: HTTP/2 is kept. `fsfast-http` added to the baselines of 3.1; concurrent-connection rows added |
+| 7 | Removing the old crate after one step makes our mocks check our codecs with our codecs | D4 now keeps replaced crates as dev-only oracles; section 7.3 changed to match |
+| 8 | Two existing tests implement `tracing::Subscriber` and must be rewritten; the log replacement had no behavioural tests | Named in section 8, item 3; item 6 added |
+| 9 | Three tests would pass on a wrong implementation: a concurrency limit that is never reached, random bytes as parser input, an allocation row that counts the test server | Item 4 requires reaching the limit; item 2 uses grammar-based and mutated inputs; the allocation row is measured over an in-memory stream and reqwest's figure is a benchmark, not a row |
+| 10 | Things were kept or excluded without being put to the owner: the TLS crates, `libfuzzer-sys`, `fsspec`, `maturin`, test-only crates' normal dependencies | D7 added; D4 lists them; the non-Rust ones are named at the end of section 4 for the owner to object |
+| 11 | `fsfast-ftp` was in no category | The goal is defined over all non-test crates; tier 2 migrates it and the test-only crates |
+| 12 | The plan broke CLAUDE.md's rules: core compatibility stated only in prose, "strongest competitor" redefined, no ADR to supersede ADR-0002 | D8 added; section 6 restores the benchmark rule; tier 3 writes the ADR and updates PLAN 4.8 |
+| 13 | "Within noise" had no threshold; package counts measured no wheel; step 0.3 did not say which features | Section 11 defines "not slower"; counts are given per target; 0.3 names the features and the `sim` exclusion |
+| 14 | A full DEFLATE decoder for writing gzip traces is scope creep | Step 1.14 is an encoder only |
+| 15 | Miscounts: 23 crates, 94 impls, `memmem` omitted, "two call sites", the Rust version | Corrected: 22 crates (15 and 7), 10 traits and 84 impls, `memmem` in 1.8, five uses in 4.1, Rust 1.95 |
+
+Settled by the review: `fastrand` is not used for secrets (1.5).
+
+## 14. What the specifications say that this plan did not (2026-12-21)
+
+Found while extracting the rows of section 7.4. Nothing here is decided;
+each item changes a step, a test list or an open decision. Row IDs are in
+`spec-coverage/`.
+
+### For the owner
+
+1. **Finite-field Diffie-Hellman (D2).** The kept crates have no
+   big-number arithmetic, so `diffie-hellman-group*` cannot be built.
+   RFC 9142 makes `diffie-hellman-group14-sha256` the one mandatory key
+   exchange (RFC9142:4:8) and russh offers groups 14 to 18 and group
+   exchange today. A server that offers only those connects today and
+   would be refused. The same gap blocks RSA private keys in OpenSSH
+   format (the file lacks dP and dQ; SSH-AGENT:3.2.4:3). Ways out: accept
+   the narrower set; write modular arithmetic ourselves (constant-time
+   big numbers: the riskiest code in the plan); or admit one more
+   cryptography crate. The spike of 7.2 must measure how many real
+   servers are affected.
+2. **What our SSH client loses or gains against russh:** the
+   `mlkem768x25519-sha256` hybrid (offered first today) has no step;
+   `ecdh-sha2-nistp*` is new work, not carried over; legacy PEM private
+   keys (PKCS#1, SEC1, PKCS#8: many `id_rsa` files) have no step;
+   encrypted keys need bcrypt_pbkdf.
+3. **SSH compression needs an inflater.** Step 1.14 is an encoder only;
+   `zlib` and `zlib@openssh.com` need both directions (RFC4253:6.2).
+   Either a decoder is added or compression is dropped from our client.
+4. **Narrower behaviour not yet listed in D6:** rare IPv4 forms
+   (`127.1`, `0x7f.0.0.1`) rejected (RFC3986:7.4:1); strict reference
+   resolution (RFC3986:5.2.2:1); no Unicode normalisation of host names
+   (RFC3492:8:2); control characters in Basic credentials refused
+   (RFC7617:2:10); JSON with a byte order mark still refused
+   (RFC8259:8.1:3).
+5. **Engine retries against the text:** "A client SHOULD NOT
+   automatically retry a failed automatic retry" (RFC9110:9.2.2:9); the
+   engine retries several times with backoff. Recorded as a planned
+   deviation; it is a decision of its own, not part of D6.
+6. **HTTP/2 to a proxy, fallback on HTTP_1_1_REQUIRED, a PING liveness
+   probe, more than one connection per origin** (RFC9113:8.5, 9.2.1:8,
+   8.7:7, 9.1:2): none is decided.
+
+### For the tier plans (limits, tests, ledger rows)
+
+- **HTTP/2 flow control decides E3.** The default window is 65,535
+  octets (RFC9113:6.9.2); without larger stream and connection windows in
+  the preface, parallel ranged reads are throttled. Needs sizes, a
+  WINDOW_UPDATE policy, signed send windows, and a ledger row for
+  WINDOW_UPDATE frames per megabyte.
+- **Every peer-controlled quantity needs a named limit**; the plan
+  names three. Missing for HTTP/2: CONTINUATION count, SETTINGS and PING
+  floods, RST_STREAM, empty frames, field block size, reset-stream
+  bookkeeping, stream-id exhaustion (RFC9113:10.5, 5.1, 5.1.1:13). For
+  HPACK: integer and string length caps (RFC7541:5.1, 7.4). For
+  HTTP/1.1: response head size, field count, chunk-size line, number of
+  1xx responses (RFC9110:17.5, RFC9112:3, 7.1). For JSON: depth and
+  number range (RFC8259:9). For SSH: identification line, packet length,
+  pre-banner bytes (RFC4253:4.2, 6.1).
+- **Two retry classes** for HTTP/2: "not processed" (REFUSED_STREAM,
+  above the GOAWAY stream id) is retried for any method; "connection
+  lost" only for idempotent requests (RFC9113:8.7, 5.4.3).
+  `http2.concurrent_100.connects` = 1 holds only if the server allows
+  100 streams.
+- **HTTP/1.1 items with no step:** reading while sending a body and
+  stopping on an early response (RFC9112:9.5:6, RFC9110:7.5); TLS
+  close_notify on every close and a truncated close-delimited body as an
+  error (RFC9112:9.8); refusing transfer codings other than chunked;
+  chunked request bodies only to servers known to speak HTTP/1.1;
+  101 and 426; 407 mapped to its own error kind; CONNECT details
+  (RFC9110:9.3.6); `Proxy-Authorization` on the CONNECT only.
+- **Redirects:** the fragment is inherited (a MUST, RFC9110:10.2.2:5);
+  content is also resent on 301/302 for PUT and DELETE; seven content
+  fields are removed on a method change, four today (RFC9110:15.4:14);
+  a 308 without Location is returned untouched (GCS resumable uploads).
+- **Address fallback is more than "IPv6 then IPv4"** (RFC 8305):
+  interleaved families, staggered attempts 250 ms apart, a 10 ms floor,
+  the losers cancelled. Separate AAAA and A queries are impossible
+  through getaddrinfo without `unsafe` (19 planned deviations), and
+  `rotate_dns` conflicts with the sorting MUST (RFC8305:4:2).
+- **Codecs:** gzip needs CRC-32 (IEEE), which has no step (1.12 is
+  CRC-32C); the mid-stream flush of `fsfast-py/src/record.rs` needs
+  stored blocks; fixed Huffman codes alone can expand input by 1/8.
+  Neither RFC 1951/1952 nor RFC 4648 (for base64url) contains the test
+  vectors section 8 assumed. Hex must be lower case (SigV4) though the
+  RFC's alphabet is upper case. The request target must never be
+  normalised (pre-signed URLs). `Authorization` values cannot be
+  validated against the `credentials` grammar (SigV4, SharedKey).
+- **Oracles differ from the text**, so differential tests need an
+  allow-list: `httpdate` (two-digit years, second 60, years before
+  1970; RFC9110:5.6.7), `serde_json` floats (one bit off without
+  `float_roundtrip`), the `url` crate (several items of 4 above).
+- **SSH:** strict key exchange and the AEAD and encrypt-then-MAC modes
+  contradict RFC 4253 in six rows (the OpenSSH rows govern); rekeying
+  also has a 2^28-packet bound and a MUST before the sequence number
+  wraps (RFC4251:9.3.2); message 60 has three meanings, so the
+  authentication state machine tracks the outstanding request.
+
+### Defects in today's code that the rows exposed
+
+Not fixed here (no code before approval); each should be an issue.
+
+- `has_content_coding` compares the whole Content-Encoding value
+  case-sensitively (RFC9110:8.4:1).
+- `fsfast-http` reads Accept-Ranges by comparing with the exact bytes
+  `none` (RFC9110:14.3:2); `multipart/x-byteranges` is not recognised
+  (RFC9110:14.6:6).
+- `Version::has` in `fsfast-sftp/src/proto/packet.rs` ignores an
+  extension's version (OPENSSH-PROTOCOL:4.2:6).
+- The SSH identification string takes `CARGO_PKG_VERSION` unchanged; a
+  pre-release version containing `-` breaks the rule (RFC4253:4.2:19).
+- The SSH banner is logged without filtering control characters
+  (RFC4251:9.2:1).
+- Keyboard-interactive answers every prompt with the password, also
+  prompts that echo (RFC4256:3.3:14).
+
+These were reported by the extractors from reading the code; they have
+not been reproduced with a test.
+
+## 15. What was built for decisions D10 and D2 (2026-12-22)
+
+Code written before the plan as a whole is approved, on the owner's
+instructions ("Implement all these things", "build the SSH transport and
+replace russh", "add fuzz targets for the new parsers", "make sure we're
+on par or better performance wise everywhere"). **`fsfast-sftp` now runs
+on `fsfast-ssh`; russh is a test peer only** (decision D4) and is not
+reachable from `fsfast-py` by a normal dependency edge. flate2 is still
+what the wheel uses for `.gz` trace files; `fsfast-deflate` serves SSH
+compression. Each piece was written by one agent and checked against an
+implementation that is not ours; the orchestrator merged the rows, ran
+the gate and checked the claims it could, and did not review the code
+line by line.
+
+### New crates
+
+`fsfast-ssh` (16,469 lines of source, 17,113 of tests; workspace lints,
+no `unsafe`; depends on `fsfast-deflate`, `tokio`, `bytes`, `aws-lc-rs`,
+`sha1`, `sha2`, `md-5`, `subtle`, `zeroize`):
+
+| Module | What | Checked against |
+|---|---|---|
+| `wire` | `uint32`, `string`, `mpint` | the examples of RFC 4251, section 5 |
+| `bignum` | Montgomery exponentiation, fixed window, tables read by a full constant-time scan; a fixed-base comb for `g^x`; `d mod (p-1)` by constant-time long division; up to 16,384 bits | 837 `pow` and 235 `%` vectors from Python; property tests against a schoolbook reference |
+| `kex::dh` | groups 14 to 18, group exchange with SHA-256, `group14-sha1`; messages 30 to 34; both exchange hashes | primes compared byte for byte with the text of RFC 3526 at test time; key pairs and K from OpenSSL 4.1.1, H from hashlib |
+| `kex::ecdh` | `curve25519-sha256` (both names), `ecdh-sha2-nistp256/384/521` | RFC 7748 6.1; K, Q_C and H from OpenSSL for every mpint shape |
+| `kex::hybrid_mlkem` | `mlkem768x25519-sha256` | a known answer from OpenSSL's key pair and ciphertext; round trips use aws-lc-rs on both sides |
+| `kex` | method names, hashes, russh's default order, key derivation (RFC 4253 7.2) | 31 vectors, hashlib and `openssl kdf SSHKDF` agree |
+| `bcrypt_pbkdf` | with our own Blowfish; tables generated from pi | Eric Young's 58 Blowfish vectors, OpenBSD's 11 regress vectors, OpenSSH's C files compiled unmodified, Python `bcrypt.kdf` |
+| `keys` | OpenSSH format (five key types, every cipher OpenSSH writes), PKCS#1, SEC1, PKCS#8, PBES2, legacy `DEK-Info`; public key blob, fingerprint, signing, host-key signature verification | 154 key files from `ssh-keygen` and `openssl`; Ed25519 and RSA signatures equal theirs byte for byte; `ssh-keygen -Y verify` accepted 62 signatures |
+| `transport` | I/O-free: identification, negotiation, the packet codec (AES-GCM, ChaCha20-Poly1305, AES-CTR with HMAC, encrypt-then-MAC), rekeying, strict key exchange, `ext-info`, compression | 59 tests, 9 of them against a real OpenSSH 10.6 `sshd`; groups 15 and 17 and plain `zlib` against a russh server |
+| `auth`, `channel`, `agent` | I/O-free: `none`, `publickey`, `password`, `keyboard-interactive`; one session channel with flow control (window 64 MiB, packets 65,535); the agent protocol | scripted peers; OpenSSH and russh servers through `client` |
+| `client` | the async driver on tokio, generic over the stream: connect, authenticate, open a subsystem, rekey, disconnect; agent over a Unix socket or a Windows named pipe | 12 tests against OpenSSH `sshd`, 11 against a russh server, 21 scripted; each run three times |
+
+`fsfast-deflate` (4,283 lines of source, 4,110 of tests; no dependencies,
+no `unsafe`): inflate and deflate (stored, fixed and dynamic blocks,
+levels 1 to 9, sync flush), zlib and gzip in both directions, Adler-32
+and CRC-32 (IEEE), and one stream object per direction for SSH's `zlib`
+and `zlib@openssh.com`. Differential property tests against flate2 in
+both directions, hand-built bit streams for every error, checksums from
+Python's `zlib`, files from the system `gzip`. This also covers the
+CRC-32 and stored-block gaps of section 14.
+
+### `fsfast-sftp` on `fsfast-ssh`
+
+russh is gone from the crate's manifest and sources. No test file
+changed; one unit-test helper in `src/ssh/known_hosts.rs` builds its key
+with `PublicKey::from_blob` instead of russh's parser. What behaves
+differently from the russh-based client (also in the crate's
+documentation):
+
+- `ssh-rsa` signatures (SHA-1) are never made: aws-lc-rs cannot sign
+  them. A server that accepts only `ssh-rsa` for an RSA key is refused.
+- Refused key files: PuTTY `.ppk`, triple-DES encrypted keys, DSA, and
+  more than 1,024 bcrypt rounds.
+- The negotiated MAC is reported as `none` for an AEAD cipher; russh
+  named one.
+- A host key that changes in a later key exchange disconnects.
+- Sending data after `eof()` is a usage error.
+- Several protocol violations that OpenSSH tolerates are errors (rows
+  with status `deviation` name each and the test that pins it).
+
+### Defects fixed (each reproduced by a failing test first)
+
+- `has_content_coding` reads every field line as a case-insensitive list;
+  `size_from_headers` in `fsfast-http` had its own copy of the comparison
+  and now calls it.
+- `Accept-Ranges` is read as a case-insensitive list. Checked against
+  fsspec 2025.9.0's `http.py`: the result is the same for the exact value
+  `none`; `NONE` and `none,` now follow the RFC.
+- A 206 `multipart/x-byteranges` reply is refused like
+  `multipart/byteranges` (we never send a multi-range request).
+- An SFTP extension is used only at the version the text names.
+- The identification string maps `-` and non-printable characters to `_`;
+  today's string is unchanged on the wire.
+- Every string chosen by the server is escaped and capped before it is
+  logged or put in an error (`fsfast-sftp/src/text.rs`).
+- Keyboard-interactive sends the password only to a single prompt with
+  echo off. **Stricter than paramiko**, which also answers a single
+  echoing prompt: for the owner to confirm or relax.
+
+### Specifications
+
+54 documents are registered (14 added for this work: `SSH-MLKEM`,
+`OPENSSH-CHACHA`, RFC 3526, 4419, 8268, 7468, 5915, 5958, 5208, 8410, and
+named parts of RFC 8017, 8018, 1421, 1423). Rows: 2,206 tested, 2,561
+planned, 1,295 not applicable, 49 deviations; 668 spec tags; `spec check`
+passes. About 220 SSH and SFTP rows stay `planned` after the switch: the
+SFTP extensions of `OPENSSH-PROTOCOL` section 4, parts of the wire codec
+and the `known_hosts` policy (RFC 4251), and parts of RFC 5656 and 8709.
+
+### Measured
+
+The tables are in `docs/BENCHMARKS.md`, "Our own SSH client and deflate
+codec (2026-12-22)"; what would close each gap is in `docs/PLAN.md`,
+status note of the same date. In short, on an Apple M1 Max, loopback:
+
+- SFTP end to end against the russh-based client: connect 26 % faster,
+  equal or up to 6 % faster on reads, writes, listings and deletes, and
+  **5 to 11 % slower on a burst of 1,000 `info` calls after an idle gap**
+  (cause not found).
+- Key exchange and signatures: faster than russh's path everywhere;
+  the Diffie-Hellman shared secret is 1.28 times OpenSSL's at 2,048
+  bits; loading an unencrypted RSA or ECDSA key is slower than `ssh-key`
+  because the key is validated at load.
+- Deflate: faster than flate2's default backend on every deflate,
+  inflate and SSH row at a ratio within 1 %; **slower on zlib and gzip
+  decode of incompressible data** (checksums need SIMD, which needs
+  `unsafe`); behind zlib-rs by 0 to 36 % and behind libdeflate by about
+  1.8 times at inflate.
+
+No ledger row changed: `docs/resource-ledger.tsv` has no SFTP rows and
+the SFTP request code was not touched.
+
+### Fuzzing
+
+16 coverage-guided targets for the new parsers (`docs/dst/fuzzing.md`
+lists them; `.github/workflows/fuzz.yml` runs them in three new groups):
+five for the deflate codec, each also compared with flate2; private
+keys, public keys, the wire reader, the ECDH and ML-KEM replies, the
+Diffie-Hellman decoders; the transport (raw stream and scripted server),
+its packet codec, authentication, the channel, the agent codec and
+host-key signature verification. One run each on this machine with the
+installed nightly toolchain (`cargo fuzz` is not installed): 300 s for
+the six protocol targets, 120 to 180 s for the others, between 6,000
+(Diffie-Hellman, one exponentiation per input) and 1.35 million
+executions. **No crash, timeout or slow input in the code under test.**
+The corpus replay test (41 tests) runs in the ordinary gate. `client/`
+is not fuzzed.
+
+Two things the fuzzing agent saw and no target asserts, both open:
+
+- `channel::Connection`'s sending methods do not check for an earlier
+  receive error, though its documentation says everything is refused
+  afterwards.
+- `Transport::send_ignore` on a transport that failed before the first
+  key exchange returns a usage error, not the error that ended it.
+
+### Not done, and what is not verified
+
+- The existing SFTP suite (`FSFAST_TEST_SFTP_HOST`) could not run against
+  the shared OpenSSH server: it is down on this machine and cannot be
+  started (it needs root and a Linux user). It ran against a scratch
+  russh server in front of the real `sftp-server`: conformance,
+  host keys, key authentication and the statistics tests pass; 3 of 15
+  live tests and 1 of 3 resource tests fail, with the same messages as
+  the russh-based copy of the client (artefacts of macOS and of that
+  server). `private_sshd` and `fsspec_differential` were skipped.
+  **Exit criterion E4's "full SFTP suite against the test sshd and the
+  private sshd" is not met until that runs on Linux CI.**
+- Constant time is argued from the source; nothing measures it.
+- A group received in group exchange is checked for size only, as
+  OpenSSH's client does.
+- `.venv` does not exist in the tree; the independent implementations
+  were OpenSSL, `ssh-keygen`, system `gzip`, and Python in scratch
+  environments.
+- `scripts/forgecheck.sh deps check` reports unapproved edges from the
+  new crates (see the report of 2026-12-22); `forgecheck.deps` is the
+  owner's list and was not changed.
+- The SSH compressor ends a packet with a sync flush; a partial flush, as
+  OpenSSH sends, would save 2 to 3 bytes per packet.
+- For the owner to rule on: keyboard-interactive stricter than paramiko;
+  the bcrypt rounds limit (1,024 costs 8 to 9 s on a hostile key file
+  when a passphrase is given, as in `ssh-keygen`; 64 would cap it near
+  0.5 s); one audited `unsafe` module for hardware checksums.
