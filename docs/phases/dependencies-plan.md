@@ -142,71 +142,63 @@ set of servers and key files we work with does not get narrower. Read as:
   thing to build; it stays a recorded deviation until the owner says
   otherwise.
 
-### Open, each with a recommendation
+### Made by the owner (2026-12-22, second round)
 
-The steps of section 6 are written for the recommended answers.
+The former open decisions D4, D6, D7, D8 and D9, and the rulings that
+section 15 left open. The text of each option is in this file's history.
 
-**D4. Dependencies used only by tests.** Direct: `proptest`, `criterion`,
-`loom`, `shuttle`, `shuttle-tokio`, `arbitrary`, `tempfile`, `axum`,
-`hyper`, `hyper-util`, `http-body-util`, `tower`, `tower-http`,
-`tower-service`, `tokio-rustls`, `socket2`; and the normal dependencies of
-the test-only crates (`fsfast-chaos`: axum, serde_json; `fsfast-sim`:
-russh, hyper; `fuzz/targets`: russh, serde_json, arbitrary).
-- *Recommended:* keep them, and state the rule "never reachable from a
-  non-test crate by a normal edge", enforced by a check (step 0.3).
-  1. The model checkers and the property-testing library are verification
-     tools; our own would be weaker and would itself be unverified.
-  2. Once a codec or a client is ours, **a test peer that is also ours
-     shares its misreadings of the specification.** So the crate we replace
-     stays as a dev-only oracle wherever it checks our output today or in a
-     differential test: `crc32c` in the GCS mocks, `serde_json`, `hex`,
-     `flate2`, axum and hyper as the HTTP server, russh as an SSH peer.
-- Consequence: these stay in `Cargo.lock`. With D2 "replace", russh leaves
-  the wheel and stays in the lockfile through `fsfast-sim` and the fuzz
-  targets.
+**D4. Dependencies used only by tests are kept**, under the rule "never
+reachable from a non-test crate by a normal edge", enforced by a check
+(step 0.3). The crate we replace stays as a dev-only oracle where it
+checks our output: `crc32c`, `serde_json`, `hex`, `flate2`, axum and
+hyper as the HTTP server, russh as an SSH peer.
 
-**D6. Behaviour that gets narrower.** Each becomes a `deviation` or a
-documented limit with a test.
-- *Legacy text encodings.* `encoding_rs` decodes every WHATWG encoding for
-  HTML link extraction in `fsfast-http`. Proposed: UTF-8, ASCII and the
-  single-byte encodings (ISO-8859 family, windows-125x) are ours; pages in
-  multi-byte legacy encodings (Shift_JIS, GBK, Big5, EUC-KR) are scanned as
-  bytes, which finds ASCII links and can miss non-ASCII ones.
-- *International domain names.* The `url` crate maps Unicode host names
-  (UTS 46). Proposed: ASCII and already-encoded `xn--` names are accepted;
-  a non-ASCII host is encoded with Punycode (RFC 3492) after lowercasing,
-  without the full UTS 46 mapping table.
-- *SSH key exchange and key files, if D2 is "replace".* Section 7.2.
+**D6. Behaviour does not get narrower for now.**
+- *Legacy text encodings:* **`encoding_rs` is kept for now**, staged for a
+  later reimplementation. It is a named exception until then.
+- *International domain names:* **`url` and `idna` are kept for now**,
+  staged for a later reimplementation. Named exceptions until then.
+- *SSH:* see D11 to D13.
 
-**D7. TLS and the operating system's trust store.** `rustls` and
-`tokio-rustls` are a cryptographic protocol; writing our own TLS is not
-proposed under any reading. `rustls-platform-verifier` is what makes the
-OS trust store (and so a company's own certificate authority) work, and it
-brings 28 packages that are not cryptography (`security-framework`,
-`core-foundation`, `schannel`, `jni`, `walkdir`, `log`, bundled roots).
-- *Recommended:* keep all three as part of "cryptography". The alternative
-  is bundled roots only, which breaks users behind an inspecting proxy.
+**D7. `rustls`, `tokio-rustls` and `rustls-platform-verifier` are kept**
+as part of "cryptography", with the 28 packages the platform verifier
+brings. The operating system's trust store keeps working.
 
-**D8. Two breaking changes to `fsfast-core`'s public API.** CLAUDE.md asks
-that core stay backwards compatible. Step 2.1 removes the re-export of the
-`async_trait` macro (`src/lib.rs:37`); step 2.2 changes the trait behind
-`BoxStream` in `ls_pages`. Both break a backend written outside this
-workspace; the version is 0.1.0 and none is known **(to verify)**.
-- *Recommended:* approve both, stated in the changelog. They cannot be
-  avoided if `async-trait` and `futures` are to go.
+**D8. The two breaking changes to `fsfast-core`'s public API are
+approved** (the `async_trait` re-export, step 2.1; the stream type of
+`ls_pages`, step 2.2), stated in the changelog.
 
-**D9. New `unsafe`.** Replacing safe wrappers by our own code adds
-`unsafe` in three places; each gets a `// SAFETY:` comment and the lint of
-`forgecheck.toml` covers it.
-- `rustix` (step 1.7): `utimensat` with `UTIME_NOW` in
-  `fsfast-local/src/ops.rs` and `getuid` in `fsfast-sftp` become `libc`
-  calls. std's `File::set_times` is not a substitute (it must open the
-  file and needs ownership).
-- `crc32c` (step 1.12): hardware CRC through `std::arch`.
-- `arc-swap` (step 1.9), only if the lock-based design fails its fork test.
-- *Recommended:* accept the first two. `rustix` and `arc-swap` are three
-  packages together; if the owner would rather keep a safe wrapper than
-  own the `unsafe`, they become named exceptions.
+**D9. New `unsafe` is accepted in two places**: the `libc` calls that
+replace `rustix` (step 1.7) and hardware CRC through `std::arch` that
+replaces `crc32c` (step 1.12). Each gets a `// SAFETY:` comment and is
+covered by the lint of `forgecheck.toml`. `arc-swap` (step 1.9) was not
+ruled on: it comes back to the owner only if the lock-based design fails
+its fork test.
+
+**D11. Keyboard-interactive stays stricter than paramiko**: the password
+goes only to a single prompt with echo off. A `deviation` from the
+reference, pinned by its test.
+
+**D12. The bcrypt rounds limit for key files stays 1,024.** The cost of a
+hostile key file (8 to 9 s with a passphrase) is accepted.
+
+**D13. `ssh-rsa` signatures (SHA-1) are supported behind an option, off
+by default.** Not built yet. It needs RSA PKCS#1 v1.5 signing with SHA-1
+that aws-lc-rs does not offer: on our own `bignum`, with blinding and
+checked against OpenSSL, or by another route found in the kept crates.
+The design and its rows (RFC 8017 section 8.2, RFC 4253 section 6.6, RFC
+8332) come before the code.
+
+**D14. One audited `unsafe` module in `fsfast-deflate` for hardware
+checksums** (Adler-32 and CRC-32 with SIMD): runtime feature detection, a
+safe fallback, `// SAFETY:` comments and a differential test against the
+safe code. Not built yet. It closes the zlib and gzip decode gap of
+section 15.
+
+### Open
+
+Nothing is open. The plan as a whole still needs the owner's approval
+before the first code of tiers 1 to 3 (phase gate, step 4).
 
 Not Rust crates, and assumed out of scope unless the owner says otherwise:
 the wheel's runtime dependency `fsspec`, the build tool `maturin`, and
@@ -273,7 +265,7 @@ core's traits, so tier 2 migrates them in the same steps.
 | 1.10 | `regex` | hand-written matchers: fsspec's two link patterns, four S3 ARN patterns | Medium: Unicode whitespace must match what fsspec's patterns accept |
 | 1.11 | `clap` | an argument parser in `fsfast-cli` | Low; help and error texts change |
 | 1.12 | `crc32c` | `fsfast-text`: hardware CRC through `std::arch` with runtime detection, a table fallback, and `combine` | Medium: GCS checksums every byte; one audited `unsafe` module (D9) |
-| 1.13 | `encoding_rs` | D6 | Behaviour narrows |
+| 1.13 | `encoding_rs` | **Deferred** (D6, 2026-12-22): kept for now, staged for a later reimplementation | None while it is kept |
 | 1.14 | `flate2` | a gzip **encoder** only (RFC 1952 container, DEFLATE with fixed Huffman codes and matching): its one use is writing `.gz` traces in `fsfast-py/src/record.rs` | Low. A decoder is written only if step 4.2 needs zlib. The crate stays in the lockfile while russh does |
 
 Step 1.9 in detail. The runtime slot is an `ArcSwapOption` on purpose: "so
@@ -572,8 +564,8 @@ show against each other in the same session if that is larger.
 | E0 | `forgecheck deps check` runs in the gate and in CI; the check of 0.3 passes; the baselines of 0.2 are in `docs/BENCHMARKS.md`. |
 | E1 | None of the 15 crates of tier 1 is a direct dependency of a non-test crate, except `tokio-util` in `fsfast-http-transport` and any exception granted under D9. Existing tests pass unedited except those named in section 8, item 3. No benchmark of section 8 is slower. |
 | E2 | The same for the 7 crates of tier 2, except `futures` in `fsfast-http-transport`. Existing ledger rows unchanged. At most 302 packages (242 on Linux). |
-| E3 | reqwest, hyper, h2, http, url and tower are not reachable from a non-test crate. At most 229 packages (172 on Linux). Request-count rows unchanged. No HTTP backend is slower, on loopback, under netem and against the real service for S3 and GCS, with HTTP/2 for GCS and Azure. |
-| E4 | With D2 "replace": at most 131 packages (76 on Linux); the full SFTP suite passes against the test sshd and the private sshd. In either case the direct dependencies of the non-test crates are exactly tokio, the four crates of D1, pyo3, the lists of section 3 and D7, any exception under D9, and russh if D2 is "keep". |
+| E3 | reqwest, hyper, h2, http and tower are not reachable from a non-test crate (`url` was on this list until D6 of 2026-12-22 kept it for now). At most 229 packages (172 on Linux). Request-count rows unchanged. No HTTP backend is slower, on loopback, under netem and against the real service for S3 and GCS, with HTTP/2 for GCS and Azure. |
+| E4 | With D2 "replace": at most 131 packages (76 on Linux); the full SFTP suite passes against the test sshd and the private sshd. In either case the direct dependencies of the non-test crates are exactly tokio, the four crates of D1, pyo3, the lists of section 3 and D7, any exception under D9, and russh if D2 is "keep". **After D6 of 2026-12-22**, `encoding_rs`, `url` and `idna` (with what they need) are named exceptions too; the package limits of E2 to E4 were computed without them and are recomputed before tier 1 starts (to verify). |
 | Stop | A tier that misses its criterion stops and goes back to the owner. Tier 3 stops if, after step 3.3 or 3.4, any HTTP backend is slower and one further round of work does not close it. |
 
 ## 12. To verify
@@ -897,7 +889,5 @@ Two things the fuzzing agent saw and no target asserts, both open:
   owner's list and was not changed.
 - The SSH compressor ends a packet with a sync flush; a partial flush, as
   OpenSSH sends, would save 2 to 3 bytes per packet.
-- For the owner to rule on: keyboard-interactive stricter than paramiko;
-  the bcrypt rounds limit (1,024 costs 8 to 9 s on a hostile key file
-  when a passphrase is given, as in `ssh-keygen`; 64 would cap it near
-  0.5 s); one audited `unsafe` module for hardware checksums.
+- Ruled on by the owner on 2026-12-22 (D11 to D14); `ssh-rsa` behind an
+  option and the hardware checksum module are still to be built.
