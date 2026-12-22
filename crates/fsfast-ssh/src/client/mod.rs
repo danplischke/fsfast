@@ -64,15 +64,34 @@
 //!   exchange holds payloads back, and while more than
 //!   [`OUTPUT_HIGH_WATER`] bytes wait for the socket, so nothing is
 //!   buffered without bound.
-//! * The driver stops reading the socket while more than
-//!   [`Config::recv_queue_bytes`] wait for the reader (the data bytes,
-//!   and [`RECV_ITEM_OVERHEAD`] for each piece, so that pieces of one
-//!   byte are not cheap; a piece without bytes is not queued); TCP then
-//!   slows the server down. The window itself is re-opened by the policy
-//!   of [`crate::channel`] (one `SSH_MSG_CHANNEL_WINDOW_ADJUST` per half
-//!   window). While it does not read, the driver cannot know whether the
-//!   server is alive: the keepalive rests and starts again when the
-//!   reader has caught up.
+//! * A reader that is behind is the **window's** business, not the
+//!   socket's. While more than [`Config::recv_queue_bytes`] wait for the
+//!   reader (the data bytes, and [`RECV_ITEM_OVERHEAD`] for each piece,
+//!   so that pieces of one byte are not cheap; a piece without bytes is
+//!   not queued), the driver sends no `SSH_MSG_CHANNEL_WINDOW_ADJUST`
+//!   ([`crate::channel::Connection::hold_window`]) and goes on reading.
+//!   The server uses up the window it has, at most
+//!   [`channel::Config::initial_window`] more bytes, and waits, as RFC
+//!   4254, section 5.2, tells it to; one that sends more has broken the
+//!   protocol and is disconnected. When the reader has taken the queue
+//!   down to half of `recv_queue_bytes` the window is given back. This
+//!   is what OpenSSH does (it buffers a channel's data up to the window
+//!   and adjusts as the data is consumed), and it is why a slow reader
+//!   costs nothing else: the server's other messages are still read, so
+//!   its answers to the keepalive are seen, a server that died is found
+//!   out on time ([`Config::keepalive_interval`]), and a key exchange
+//!   goes through.
+//! * The window counts bytes and the queue costs memory per piece, so
+//!   the queue has a hard limit as well, [`Config::recv_queue_limit`]:
+//!   `recv_queue_bytes` and [`RECV_QUEUE_WINDOWS`] (two) windows. A
+//!   server that keeps to its window reaches it only by sending that
+//!   window in pieces of less than [`RECV_ITEM_OVERHEAD`] bytes on
+//!   average while nobody reads. Then, and only then, the driver stops
+//!   reading the socket until the reader has taken the queue down to
+//!   half of that limit; TCP slows the server down, and while the
+//!   socket is not read the driver cannot know whether the server is
+//!   alive: the keepalive and the time of a key exchange rest and start
+//!   again when the reading does.
 //! * The driver stops reading the socket, too, while the server does
 //!   not take our **answers**: see below.
 //!
@@ -84,7 +103,7 @@
 //! | buffer | limit |
 //! |---|---|
 //! | input | one receive buffer ([`transport::RECV_BUFFER_LEN`]) or one packet ([`transport::Config::max_packet_length`]) |
-//! | data for the reader | [`Config::recv_queue_bytes`], plus what one read of the socket delivers |
+//! | data for the reader | from a server that keeps to its window: [`Config::recv_queue_bytes`], one window ([`channel::Config::initial_window`]) and what one read of the socket delivers, in bytes of data. From any server: [`Config::recv_queue_limit`] in cost (data bytes and [`RECV_ITEM_OVERHEAD`] per piece), plus what one read delivers |
 //! | payloads held back by a key exchange | [`transport::MAX_HELD_PAYLOAD_BYTES`], for at most [`transport::KEX_TIMEOUT`] |
 //! | output | [`OUTPUT_HIGH_WATER`], one packet, [`OUTPUT_REPLY_BUDGET`], one more answer and, when a key exchange completes, the held payloads |
 //!
@@ -210,6 +229,16 @@ pub const OUTPUT_REPLY_BUDGET: usize = 768 * 1024;
 /// the queue's limit, not the machine.
 pub const RECV_ITEM_OVERHEAD: usize = 128;
 
+/// How many windows ([`channel::Config::initial_window`]) the cost of the
+/// reader's queue may exceed [`Config::recv_queue_bytes`] by before the
+/// driver stops reading the socket: see [`Config::recv_queue_limit`].
+///
+/// One window is what a server may send after the adjustments stop. The
+/// second pays for the pieces: each costs [`RECV_ITEM_OVERHEAD`] on top
+/// of its bytes, so a server whose pieces are at least that long on
+/// average (128 bytes) never reaches the limit.
+pub const RECV_QUEUE_WINDOWS: usize = 2;
+
 /// Commands (data chunks, EOF, close) that may wait for the driver.
 pub const SEND_QUEUE_LEN: usize = 32;
 
@@ -238,13 +267,25 @@ pub struct Config {
     /// After this long without a byte from the server the driver sends a
     /// `keepalive@openssh.com` request, and again after each further
     /// interval. `None`: never.
+    ///
+    /// A server that stops answering is given up
+    /// `keepalive_interval * (keepalive_max + 1)` after its last byte,
+    /// whether the [`ChannelReader`] is read or not.
     pub keepalive_interval: Option<Duration>,
     /// The connection ends with [`ClientErrorKind::KeepaliveTimeout`] when
     /// this many keepalive requests in a row went unanswered.
     pub keepalive_max: u32,
-    /// The driver stops reading the socket while more than this many
-    /// bytes of channel data wait for the [`ChannelReader`]; each piece
-    /// counts with [`RECV_ITEM_OVERHEAD`] on top of its bytes.
+    /// While more than this many bytes of channel data wait for the
+    /// [`ChannelReader`] (each piece counts with [`RECV_ITEM_OVERHEAD`]
+    /// on top of its bytes) the server gets no more window: it can send
+    /// what it was granted, at most one
+    /// [`initial_window`](channel::Config::initial_window) more, and
+    /// then has to wait until the reader has taken the queue down to
+    /// half of this. So the data that waits for a reader that does not
+    /// read is at most this, one window and one read of the socket; a
+    /// caller that wants less memory held for it lowers the window. See
+    /// "Back-pressure" in the [module documentation](self) and
+    /// [`Self::recv_queue_limit`].
     pub recv_queue_bytes: usize,
     /// Allows `ssh-rsa`, the RSA signature algorithm with **SHA-1** (RFC
     /// 4253, section 6.6), in both directions. Off by default.
@@ -284,6 +325,31 @@ impl Config {
             recv_queue_bytes: DEFAULT_RECV_QUEUE_BYTES,
             allow_ssh_rsa_sha1: false,
         }
+    }
+}
+
+impl Config {
+    /// The most the reader's queue may cost (data bytes, and
+    /// [`RECV_ITEM_OVERHEAD`] for each piece) before the driver stops
+    /// reading the socket: [`recv_queue_bytes`](Self::recv_queue_bytes)
+    /// and [`RECV_QUEUE_WINDOWS`] times the channel's window (the window
+    /// as the channel uses it: at least one packet). With the defaults,
+    /// 8 MiB + 2 * 64 MiB = 136 MiB.
+    ///
+    /// This is the bound on what any server, also one that sends its
+    /// window a byte at a time, can make a connection hold for a reader
+    /// that does not read; one read of the socket (a receive buffer, or
+    /// one packet) can be added to the queue after the limit is passed.
+    /// A server that sends data beyond its window never gets this far:
+    /// that is a protocol error at the first byte.
+    pub fn recv_queue_limit(&self) -> usize {
+        let window = self
+            .channel
+            .initial_window
+            .max(self.channel.max_packet.max(1));
+        let window = usize::try_from(window).unwrap_or(usize::MAX);
+        self.recv_queue_bytes
+            .saturating_add(window.saturating_mul(RECV_QUEUE_WINDOWS))
     }
 }
 

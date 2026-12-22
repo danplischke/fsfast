@@ -706,6 +706,79 @@ async fn an_unknown_subsystem_is_refused() {
     .await;
 }
 
+// spec: RFC4254:5.2:1
+// RFC 4254, 5.2: the window "specifies how many bytes the other party can
+// send before it must wait for the window to be adjusted". Security
+// review 2026-12-22, open item 3, against a real server: 4 MiB are asked
+// for at once and the reader then does nothing for two seconds (twenty
+// keepalive intervals, with a limit of two unanswered requests). OpenSSH
+// sends what its window allows and waits; it answers the keepalive
+// requests all the while, so the connection stays; what waits for the
+// reader is the queue's limit and one window, not the file; and when the
+// reader reads, the window is given back and the whole file arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_that_pauses_holds_a_real_server_at_the_window() {
+    let Some(sshd) = Sshd::start(&SshdOptions::default()) else {
+        return;
+    };
+    within(async {
+        const QUEUE: usize = 64 * 1024;
+        const WINDOW: usize = 256 * 1024;
+        const CHUNK: usize = 32 * 1024;
+        const SIZE: usize = 4 * 1024 * 1024;
+        let (path, content) = make_file(&sshd, "paused", SIZE);
+        let mut config = Config::new(user());
+        config.keepalive_interval = Some(Duration::from_millis(100));
+        config.keepalive_max = 2;
+        config.recv_queue_bytes = QUEUE;
+        config.channel.initial_window = WINDOW as u32;
+        let limit = config.recv_queue_limit();
+        let (mut sftp, handle) = sftp_with(&sshd, config).await;
+        assert_eq!(sftp.init().await, 3);
+        let file = sftp.open(&path, 1).await;
+
+        // Every read of the file in one send.
+        let mut batch = Vec::new();
+        for i in 0..SIZE / CHUNK {
+            batch.extend_from_slice(&read_packet(
+                100 + i as u32,
+                &file,
+                (i * CHUNK) as u64,
+                CHUNK as u32,
+            ));
+        }
+        sftp.writer.send(Bytes::from(batch)).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!handle.is_closed(), "{:?}\n{}", handle.error(), sshd.log());
+        // The queue's limit, what one read of the socket adds, one
+        // window, and the cost of the pieces: a small part of the file.
+        let peaks = handle.buffer_peaks();
+        let bound = QUEUE + 128 * 1024 + WINDOW + peaks.recv_queue_items * 128;
+        assert!(
+            peaks.recv_queue_cost >= WINDOW && peaks.recv_queue_cost <= bound,
+            "{peaks:?}; the bound is {bound}"
+        );
+        assert!(peaks.recv_queue_cost <= limit, "{peaks:?}");
+
+        // The reader reads: every reply comes, the file is whole.
+        let mut got = vec![0u8; SIZE];
+        for _ in 0..SIZE / CHUNK {
+            let (ty, body) = sftp.next().await.unwrap().expect("the channel ended");
+            assert_eq!(ty, FXP_DATA, "reply {body:?}");
+            let id = u32::from_be_bytes(body[..4].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(body[4..8].try_into().unwrap()) as usize;
+            assert_eq!(len, CHUNK);
+            let offset = (id - 100) * CHUNK;
+            got[offset..offset + len].copy_from_slice(&body[8..8 + len]);
+        }
+        assert_eq!(sha256(&got), sha256(&content));
+        assert!(sftp.stderr.is_empty());
+        handle.disconnect().await;
+        assert_eq!(handle.error(), None);
+    })
+    .await;
+}
+
 // spec: none
 // OpenSSH's client and server keep a connection alive with
 // "keepalive@openssh.com" global requests. Ours are answered by a real

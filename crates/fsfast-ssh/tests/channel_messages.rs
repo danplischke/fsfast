@@ -463,6 +463,92 @@ fn data_beyond_the_granted_window_is_a_protocol_error() {
     assert_eq!(conn.recv_window(), 300);
 }
 
+// spec: RFC4254:5.2:1 RFC4254:5.2:13
+// RFC 4254, 5.2: the window "specifies how many bytes the other party can
+// send before it must wait for the window to be adjusted". Security
+// review 2026-12-22, open item 3: for a consumer that is behind the
+// adjustment is held back. The data is counted as before; no adjustment
+// is sent, however much of the window is used; data up to exactly the
+// window is accepted and one byte more is the protocol error it always
+// is; the release gives back all that was used, once, and only if the
+// server can still send.
+#[test]
+fn a_held_window_is_not_adjusted_until_it_is_released() {
+    let config = Config {
+        initial_window: 300,
+        max_packet: 200,
+        max_send_data: 1,
+    };
+    let mut conn = open_with(config, 0, 1);
+    assert!(!conn.is_window_held());
+    // Released without having been held, with nothing used: nothing due.
+    assert_eq!(conn.release_window(), None);
+    conn.hold_window();
+    assert!(conn.is_window_held());
+    // Beyond half (the adjust would come at 150 or less left), down to
+    // nothing: no adjust, also not for extended data.
+    for (payload, left) in [
+        (data(0, &[0; 149]), 151),
+        (data(0, &[0; 100]), 51),
+        (extended(0, 1, &[0; 51]), 0),
+        (data(0, &[]), 0),
+    ] {
+        let received = conn.receive(&payload).unwrap();
+        assert_eq!(reply_bytes(&received), None);
+        assert_eq!(conn.recv_window(), left);
+    }
+    // The window is empty and stays so: one byte is too many.
+    let mut overrun = conn;
+    assert_eq!(
+        kind(overrun.receive(&data(0, &[0]))),
+        ErrorKind::InvalidPeerValue
+    );
+    // After a protocol error nothing is sent, so nothing is given back.
+    assert_eq!(overrun.release_window(), None);
+
+    // Released: all of it comes back in one message, and the policy is
+    // the usual one again.
+    let mut conn = open_with(config, 0, 1);
+    conn.hold_window();
+    conn.receive(&data(0, &[0; 200])).unwrap();
+    conn.receive(&data(0, &[0; 100])).unwrap();
+    assert_eq!(conn.recv_window(), 0);
+    let reply = conn.release_window().unwrap();
+    let expected = cat(&[&[93], &u32be(REMOTE), &u32be(300)]);
+    assert_eq!(reply.as_bytes(), expected);
+    assert!(!conn.is_window_held());
+    assert_eq!(conn.recv_window(), 300);
+    assert_eq!(conn.release_window(), None);
+    let half = data(0, &[0; 150]);
+    let received = conn.receive(&half).unwrap();
+    assert_eq!(
+        reply_bytes(&received).unwrap(),
+        cat(&[&[93], &u32be(REMOTE), &u32be(150)])
+    );
+
+    // Held while less than half was used: the release has nothing to
+    // give back, and the next data that crosses the half does.
+    let mut conn = open_with(config, 0, 1);
+    conn.hold_window();
+    conn.receive(&data(0, &[0; 100])).unwrap();
+    assert_eq!(conn.release_window(), None);
+    assert_eq!(conn.recv_window(), 200);
+    assert!(conn.receive(&data(0, &[0; 50])).unwrap().reply.is_some());
+
+    // A server that has sent EOF sends no more data, and after our close
+    // nothing is sent on the channel: no adjust then.
+    let mut conn = open_with(config, 0, 1);
+    conn.hold_window();
+    conn.receive(&data(0, &[0; 200])).unwrap();
+    conn.receive(EOF).unwrap();
+    assert_eq!(conn.release_window(), None);
+    let mut conn = open_with(config, 0, 1);
+    conn.hold_window();
+    conn.receive(&data(0, &[0; 200])).unwrap();
+    conn.close().unwrap();
+    assert_eq!(conn.release_window(), None);
+}
+
 // spec: RFC4254:5.2:17 RFC4254:5.2:18 RFC4254:5.2:19 RFC4254:5.2:20 RFC4254:5.2:21 RFC4254:5.2:22 RFC4254:6.6:2 RFC4250:4.4:1 RFC4250:4.4.2:1 RFC4250:4.4.3:3
 // RFC 4254, 5.2: "byte SSH_MSG_CHANNEL_EXTENDED_DATA, uint32 recipient
 // channel, uint32 data_type_code, string data"; "Data sent with these

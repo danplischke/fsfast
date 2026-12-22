@@ -26,8 +26,12 @@ pub(super) struct State {
     pub driver_waker: Option<Waker>,
     /// Tasks waiting for the connection to end.
     pub done_wakers: Vec<Waker>,
-    /// The driver has stopped reading the socket until the reader has
-    /// taken the queue down to half its limit.
+    /// The queue is above `recv_queue_bytes`: the driver sends no window
+    /// adjustment until the reader has taken it down to half of that.
+    pub window_held: bool,
+    /// The queue is above `recv_queue_limit`: the driver has stopped
+    /// reading the socket until the reader has taken it down to half of
+    /// that.
     pub driver_stalled: bool,
     /// The reader was dropped: received data is discarded.
     pub reader_gone: bool,
@@ -75,13 +79,25 @@ pub(super) struct Shared {
     /// the caller's mistake. Outside the mutex so that a send does not
     /// take the lock.
     pub write_ended: AtomicBool,
-    /// The driver stops reading the socket above this.
+    /// The driver holds the window back above this.
     pub recv_queue_bytes: usize,
+    /// The driver stops reading the socket above this.
+    pub recv_queue_limit: usize,
+}
+
+/// What the reader's queue asks of the driver after a push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Fill {
+    /// No window adjustment for now.
+    pub window_held: bool,
+    /// No reading of the socket for now.
+    pub stalled: bool,
 }
 
 impl Shared {
     pub fn new(
         recv_queue_bytes: usize,
+        recv_queue_limit: usize,
         negotiated: Option<NegotiatedAlgorithms>,
         kex_count: u64,
     ) -> Self {
@@ -94,6 +110,7 @@ impl Shared {
                 reader_waker: None,
                 driver_waker: None,
                 done_wakers: Vec::new(),
+                window_held: false,
                 driver_stalled: false,
                 reader_gone: false,
                 disconnect: false,
@@ -109,6 +126,8 @@ impl Shared {
             held_peak: AtomicUsize::new(0),
             write_ended: AtomicBool::new(false),
             recv_queue_bytes,
+            // Never below the mark at which the window is held.
+            recv_queue_limit: recv_queue_limit.max(recv_queue_bytes),
         }
     }
 
@@ -137,33 +156,42 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Queues `item` for the reader and wakes it. Returns whether the
-    /// queue is now above its limit.
-    pub fn push(&self, item: Incoming) -> bool {
+    /// Queues `item` for the reader and wakes it. Returns what the queue
+    /// asks of the driver now.
+    pub fn push(&self, item: Incoming) -> Fill {
         let waker;
-        let full;
+        let fill;
         {
             let mut state = self.lock();
             if state.reader_gone || item.is_empty_data() {
                 // Nobody to read it, or nothing in it: an empty piece of
                 // data costs the server no window, so it must not cost
                 // us a place in the queue either.
-                return state.driver_stalled;
+                return Fill {
+                    window_held: state.window_held,
+                    stalled: state.driver_stalled,
+                };
             }
             state.queued_bytes += item.cost();
             state.queue.push_back(item);
             state.queued_bytes_peak = state.queued_bytes_peak.max(state.queued_bytes);
             state.queue_len_peak = state.queue_len_peak.max(state.queue.len());
-            full = state.queued_bytes > self.recv_queue_bytes;
-            if full {
+            if state.queued_bytes > self.recv_queue_bytes {
+                state.window_held = true;
+            }
+            if state.queued_bytes > self.recv_queue_limit {
                 state.driver_stalled = true;
             }
+            fill = Fill {
+                window_held: state.window_held,
+                stalled: state.driver_stalled,
+            };
             waker = state.reader_waker.take();
         }
         if let Some(waker) = waker {
             waker.wake();
         }
-        full
+        fill
     }
 
     /// Wakes the driver, if it waits.

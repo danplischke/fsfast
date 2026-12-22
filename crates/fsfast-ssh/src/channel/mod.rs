@@ -24,8 +24,16 @@
 //!   9-byte payload. The server therefore always sees at least 32 MiB of
 //!   window minus what is in flight on the wire, whatever the depth of the
 //!   SFTP pipeline (`max_inflight` 32 KiB reads): our window never
-//!   throttles it. Backpressure towards a slow consumer is the driver's:
-//!   it stops reading the socket, and TCP's window does the rest.
+//!   throttles it.
+//! * Backpressure towards a slow consumer is the window too. The driver
+//!   calls [`Connection::hold_window`] when too much waits for its
+//!   reader: from then on no adjustment is sent, the server uses up what
+//!   it was granted (at most the whole window) and has to wait (RFC 4254,
+//!   section 5.2), and data beyond that is the protocol error it always
+//!   was. [`Connection::release_window`] gives the window back when the
+//!   reader has caught up. The socket is read all the while, so the
+//!   server's other messages (the answers to a keepalive, a key exchange)
+//!   are seen.
 //! * What we send is limited by the server: [`Connection::sendable`] is
 //!   the number of data bytes that may go into the next packet now, the
 //!   smallest of the server's window, the server's maximum packet size and
@@ -364,6 +372,8 @@ pub struct Connection {
     eof_received: bool,
     close_sent: bool,
     pending_keepalives: u32,
+    /// No window adjustment is sent: see [`Connection::hold_window`].
+    window_held: bool,
     /// The protocol error that ended the connection. It is final: every
     /// later call returns it.
     failed: Option<Error>,
@@ -419,6 +429,7 @@ impl Connection {
             eof_received: false,
             close_sent: false,
             pending_keepalives: 0,
+            window_held: false,
             failed: None,
         }
     }
@@ -454,6 +465,34 @@ impl Connection {
     /// How many bytes the server's window still allows us to send.
     pub fn send_window(&self) -> u32 {
         self.send_window
+    }
+
+    /// Stops the window adjustments: received data still counts against
+    /// the window, but the window is not given back, so a server that
+    /// goes on sending runs out of it after at most
+    /// [`Config::initial_window`] more bytes and waits (RFC 4254, section
+    /// 5.2). For a consumer that is behind. Data beyond the window stays
+    /// the protocol error it is.
+    pub fn hold_window(&mut self) {
+        self.window_held = true;
+    }
+
+    /// Whether [`Self::hold_window`] is in force.
+    pub fn is_window_held(&self) -> bool {
+        self.window_held
+    }
+
+    /// Ends [`Self::hold_window`]. Returns the
+    /// `SSH_MSG_CHANNEL_WINDOW_ADJUST` that became due in the meantime
+    /// (half of the window or more is used): send it. `None` when none
+    /// is due, and when the server can send no more data anyway (it sent
+    /// EOF, the channel is closed or closing, the connection failed).
+    pub fn release_window(&mut self) -> Option<Reply> {
+        self.window_held = false;
+        if !self.is_open() || self.eof_received {
+            return None;
+        }
+        self.adjust_if_due()
     }
 
     /// The server's maximum packet size (0 before the confirmation).
@@ -870,17 +909,25 @@ impl Connection {
             .recv_window
             .checked_sub(len)
             .ok_or_else(|| unexpected("channel data beyond the window we granted"))?;
-        // Half of the window is used: give all of it back in one message.
-        if self.recv_window > self.config.initial_window / 2 {
+        if self.window_held {
+            // The consumer is behind: the server has to wait.
             return Ok(None);
+        }
+        Ok(self.adjust_if_due())
+    }
+
+    /// Half of the window is used: gives all of it back in one message.
+    fn adjust_if_due(&mut self) -> Option<Reply> {
+        if self.recv_window > self.config.initial_window / 2 {
+            return None;
         }
         let add = self.config.initial_window - self.recv_window;
         self.recv_window = self.config.initial_window;
-        Ok(Some(Reply::new(&[
+        Some(Reply::new(&[
             &[msg::CHANNEL_WINDOW_ADJUST],
             &self.remote_channel.to_be_bytes(),
             &add.to_be_bytes(),
-        ])))
+        ]))
     }
 
     fn on_request<'a>(&mut self, r: &mut Reader<'a>) -> Result<Received<'a>> {

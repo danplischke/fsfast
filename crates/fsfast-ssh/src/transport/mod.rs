@@ -90,8 +90,13 @@
 //! the transport keeps one as it is (held back by a key exchange, or on
 //! its way through the deflater) the buffer is wiped when the payload has
 //! left it, when it grows, and on drop. The output buffer holds
-//! ciphertext only: a payload is encrypted where it was written before
-//! the buffer is touched again.
+//! ciphertext only, except for the one payload that is being written:
+//! that is encrypted where it lies before the call returns, the buffer
+//! has its room before the payload goes in, or makes it by a path that
+//! wipes the plaintext in the block it leaves ([`PayloadBuf`]), and a
+//! packet that cannot be finished is wiped, not left in the output.
+//! (Not covered: the deflater's own window, which holds the last 32 KiB
+//! of plaintext while compression is on and belongs to `fsfast-deflate`.)
 //!
 //! # What a server can make the transport hold
 //!
@@ -278,6 +283,11 @@ pub const OUTPUT_COMPACT_MIN: usize = 64 * 1024;
 /// [`Config::max_send_payload`] if that is more), so that one burst does
 /// not hold its memory for the life of the connection.
 pub const OUTPUT_KEEP_CAPACITY: usize = 1024 * 1024;
+
+/// What a compressed payload may be longer than the payload and an
+/// eighth of it without the output buffer having to grow while it holds
+/// the deflater's output: see `Transport::write_packet`.
+const DEFLATE_SLACK: usize = 256;
 
 /// A source of random bytes: the cookie of `SSH_MSG_KEXINIT` and the
 /// packet padding come from it. The ephemeral keys of the key exchange
@@ -635,11 +645,16 @@ impl Padding {
     }
 }
 
-/// Makes room for `additional` more bytes in a buffer of plaintext that
-/// may hold a secret, without leaving a copy of it behind: a `Vec` grows
-/// by moving to a new allocation and frees the old one as it is. Here
-/// the old one is wiped first. Doubling keeps the copying amortised.
-fn grow_wiped(buf: &mut Vec<u8>, additional: usize) {
+/// Makes room for `additional` more bytes in a buffer whose bytes from
+/// `plain_from` on are plaintext that may hold a secret, without leaving
+/// a copy of it behind: a `Vec` grows by moving to a new allocation and
+/// frees the old one as it is. Here the plaintext in the old one is
+/// wiped first. Doubling keeps the copying amortised, as `Vec`'s own
+/// growth does; when there is room, this is one comparison.
+///
+/// What lies behind the length of `buf` is not looked at: it was never
+/// written, or was wiped or encrypted before the length was taken back.
+fn grow_wiping(buf: &mut Vec<u8>, plain_from: usize, additional: usize) {
     if buf.capacity() - buf.len() >= additional {
         return;
     }
@@ -650,8 +665,14 @@ fn grow_wiped(buf: &mut Vec<u8>, additional: usize) {
     let mut bigger = Vec::with_capacity(wanted);
     bigger.extend_from_slice(buf);
     std::mem::swap(buf, &mut bigger);
-    // `bigger` is now the old allocation: all of it is wiped.
-    bigger.zeroize();
+    // `bigger` is now the old allocation.
+    if plain_from == 0 {
+        // All of it, the part that is not in use too: these buffers are
+        // small and seldom grow, and it costs nothing to be sure.
+        bigger.zeroize();
+    } else if let Some(plain) = bigger.get_mut(plain_from..) {
+        plain.zeroize();
+    }
 }
 
 /// Wipes the bytes in use and empties the buffer; the allocation stays.
@@ -661,15 +682,33 @@ fn wipe(buf: &mut Vec<u8>) {
     buf.clear();
 }
 
+/// Wipes `buf[from..]` and cuts the buffer there: for plaintext at the
+/// end of the output buffer that will not be sent after all.
+fn wipe_tail(buf: &mut Vec<u8>, from: usize) {
+    if let Some(tail) = buf.get_mut(from..) {
+        tail.zeroize();
+    }
+    buf.truncate(from);
+}
+
 /// The payload of a message being built in place: see
 /// [`Transport::send_payload_with`].
+///
+/// The payload is plaintext in one of the transport's buffers until it
+/// is encrypted, and may be a secret. There is no way to the `Vec`
+/// behind this type: every byte goes in through a method here, and each
+/// of them makes its room through a path that wipes the plaintext in
+/// the block the buffer leaves when it has to move. So no builder, with
+/// or without [`reserve`](Self::reserve), can leave a part of its
+/// payload in freed memory.
 pub struct PayloadBuf<'a> {
     buf: &'a mut Vec<u8>,
+    /// Where the payload starts; everything from here on is plaintext.
     start: usize,
-    /// The buffer keeps the plaintext for a while (it is not the output
-    /// buffer, where the payload is encrypted at once): it must not
-    /// leave a copy behind when it grows.
-    wiped: bool,
+    /// Room kept free behind the payload for what the transport appends
+    /// to it (padding and MAC, when the buffer is the output buffer), so
+    /// that finishing the packet does not move the buffer either.
+    tail: usize,
 }
 
 impl std::fmt::Debug for PayloadBuf<'_> {
@@ -682,10 +721,11 @@ impl std::fmt::Debug for PayloadBuf<'_> {
 }
 
 impl PayloadBuf<'_> {
+    /// Room for `additional` more bytes of payload and for the tail. One
+    /// comparison when the room is there (the hot path: the buffer has
+    /// grown to the packet size long ago).
     fn room(&mut self, additional: usize) {
-        if self.wiped {
-            grow_wiped(self.buf, additional);
-        }
+        grow_wiping(self.buf, self.start, additional.saturating_add(self.tail));
     }
 
     /// Appends bytes to the payload.
@@ -706,13 +746,11 @@ impl PayloadBuf<'_> {
         self.buf.extend_from_slice(&value.to_be_bytes());
     }
 
-    /// Makes room for `additional` more bytes.
+    /// Makes room for `additional` more bytes at once, so that a payload
+    /// that is appended in pieces moves the buffer at most once. It is
+    /// never needed for the payload not to be left behind.
     pub fn reserve(&mut self, additional: usize) {
-        if self.wiped {
-            grow_wiped(self.buf, additional);
-        } else {
-            self.buf.reserve(additional);
-        }
+        self.room(additional);
     }
 
     /// The number of payload bytes written so far.
@@ -1340,23 +1378,55 @@ impl Transport {
     /// output buffer with the keys in force.
     fn write_packet(&mut self, payload: &[u8]) -> TransportResult<()> {
         let start = self.out.len();
-        self.out
-            .reserve(HEADER_LEN + payload.len() + MAX_TRAILER_LEN);
+        // Room for the whole packet before any of the payload is in the
+        // buffer, so that the buffer does not move (and free a block as
+        // it is) while it holds plaintext. The deflater's output is at
+        // most the payload in stored blocks (a stored block is always
+        // one of its candidates): five bytes for each block, the zlib
+        // header and the empty block of the flush. An eighth and 256
+        // bytes is far more than that.
+        let body = match self.compressor {
+            Some(_) => payload
+                .len()
+                .saturating_add(payload.len() / 8)
+                .saturating_add(DEFLATE_SLACK),
+            None => payload.len(),
+        };
+        self.out.reserve(
+            HEADER_LEN
+                .saturating_add(body)
+                .saturating_add(MAX_TRAILER_LEN),
+        );
         self.out.extend_from_slice(&[0; HEADER_LEN]);
         match &mut self.compressor {
-            Some(compressor) => compressor
-                .compress(payload, &mut self.out)
-                .map_err(|_| crypto("compressing a payload failed"))?,
+            Some(compressor) => {
+                if compressor.compress(payload, &mut self.out).is_err() {
+                    wipe_tail(&mut self.out, start);
+                    return Err(crypto("compressing a payload failed"));
+                }
+            }
             None => self.out.extend_from_slice(payload),
         }
+        // There already, unless the deflater wrote more than expected.
+        grow_wiping(&mut self.out, start + HEADER_LEN, MAX_TRAILER_LEN);
         self.seal_packet(start)
     }
 
     /// Finishes the packet whose header space and payload are at
-    /// `out[start..]`.
+    /// `out[start..]`. If that fails, nothing of the packet stays in the
+    /// output buffer: what is there is still plaintext, and the output
+    /// is written to the socket as far as it goes when a connection
+    /// ends.
     fn seal_packet(&mut self, start: usize) -> TransportResult<()> {
+        let sealed = self.seal_in_place(start);
+        if sealed.is_err() {
+            wipe_tail(&mut self.out, start);
+        }
+        sealed
+    }
+
+    fn seal_in_place(&mut self, start: usize) -> TransportResult<()> {
         if self.sent_packets >= HARD_PACKET_LIMIT {
-            self.out.truncate(start);
             return Err(TransportError::new(
                 TransportErrorKind::RekeyOverdue,
                 "the keys have protected 2^32 - 1 packets and no key exchange completed",
@@ -1418,7 +1488,7 @@ impl Transport {
         }
         self.held_cost += cost;
         // Not `Vec`'s own growth: that would free the old buffer unwiped.
-        grow_wiped(&mut self.queued, payload.len().saturating_add(4));
+        grow_wiping(&mut self.queued, 0, payload.len().saturating_add(4));
         self.queued.extend_from_slice(&len.to_be_bytes());
         self.queued.extend_from_slice(payload);
         true
@@ -1462,6 +1532,11 @@ impl Transport {
     /// and outside a key exchange that buffer is the output buffer
     /// itself, so the payload is written once and encrypted where it
     /// lies.
+    ///
+    /// `build` need not reserve anything, and cannot leave plaintext in
+    /// freed memory whatever it appends: see [`PayloadBuf`]. A payload
+    /// that is refused (too long, empty, a message of the transport's)
+    /// is wiped where it was written.
     pub fn send_payload_with(
         &mut self,
         build: impl FnOnce(&mut PayloadBuf<'_>),
@@ -1472,7 +1547,7 @@ impl Transport {
             build(&mut PayloadBuf {
                 buf: &mut scratch,
                 start: 0,
-                wiped: true,
+                tail: 0,
             });
             let result = self.send_payload(&scratch);
             // The payload has been copied to where it waits, or went
@@ -1482,21 +1557,26 @@ impl Transport {
             return result;
         }
         let start = self.out.len();
+        // Nothing in the output is plaintext yet: it may grow as it likes.
         self.out.extend_from_slice(&[0; HEADER_LEN]);
+        let payload_start = start + HEADER_LEN;
         build(&mut PayloadBuf {
             buf: &mut self.out,
-            start: start + HEADER_LEN,
-            wiped: false,
+            start: payload_start,
+            tail: MAX_TRAILER_LEN,
         });
-        let checked = match self.out.get(start + HEADER_LEN..) {
+        let checked = match self.out.get(payload_start..) {
             Some(payload) => self.check_payload(payload),
             None => Err(usage("the payload was not appended")),
         };
         if let Err(e) = checked {
-            self.out.truncate(start);
+            wipe_tail(&mut self.out, start);
             return Err(e);
         }
-        self.out.reserve(MAX_TRAILER_LEN);
+        // The room for padding and MAC is there after every append of
+        // the builder; this is for a transport that is changed one day
+        // and must not move the plaintext then either.
+        grow_wiping(&mut self.out, payload_start, MAX_TRAILER_LEN);
         let result = self.seal_packet(start).and_then(|()| self.after_send());
         result.map_err(|e| self.fail(e))
     }

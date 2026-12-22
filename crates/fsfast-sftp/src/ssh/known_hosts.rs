@@ -50,8 +50,14 @@
 //! line, and costs nothing but itself, as in OpenSSH (`hostfile.c` skips
 //! the line with a debug message) and paramiko (`HostKeys.load` skips it).
 //! A well-formed line whose key is of a type that is not implemented
-//! (`ssh-dss`, the `sk-` and certificate types) is skipped without a
-//! warning: such a key can never be the one a connection negotiates.
+//! (`ssh-dss`, the `sk-` and certificate types) is skipped too: such a key
+//! can never be the one a connection negotiates. But the line pins
+//! nothing here and, with `@revoked`, revokes nothing, which whoever wrote
+//! it does not expect: it is warned about, **once** per file, line and key
+//! type in a process (the files are read again for every connection), and
+//! mentioned at debug level after that. The process remembers at most
+//! 4096 such lines; beyond that it says so once and logs the rest at
+//! debug level.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -217,8 +223,27 @@ impl KnownHosts {
             match parse_line(line, &place) {
                 Ok(Some(e)) => self.entries.push(e),
                 Ok(None) => {}
-                Err(Skip::Unsupported(keytype)) => {
-                    tracing::debug!("{place}: skipping known_hosts line: key type {keytype}");
+                Err(Skip::Unsupported { revoked, key_type }) => {
+                    let what = if revoked { "@revoked line" } else { "line" };
+                    // The type is the file's text: no control characters
+                    // in the log.
+                    let shown = key_type.escape_debug();
+                    let noted = WARNED_UNSUPPORTED.lock().note(source, n + 1, &key_type);
+                    match noted {
+                        Warned::First => tracing::warn!(
+                            "{place}: skipping known_hosts {what}: key type {shown} is not \
+                             supported (the line has no effect; this is said once)"
+                        ),
+                        Warned::Full { first: true } => tracing::warn!(
+                            "{place}: skipping known_hosts {what}: key type {shown} is not \
+                             supported (more than {MAX_UNSUPPORTED_WARNINGS} such lines were \
+                             reported; further ones are logged at debug level)"
+                        ),
+                        Warned::Before | Warned::Full { first: false } => tracing::debug!(
+                            "{place}: skipping known_hosts {what}: key type {shown} is not \
+                             supported"
+                        ),
+                    }
                 }
                 Err(Skip::Bad { revoked, why }) => {
                     // A lost revocation is a key trusted again: say which.
@@ -324,8 +349,9 @@ fn host_matches(pats: &[HostPattern], name: &str) -> bool {
 
 /// Why a line gives no entry.
 enum Skip {
-    /// A well-formed line with a key of a type that is not implemented.
-    Unsupported(String),
+    /// A well-formed line with a key of a type that is not implemented;
+    /// `revoked` when it starts with the `@revoked` marker.
+    Unsupported { revoked: bool, key_type: String },
     /// A line that cannot be parsed; `revoked` when it starts with the
     /// `@revoked` marker.
     Bad { revoked: bool, why: String },
@@ -387,7 +413,10 @@ fn parse_line(line: &[u8], source: &str) -> Result<Option<Entry>, Skip> {
             if e.kind() == fsfast_ssh::ErrorKind::Unsupported
                 && blob_key_type(&blob) == Some(keytype)
             {
-                return Err(Skip::Unsupported(keytype.to_owned()));
+                return Err(Skip::Unsupported {
+                    revoked,
+                    key_type: keytype.to_owned(),
+                });
             }
             return Err(bad(format!("bad key: {e}")));
         }
@@ -431,6 +460,69 @@ fn parse_line(line: &[u8], source: &str) -> Result<Option<Entry>, Skip> {
         source: source.to_owned(),
     }))
 }
+
+/// How many (file, line, key type) the process remembers to have warned
+/// about ([`WarnedOnce`]). Known-hosts files are a few hundred lines and
+/// such lines are rare in them; the limit is for a file that is made of
+/// them, or that changes all the time.
+const MAX_UNSUPPORTED_WARNINGS: usize = 4096;
+
+/// The bytes kept of a key type in that memory. The names in use are at
+/// most 50 bytes (`sk-ecdsa-sha2-nistp256-cert-v01@openssh.com`); a field
+/// of a file can be as long as the file.
+const MAX_WARNED_KEY_TYPE_LEN: usize = 64;
+
+/// What [`WarnedOnce::note`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Warned {
+    /// Not seen before, and recorded: warn.
+    First,
+    /// Seen before: say it quietly.
+    Before,
+    /// Not seen before and not recorded, because the memory is full.
+    /// `first`: this is the first time that happens.
+    Full { first: bool },
+}
+
+/// The lines with a key type that is not implemented that this process
+/// has warned about, so that each is warned about once although the files
+/// are read for every connection. At most [`MAX_UNSUPPORTED_WARNINGS`]
+/// entries of a file name, a line number and at most
+/// [`MAX_WARNED_KEY_TYPE_LEN`] bytes.
+struct WarnedOnce {
+    seen: std::collections::BTreeSet<(String, usize, String)>,
+    full_reported: bool,
+}
+
+impl WarnedOnce {
+    const fn new() -> Self {
+        Self {
+            seen: std::collections::BTreeSet::new(),
+            full_reported: false,
+        }
+    }
+
+    fn note(&mut self, source: &str, line: usize, key_type: &str) -> Warned {
+        // The front of the type, cut at a character boundary.
+        let mut end = key_type.len().min(MAX_WARNED_KEY_TYPE_LEN);
+        while !key_type.is_char_boundary(end) {
+            end -= 1;
+        }
+        let key_type = key_type.get(..end).unwrap_or_default();
+        let entry = (source.to_owned(), line, key_type.to_owned());
+        if self.seen.contains(&entry) {
+            return Warned::Before;
+        }
+        if self.seen.len() >= MAX_UNSUPPORTED_WARNINGS {
+            let first = !std::mem::replace(&mut self.full_reported, true);
+            return Warned::Full { first };
+        }
+        self.seen.insert(entry);
+        Warned::First
+    }
+}
+
+static WARNED_UNSUPPORTED: Mutex<WarnedOnce> = Mutex::new(WarnedOnce::new());
 
 /// Keys accepted by `auto_add` in this process, per `(lookup name)`.
 static LEARNED: LazyLock<Mutex<HashMap<String, Vec<PublicKey>>>> =
@@ -817,6 +909,15 @@ mod tests {
 
     /// Collects the warnings logged while `body` runs.
     fn warnings(body: impl FnOnce()) -> Vec<String> {
+        logged_up_to(tracing::Level::WARN, body)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    /// Collects what is logged at `most` or a more severe level while
+    /// `body` runs, with the level of each message.
+    fn logged_up_to(most: tracing::Level, body: impl FnOnce()) -> Vec<(tracing::Level, String)> {
         use std::sync::Arc;
         use tracing::field::{Field, Visit};
         use tracing::span::{Attributes, Id, Record};
@@ -830,10 +931,10 @@ mod tests {
                 }
             }
         }
-        struct Capture(Arc<Mutex<Vec<String>>>);
+        struct Capture(Level, Arc<Mutex<Vec<(Level, String)>>>);
         impl Subscriber for Capture {
             fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-                *metadata.level() <= Level::WARN
+                *metadata.level() <= self.0
             }
             fn new_span(&self, _: &Attributes<'_>) -> Id {
                 Id::from_u64(1)
@@ -843,13 +944,13 @@ mod tests {
             fn event(&self, event: &Event<'_>) {
                 let mut text = Text(String::new());
                 event.record(&mut text);
-                self.0.lock().push(text.0);
+                self.1.lock().push((*event.metadata().level(), text.0));
             }
             fn enter(&self, _: &Id) {}
             fn exit(&self, _: &Id) {}
         }
         let seen = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(Capture(seen.clone()), body);
+        tracing::subscriber::with_default(Capture(most, seen.clone()), body);
         let guard = seen.lock();
         guard.clone()
     }
@@ -905,8 +1006,9 @@ mod tests {
     // Security review 2026-12-22, finding 2: a line that cannot be parsed
     // is skipped with a warning that names the file and the line, a
     // revocation included (a lost revocation is a key trusted again).
-    // Comments, blank lines and keys of types we do not implement are not
-    // worth a warning.
+    // Comments and blank lines are not worth a warning. (Keys of types we
+    // do not implement, lines 8 and 9, are: see
+    // `a_key_type_that_is_not_implemented_is_warned_about_once`.)
     #[test]
     fn a_bad_line_is_skipped_with_a_warning_that_names_file_and_line() {
         let text = format!(
@@ -915,7 +1017,7 @@ mod tests {
              host ssh-dss {DSS}\n@revoked * ssh-dss {DSS}\nhost ssh-ed25519 {K2}\n"
         );
         let mut kh = KnownHosts::default();
-        let logged = warnings(|| kh = KnownHosts::parse(&text, "the-file"));
+        let logged = warnings(|| kh = KnownHosts::parse(&text, "bad-lines-file"));
         assert_eq!(kh.len(), 2);
         let lines: Vec<&str> = logged
             .iter()
@@ -923,10 +1025,112 @@ mod tests {
             .collect();
         assert_eq!(
             lines,
-            ["the-file:4:", "the-file:5:", "the-file:6:", "the-file:7:"],
+            [
+                "bad-lines-file:4:",
+                "bad-lines-file:5:",
+                "bad-lines-file:6:",
+                "bad-lines-file:7:",
+                "bad-lines-file:8:",
+                "bad-lines-file:9:"
+            ],
             "{logged:?}"
         );
         assert!(logged[0].contains("@revoked"), "{logged:?}");
+    }
+
+    // spec: none
+    // Security review 2026-12-22, open item 4: a well-formed line whose
+    // key is of a type we do not implement pins nothing and revokes
+    // nothing here, which its author does not expect: it is worth a
+    // warning that names the file, the line and the type. Known-hosts
+    // files are read again for every connection, so the warning is given
+    // once per (file, line, key type) in a process and the line is
+    // mentioned at debug level after that.
+    #[test]
+    fn a_key_type_that_is_not_implemented_is_warned_about_once() {
+        use tracing::Level;
+        let text = format!("host ssh-ed25519 {K1}\nhost ssh-dss {DSS}\n@revoked * ssh-dss {DSS}\n");
+        let load = |source: &str| {
+            let mut kh = KnownHosts::default();
+            let logged = logged_up_to(Level::DEBUG, || kh = KnownHosts::parse(&text, source));
+            assert_eq!(kh.len(), 1);
+            logged
+        };
+        let first = load("warn-once-file");
+        assert_eq!(first.len(), 2, "{first:?}");
+        for ((level, message), line) in first.iter().zip([2, 3]) {
+            assert_eq!(*level, Level::WARN, "{first:?}");
+            assert!(
+                message.contains(&format!("warn-once-file:{line}:")),
+                "{first:?}"
+            );
+            assert!(message.contains("ssh-dss"), "{first:?}");
+        }
+        // The first is a pin that does not hold, the second a revocation
+        // that does not: the message says which.
+        assert!(!first[0].1.contains("@revoked"), "{first:?}");
+        assert!(first[1].1.contains("@revoked"), "{first:?}");
+
+        // The second and the third load: the same lines, at debug level.
+        for _ in 0..2 {
+            let again = load("warn-once-file");
+            assert_eq!(again.len(), 2, "{again:?}");
+            for ((level, message), line) in again.iter().zip([2, 3]) {
+                assert_eq!(*level, Level::DEBUG, "{again:?}");
+                assert!(
+                    message.contains(&format!("warn-once-file:{line}:")),
+                    "{again:?}"
+                );
+            }
+        }
+        // Another file is another warning.
+        let other = load("warn-once-other-file");
+        assert!(other.iter().all(|(level, _)| *level == Level::WARN));
+        assert_eq!(other.len(), 2, "{other:?}");
+    }
+
+    // spec: none
+    // Security review 2026-12-22, open item 4: what the process remembers
+    // to warn once has a limit (MAX_UNSUPPORTED_WARNINGS entries, each key
+    // type cut to MAX_WARNED_KEY_TYPE_LEN bytes); beyond it nothing is
+    // recorded, the limit itself is reported once and further lines are
+    // not warned about.
+    #[test]
+    fn the_memory_of_what_was_warned_about_is_bounded() {
+        let mut warned = WarnedOnce::new();
+        for line in 0..MAX_UNSUPPORTED_WARNINGS {
+            assert_eq!(warned.note("f", line, "ssh-dss"), Warned::First);
+        }
+        assert_eq!(warned.note("f", 0, "ssh-dss"), Warned::Before);
+        assert_eq!(
+            warned.note("f", MAX_UNSUPPORTED_WARNINGS, "ssh-dss"),
+            Warned::Full { first: true }
+        );
+        assert_eq!(
+            warned.note("g", 1, "ssh-dss"),
+            Warned::Full { first: false }
+        );
+        assert_eq!(warned.seen.len(), MAX_UNSUPPORTED_WARNINGS);
+        // Still known: what was recorded before the limit.
+        assert_eq!(warned.note("f", 7, "ssh-dss"), Warned::Before);
+
+        // A key type of any length is one entry of bounded size, and two
+        // long types that differ at the front are two entries.
+        let mut warned = WarnedOnce::new();
+        let long = "x".repeat(10_000);
+        assert_eq!(warned.note("f", 1, &long), Warned::First);
+        assert_eq!(warned.note("f", 1, &long), Warned::Before);
+        assert_eq!(warned.note("f", 1, &format!("y{long}")), Warned::First);
+        assert!(
+            warned
+                .seen
+                .iter()
+                .all(|(_, _, t)| t.len() <= MAX_WARNED_KEY_TYPE_LEN)
+        );
+        // Cut at a character boundary.
+        let wide = "é".repeat(100);
+        assert_eq!(warned.note("f", 2, &wide), Warned::First);
+        assert_eq!(warned.note("f", 2, &wide), Warned::Before);
     }
 
     // spec: none

@@ -428,9 +428,14 @@ async fn a_peer_that_stops_reading_holds_the_caller_back() {
     .await;
 }
 
-// spec: none
-// fsfast-ssh's own design (client module docs, "Back-pressure"): a reader
-// that does not read stops the socket, and TCP stops the server.
+// spec: RFC4254:5.2:1
+// RFC 4254, 5.2: the other party "must wait for the window to be
+// adjusted". fsfast-ssh's own design (client module docs,
+// "Back-pressure"): for a reader that does not read, the window is not
+// adjusted, and that stops the server: after the queue's limit it can
+// send the window it has and no more. (Until the security review's open
+// item 3 the socket was not read and TCP stopped the server, at the
+// queue's limit; a server that died then was not noticed.)
 #[tokio::test]
 async fn a_reader_that_stops_reading_holds_the_server_back() {
     within(async {
@@ -460,18 +465,24 @@ async fn a_reader_that_stops_reading_holds_the_server_back() {
             }
             peer
         });
-        // Nobody reads from the channel: the client stops reading the
-        // socket when its queue is full, and the peer cannot write.
+        // Nobody reads from the channel: when its queue is over the
+        // limit the client stops adjusting the window, and the peer has
+        // to stop when it has used up what it had.
         tokio::time::sleep(QUIET * 2).await;
         let held = written.load(Ordering::SeqCst);
         assert!(held < TOTAL);
-        // The queue's limit, the block being filled and the socket buffer
-        // the transport read ahead.
-        let bound = QUEUE + 128 * 1024 + 64 * 1024 + 2 * PACKET;
+        // The queue's limit, what one read of the socket adds to it (the
+        // adjustment is decided while the read is worked through), and
+        // one window.
+        const WINDOW: usize = 1 << 20;
+        let bound = QUEUE + 64 * 1024 + 2 * PACKET + WINDOW;
         assert!(
             held <= bound,
             "the server wrote {held} bytes, the bound is {bound}"
         );
+        // It is the window that stopped it: the client took all of it.
+        let peaks = channel.handle.buffer_peaks();
+        assert!(peaks.recv_queue_cost >= held, "{peaks:?}, {held} written");
         tokio::time::sleep(QUIET).await;
         assert_eq!(written.load(Ordering::SeqCst), held);
 
@@ -1608,13 +1619,24 @@ fn extended_data(peer: &mut Peer, data: &[u8], count: usize) -> Vec<u8> {
 // (neither the queue's limit nor the window saw it) and a byte at a time
 // cost a byte for an item of some forty. Now an item without data is not
 // queued, and every item costs RECV_ITEM_OVERHEAD on top of its bytes.
+//
+// Open item 3 of the same review: this cost is what the hard limit of the
+// queue counts (`Config::recv_queue_limit`, the queue's own limit and two
+// windows). The window alone does not bound the memory of a server that
+// sends it a byte at a time, each byte a piece of its own: such a server
+// stays within its window (60,000 bytes of 65,535 here) and is stopped
+// by the hard limit, where the driver stops reading the socket.
 #[tokio::test]
 async fn small_pieces_of_extended_data_fill_the_readers_queue() {
     within(async {
         const QUEUE: usize = 64 * 1024;
+        const WINDOW: usize = 65_535;
         const PIECES: usize = 60_000;
         let mut config = Config::new("u");
         config.recv_queue_bytes = QUEUE;
+        config.channel.initial_window = WINDOW as u32;
+        let limit = config.recv_queue_limit();
+        assert_eq!(limit, QUEUE + 2 * WINDOW);
         let (mut channel, mut peer) = session(4096, config, 1 << 20, 32_768).await;
 
         // Nothing in them: nothing to queue. The ping tells when the
@@ -1633,11 +1655,11 @@ async fn small_pieces_of_extended_data_fill_the_readers_queue() {
         let written = write_until_stuck(&mut peer.io, &flood).await;
         assert!(
             written < flood.len(),
-            "{PIECES} items wait for the reader of a queue of {QUEUE} bytes"
+            "{PIECES} items wait for the reader of a queue limited to {limit} bytes"
         );
-        // The queue's limit in items, and what one receive buffer adds
+        // The hard limit in items, and what one receive buffer adds
         // (a packet is at least 16 bytes and its tag).
-        let items = QUEUE / (RECV_ITEM_OVERHEAD + 1) + 1 + (1 << 16) / 24;
+        let items = limit / (RECV_ITEM_OVERHEAD + 1) + 1 + (1 << 16) / 24;
         let peaks = channel.handle.buffer_peaks();
         assert!(
             peaks.recv_queue_items <= items,
@@ -1672,12 +1694,12 @@ async fn small_pieces_of_extended_data_fill_the_readers_queue() {
 
 // spec: none
 // Security review 2026-12-22, the note on keepalives: while the reader's
-// queue is full the driver does not read the socket, so it cannot see
+// queue was full the driver did not read the socket, so it could not see
 // the server's answers to its keepalive requests, and took a server that
 // answered every one of them for dead. OpenSSH's ServerAliveInterval
-// (ssh_config(5)) counts messages "received from the server": what we do
-// not read we cannot count, so the keepalive rests while the reader is
-// behind and starts again when it has caught up.
+// (ssh_config(5)) counts messages "received from the server". Since open
+// item 3 of that review the socket is read while the reader is behind
+// (only the window is held back), so the answers are seen and counted.
 #[tokio::test]
 async fn a_reader_that_is_behind_does_not_make_the_server_look_dead() {
     within(async {
@@ -1719,6 +1741,325 @@ async fn a_reader_that_is_behind_does_not_make_the_server_look_dead() {
         assert_eq!(requests, 2);
         let (_, _, end) = drain(&mut channel).await;
         assert_eq!(end.unwrap_err().kind(), ClientErrorKind::KeepaliveTimeout);
+    })
+    .await;
+}
+
+/// Waits until the client has taken `bytes` of channel data off the
+/// socket (they wait for the reader, who is not asked).
+async fn taken(channel: &Channel, bytes: usize) {
+    // Turns of the scheduler, not time: the clock of these tests stands
+    // still while anything can run.
+    for _ in 0..100_000 {
+        if channel.handle.buffer_peaks().recv_queue_cost >= bytes {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!(
+        "the client did not take {bytes} bytes off the socket: {:?}",
+        channel.handle.buffer_peaks()
+    );
+}
+
+// spec: none
+// Security review 2026-12-22, open item 3. OpenSSH's ServerAliveInterval
+// and ServerAliveCountMax (ssh_config(5)) end a connection whose server
+// stops answering, whatever the application does with the data: ssh reads
+// the socket while a channel's consumer is slow, because the window
+// bounds what can arrive. The driver used to stop reading while the
+// reader's queue was full, and the keepalive rested with it: a server
+// that died then was not noticed until the application read again. Now
+// only the window is held back, the socket is read, and the server is
+// given up after `keepalive_max` unanswered requests as at any other
+// time: `keepalive_interval * (keepalive_max + 1)` after its last byte.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_dies_while_the_reader_is_behind_is_found_out() {
+    let interval = Duration::from_secs(15);
+    let mut config = keepalive_config(interval, 3);
+    config.recv_queue_bytes = 1024;
+    let (channel, mut peer) = session(1 << 16, config, 1 << 20, 32_768).await;
+    // More than the reader's queue takes, and nobody reads it.
+    for i in 0..4 {
+        peer.data(&pattern(16_384, i)).await;
+    }
+    // The reader's queue is over its limit.
+    taken(&channel, 16_384).await;
+    // The server says nothing from now on, and reads nothing; its socket
+    // stays open.
+    let started = tokio::time::Instant::now();
+    let error = tokio::time::timeout(interval * 20, channel.handle.closed())
+        .await
+        .expect("a server that answers nothing is still trusted after twenty intervals")
+        .expect("an error");
+    assert_eq!(error.kind(), ClientErrorKind::KeepaliveTimeout, "{error}");
+    let took = started.elapsed();
+    assert!(
+        took >= interval * 4 - Duration::from_secs(1)
+            && took <= interval * 4 + Duration::from_secs(1),
+        "{took:?}"
+    );
+    // Three requests went unanswered; then the client said why it leaves.
+    let mut requests = 0;
+    let mut last = None;
+    while let Some(p) = peer.recv().await {
+        if p[0] == GLOBAL_REQUEST {
+            requests += 1;
+        }
+        assert_ne!(p[0], CHANNEL_WINDOW_ADJUST, "the window was held back");
+        last = Some(p);
+    }
+    assert_eq!(requests, 3);
+    assert_eq!(last.unwrap()[0], DISCONNECT);
+    // The reader gets what had arrived, and then the reason.
+    let mut channel = channel;
+    let (data, _, end) = drain(&mut channel).await;
+    assert_eq!(data.len(), 4 * 16_384);
+    assert_eq!(end.unwrap_err().kind(), ClientErrorKind::KeepaliveTimeout);
+}
+
+// spec: RFC4254:5.2:1
+// RFC 4254, 5.2: "The window size specifies how many bytes the other
+// party can send before it must wait for the window to be adjusted."
+// Security review 2026-12-22, open item 3: that is what holds a server
+// back while the reader is behind. The driver keeps reading the socket
+// and withholds the window adjustment; the server uses up what it was
+// granted and waits; its answers to the keepalive are seen, for as long
+// as the application likes; and when the reader has caught up the window
+// is given back and the data goes on.
+#[tokio::test(start_paused = true)]
+async fn a_live_server_waits_for_the_window_while_the_reader_is_behind() {
+    const QUEUE: usize = 64 * 1024;
+    const WINDOW: usize = 256 * 1024;
+    const PACKET: usize = 16 * 1024;
+    let interval = Duration::from_secs(15);
+    let mut config = keepalive_config(interval, 3);
+    config.recv_queue_bytes = QUEUE;
+    config.channel.initial_window = WINDOW as u32;
+    let limit = config.recv_queue_limit();
+    let (mut channel, mut peer) = session(1 << 16, config, 1 << 20, 32_768).await;
+    assert_eq!(peer.window, WINDOW as u64);
+
+    // The server sends all that its window allows: four times the
+    // reader's queue. The client takes it off the socket.
+    let sending = async {
+        for i in 0..WINDOW / PACKET {
+            peer.data(&pattern(PACKET, i as u64)).await;
+        }
+        taken(&channel, WINDOW).await;
+    };
+    tokio::time::timeout(interval, sending)
+        .await
+        .expect("the client does not read what the window allows");
+    assert_eq!(peer.window, 0);
+
+    // Fifty minutes in which the application does not read (not an hour:
+    // that is when the keys are replaced, which this script does not
+    // play): the server answers each keepalive request, is not given
+    // more window, and stays.
+    let end = tokio::time::Instant::now() + Duration::from_secs(3000);
+    let mut requests = 0;
+    loop {
+        match tokio::time::timeout_at(end, peer.recv()).await {
+            Ok(Some(p)) if p[0] == GLOBAL_REQUEST => {
+                requests += 1;
+                peer.send(&[REQUEST_FAILURE]).await;
+            }
+            Ok(Some(p)) => assert_ne!(p[0], CHANNEL_WINDOW_ADJUST, "the reader is behind"),
+            Ok(None) => panic!("the client left: {:?}", channel.handle.error()),
+            Err(_) => break,
+        }
+    }
+    assert_eq!(channel.handle.error(), None);
+    assert!(!channel.handle.is_closed());
+    // One request for each interval of silence: the answers were seen
+    // (unanswered, the fourth would have ended the connection).
+    assert!((195..=200).contains(&requests), "{requests} requests");
+    // What waits for the reader is what the window allowed, well below
+    // the limit of the queue.
+    let peaks = channel.handle.buffer_peaks();
+    assert!(peaks.recv_queue_cost >= WINDOW, "{peaks:?}");
+    assert!(
+        peaks.recv_queue_cost <= WINDOW + peaks.recv_queue_items * RECV_ITEM_OVERHEAD,
+        "{peaks:?}"
+    );
+    assert!(
+        peaks.recv_queue_cost <= limit,
+        "{peaks:?}; the limit is {limit}"
+    );
+
+    // The reader catches up: the data is there, in order.
+    let mut got = Vec::with_capacity(WINDOW);
+    while got.len() < WINDOW {
+        match channel.reader.recv().await.unwrap() {
+            Some(Incoming::Data(chunk)) => got.extend_from_slice(&chunk),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let want: Vec<u8> = (0..WINDOW / PACKET)
+        .flat_map(|i| pattern(PACKET, i as u64))
+        .collect();
+    assert_eq!(sha256(&got), sha256(&want));
+    // And the window is given back, all of it in one message.
+    let adjust = peer.expect(CHANNEL_WINDOW_ADJUST).await;
+    assert_eq!(u32_at(&adjust, 5), WINDOW as u32);
+    assert_eq!(peer.window, WINDOW as u64);
+    // The server goes on.
+    for i in 0..4 {
+        peer.data(&pattern(PACKET, 100 + i)).await;
+    }
+    let mut more = 0;
+    while more < 4 * PACKET {
+        match channel.reader.recv().await.unwrap() {
+            Some(Incoming::Data(chunk)) => more += chunk.len(),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(channel.handle.error(), None);
+}
+
+// spec: RFC4254:5.2:13
+// RFC 4254, 5.2: "Both parties MAY ignore all extra data sent after the
+// allowed window is empty." We end the connection instead (dropping bytes
+// would corrupt the subsystem's stream). Security review 2026-12-22, open
+// item 3: this is what bounds the reader's queue now that the socket is
+// read while the reader is behind. A server that sends more than it was
+// granted is cut off at the first byte too many, and what the client
+// held for the reader never passed `Config::recv_queue_limit`.
+#[tokio::test]
+async fn a_server_that_overruns_its_window_while_the_reader_is_behind_is_cut_off() {
+    within(async {
+        const QUEUE: usize = 64 * 1024;
+        const WINDOW: usize = 256 * 1024;
+        const PACKET: usize = 16 * 1024;
+        let mut config = Config::new("u");
+        config.recv_queue_bytes = QUEUE;
+        config.channel.initial_window = WINDOW as u32;
+        let limit = config.recv_queue_limit();
+        assert_eq!(limit, QUEUE + 2 * WINDOW);
+        let (mut channel, mut peer) = session(1 << 16, config, 1 << 20, 32_768).await;
+
+        // All that the window allows, and then as much again, which it
+        // does not: nobody reads, and no adjustment was sent.
+        let flood = tokio::spawn(async move {
+            for i in 0..2 * (WINDOW / PACKET) {
+                let mut rest = Vec::new();
+                put_string(&mut rest, &pattern(PACKET, i as u64));
+                let mut p = vec![CHANNEL_DATA];
+                put_u32(&mut p, peer.client_channel);
+                p.extend_from_slice(&rest);
+                let packet = peer.server.packet(&p);
+                if peer.io.write_all(&packet).await.is_err() {
+                    break;
+                }
+            }
+            // What the client said before it left.
+            let mut last = None;
+            let mut adjusts = 0;
+            while let Some(p) = peer.recv().await {
+                if p[0] == CHANNEL_WINDOW_ADJUST {
+                    adjusts += 1;
+                }
+                last = Some(p);
+            }
+            (last, adjusts)
+        });
+        let error = channel.handle.closed().await.expect("an error");
+        assert_eq!(error.kind(), ClientErrorKind::Protocol, "{error}");
+        assert!(error.message().contains("beyond the window"), "{error}");
+        let (last, adjusts) = flood.await.unwrap();
+        assert_eq!(adjusts, 0, "the window was held back");
+        let last = last.unwrap();
+        assert_eq!(last[0], DISCONNECT);
+        assert_eq!(u32_at(&last, 1), DisconnectReason::PROTOCOL_ERROR.0);
+
+        // Exactly the window was taken, and the queue stayed in its limit.
+        let peaks = channel.handle.buffer_peaks();
+        assert!(
+            peaks.recv_queue_cost <= limit,
+            "{peaks:?}; the limit is {limit}"
+        );
+        let (data, _, end) = drain(&mut channel).await;
+        assert_eq!(data.len(), WINDOW);
+        assert_eq!(end.unwrap_err().kind(), ClientErrorKind::Protocol);
+    })
+    .await;
+}
+
+// spec: none
+// Security review 2026-12-22, open item 3, what is left of the gap: the
+// socket is not read only while the reader's queue is at its hard limit
+// (`Config::recv_queue_limit`), which a server that keeps to its window
+// reaches only with pieces of less than RECV_ITEM_OVERHEAD bytes on
+// average. For that time the driver cannot tell a live server from a
+// dead one, so the keepalive rests (no request is sent, none is counted)
+// and starts again when the reader has taken the queue down: a server
+// that is silent then is found out as at any other time.
+#[tokio::test]
+async fn a_queue_at_its_hard_limit_rests_the_keepalive_until_the_reader_reads() {
+    within(async {
+        const WINDOW: usize = 65_535;
+        const PIECES: usize = 20_000;
+        let interval = Duration::from_millis(40);
+        let mut config = keepalive_config(interval, 2);
+        config.recv_queue_bytes = 1024;
+        config.channel.initial_window = WINDOW as u32;
+        let limit = config.recv_queue_limit();
+        let (mut channel, mut peer) = session(4096, config, 1 << 20, 32_768).await;
+        // A third of the window, a byte at a time: 129 bytes of cost
+        // each, twenty times the hard limit in all.
+        assert!(PIECES < WINDOW / 2 && PIECES * (RECV_ITEM_OVERHEAD + 1) > 2 * limit);
+        let flood = extended_data(&mut peer, b"e", PIECES);
+        let written = write_until_stuck(&mut peer.io, &flood).await;
+        assert!(
+            written < flood.len(),
+            "the hard limit did not stop the reading"
+        );
+        let peaks = channel.handle.buffer_peaks();
+        assert!(peaks.recv_queue_cost > limit, "{peaks:?}");
+        // What one receive buffer can add after the limit is passed.
+        let bound = limit + ((1 << 16) / 24) * (RECV_ITEM_OVERHEAD + 1);
+        assert!(
+            peaks.recv_queue_cost <= bound,
+            "{peaks:?}; the bound is {bound}"
+        );
+
+        // Twelve intervals: nothing is asked, nobody is given up.
+        let end = tokio::time::Instant::now() + interval * 12;
+        loop {
+            match tokio::time::timeout_at(end, peer.recv()).await {
+                Ok(Some(p)) => assert_ne!(p[0], GLOBAL_REQUEST, "a keepalive while not reading"),
+                Ok(None) => panic!("the client left: {:?}", channel.handle.error()),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(channel.handle.error(), None);
+
+        // The reader reads what is there; the server sends the rest and
+        // then nothing more, and answers nothing.
+        let rest = flood[written..].to_vec();
+        let write = tokio::spawn(async move {
+            peer.io.write_all(&rest).await.unwrap();
+            peer
+        });
+        let mut got = 0;
+        let end = loop {
+            match channel.reader.recv().await {
+                Ok(Some(Incoming::ExtendedData { data, .. })) => got += data.len(),
+                Ok(other) => panic!("unexpected {other:?}"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(got, PIECES);
+        assert_eq!(end.kind(), ClientErrorKind::KeepaliveTimeout);
+        let mut peer = write.await.unwrap();
+        let mut requests = 0;
+        while let Some(p) = peer.recv().await {
+            if p[0] == GLOBAL_REQUEST {
+                requests += 1;
+            }
+        }
+        assert_eq!(requests, 2);
     })
     .await;
 }

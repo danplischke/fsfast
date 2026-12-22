@@ -1260,3 +1260,72 @@ fn debug_output_does_not_show_the_session_identifier() {
         assert!(text.contains(USER), "{text}");
     }
 }
+
+/// Whether `text` shows `bytes` the way `{:?}` prints a byte container:
+/// as a list of numbers (`Vec<u8>`, one line or one per line), as hex, or
+/// as the characters themselves.
+fn shows(text: &str, bytes: &[u8]) -> bool {
+    let numbers: Vec<String> = bytes.iter().map(u8::to_string).collect();
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    text.contains(&numbers.join(", "))
+        || text.contains(&numbers.join(",\n"))
+        || text
+            .replace(char::is_whitespace, "")
+            .contains(&numbers.join(","))
+        || text.to_lowercase().contains(&hex)
+        || std::str::from_utf8(bytes).is_ok_and(|s| text.contains(s))
+}
+
+// spec: none
+// Security review 2026-12-22, open item 1: the data of a signature request
+// starts with the session identifier (RFC 4252, section 7), which is the
+// exchange hash and not for logs; `{:?}` of the request shows the
+// algorithm, the type and length of the key and the length of the data.
+#[test]
+fn debug_output_of_a_signature_request_does_not_show_what_is_signed() {
+    let id: Vec<u8> = (0..32u8).map(|i| 0xa0 + i).collect();
+    let mut auth = Authenticator::new(USER, &id, true).unwrap();
+    auth.service_request().unwrap();
+    auth.receive(&service_accept()).unwrap();
+    let request = auth.signature_request("ssh-ed25519", BLOB).unwrap();
+    assert!(request.data().windows(id.len()).any(|w| w == id));
+    for text in [format!("{request:?}"), format!("{request:#?}")] {
+        assert!(!shows(&text, &id), "{text}");
+        assert!(!shows(&text, &id[..4]), "{text}");
+        assert!(!shows(&text, request.data()), "{text}");
+        // What is there to debug with: the algorithm, the key's type and
+        // length, the length of the data.
+        assert!(text.contains("algorithm: \"ssh-ed25519\""), "{text}");
+        assert!(text.contains("key_type: \"ssh-ed25519\""), "{text}");
+        assert!(text.contains(&format!("<{} bytes>", BLOB.len())), "{text}");
+        assert!(
+            text.contains(&format!("<{} bytes>", request.data().len())),
+            "{text}"
+        );
+    }
+}
+
+// spec: none
+// Security review 2026-12-22, open item 1 (the sweep): a payload with a
+// password, or with the answers to a keyboard-interactive request, is
+// plaintext; `{:?}` of it shows none of it. (It never did: `Zeroizing`
+// prints no contents. The test keeps it so if the type changes.)
+#[test]
+fn debug_output_of_a_secret_payload_does_not_show_the_password() {
+    let password = b"correct horse battery";
+    let mut auth = ready("password");
+    let sent = auth.request_password(password).unwrap();
+    assert!(sent.windows(password.len()).any(|w| w == password));
+    let mut kbd = ready("keyboard-interactive");
+    kbd.request_keyboard_interactive().unwrap();
+    kbd.receive(&info_request(b"", b"", &[(b"Password: ", false)]))
+        .unwrap();
+    let answered = kbd.respond_info(&[password]).unwrap();
+    assert!(answered.windows(password.len()).any(|w| w == password));
+    for payload in [sent, answered] {
+        for text in [format!("{payload:?}"), format!("{payload:#?}")] {
+            assert!(!shows(&text, password), "{text}");
+            assert!(!shows(&text, &password[..4]), "{text}");
+        }
+    }
+}

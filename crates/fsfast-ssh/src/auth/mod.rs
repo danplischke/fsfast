@@ -175,11 +175,26 @@ enum State {
 /// `SSH_AGENTC_SIGN_REQUEST` with [`key_blob`](Self::key_blob),
 /// [`data`](Self::data) and [`agent_flags`](Self::agent_flags). Either
 /// answer goes to [`Authenticator::request_publickey`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SignatureRequest {
     algorithm: String,
     key_blob: Vec<u8>,
     data: Vec<u8>,
+}
+
+impl std::fmt::Debug for SignatureRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The data starts with the session identifier, which is the
+        // exchange hash: not for logs. The key is public, but its type and
+        // length say what a log needs.
+        let key_type = Reader::new(&self.key_blob).string().unwrap_or_default();
+        f.debug_struct("SignatureRequest")
+            .field("algorithm", &self.algorithm)
+            .field("key_type", &String::from_utf8_lossy(key_type))
+            .field("key_blob", &format_args!("<{} bytes>", self.key_blob.len()))
+            .field("data", &format_args!("<{} bytes>", self.data.len()))
+            .finish()
+    }
 }
 
 impl SignatureRequest {

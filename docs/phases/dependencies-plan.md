@@ -957,7 +957,28 @@ prefix truncation is negotiated without strict key exchange. Packet-layer
 throughput before and after is equal within noise (one run each, loaded
 machine).
 
-Open: `SignatureRequest` still derives `Debug` over data that contains
-the session identifier; `send_payload_with` could leave plaintext in a
-freed block if a future caller extends without reserving; the live SFTP
-tests, one of which changed, have not run against a real sshd.
+Closed later the same day (owner: "fix all of it"):
+
+- `SignatureRequest` and the wire `Reader` print lengths, not bytes; every
+  other type over secret or session-bound bytes was checked and already
+  redacts.
+- A payload built in place in the output buffer can only grow through an
+  allocate-copy-wipe path, so no later growth leaves plaintext in a freed
+  block. This was a real leak with the existing caller, not only a risk
+  for a future one. A packet that cannot be sealed no longer leaves its
+  plaintext at the end of the output buffer. Sending still allocates
+  nothing once the buffer has grown (a test counts).
+- A dead server is noticed on schedule while the application does not
+  read: the driver keeps reading the socket and withholds only window
+  adjustments, as OpenSSH does. **The price is memory**: a reader that
+  stops can have its queue plus one channel window buffered (72 MiB with
+  `fsfast-sftp`'s 8 MiB queue and 64 MiB window; about 8 MiB before), and
+  any server is cut off at queue + two windows (136 MiB). A smaller
+  default window is the knob; not changed.
+- A `known_hosts` line with a key type we do not implement warns once per
+  process.
+
+Still open: `transport::Event::Payload` and `client::Incoming` derive
+`Debug` over received file data (not key material); the deflater's window
+holds plaintext when compression is on and is not wiped; the live SFTP
+tests have not run against a real sshd.

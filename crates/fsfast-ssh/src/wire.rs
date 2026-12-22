@@ -40,9 +40,20 @@ pub fn put_mpint(out: &mut Vec<u8>, magnitude: &[u8]) -> Result<()> {
 }
 
 /// Reads fields from the front of a byte slice.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Reader<'a> {
     rest: &'a [u8],
+}
+
+impl std::fmt::Debug for Reader<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A reader walks over decrypted private keys and over payloads
+        // with passwords as well as over public messages: how much is
+        // left, never the bytes.
+        f.debug_struct("Reader")
+            .field("rest", &format_args!("<{} bytes>", self.rest.len()))
+            .finish()
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -125,6 +136,23 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: none
+    // Security review 2026-12-22, open item 1 (the sweep): a reader walks
+    // over payloads and key files that hold secrets (a decrypted private
+    // key, a password request); `{:?}` of it shows how much is left, not
+    // the bytes.
+    #[test]
+    fn debug_output_of_a_reader_shows_no_bytes() {
+        let secret = [0xa0u8, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5];
+        let mut reader = Reader::new(&secret);
+        reader.u8().unwrap();
+        for text in [format!("{reader:?}"), format!("{reader:#?}")] {
+            assert!(!text.contains("161"), "{text}");
+            assert!(!text.to_lowercase().contains("a1"), "{text}");
+            assert!(text.contains("<5 bytes>"), "{text}");
+        }
+    }
 
     fn mpint(magnitude: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
