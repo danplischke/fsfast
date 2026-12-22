@@ -18,7 +18,7 @@ use fsfast_engine::tune::registry::{EndpointRegistry, HostHandle, HostKey, TuneC
 use fsfast_engine::tune::signals::is_speculative;
 use parking_lot::Mutex;
 use reqwest::header::{CONNECTION, CONTENT_LENGTH, HeaderMap, HeaderValue};
-use reqwest::{Method, Proxy, Url, redirect};
+use reqwest::{Method, Proxy, StatusCode, Url, redirect};
 use tokio::time::Instant;
 
 use crate::config::{HttpConfig, ProxyConfig};
@@ -63,15 +63,32 @@ struct Inner {
     persistent_http10: Mutex<HashSet<HostKey>>,
 }
 
-/// Whether an HTTP/1.0 response keeps its connection open (hyper's rule: a
-/// `keep-alive` option in `Connection`).
-fn keeps_alive(headers: &HeaderMap) -> bool {
-    headers
+/// How many hosts are remembered in [`Inner::persistent_http10`]. An upload
+/// to one beyond them is still not reported as done if its body was lost.
+const MAX_PERSISTENT_HTTP10: usize = 1024;
+
+/// Whether hyper uses the connection of this HTTP/1.0 response again: it has
+/// a `keep-alive` option in `Connection`, and its end is known without the
+/// end of the connection.
+fn connection_is_reused(method: &Method, status: StatusCode, headers: &HeaderMap) -> bool {
+    let keep_alive = headers
         .get_all(CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
-        .any(|option| option.trim().eq_ignore_ascii_case("keep-alive"))
+        .any(|option| option.trim().eq_ignore_ascii_case("keep-alive"));
+    let delimited = headers.contains_key(CONTENT_LENGTH)
+        || *method == Method::HEAD
+        || matches!(status.as_u16(), 204 | 304);
+    keep_alive && delimited
+}
+
+/// Whether `a` and `b` name the same resource: reqwest takes the user
+/// information out of the URL it sends, and a fragment is never sent.
+fn same_resource(a: &Url, b: &Url) -> bool {
+    HttpClient::host_key(a) == HttpClient::host_key(b)
+        && a.path() == b.path()
+        && a.query() == b.query()
 }
 
 /// The error of an upload of unknown length to an HTTP/1.0 server: hyper
@@ -419,17 +436,6 @@ impl HttpClient {
     async fn attempt(&self, req: &Request) -> Result<Response> {
         let inner = &*self.inner;
         let path = req.error_path();
-        // Chunked transfer coding is the only way to send a body of unknown
-        // length over HTTP/1.1, and HTTP/1.0 has none.
-        let unsized_body = req.body.len().is_none() && !req.headers.contains_key(CONTENT_LENGTH);
-        if unsized_body
-            && inner
-                .persistent_http10
-                .lock()
-                .contains(&Self::host_key(&req.url))
-        {
-            return Err(body_would_be_lost("nothing was sent").with_path(path.to_string()));
-        }
         let mut url = req.url.clone();
         if !inner.query.is_empty() {
             url.query_pairs_mut().extend_pairs(inner.query.iter());
@@ -443,6 +449,19 @@ impl HttpClient {
             t.admit().await;
         }
         let permit = host.limiter.acquire().await;
+        // Chunked transfer coding is the only way to send a body of unknown
+        // length over HTTP/1.1, and HTTP/1.0 has none. Asked after the
+        // waits: the answer that tells may come during them.
+        let unsized_body = req.body.len().is_none() && !req.headers.contains_key(CONTENT_LENGTH);
+        if unsized_body
+            && inner
+                .persistent_http10
+                .lock()
+                .contains(&Self::host_key(&req.url))
+        {
+            return Err(body_would_be_lost("nothing was sent").with_path(path.to_string()));
+        }
+        let sent_to = unsized_body.then(|| url.clone());
         let ticket = host.tuner.as_ref().map(|t| t.issue());
         // Signals for `stats()` (observation only, ADR-0004 §7).
         let mut record = RequestRecord::new(req.op, Duration::ZERO, false);
@@ -526,21 +545,24 @@ impl HttpClient {
         host.note_http_version(version);
         record.http_version = version;
         record.ttfb = Some(elapsed);
-        if resp.version() == reqwest::Version::HTTP_10 && keeps_alive(resp.headers()) {
+        let http10 = resp.version() == reqwest::Version::HTTP_10;
+        if http10 && connection_is_reused(&req.method, status, resp.headers()) {
             // Before the caller sees the response, and so before its
             // connection can be used again.
-            inner
-                .persistent_http10
-                .lock()
-                .insert(Self::host_key(resp.url()));
+            let mut hosts = inner.persistent_http10.lock();
+            if hosts.len() < MAX_PERSISTENT_HTTP10 {
+                hosts.insert(Self::host_key(resp.url()));
+            }
         }
-        if unsized_body
+        // The connection's earlier HTTP/1.0 response may be one we did not
+        // see (a redirect that reqwest followed, or an answer that came just
+        // now). Then hyper never asked for the body. After a redirect of the
+        // upload itself, the version is that of another response.
+        if let Some(sent_to) = sent_to
             && status.as_u16() < 400
-            && resp.version() == reqwest::Version::HTTP_10
             && !activity.body_was_polled()
+            && (http10 || !same_resource(&sent_to, resp.url()))
         {
-            // The connection's earlier HTTP/1.0 response was one we did not
-            // see (a redirect that reqwest followed).
             inner.stats.record(&record);
             return Err(body_would_be_lost(
                 "the request was sent without its content, and the server may have stored an \

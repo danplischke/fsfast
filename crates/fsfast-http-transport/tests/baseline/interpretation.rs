@@ -9,6 +9,7 @@ use fsfast_core::ErrorKind;
 use fsfast_http_transport::{HttpClient, HttpConfig, Request, RequestBody};
 use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Notify;
 
 use crate::h2;
 use crate::peer::{
@@ -393,6 +394,129 @@ async fn an_upload_whose_body_was_never_read_is_not_reported_as_done() {
     assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
     assert!(!e.is_retryable(), "{e}");
     assert!(e.to_string().contains("without its content"), "{e}");
+}
+
+// spec: none
+// The same decision, the upload itself redirected: reqwest follows the 303
+// with a GET, and the last answer (HTTP/1.1, 200) says nothing about the
+// body that was lost before it.
+// plan: A5
+#[tokio::test]
+async fn a_redirected_upload_whose_body_was_never_read_is_not_reported_as_done() {
+    let (target, _) = serve(move |_, mut s| async move {
+        while read_request(&mut s).await.is_some() {
+            let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            let _ = s.write_all(reply.as_bytes()).await;
+        }
+    })
+    .await;
+    let head: &'static str =
+        format!("Connection: keep-alive\r\nLocation: http://{target}/\r\n").leak();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let l = log.clone();
+    let (addr, _) = serve(move |n, mut s| {
+        let l = l.clone();
+        async move {
+            while let Some(r) = read_request(&mut s).await {
+                l.lock().push((n, String::from_utf8(r).unwrap()));
+                let reply = format!("HTTP/1.0 303 See Other\r\n{head}Content-Length: 0\r\n\r\n");
+                let _ = s.write_all(reply.as_bytes()).await;
+            }
+        }
+    })
+    .await;
+    let c = client(config());
+    let url = format!("http://{addr}/x");
+    get(&c, &url).await.unwrap();
+    let r = exchange(&c, Request::put(&url).unwrap().body(one_shot(b"abc"))).await;
+    {
+        let log = log.lock();
+        assert_eq!((log.len(), log[1].0), (2, 0), "{log:?}");
+        assert!(log[1].1.ends_with("\r\n\r\n"), "{log:?}");
+    }
+    let e = r.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
+    assert!(e.to_string().contains("without its content"), "{e}");
+}
+
+// spec: none
+// The same decision while the upload waits for its turn: the HTTP/1.0
+// answer to the request before it comes when the upload is already queued,
+// and nothing of it may be sent.
+// plan: A5
+#[tokio::test]
+async fn an_upload_that_waited_behind_the_http_1_0_response_is_refused() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (seen, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (l, s1, r1) = (log.clone(), seen.clone(), release.clone());
+    let (addr, _) = serve(move |_, mut s| {
+        let (l, seen, release) = (l.clone(), s1.clone(), r1.clone());
+        async move {
+            while let Some(r) = read_request(&mut s).await {
+                let get = r.starts_with(b"GET");
+                l.lock().push(String::from_utf8(r).unwrap());
+                if get {
+                    seen.notify_one();
+                    release.notified().await;
+                }
+                let reply =
+                    "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok";
+                let _ = s.write_all(reply.as_bytes()).await;
+            }
+        }
+    })
+    .await;
+    let c = client(HttpConfig {
+        max_connections_per_host: 1,
+        ..config()
+    });
+    let url = format!("http://{addr}/x");
+    let first = async { get(&c, &url).await };
+    let upload = async {
+        seen.notified().await;
+        let req = Request::put(&url).unwrap().body(one_shot(b"abc"));
+        let release = async {
+            // The upload is polled first, so it is in the queue by now.
+            tokio::task::yield_now().await;
+            release.notify_one();
+        };
+        tokio::join!(biased; exchange(&c, req), release).0
+    };
+    let (first, upload) = tokio::join!(first, upload);
+    assert_eq!(outcome(&first), r#"200 HTTP/1.0 "ok""#);
+    let e = upload.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
+    assert!(e.to_string().contains("nothing was sent"), "{e}");
+    assert_eq!(log.lock().len(), 1, "{:?}", log.lock());
+}
+
+// spec: none
+// An HTTP/1.0 response without a length ends with its connection, whatever
+// its `Connection` field says: the next upload goes to a new connection and
+// is sent whole, so it is not refused.
+// plan: A5
+#[tokio::test]
+async fn an_http_1_0_response_that_ends_with_its_connection_blocks_no_upload() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let l = log.clone();
+    let (addr, _) = serve(move |_, mut s| {
+        let l = l.clone();
+        async move {
+            if let Some(r) = read_request(&mut s).await {
+                l.lock().push(String::from_utf8(r).unwrap());
+                let reply = "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n\r\nok";
+                let _ = s.write_all(reply.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        }
+    })
+    .await;
+    let c = client(config());
+    let url = format!("http://{addr}/x");
+    get(&c, &url).await.unwrap();
+    let r = exchange(&c, Request::put(&url).unwrap().body(one_shot(b"abc"))).await;
+    assert_eq!(outcome(&r), r#"200 HTTP/1.0 "ok""#);
+    assert!(log.lock()[1].ends_with("\r\n3\r\nabc\r\n0\r\n\r\n"));
 }
 
 // spec: none
