@@ -19,7 +19,7 @@ on:
         options: [cells, all, C3, C4, W1]
         default: cells
       stream_size:
-        description: "size of the one large stream (4G takes 6 min at 100 Mbit/s, each time)"
+        description: "size of the one large stream (at 100 Mbit/s only 256M and less fit the job, see bench/README.md)"
         type: choice
         options: [64M, 256M, 1G, 4G]
         default: 256M
@@ -128,7 +128,9 @@ jobs:
         run: |
           old="$RUNNER_TEMP/old/bin/python"
           old2="$RUNNER_TEMP/old2/bin/python"
-          size=(--set "stream_size=$STREAM_SIZE")
+          # Both tables have the sizes of the plan's section 9: run.py's own
+          # default is `tiny`.
+          size=(--profile default --set "stream_size=$STREAM_SIZE")
           out=(--out bench-results --label "$TARGET-$NET-$WORKLOADS")
           table=(bench/run.py --targets "$TARGET" -w "$WORKLOADS" --rounds 3 --set repeat=2 "${size[@]}"
                  --location "GitHub-hosted runner" "${out[@]}")

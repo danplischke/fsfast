@@ -940,32 +940,75 @@ def timed(
 
 class Usage(float):
     """Seconds, with the CPU seconds and the peak memory (MiB) of the
-    process that took them."""
+    process that took them. Where the memory could not be measured, ``rss``
+    is None and ``at_most`` is a bound."""
 
     cpu: float
-    rss: float
+    rss: float | None
+    at_most: float | None
 
-    def __new__(cls, wall: float, cpu: float, rss: float) -> Usage:
+    def __new__(
+        cls, wall: float, cpu: float, rss: float | None, at_most: float | None = None
+    ) -> Usage:
         self = super().__new__(cls, wall)
-        self.cpu, self.rss = cpu, rss
+        self.cpu, self.rss, self.at_most = cpu, rss, at_most
         return self
+
+
+#: Starts a command and writes what it took to the file named first. Linux
+#: keeps the peak memory of whoever starts a command across its exec, so the
+#: harness, which may be large, does not start it itself: this small
+#: interpreter does, and says how large it was (its VmHWM).
+LAUNCHER = """
+import json, os, signal, sys, time
+report, cmd = sys.argv[1], sys.argv[2:]
+t0 = time.perf_counter()
+pid = os.posix_spawnp(cmd[0], cmd, os.environ, setsigdef=[signal.SIGPIPE])
+_, status, used = os.wait4(pid, 0)
+wall = time.perf_counter() - t0
+floor = None
+if os.path.exists("/proc/self/status"):
+    with open("/proc/self/status") as f:
+        floor = int(next(x for x in f if x.startswith("VmHWM:")).split()[1])
+with open(report, "w") as f:
+    json.dump({"wall": wall, "code": os.waitstatus_to_exitcode(status),
+               "cpu": used.ru_utime + used.ru_stime, "maxrss": used.ru_maxrss,
+               "floor_kib": floor}, f)
+"""
+
+
+def child_peak(
+    maxrss: float, floor: float | None
+) -> tuple[float | None, float | None]:
+    """(peak, upper bound) in MiB of a command whose launcher had ``floor``
+    MiB (None: nothing is inherited). A figure that is not clearly above the
+    floor may be the launcher's: then there is only the bound."""
+    if floor is None or maxrss > floor * 1.1:
+        return round(maxrss, 1), None
+    return None, round(max(maxrss, floor), 1)
 
 
 def timed_usage(cmd: list[str], env: dict[str, str] | None = None) -> Usage:
     """Run a command whose output is thrown away."""
-    with tempfile.TemporaryFile() as err:
-        t0 = time.perf_counter()
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, env=env)
-        _, status, used = os.wait4(proc.pid, 0)
-        wall = time.perf_counter() - t0
-        proc.returncode = os.waitstatus_to_exitcode(status)
-        if proc.returncode != 0:
+    with tempfile.TemporaryFile() as err, tempfile.NamedTemporaryFile("r") as report:
+        launcher = [sys.executable, "-I", "-S", "-c", LAUNCHER, report.name]
+        code = subprocess.run(
+            [*launcher, *cmd],
+            stdout=subprocess.DEVNULL,
+            stderr=err,
+            env=env,
+            check=False,
+        ).returncode
+        got = json.loads(report.read() or "{}")
+        if code := got.get("code", code or 1):
             err.seek(0)
             text = err.read().decode(errors="replace")[-500:]
-            raise RuntimeError(f"{' '.join(cmd)}: exit {proc.returncode}: {text}")
+            raise RuntimeError(f"{' '.join(cmd)}: exit {code}: {text}")
     # macOS reports bytes, Linux KiB.
-    rss = used.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1 << 10)
-    return Usage(wall, used.ru_utime + used.ru_stime, round(rss, 1))
+    maxrss = got["maxrss"] / (1 << 20 if sys.platform == "darwin" else 1 << 10)
+    floor = got["floor_kib"]
+    rss, at_most = child_peak(maxrss, None if floor is None else floor / 1024)
+    return Usage(got["wall"], got["cpu"], rss, at_most)
 
 
 class Native:
@@ -1003,6 +1046,7 @@ class Native:
         prepare: Callable[[int], None] = lambda it: None,
         teardown: Callable[[int], None] = lambda it: None,
         note: str | None = None,
+        method: str | None = None,
     ) -> None:
         res: dict[str, Any] = {
             "workload": wid,
@@ -1013,6 +1057,8 @@ class Native:
         }
         if note:
             res["note"] = note
+        if method:
+            res["method"] = method
         times: list[float] = []
         try:
             for it in range(self.p.warmup + self.p.repeat):
@@ -1025,7 +1071,12 @@ class Native:
             if used := [t for t in times if isinstance(t, Usage)]:
                 cpu = [u.cpu for u in used]
                 res["cpu_s"] = {"best": min(cpu), "median": statistics.median(cpu)}
-                res["max_rss_mib"] = max(u.rss for u in used)
+                if all(u.rss is not None for u in used):
+                    res["max_rss_mib"] = max(u.rss for u in used)
+                else:
+                    res["max_rss_at_most_mib"] = max(
+                        u.at_most if u.rss is None else u.rss for u in used
+                    )
             log(f"{self.impl} {wid} {name} ({tool}): best {min(times):.4f}s")
         except Exception as e:  # noqa: BLE001
             res["error"] = f"{type(e).__name__}: {e}"[:2000]
@@ -1411,6 +1462,7 @@ class Native:
                 n * p.many_size,
                 n,
                 note="one process per iteration: its connections are always new",
+                method=f"one curl process, --parallel-max {limit}",
             )
         if "C3" in workloads:
             data = os.urandom(p.chunk)
@@ -1424,6 +1476,7 @@ class Native:
                 lambda it: timed_usage([*curl, "-o", "/dev/null", f"{url}/stream.bin"]),
                 p.stream_size,
                 1,
+                method="one GET to /dev/null",
             )
             (disk / "stream.bin").unlink()
         if "C4" in workloads:
@@ -1434,6 +1487,7 @@ class Native:
                 lambda it: timed_usage([*curl, "-T", str(self.hole), f"{url}/up.bin"]),
                 p.stream_size,
                 1,
+                method="one PUT of a sparse file",
             )
 
 
@@ -1609,7 +1663,8 @@ class S3Tool(Native):
                 return t
 
             size = n * p.many_size
-            self.measure(wid, name, self.impl, read, size, n, note=note)
+            how = f"cp prefix/*: lists, then {limit} workers write each object to disk"
+            self.measure(wid, name, self.impl, read, size, n, note=note, method=how)
         one = ["--concurrency", "1"]
         if "C3" in workloads:
             obj = f"{base}/stream.bin"
@@ -1622,6 +1677,7 @@ class S3Tool(Native):
                 p.stream_size,
                 1,
                 note=note,
+                method="cat --concurrency 1, thrown away",
             )
         if "C4" in workloads:
             up = self.cmd("cp", *one, str(self.hole), f"{base}/up.bin")
@@ -1633,6 +1689,7 @@ class S3Tool(Native):
                 p.stream_size,
                 1,
                 note=note,
+                method="cp --concurrency 1 of a sparse file",
             )
 
     def arrived(self, d: Path, n: int) -> None:
@@ -1871,14 +1928,27 @@ def cpu_cost(r: dict[str, Any]) -> tuple[str, float] | None:
 
 def client_cells(doc: dict[str, Any]) -> str:
     """The cells of the HTTP client: the three measures of
-    docs/phases/http-client-plan.md, 9.1, and what the server counted."""
+    docs/phases/http-client-plan.md, 9.1, what the server counted, and what
+    was called. Below it, the cells that did not measure what they name."""
     lines = [
-        "| target | cell | implementation | median | CPU | peak memory, MiB | requests | connections |",
-        "|---|---|---|---|---|---|---|---|",
+        "| target | cell | implementation | median | CPU | peak memory, MiB "
+        "| requests | connections | protocol | method |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
+    flags: list[str] = []
 
     def count(v: Any) -> str:
         return "" if v is None else f"{v:,}"
+
+    def memory(r: dict[str, Any]) -> str:
+        if r.get("max_rss_mib"):
+            return f"{r['max_rss_mib']:,.0f}"
+        if bound := r.get("max_rss_at_most_mib"):
+            return f"not measurable, at most {bound:,.0f}"
+        return ""
+
+    def protocols(r: dict[str, Any]) -> dict[str, int]:
+        return r.get("server_protocols") or {}
 
     for run in doc.get("runs", []):
         for r in run.get("results", []):
@@ -1891,12 +1961,25 @@ def client_cells(doc: dict[str, Any]) -> str:
                 run.get("impl", ""),
                 f"{fmt_num(m[1]['median'])} {m[0]}",
                 f"{cpu[1]:.3f} {cpu[0]}" if cpu else "",
-                f"{r['max_rss_mib']:,.0f}" if r.get("max_rss_mib") else "",
+                memory(r),
                 count(r.get("server_requests", r.get("requests"))),
                 count(r.get("server_connections")),
+                ", ".join(f"{k}: {v:,}" for k, v in sorted(protocols(r).items())),
+                r.get("method", ""),
             ]
             lines.append("| " + " | ".join(cells) + " |")
-    return "\n".join(lines) + "\n" if len(lines) > 2 else ""
+            who = f"- {run.get('target')} {r['workload']} {run.get('impl')}"
+            if r["workload"] == "C1" and r.get("server_connections") == 0:
+                flags.append(f"{who}: no new connection, so not a cold start")
+            h2 = sum(v for k, v in protocols(r).items() if k.startswith("HTTP/2"))
+            if str(run.get("target")).endswith("-h1") and h2:
+                total = sum(protocols(r).values())
+                flags.append(
+                    f"{who}: HTTP/2 on an -h1 target ({h2:,} of {total:,} requests)"
+                )
+    if len(lines) == 2:
+        return ""
+    return "\n".join(lines + ([""] + flags if flags else [])) + "\n"
 
 
 def speedups(doc: dict[str, Any], other: str = "reference") -> str:
@@ -2017,9 +2100,9 @@ def merge_rounds(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         "best": min(c["best"] for c in cpu),
                         "median": round(statistics.mean(c["median"] for c in cpu), 6),
                     }
-                if r.get("max_rss_mib"):
-                    peak = max(r["max_rss_mib"], mine.get("max_rss_mib", 0))
-                    mine["max_rss_mib"] = peak
+                for key in ("max_rss_mib", "max_rss_at_most_mib"):
+                    if r.get(key):
+                        mine[key] = max(r[key], mine.get(key, 0))
                 if r.get("method") and r["method"] not in mine.get("method", ""):
                     mine["method"] = f"{mine.get('method', '')}; {r['method']}"
     return list(out.values())

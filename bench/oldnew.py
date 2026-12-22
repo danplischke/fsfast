@@ -117,6 +117,25 @@ def measures(r: dict[str, Any]) -> dict[str, tuple[str, float, bool]]:
     return out
 
 
+def requests_differ(counted: dict[str, list[int]]) -> bool:
+    """Whether new sent other requests than the old arms, {arm: one count per
+    run}: a count that no old run has, or on average more or fewer than
+    either old arm, so that retries in a few runs show too."""
+    old = [counted[a] for a in ("old", "old2") if counted.get(a)]
+    new = counted.get("new")
+    if not old or not new:
+        return False
+    means = [statistics.mean(v) for v in old]
+    unknown = set(new) - {n for v in old for n in v}
+    mean = statistics.mean(new)
+    return bool(unknown) or not min(means) - 1e-9 <= mean <= max(means) + 1e-9
+
+
+def inconclusive(table: list[dict[str, Any]]) -> bool:
+    """Not one cell says anything."""
+    return all(c["verdict"] == "inconclusive" for c in table)
+
+
 def cells(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One entry per (target, workload result) with its verdict."""
     arms = [a for a in ("old", "old2", "new") if any(r["arm"] == a for r in runs)]
@@ -137,9 +156,10 @@ def cells(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             for name, (unit, value, higher) in measures(r).items():
                 m = c["m"].setdefault(name, {"unit": unit, "higher": higher})
                 m.setdefault(one["arm"], []).append(value)
-            n = r.get("requests", r.get("server_requests"))
-            if n is not None:
-                c["requests"].setdefault(one["arm"], []).append(n)
+            for counted in ("requests", "server_requests"):
+                if (n := r.get(counted)) is not None:
+                    by_arm = c["requests"].setdefault(counted, {})
+                    by_arm.setdefault(one["arm"], []).append(n)
     out = []
     for (target, workload), c in got.items():
         judged = {
@@ -152,17 +172,19 @@ def cells(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             )
             for name, m in c["m"].items()
         }
-        requests = {a: statistics.median(v) for a, v in c["requests"].items() if v}
+        counted = c["requests"]
+        shown = counted.get("requests") or counted.get("server_requests") or {}
+        requests = {a: (min(v), max(v)) for a, v in shown.items()}
         verdicts = {m["verdict"] for m in judged.values()}
-        old = {requests[a] for a in ("old", "old2") if a in requests}
         if "slower" in verdicts:
             verdict = "slower"
+        # A count, not a time: a noisy machine does not excuse it.
+        elif any(map(requests_differ, counted.values())):
+            verdict = "requests differ"
         elif "inconclusive" in verdicts or not verdicts:
             verdict = "inconclusive"
         elif "new" not in arms:
             verdict = "baseline"
-        elif "new" in requests and requests["new"] not in old:
-            verdict = "requests differ"
         else:
             verdict = "not slower"
         out.append(
@@ -193,6 +215,15 @@ def report(doc: dict[str, Any]) -> str:
     meta, table = doc["meta"], cells(doc["runs"])
     arms = [a for a in ("old", "old2", "new") if any(r["arm"] == a for r in doc["runs"])]
     lines = ["# Old against new" if "new" in arms else "# Baseline: old against old", ""]
+    if inconclusive(table):
+        lines += ["## INCONCLUSIVE: no cell of this run proves anything", ""]
+    if meta.get("complete") is False:
+        lines.append(
+            f"- Partial: the run had not finished, {len(doc['runs'])} of "
+            f"{meta['planned']} processes are in this table"
+        )
+    if meta.get("self_check"):
+        lines.append("- self-check: new is meant to be the same build as old")
     for name, arm in meta.get("arms", {}).items():
         client = arm["http_client"]
         lines.append(
@@ -244,7 +275,10 @@ def report(doc: dict[str, Any]) -> str:
             lines.append("| " + " | ".join(row) + " |")
     lines += ["", "| target | cell | requests per iteration | result |", "|---|---|---|---|"]
     for c in table:
-        n = ", ".join(f"{a} {num(v)}" for a, v in c["requests"].items())
+        n = ", ".join(
+            f"{a} {num(lo)}" + (f" to {num(hi)}" if hi != lo else "")
+            for a, (lo, hi) in c["requests"].items()
+        )
         bad = ", ".join(f"{k} failed in {a}" for a, k in c["failed"].items())
         verdict = c["verdict"] + (f" ({bad})" if bad else "")
         lines.append(f"| {c['target']} | {c['workload']} | {n} | {verdict} |")
@@ -254,6 +288,9 @@ def report(doc: dict[str, Any]) -> str:
 def build_of(python: str) -> dict[str, str]:
     """Version and hash of the extension module an interpreter imports."""
     code = (
+        # As in a worker, the current directory is not searched.
+        "import sys\n"
+        "sys.path[:] = [p for p in sys.path if p]\n"
         "import hashlib, importlib.metadata as m, json, fsfast._core as c\n"
         "h = hashlib.sha256(open(c.__file__, 'rb').read()).hexdigest()\n"
         "print(json.dumps({'version': m.version('fsfast'), 'sha256': h}))\n"
@@ -290,6 +327,11 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
         help=f"{HTTP_CLIENT_ENV} of both old arms",
     )
     ap.add_argument("--new-client", help=f"{HTTP_CLIENT_ENV} of new")
+    ap.add_argument(
+        "--self-check",
+        action="store_true",
+        help="allow new to be the same build as old, to see what the rule says then",
+    )
     ap.add_argument("--nginx", help="nginx binary for the http target")
     ap.add_argument("--timeout", type=float, default=3600, help="seconds per process")
     ap.add_argument("--max-gb", type=float, default=20, help="as for run.py")
@@ -319,9 +361,11 @@ def main(argv: list[str] | None = None) -> int:
         clients = {arm: http_client(c) for arm, (_, c) in wanted.items()}
     except ValueError as e:
         sys.exit(str(e))
-    if "new" in wanted and (wanted["new"][0], clients["new"]["used"]) == (
-        a.old_python,
-        clients["old"]["used"],
+    if (
+        "new" in wanted
+        and not a.self_check
+        and (wanted["new"][0], clients["new"]["used"])
+        == (a.old_python, clients["old"]["used"])
     ):
         sys.exit("new is the same as the old: leave --new-... out for a baseline")
     workloads = run.parse_workloads(a.workloads)
@@ -345,8 +389,23 @@ def main(argv: list[str] | None = None) -> int:
         todo.append((name, ws))
     if gb > a.max_gb:
         sys.exit(f"up to {gb:.1f} GB to and from a real service: more than --max-gb")
+    builds = {arm: build_of(python) for arm, (python, _) in wanted.items()}
+    if "new" in wanted and not a.self_check:
+        # Two paths can lead to one build.
+        for arm in ("old", "old2"):
+            if (builds["new"]["sha256"], clients["new"]["used"]) == (
+                builds[arm]["sha256"],
+                clients[arm]["used"],
+            ):
+                sys.exit(
+                    f"new is the same build as {arm}, with the same client: "
+                    "nothing would be compared (--self-check if that is meant)"
+                )
     doc: dict[str, Any] = {
         "meta": {
+            "complete": False,
+            "planned": len(todo) * a.runs * len(wanted),
+            "self_check": a.self_check,
             "created_at": _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
             "label": a.label,
             "runs": a.runs,
@@ -355,8 +414,8 @@ def main(argv: list[str] | None = None) -> int:
             "machine": run.machine(),
             "git": run.git_info(),
             "arms": {
-                arm: {"build": build_of(python), "http_client": clients[arm]}
-                for arm, (python, _) in wanted.items()
+                arm: {"build": builds[arm], "http_client": clients[arm]}
+                for arm in wanted
             },
             **({"net_profile": net} if net else {}),
         },
@@ -369,9 +428,15 @@ def main(argv: list[str] | None = None) -> int:
     failed = False
     server: Any = None
 
-    def save() -> None:
+    def write(file: Path, text: str) -> None:
+        # Whole or not at all: the job may be killed at any time.
         out.mkdir(parents=True, exist_ok=True)
-        path.write_text(run.redact(json.dumps(doc, indent=1)) + "\n")
+        tmp = file.with_name(file.name + ".tmp")
+        tmp.write_text(run.redact(text) + "\n")
+        tmp.replace(file)
+
+    def save() -> None:
+        write(path, json.dumps(doc, indent=1))
 
     try:
         for name, ws in todo:
@@ -397,11 +462,19 @@ def main(argv: list[str] | None = None) -> int:
                     http_client=client,
                 )
                 one.update(arm=arm, round=r, target=name, loadavg_before=load)
+                if one.get("binary") not in (None, builds[arm]["sha256"]):
+                    one["error"] = (
+                        f"the run imported another fsfast than the {arm} build: "
+                        f"{one['binary'][:12]}"
+                    )
+                    one["results"] = []
                 bad = [x["error"] for x in one.get("results", []) if x.get("error")]
                 failed |= bool(one.get("error") or bad)
                 doc["runs"].append(one)
                 # Hours of runs: what is done stays.
                 save()
+                if (i + 1) % len(wanted) == 0:
+                    write(path.with_suffix(".md"), report(doc))
             if isinstance(server, run.Nginx):
                 server.stop()
                 run.shutil.rmtree(server.docroot, ignore_errors=True)
@@ -410,9 +483,17 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(server, run.Nginx):
             server.stop()
             run.shutil.rmtree(server.docroot, ignore_errors=True)
+    doc["meta"]["complete"] = True
+    save()
     text = run.redact(report(doc))
-    path.with_suffix(".md").write_text(text)
+    write(path.with_suffix(".md"), text)
     print(text)
+    if inconclusive(cells(doc["runs"])):
+        # GitHub shows this on the run's page; the exit status does not.
+        print(
+            f"::warning title=Old against new::no cell is conclusive for "
+            f"{' '.join(a.targets)}: this run proves nothing"
+        )
     run.log(f"wrote {path} and {path.with_suffix('.md')}")
     bad_cell = any(c["verdict"] in ("slower", "requests differ") for c in cells(doc["runs"]))
     return 1 if failed or bad_cell else 0

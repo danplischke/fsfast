@@ -12,7 +12,9 @@ ports and the front was started with them (bench/README.md).
 
 from __future__ import annotations
 
+import asyncio
 import http.server
+import io
 import json
 import os
 import re
@@ -20,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -318,7 +321,10 @@ def test_the_cells_over_http(impl: str, cell: str, files: tuple[str, Path]) -> N
     assert (r["workload"], r["name"]) == (cell, CELLS[cell])
     assert not r.get("error"), r
     assert len(r["times_s"]) == 2 and r["cpu_s"]["median"] > 0
-    assert r["max_rss_mib"] > 0
+    assert r["max_rss_mib"] > 0 and r["method"]
+    # Only what the harness made is removed, and all of it (C3's object is a
+    # file, not a directory).
+    assert list(disk.iterdir()) == []
     ops = {"C1": TINY.cold_count, "C2": TINY.many_count}.get(cell, 1)
     assert r["ops_per_iter"] == ops
     # Counted by the server, so that every implementation has the figure.
@@ -343,7 +349,10 @@ def test_warm_connections_are_used_again(files: tuple[str, Path]) -> None:
     pytest.importorskip("fsfast")
     base, disk = files
     doc = worker("http", "fsfast", f"{base}/r", "C2", "--disk-root", str(disk / "r"))
-    assert doc["results"][0]["server_connections"] < TINY.many_concurrency
+    # The warm-up opened them. A few may still be new: a request can start
+    # just before the previous one has handed its connection back (0 to 2 of
+    # 40 requests seen on a loaded machine; without reuse it would be 40).
+    assert doc["results"][0]["server_connections"] < TINY.many_concurrency // 2
 
 
 def test_every_cell_has_its_own_process(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -379,7 +388,9 @@ def test_curl_runs_the_cells(files: tuple[str, Path], tmp_path: Path) -> None:
     assert set(got) == set(CELLS)
     for r in got.values():
         assert not r.get("error"), r
-        assert r["cpu_s"]["median"] > 0 and r["max_rss_mib"] > 0
+        assert r["cpu_s"]["median"] > 0 and r["method"]
+        # Measured, or said to be below what can be measured.
+        assert r.get("max_rss_mib", 0) > 0 or r["max_rss_at_most_mib"] > 0
     assert not (disk / "u-native").exists()
 
 
@@ -406,6 +417,8 @@ def test_s5cmd_commands_for_the_cells(
     assert "--numworkers 8 cp s3://u-s5cmd/many/*" in calls[3]
     assert any("cat --concurrency 1 s3://u-s5cmd/stream.bin" in c for c in calls)
     assert any("cp --concurrency 1 " in c for c in calls)
+    methods = {r["workload"]: r["method"] for r in doc["results"]}
+    assert "lists" in methods["C2"] and "to disk" in methods["C2"]
 
 
 def test_the_report_shows_the_three_measures_and_the_requests() -> None:
@@ -424,6 +437,7 @@ def test_the_report_shows_the_three_measures_and_the_requests() -> None:
     text = run.report(doc)
     assert "| s3 | C2 many-small | fsfast | 500 ops/s | 0.500 s/1000 ops | 50 |" in text
     assert "| 1,000 | 64 |" in text
+    assert "| protocol | method |" in text
     big = {"workload": "C3", "name": "stream-read", "impl": "fsfast"}
     big |= run.summarize([1.0], nbytes=1 << 30, ops=1) | {"cpu_s": {"median": 2.0}}
     assert run.cpu_cost(big) == ("s/GiB", 2.0)
@@ -618,6 +632,8 @@ class Echo(http.server.BaseHTTPRequestHandler):
 
     protocol_version = "HTTP/1.1"
     first_chunk = 0.0
+    #: (upstream port, client port) of every request.
+    peers: list[tuple[int, int]] = []
 
     def log_message(self, *a: Any) -> None:
         pass
@@ -628,6 +644,9 @@ class Echo(http.server.BaseHTTPRequestHandler):
             got = len(self.rfile.read(1))
             type(self).first_chunk = time.monotonic()
             got += len(self.rfile.read(n - 1))
+        type(self).peers.append(
+            (self.server.server_address[1], self.client_address[1])
+        )
         body = json.dumps(
             {"path": self.path, "headers": self.headers.items(), "body": got}
         ).encode()
@@ -713,6 +732,31 @@ def test_the_front_passes_requests_through_unchanged(proto: str) -> None:
             half = Echo.first_chunk
             slow.communicate(b"x" * 100_000, timeout=20)
             assert half, "nothing had arrived when half of the body was sent"
+
+            # Connections to the upstream are used again. Each of the two
+            # workers of nginx has its own, so a few are new.
+            Echo.peers.clear()
+            for i in range(12):
+                subprocess.run(
+                    [*curl, "-o", os.devnull, f"{at}/storage/r{i}"], check=True
+                )
+            assert len(Echo.peers) == 12 and len(set(Echo.peers)) <= 4, Echo.peers
+
+            # The front counts for every target behind it, and logs the
+            # protocol of each request it did not answer itself.
+            log = Path(os.environ["FSFAST_TEST_WEB_FRONT_LOG"])
+            start = log.stat().st_size
+            status = subprocess.run(
+                [*curl, at + benchcfg.STATUS_PATH],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert pyworker.parse_status(status.stdout)[1] > 0
+            subprocess.run([*curl, "-o", os.devnull, f"{at}/storage/l"], check=True)
+            time.sleep(0.5)
+            logged = log.read_bytes()[start:].decode().split()
+            assert logged[::2] == ["HTTP/2.0" if proto == "--http2" else "HTTP/1.1"]
     finally:
         for s in srvs:
             s.shutdown()
@@ -781,3 +825,469 @@ def test_the_workflow_is_started_by_hand_and_trusts_no_input() -> None:
         "s3",
         *benchcfg.TLS_TARGETS,
     }
+
+
+# -- the review's findings ----------------------------------------------------
+
+WORKFLOW = HERE.parent / ".github" / "workflows" / "bench-http-client.yml"
+
+
+def stub(path: Path, body: str) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\n{body}\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+# spec: none; section 9 of the plan fixes the sizes of the cells.
+@pytest.mark.skipif(sys.platform == "win32", reason="runs the step with bash")
+def test_the_workflow_gives_both_tables_the_same_profile(tmp_path: Path) -> None:
+    yaml = pytest.importorskip("yaml")
+    doc = yaml.safe_load(WORKFLOW.read_text())
+    steps = doc["jobs"]["bench"]["steps"]
+    [step] = [x for x in steps if x.get("name") == "Run the benchmarks"]
+    log = tmp_path / "argv"
+    for arm in ("old", "old2"):
+        stub(tmp_path / arm / "bin" / "python", f'echo "$*" >> "{log}"')
+    subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        check=True,
+        cwd=HERE.parent,
+        env=os.environ
+        | {"RUNNER_TEMP": str(tmp_path), "TARGET": "s3", "NET": "loopback"}
+        | {"WORKLOADS": "cells", "STREAM_SIZE": "256M", "RUNS": "10"},
+    )
+    arms, table = (line.split() for line in log.read_text().splitlines())
+    assert arms[0] == "bench/oldnew.py" and table[0] == "bench/run.py"
+    for argv in (arms, table):
+        assert argv[argv.index("--profile") + 1] == "default"
+        sizes = [argv[i + 1] for i, w in enumerate(argv) if w == "--set"]
+        assert [x for x in sizes if not x.startswith("repeat=")] == ["stream_size=256M"]
+
+
+# spec: none; the server's directory is shared and outlives a run.
+def test_drop_removes_a_single_file(tmp_path: Path) -> None:
+    pytest.importorskip("fsfast")
+    w = pyworker.Worker(
+        "http", "fsfast", "http://127.0.0.1:1/r", TINY, str(tmp_path / "r")
+    )
+    try:
+        w.create_root()
+        (tmp_path / "r" / "stream.bin").write_bytes(b"x")
+        w.drop("stream.bin", [])
+        assert not (tmp_path / "r" / "stream.bin").exists()
+    finally:
+        w.cleanup()
+    assert list(tmp_path.iterdir()) == []
+
+
+# -- the competitors, with stub libraries -------------------------------------
+
+
+class Flight:
+    """How many calls were in flight at once."""
+
+    now = peak = 0
+
+    async def call(self, value: Any) -> Any:
+        self.now += 1
+        self.peak = max(self.peak, self.now)
+        await asyncio.sleep(0.01)
+        self.now -= 1
+        return value
+
+
+class Sink:
+    def __init__(self, calls: list, data: bytes = b"") -> None:
+        self.calls, self.data = calls, io.BytesIO(data)
+
+    def read(self, n: int = -1) -> bytes:
+        return self.data.read(n)
+
+    def write(self, b: bytes) -> None:
+        self.calls.append(("write", len(b)))
+
+    def close(self) -> None:
+        self.calls.append(("close",))
+
+
+@pytest.fixture
+def libs(monkeypatch: pytest.MonkeyPatch) -> tuple[list, Flight]:
+    """``obstore`` and ``opendal`` as far as the harness calls them."""
+    calls: list = []
+    flight = Flight()
+
+    obstore = types.ModuleType("obstore")
+    store = types.ModuleType("obstore.store")
+    for name in ("S3Store", "GCSStore", "AzureStore", "HTTPStore"):
+        setattr(store, name, lambda *a, **k: object())
+    obstore.store = store
+
+    class Got:
+        def stream(self, min_chunk_size: int) -> list[bytes]:
+            calls.append(("stream", min_chunk_size))
+            return [b"ab", b"cde"]
+
+        async def bytes_async(self) -> bytes:
+            return await flight.call(b"v")
+
+    async def get_async(s: Any, key: str) -> Got:
+        return Got()
+
+    obstore.get = lambda s, key: calls.append(("get", key)) or Got()
+    obstore.get_async = get_async
+    obstore.put = lambda s, key, src, **kw: calls.append(("put", key, src, kw))
+
+    opendal = types.ModuleType("opendal")
+
+    class Operator:
+        def __init__(self, scheme: str, **config: str) -> None:
+            pass
+
+        def open(self, key: str, mode: str, **kw: Any) -> Sink:
+            calls.append(("open", key, mode, kw))
+            return Sink(calls, b"abcde" if mode == "rb" else b"")
+
+        def write(self, key: str, data: bytes) -> None:
+            calls.append(("put", key, len(data)))
+
+    class AsyncOperator(Operator):
+        async def read(self, key: str) -> bytes:
+            return await flight.call(b"v")
+
+    opendal.Operator, opendal.AsyncOperator = Operator, AsyncOperator
+    mods = {"obstore": obstore, "obstore.store": store, "opendal": opendal}
+    for name, mod in mods.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    for k in ("ENDPOINT", "KEY", "SECRET"):
+        monkeypatch.setenv(f"FSFAST_TEST_S3_{k}", "x")
+    monkeypatch.setenv("FSFAST_TEST_GCS_ENDPOINT", "http://127.0.0.1:1")
+    for t in ("S3", "GCS"):
+        monkeypatch.delenv(f"FSFAST_BENCH_{t}_ROOT", raising=False)
+    return calls, flight
+
+
+def competitor(impl: str, target: str = "s3") -> Any:
+    return pyworker.make_competitor(target, impl, "b")
+
+
+# spec: none; each client is handed the same task in its own words.
+@pytest.mark.parametrize("impl", ["obstore", "opendal"])
+def test_competitor_download(impl: str, libs: tuple[list, Flight]) -> None:
+    calls, _ = libs
+    fs = competitor(impl)
+    assert fs.download("b/k", 1 << 20) == 5
+    assert calls[0][:2] == (("get", "k") if impl == "obstore" else ("open", "k"))
+    assert fs.stream_read_method
+
+
+# spec: none; section 9: C4 goes over one connection.
+@pytest.mark.parametrize("target", ["s3", "gcs"])
+@pytest.mark.parametrize("impl", ["obstore", "opendal"])
+def test_competitor_upload(
+    impl: str, target: str, libs: tuple[list, Flight], tmp_path: Path
+) -> None:
+    calls, _ = libs
+    src = tmp_path / "src"
+    src.write_bytes(b"x" * ((8 << 20) + 1))
+    fs = competitor(impl, target)
+    fs.upload(str(src), "b/k")
+    whole = target == "gcs"  # the emulator takes no parts
+    if impl == "obstore":
+        [(_, key, given, kw)] = calls
+        assert (key, given) == ("k", src)
+        assert kw == (
+            {"use_multipart": False}
+            if whole
+            else {"chunk_size": 8 << 20, "max_concurrency": 1}
+        )
+    elif whole:
+        assert calls == [("put", "k", (8 << 20) + 1)]
+        assert "memory" in fs.stream_write_method
+    else:
+        assert calls[0] == ("open", "k", "wb", {"chunk": 8 << 20, "concurrent": 1})
+        assert [c for c in calls[1:]] == [("write", 8 << 20), ("write", 1), ("close",)]
+        assert "memory" not in fs.stream_write_method
+
+
+# spec: none; C1 and C2 fix the requests in flight.
+@pytest.mark.parametrize("impl", ["obstore", "opendal"])
+def test_competitor_batch_size(impl: str, libs: tuple[list, Flight]) -> None:
+    _, flight = libs
+    paths = [f"b/{i}" for i in range(20)]
+    assert competitor(impl).cat(paths, batch_size=7) == dict.fromkeys(paths, b"v")
+    assert flight.peak == 7
+
+
+# spec: none; peak memory must be that of the client being measured.
+@pytest.mark.parametrize("impl", ["obstore", "opendal"])
+def test_competitor_leaves_the_reference_to_another_process(
+    impl: str, libs: tuple[list, Flight], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def never(*a: Any, **k: Any) -> Any:
+        raise AssertionError("the reference was built in the measured process")
+
+    ran: list[list[str]] = []
+    monkeypatch.setattr(pyworker, "make_fs", never)
+    monkeypatch.setattr(
+        pyworker.subprocess, "run", lambda cmd, **k: ran.append(cmd)
+    )
+    first = competitor(impl)
+    second = pyworker.make_competitor("s3", impl, "b", like=first)
+    assert second.make_bucket is first.make_bucket
+    second.mkdir("b")
+    second.remove_bucket("b")
+    assert [c[c.index("--bucket") + 1] for c in ran] == ["make", "remove"]
+    assert all(c[c.index("--impl") + 1] == "reference" for c in ran)
+
+
+# spec: none; the process that makes and removes buckets.
+def test_the_bucket_process(tmp_path: Path) -> None:
+    pytest.importorskip("s3fs")
+    server = pytest.importorskip("moto.server")
+    s3fs = pytest.importorskip("s3fs")
+    s3 = server.ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
+    s3.start()
+    try:
+        host, port = s3.get_host_and_port()
+        url = f"http://{host}:{port}"
+        env = os.environ | {
+            "FSFAST_TEST_S3_ENDPOINT": url,
+            "FSFAST_TEST_S3_KEY": "a",
+            "FSFAST_TEST_S3_SECRET": "b",
+        }
+        see = s3fs.S3FileSystem(
+            key="a", secret="b", endpoint_url=url, use_listings_cache=False
+        )
+        for op, there in (("make", True), ("remove", False)):
+            subprocess.run(
+                [sys.executable, str(HERE / "pyworker.py"), "--target", "s3"]
+                + ["--impl", "reference", "--root", "bkt", "--bucket", op],
+                check=True,
+                env=env,
+                timeout=120,
+            )
+            see.invalidate_cache()
+            assert see.exists("bkt") is there
+    finally:
+        s3.stop()
+
+
+# -- peak memory of a command -------------------------------------------------
+
+
+# spec: none; Linux keeps the peak of the process that started a command
+# across its exec, so the harness must not start it itself.
+@pytest.mark.skipif(sys.platform == "win32", reason="os.wait4")
+def test_a_command_does_not_report_the_harness_memory(tmp_path: Path) -> None:
+    ballast = bytearray(os.urandom(1 << 20)) * 300
+    out = tmp_path / "ppid"
+    code = "import os, sys; open(sys.argv[1], 'w').write(str(os.getppid()))"
+    u = run.timed_usage([sys.executable, "-I", "-S", "-c", code, str(out)])
+    assert int(out.read_text()) != os.getpid()
+    peak = u.rss if u.rss is not None else u.at_most
+    assert 0 < peak < 150, (peak, len(ballast))
+    big = run.timed_usage(
+        [sys.executable, "-I", "-S", "-c", "b = bytearray(b'x') * (200 << 20)"]
+    )
+    assert big.rss is not None and big.rss >= 200
+    assert big.cpu > 0 and float(big) > 0
+    with pytest.raises(RuntimeError, match="exit 3.*broken"):
+        run.timed_usage(["sh", "-c", "echo broken >&2; exit 3"])
+
+
+# spec: none; below the launcher's own peak the figure is the launcher's.
+def test_a_peak_below_the_launcher_is_no_figure() -> None:
+    assert run.child_peak(10.0, 10.0) == (None, 10.0)
+    assert run.child_peak(9.0, 10.0) == (None, 10.0)
+    assert run.child_peak(40.0, 10.0) == (40.0, None)
+    # Where nothing is inherited there is no floor.
+    assert run.child_peak(9.0, None) == (9.0, None)
+
+
+# -- old against new: which build ran, requests, what a killed job leaves ----
+
+
+def arm_python(tmp_path: Path, arm: str) -> str:
+    log = tmp_path / "arms.log"
+    return stub(
+        tmp_path / arm / "python",
+        f'echo "{arm} $*" >> "{log}"\nexec "{sys.executable}" "$@"',
+    )
+
+
+BASE = ["--targets", "memory", "-w", "W3", "--profile", "tiny", "--runs", "2"]
+
+
+# spec: none; 9.1 compares builds, so each arm has to run its own.
+@pytest.mark.skipif(sys.platform == "win32", reason="shell wrappers")
+def test_oldnew_runs_each_arm_with_its_own_python(tmp_path: Path) -> None:
+    pytest.importorskip("fsfast")
+    pythons = {a: arm_python(tmp_path, a) for a in ("old", "old2", "new")}
+    args = [*BASE, "--out", str(tmp_path / "out")]
+    args += [x for a, p in pythons.items() for x in (f"--{a}-python", p)]
+    # Three paths, one binary: nothing would be compared.
+    with pytest.raises(SystemExit, match="new is the same build as old"):
+        oldnew.main(args)
+    assert not (tmp_path / "out").exists()
+    (tmp_path / "arms.log").unlink()
+    assert oldnew.main([*args, "--self-check"]) == 0
+    ran = [
+        line.split()[0]
+        for line in (tmp_path / "arms.log").read_text().splitlines()
+        if "pyworker.py" in line
+    ]
+    assert ran == [a for _, a in oldnew.schedule(["old", "old2", "new"], 2)]
+    [md] = (tmp_path / "out").glob("*.md")
+    assert "self-check" in md.read_text()
+
+
+# spec: none; the build that is named has to be the one that was imported.
+def test_oldnew_fails_a_run_that_imported_another_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("fsfast")
+    monkeypatch.setattr(
+        oldnew, "build_of", lambda _: {"version": "0", "sha256": "0" * 64}
+    )
+    assert oldnew.main([*BASE, "--out", str(tmp_path)]) == 1
+    doc = json.loads(next(tmp_path.glob("oldnew-*.json")).read_text())
+    assert all("another fsfast" in r["error"] for r in doc["runs"])
+
+
+# spec: none; 9.1: the requests must be equal.
+@pytest.mark.parametrize(
+    ("old", "new", "verdict"),
+    [
+        ([7] * 10, [7] * 10, "not slower"),
+        # Retries in a minority of the runs leave the median alone.
+        ([7] * 10, [7] * 6 + [8] * 4, "requests differ"),
+        ([7] * 10, [7] * 9 + [8], "requests differ"),
+        ([7] * 10, [6] + [7] * 9, "requests differ"),
+        # The old code retries now and then: the same again is no change,
+        # more often is one.
+        ([7] * 9 + [8], [7] * 9 + [8], "not slower"),
+        ([7] * 9 + [8], [7] * 5 + [8] * 5, "requests differ"),
+    ],
+)
+@pytest.mark.parametrize("key", ["requests", "server_requests"])
+def test_extra_requests_in_any_run_are_seen(
+    key: str, old: list[int], new: list[int], verdict: str
+) -> None:
+    runs = []
+    for i in range(10):
+        for arm, n in (("old", old), ("old2", old), ("new", new)):
+            one = cell_run(100, 1, 50, 0)
+            del one["results"][0]["requests"]
+            one["results"][0][key] = n[i]
+            runs.append({"arm": arm, "round": i, **one})
+    [cell] = oldnew.cells(runs)
+    assert cell["verdict"] == verdict, cell
+
+
+# spec: none; a job that is killed still has to leave its table.
+def test_oldnew_writes_a_table_after_every_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("fsfast")
+    real = run.run_python
+    ran: list[int] = []
+
+    def killed(*a: Any, **k: Any) -> Any:
+        if len(ran) == 3:
+            raise KeyboardInterrupt
+        ran.append(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(run, "run_python", killed)
+    with pytest.raises(KeyboardInterrupt):
+        oldnew.main([*BASE, "--out", str(tmp_path)])
+    [md] = tmp_path.glob("*.md")
+    assert "| memory | W3 small-read |" in md.read_text()
+    assert "Partial" in md.read_text()
+
+
+# spec: none; exit 0 stays, so the job has to say it in words.
+def test_a_run_that_proves_nothing_says_so(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("fsfast")
+    assert oldnew.main([*BASE, "--out", str(tmp_path)]) == 0
+    heading = "## INCONCLUSIVE: no cell of this run proves anything"
+    text = next(tmp_path.glob("*.md")).read_text()
+    assert heading in text and "Partial" not in text
+    assert "\n::warning" in "\n" + capsys.readouterr().out
+    runs = [
+        {"arm": arm, "round": i, **cell_run(100, 1, 50, 7)}
+        for i in range(10)
+        for arm in ("old", "old2")
+    ]
+    assert "INCONCLUSIVE" not in oldnew.report({"meta": {}, "runs": runs})
+
+
+# -- connections and protocols, per client ------------------------------------
+
+
+# spec: none; whether a client pools across objects or speaks HTTP/2 is seen
+# by the server only.
+def test_the_server_log_gives_the_protocols(
+    files: tuple[str, Path], tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    pytest.importorskip("fsfast")
+    base, disk = files
+    log = tmp_path_factory.mktemp("log") / "bench.log"
+    log.write_text("HTTP/2.0 9\n")  # an earlier run: not counted
+    counter = {"FSFAST_TEST_WEB_BENCH_LOG": str(log)}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv(*next(iter(counter.items())))
+        c = pyworker.ServerCounter("http", f"{base}/r")
+        before = c.read()
+        with open(log, "a") as f:
+            f.write("HTTP/1.1 1\nHTTP/1.1 2\nHTTP/2.0 3\n")
+        got = c.since(before)
+    assert got["server_protocols"] == {"HTTP/1.1": 2, "HTTP/2.0": 1}
+
+
+# spec: none; a cell that is not what it says must not look like one that is.
+def test_the_report_flags_what_was_not_measured_as_meant() -> None:
+    def res(workload: str, **kw: Any) -> dict[str, Any]:
+        r = {"workload": workload, "name": "x", "method": "how"}
+        return r | run.summarize([1.0], nbytes=1 << 20, ops=1) | kw
+
+    def text(target: str, *results: dict) -> str:
+        return run.client_cells(
+            {"runs": [{"target": target, "impl": "opendal", "results": list(results)}]}
+        )
+
+    bad = text(
+        "gcs-h1",
+        res("C1", server_connections=0),
+        res("C3", server_protocols={"HTTP/2.0": 2, "HTTP/1.1": 1}),
+    )
+    assert "gcs-h1 C1 opendal: no new connection, so not a cold start" in bad
+    assert "gcs-h1 C3 opendal: HTTP/2 on an -h1 target (2 of 3 requests)" in bad
+    assert "HTTP/1.1: 1, HTTP/2.0: 2" in bad and "| how |" in bad
+    good = text(
+        "gcs-h2",
+        res("C1", server_connections=1, server_protocols={"HTTP/2.0": 64}),
+        res("C2", server_connections=0),
+    )
+    assert "not a cold start" not in good and "-h1 target" not in good
+    low = text("s3", res("C3", max_rss_at_most_mib=9.5))
+    assert "at most 10" in low
+
+
+# spec: none; the counts and the log come from the front and the web server.
+def test_the_front_counts_and_every_server_logs() -> None:
+    text = SCRIPT.read_text()
+    front = text[text.index('cat >"$d/conf/front.conf"') : text.index("Caddyfile")]
+    status = "location = /_fsfast_status { access_log off; stub_status; }"
+    assert front.count(status) == 2
+    # A location with its own proxy_set_header inherits none from above.
+    locations = front.split("location / {")[1:]
+    assert len(locations) == 2
+    for block in locations:
+        assert 'proxy_set_header Connection "";' in block.split("}")[0]
+    assert "/var/log/fsfast/front.log" in front
+    assert "/var/log/fsfast/bench.log" in text
+    assert "FSFAST_TEST_WEB_FRONT_LOG=" in text and "FSFAST_TEST_WEB_BENCH_LOG=" in text

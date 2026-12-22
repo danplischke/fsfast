@@ -204,7 +204,7 @@ start_proxy() {
 # certificate, which running tests may hold.
 web_files() {
   local d="$STATE/web"
-  mkdir -p "$d/tls" "$d/www" "$d/conf"
+  mkdir -p "$d/tls" "$d/www" "$d/conf" "$d/log"
   if [ ! -f "$d/tls/server.pem" ]; then
     cat >"$d/tls/openssl.cnf" <<'CONF'
 [req]
@@ -266,10 +266,11 @@ http {
 }
 CONF
   # Shared by the two servers of the benchmarks. The status page counts
-  # requests and connections for bench/pyworker.py. Neither limit may end a
-  # connection in the middle of a run.
+  # requests and connections for bench/pyworker.py, and each logs the
+  # protocol of every other request to $STATE/web/log. Neither limit may end
+  # a connection in the middle of a run.
   cat >"$d/conf/bench-common.conf" <<'CONF'
-access_log off;
+log_format protocol '$server_protocol $connection';
 sendfile on;
 tcp_nopush on;
 tcp_nodelay on;
@@ -291,11 +292,12 @@ http {
   client_body_buffer_size 1m;
   # On the file system of the document root: a finished PUT is a rename.
   client_body_temp_path /srv/bench/.body;
+  access_log /var/log/fsfast/bench.log protocol;
   server {
     listen 18448;
     listen 18449 ssl;
     root /srv/bench;
-    location = /_fsfast_status { stub_status; }
+    location = /_fsfast_status { access_log off; stub_status; }
     location / {
       autoindex on;
       dav_methods PUT DELETE MKCOL;
@@ -328,7 +330,7 @@ http {
   proxy_next_upstream off;
   proxy_pass_header Date;
   proxy_pass_header Server;
-  proxy_set_header Connection "";
+  access_log /var/log/fsfast/front.log protocol;
   upstream gcs { server host.docker.internal:$GCS_UPSTREAM; keepalive 256; }
   upstream azure { server host.docker.internal:$AZURE_UPSTREAM; keepalive 256; }
   # fake-gcs-server serves its XML API (/bucket/object, what obstore and
@@ -339,12 +341,15 @@ http {
     default 127.0.0.1:4443;
     ~^/(storage|upload|download|batch)/ \$http_host;
   }
+  # A location with a proxy_set_header of its own inherits none from above,
+  # so each sets all it needs.
   server {
     listen 18446 ssl;
-    location = /_fsfast_status { stub_status; }
+    location = /_fsfast_status { access_log off; stub_status; }
     location / {
       proxy_pass http://gcs;
       proxy_set_header Host \$gcs_host;
+      proxy_set_header Connection "";
       # The address of a resumable upload: without this the upload itself
       # would leave the front and go to the emulator in clear text.
       proxy_redirect http://\$http_host/ https://\$http_host/;
@@ -353,9 +358,12 @@ http {
   }
   server {
     listen 18447 ssl;
+    # No storage path: an account name has letters and digits only.
+    location = /_fsfast_status { access_log off; stub_status; }
     location / {
       proxy_pass http://azure;
       proxy_set_header Host \$http_host;
+      proxy_set_header Connection "";
       proxy_redirect off;
     }
   }
@@ -465,6 +473,7 @@ start_web_front() {
   # nowhere: only the IPv4 address goes into the configuration.
   # shellcheck disable=SC2016 # for the shell in the container
   web_run front -p 127.0.0.1:18446:18446 -p 127.0.0.1:18447:18447 \
+    -v "$STATE/web/log:/var/log/fsfast" \
     --add-host host.docker.internal:host-gateway "$NGINX_IMAGE" \
     sh -c 'ip=$(awk "/host.docker.internal/ && !/:/ { print \$1; exit }" /etc/hosts) &&
       sed "s/host[.]docker[.]internal/${ip:?no address of the host}/" /web/conf/front.conf >/tmp/front.conf &&
@@ -475,7 +484,7 @@ start_web_bench() {
   # Like /tmp: the harness may run as another user than this script.
   mkdir -p "$STATE/web-bench" && chmod 1777 "$STATE/web-bench" || return 1
   web_run bench -p 127.0.0.1:18448:18448 -p 127.0.0.1:18449:18449 \
-    -v "$STATE/web-bench:/srv/bench" "$NGINX_IMAGE" \
+    -v "$STATE/web-bench:/srv/bench" -v "$STATE/web/log:/var/log/fsfast" "$NGINX_IMAGE" \
     nginx -c /web/conf/bench.conf -g "daemon off;"
 }
 
@@ -607,13 +616,14 @@ ENV
       done <<ENV
 nginx 18443 FSFAST_TEST_WEB_NGINX_HTTP=http://127.0.0.1:18080 FSFAST_TEST_WEB_NGINX_HTTPS=https://127.0.0.1:18443 FSFAST_TEST_WEB_NGINX_PROXIED=https://nginx.web.test:18443
 caddy 18444 FSFAST_TEST_WEB_CADDY_HTTP=http://127.0.0.1:18081 FSFAST_TEST_WEB_CADDY_HTTPS=https://127.0.0.1:18444 FSFAST_TEST_WEB_CADDY_PROXIED=https://caddy.web.test:18444
-bench 18449 FSFAST_TEST_WEB_BENCH_HTTP=http://127.0.0.1:18448 FSFAST_TEST_WEB_BENCH_HTTPS=https://127.0.0.1:18449 FSFAST_TEST_WEB_BENCH_ROOT=$STATE/web-bench
+bench 18449 FSFAST_TEST_WEB_BENCH_HTTP=http://127.0.0.1:18448 FSFAST_TEST_WEB_BENCH_HTTPS=https://127.0.0.1:18449 FSFAST_TEST_WEB_BENCH_ROOT=$STATE/web-bench FSFAST_TEST_WEB_BENCH_LOG=$STATE/web/log/bench.log
 nghttpd 18445 FSFAST_TEST_WEB_NGHTTPD_HTTPS=https://127.0.0.1:18445 FSFAST_TEST_WEB_NGHTTPD_PROXIED=https://nghttpd.web.test:18445
 squid 13128 FSFAST_TEST_WEB_SQUID=http://127.0.0.1:13128 FSFAST_TEST_WEB_SQUID_USER=fsfast FSFAST_TEST_WEB_SQUID_PASSWORD=fsfastpw
 envoy 13129 FSFAST_TEST_WEB_ENVOY=https://127.0.0.1:13129
 ENV
       # The front answers without its emulators, but is of no use then.
       if web_up front 18446; then
+        echo "export FSFAST_TEST_WEB_FRONT_LOG=$STATE/web/log/front.log"
         if is_up "$GCS_UPSTREAM"; then
           echo "export FSFAST_TEST_WEB_GCS_ENDPOINT=https://127.0.0.1:18446"
         fi

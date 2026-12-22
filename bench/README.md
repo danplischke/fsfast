@@ -101,7 +101,11 @@ python bench/run.py --targets http-h1 http-h2 gcs-h1 gcs-h2 azure-h1 azure-h2 -w
   suffix sets `http2=false` or `http2=true`, for `curl` `--http1.1` or
   `--http2`. **The others keep their own default in both**: aiohttp, s3fs,
   gcsfs and adlfs speak HTTP/1.1 only, and object_store (obstore) offers
-  HTTP/1.1 unless told otherwise. Their two rows measure the same thing.
+  HTTP/1.1 unless told otherwise. Their two rows should measure the same
+  thing; the report's protocol column shows what the server saw.
+* Both servers log the protocol of every request (`FSFAST_TEST_WEB_FRONT_LOG`,
+  `FSFAST_TEST_WEB_BENCH_LOG`), and both answer `/_fsfast_status`, on 18447
+  (Azure) too: no storage path starts with an underscore there.
 * The front sends on path, query and signed headers as they came and does not
   collect bodies. One exception: fake-gcs-server serves its XML API
   (`/bucket/object`, used by obstore and OpenDAL) only under its own public
@@ -143,13 +147,45 @@ process of its own:
 | C4 | `stream-write` | one upload of the same size on one connection |
 
 * The report has a table of their own: throughput, CPU per GiB or per 1,000
-  operations, peak memory of the process, and the requests and connections of
-  one iteration. On the nginx targets the server counts them
-  (`/_fsfast_status`), so every Python implementation has the figure; on the
-  others fsfast's own count is shown. Nothing else may use that nginx then.
-* C3 is one GET for the competitors. fsfast has no download that streams one
-  GET to a file; it sends GETs of 64 MiB, one after another.
-* The CPU and memory of `curl` and `s5cmd` are those of the command.
+  operations, peak memory of the process, the requests, connections and
+  protocols of the last iteration, and what each client was asked to do
+  (`method`). The server counts on the nginx targets and behind the front, so
+  every Python implementation has the figures there; on `s3`, `gcs` and
+  `azure` without the front only fsfast's own request count is shown. `curl`
+  and `s5cmd` have no counts. Nothing else may use that nginx then.
+* Below the table, a C1 that opened no new connection is flagged (it was not a
+  cold start), and so is an `-h1` cell in which the server saw HTTP/2. A log
+  line is written when nginx is done with a request, so the last one of an
+  iteration can be missing from the protocol column.
+* **Not verified: OpenDAL and obstore.** Neither was installed where this
+  harness was written; their code paths are tested with stub libraries only.
+  It is suspected that OpenDAL shares one HTTP client per process (its C1
+  would then not be cold) and that it may negotiate HTTP/2 on `-h1` targets.
+  The flags above show either one on a counted target. On the plain `s3`
+  target there is no server count, so a warm C1 would not be seen.
+* The tasks are not all alike:
+  * C3 is one GET for obstore (OpenDAL: one reader; the requests column says
+    how many GETs that made). fsfast has no download that streams one GET to
+    a file: it sends GETs of 64 MiB, one after another, and holds each one in
+    memory before it is thrown away. Its peak memory therefore includes at
+    least 64 MiB of data, and its CPU the copy of every segment into a Python
+    object (both follow from the code; neither was measured apart).
+  * C4 against the fake GCS server: it has no multipart upload, so obstore
+    and OpenDAL send one request. OpenDAL's Python binding takes the whole
+    object as `bytes` then: the harness reads the file into memory, so that
+    cell's peak memory is at least `stream_size` and says nothing about
+    OpenDAL elsewhere. (Its writer streams in parts, and is used where the
+    service takes them.)
+  * C1 and C2 of `s5cmd` are `cp prefix/*`: it lists the prefix first (more
+    requests than the reads) and writes every object to a file (below
+    `/dev/shm` where there is one).
+* The CPU and memory of `curl` and `s5cmd` are those of the command, which a
+  small launcher process starts: Linux keeps the parent's peak memory across
+  `exec`. A command that stays below the launcher's own peak is shown as "not
+  measurable, at most N".
+* The competitors' buckets are made and removed by the reference
+  implementation in a separate process, so that it is not in their peak
+  memory.
 * `--set stream_size=256M` and `--set many_count=1000` make them smaller. The
   profile `tiny` is for smoke tests.
 
@@ -188,11 +224,20 @@ python bench/oldnew.py --targets gcs-h2 -w cells --old-client reqwest --new-clie
 For throughput, CPU and peak memory, `new` is "not slower" if its median is
 within 3 % of that of `old`, or within the distance of `old` and `old2` if
 that is larger. Fewer than ten good runs, or `old` and `old2` more than 10 %
-apart, is "inconclusive", which is not a pass. The requests must be equal. The
-exit status is 1 if a run failed, a cell is slower or its requests differ; an
-inconclusive cell is only reported. Without `--old2-python` both old arms are
-the same binary, and the report says so. The competitors are not in it: run
-`run.py` on the same cells next to it.
+apart, is "inconclusive", which is not a pass. The requests must be equal: no
+run of `new` may send a count that no old run sent, nor more or fewer on
+average than either old arm, so that retries in a few runs show. The exit
+status is 1 if a run failed, a cell is slower or its requests differ; an
+inconclusive cell is only reported. A run in which **no** cell is conclusive
+says so in a heading and in a GitHub `::warning::`, and still exits 0.
+
+Without `--old2-python` both old arms are the same binary, and the report says
+that the spread is that of the machine only. A `new` whose extension module
+has the same hash as that of `old` or `old2`, with the same client, is refused
+(`--self-check` allows it); a run that imported another module than its arm's
+fails. The tables are written after every round, marked "Partial", so a job
+that is killed leaves what it had. The competitors are not in it: run `run.py`
+on the same cells next to it.
 
 Under a network profile (Linux, root): `sudo -E python bench/netem/netem.py
 exec rtt80-1g -- python bench/oldnew.py --targets gcs-h2 -w C3,C4`. On GitHub,
@@ -201,6 +246,38 @@ the workflow "Benchmark of the HTTP client" does both for every target:
 ```sh
 gh workflow run bench-http-client.yml -f net=rtt20-1g -f workloads=cells -f stream_size=256M -f runs=10
 ```
+
+Both tables use `--profile default`, the sizes of the plan's section 9.
+
+### Does a job fit in 350 minutes?
+
+One job is one target. **These are estimates from the sizes, not
+measurements**: they count the time on the wire of the defaults
+(`rtt20-1g`, `cells`, 256 MiB, 10 runs), for the target with the most
+implementations (`s3`, five).
+
+* `oldnew.py`: 2 arms x 10 runs = 20 processes per cell. C3 moves the object
+  three times (setup, warm-up, timed) and C4 twice, 2.15 s each at 1 Gbit/s:
+  11 s. C2 reads 10,000 objects twice, 64 at a time at 20 ms (3.1 s each), and
+  writes them once, 32 at a time (6.3 s): 13 s. 20 x 24 s = 8 min.
+* `run.py`: 5 implementations x 3 rounds. C3 and C4 move the object 7 times
+  (15 s), C2 is setup plus 3 reads (16 s). 15 x 31 s = 8 min.
+
+That is about 16 minutes on the wire, plus about 10 to install (a guess). CPU
+time, the emulator and process starts come on top and were not measured; the
+job still fits if they make it twenty times slower than the wire.
+
+Larger choices do not all fit. C3 and C4 alone move the object about 205 times
+in a job (100 in `oldnew.py`, 105 in `run.py`):
+
+| `stream_size` | 1 Gbit/s | 100 Mbit/s |
+|---|---|---|
+| 256M | 7 min | 73 min |
+| 1G | 29 min | 4.9 h: does not fit |
+| 4G | 2 h | 20 h: does not fit |
+
+(Arithmetic on the wire time only.) `runs` 20 adds half as much again.
+`workloads=all` has not been estimated.
 
 ## Examples
 

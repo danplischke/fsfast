@@ -21,7 +21,9 @@ fast but wrong number.
 from __future__ import annotations
 
 import argparse
+import collections
 import gc
+import hashlib
 import json
 import os
 import random
@@ -84,8 +86,10 @@ def log(msg: str) -> None:
 def make_competitor(target: str, impl: str, root: str, like: Any = None) -> Any:
     """The fast competitors (``competitors.py``), which are made for one
     root: obstore and OpenDAL for a bucket, a mount for its directory.
-    ``like`` is an earlier one, whose bucket functions are taken over: C1
-    times the making of a store, not that of the reference behind them."""
+    ``like`` is an earlier one, whose bucket functions are taken over.
+
+    Neither makes buckets, the reference does, in a process of its own: its
+    imports and objects would be found in the peak memory of this one."""
     from competitors import MountFS, ObstoreFS, OpendalFS
 
     if impl == "mount":
@@ -99,10 +103,9 @@ def make_competitor(target: str, impl: str, root: str, like: Any = None) -> Any:
     if like is not None:
         buckets = {"make_bucket": like.make_bucket, "remove_bucket": like.remove_bucket}
     elif kind in BUCKETS and target not in PUBLIC and not real_root(target):
-        ref = make_fs(target, "reference")
         buckets = {
-            "make_bucket": ref.mkdir,
-            "remove_bucket": lambda b: ref.rm(b, recursive=True),
+            "make_bucket": lambda b: bucket_in_child(target, "make", b),
+            "remove_bucket": lambda b: bucket_in_child(target, "remove", b),
         }
     cls = OpendalFS if impl == "opendal" else ObstoreFS
     return cls(
@@ -112,6 +115,13 @@ def make_competitor(target: str, impl: str, root: str, like: Any = None) -> Any:
         target in PUBLIC or bool(real_root(target)),
         **buckets,
     )
+
+
+def bucket_in_child(target: str, what: str, bucket: str) -> None:
+    """``--bucket make`` or ``remove``, by the reference implementation."""
+    cmd = [sys.executable, __file__, "--target", target, "--impl", "reference"]
+    cmd += ["--root", bucket, "--bucket", what]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
 
 
 def make_fs(target: str, impl: str, extra: dict[str, Any] | None = None) -> Any:
@@ -231,10 +241,14 @@ def parse_status(text: str) -> tuple[int, int]:
 
 class ServerCounter:
     """Requests and connections as the web server in front of a target counts
-    them, for every implementation alike. ``None`` where no such server is."""
+    them, for every implementation alike, and the protocol of each request as
+    it logs it. ``None`` where no such server is."""
 
     def __init__(self, target: str, root: str) -> None:
         self.url: str | None = None
+        which = "BENCH" if base(target) == "http" else "FRONT"
+        log_file = os.environ.get(f"FSFAST_TEST_WEB_{which}_LOG")
+        self.log = Path(log_file) if log_file else None
         origin = root if base(target) == "http" else None
         if target in TLS_TARGETS and not real_root(target) and origin is None:
             origin = os.environ[f"FSFAST_TEST_WEB_{base(target).upper()}_ENDPOINT"]
@@ -250,25 +264,40 @@ class ServerCounter:
         if self.read() is None:
             self.url = None
 
-    def read(self) -> tuple[int, int] | None:
+    def read(self) -> tuple[int, int, int] | None:
+        """(connections, requests, length of the log) so far."""
         if self.url is None:
             return None
         try:
+            end = self.log.stat().st_size if self.log else 0
             with self.open(self.url, timeout=10) as r:
-                return parse_status(r.read().decode())
+                return (*parse_status(r.read().decode()), end)
         except (OSError, ValueError, IndexError):
             return None
 
-    def since(self, before: tuple[int, int] | None) -> dict[str, int]:
+    def protocols(self, start: int) -> dict[str, int]:
+        """Requests per protocol logged from ``start`` on. The server writes
+        a line when it is done with a request, so the last may be missing."""
+        if self.log is None:
+            return {}
+        with open(self.log, "rb") as f:
+            f.seek(start)
+            lines = f.read().decode(errors="replace").splitlines()
+        return dict(collections.Counter(x.split()[0] for x in lines if x.strip()))
+
+    def since(self, before: tuple[int, int, int] | None) -> dict[str, Any]:
         """The counts of what happened after ``before``. This reading is
         itself one request on one connection."""
         now = self.read()
         if before is None or now is None:
             return {}
-        return {
+        counts: dict[str, Any] = {
             "server_connections": now[0] - before[0] - 1,
             "server_requests": now[1] - before[1] - 1,
         }
+        if protocols := self.protocols(before[2]):
+            counts["server_protocols"] = protocols
+        return counts
 
 
 class Worker:
@@ -283,6 +312,8 @@ class Worker:
         #: http: the server's document directory for ``root`` (setup writes
         #: go straight to disk, the server has no fast bulk upload).
         self.disk_root = Path(disk_root) if disk_root else None
+        #: Removed by cleanup() only if it was not there before.
+        self.owns_disk_root = bool(self.disk_root) and not self.disk_root.exists()
         self.fs: Any = None
         self.fs = self.new_fs()
         self.results: list[dict[str, Any]] = []
@@ -329,6 +360,8 @@ class Worker:
         try:
             if self.disk_root is None:
                 self.fs.rm(self.root, recursive=True)
+            elif self.owns_disk_root and self.disk_root.exists():
+                shutil.rmtree(self.disk_root)
         except Exception as e:  # noqa: BLE001 - run.py sweeps leftovers with fsf
             log(f"cleanup of {self.root} failed: {type(e).__name__}: {e}")
         for f in self.tmpdir.iterdir():
@@ -341,7 +374,11 @@ class Worker:
         ``fsf bench``'s (emulators slow down as a bucket grows)."""
         try:
             if self.disk_root is not None:
-                shutil.rmtree(self.disk_root / rel, ignore_errors=True)
+                path = self.disk_root / rel
+                if path.is_dir():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink(missing_ok=True)
             elif self.target in HIERARCHICAL:
                 self.fs.rm(self.path(rel), recursive=True)
             elif files:
@@ -876,6 +913,15 @@ class Worker:
         self.measure(wid, name, body, **kw)
         self.results[-1]["max_rss_mib"] = peak_rss_mib()
 
+    def object_name(self) -> str:
+        return {"obstore": "store", "opendal": "operator"}.get(
+            self.impl, "filesystem object"
+        )
+
+    def many_read(self, limit: int) -> str:
+        how = getattr(self.fs, "many_read_method", "cat(paths, batch_size)")
+        return f"{how}, {limit} at a time"
+
     def c1(self) -> None:
         n, sz = self.p.cold_count, self.p.many_size
         paths = self.objects("cold", n, sz)
@@ -896,6 +942,7 @@ class Worker:
             "C1",
             "cold-start",
             body,
+            method=f"a new {self.object_name()}, then {self.many_read(n)}",
             nbytes=n * sz,
             ops=n,
             # The context keeps the old object, so that it is not torn down
@@ -919,6 +966,7 @@ class Worker:
             "C2",
             "many-small",
             lambda _: self.fs.cat(paths, batch_size=c),
+            method=self.many_read(c),
             nbytes=n * sz,
             ops=n,
             verify=verify,
@@ -942,14 +990,17 @@ class Worker:
         path = self.stream_object()
         self.fs = self.new_fs(one_connection(self.full_target, self.impl))
         if self.impl in ("obstore", "opendal"):
-            method = "one GET, read as a stream"
+            method = self.fs.stream_read_method
 
             def body(_: Any) -> int:
                 return self.fs.download(path, self.p.chunk)
 
         elif self.impl == "fsfast" and self.target in BUCKETS:
             seg = STREAM_SEGMENT
-            method = f"ranged GETs of {seg >> 20} MiB, one after another"
+            method = (
+                f"cat_file: ranged GETs of {seg >> 20} MiB, one after another, "
+                "each held in memory"
+            )
 
             def body(_: Any) -> int:
                 return sum(
@@ -960,7 +1011,10 @@ class Worker:
         else:
             method = "get_file to /dev/null"
             if self.impl == "fsfast":
-                method += f", ranged GETs of {STREAM_SEGMENT >> 20} MiB in turn"
+                method += (
+                    f": ranged GETs of {STREAM_SEGMENT >> 20} MiB, one after "
+                    "another, each held in memory"
+                )
             kw = {"concurrency": 1} if self.target == "gcs" else {}
 
             def body(_: Any) -> int:
@@ -995,6 +1049,13 @@ class Worker:
         self.fs = self.new_fs(one_connection(self.full_target, self.impl))
         rel = "up/it{:04d}.bin".format
 
+        if self.impl in ("obstore", "opendal"):
+            method = self.fs.stream_write_method
+        elif self.target == "http":
+            method = "put_file (PUT) from a file"
+        else:
+            method = "put_file from a file"
+
         def body(it: int) -> None:
             path = self.path(rel(it))
             if self.impl in ("obstore", "opendal"):
@@ -1026,7 +1087,7 @@ class Worker:
             verify=verify,
             teardown=teardown,
             params={"size": size},
-            method=getattr(self.fs, "large_write_method", None),
+            method=method,
         )
 
 
@@ -1135,14 +1196,26 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--root", required=True, help="scratch root (created and removed)")
     ap.add_argument("--disk-root", help="http: server directory that serves --root")
-    ap.add_argument("--params", required=True, help="JSON Params")
+    ap.add_argument("--params", help="JSON Params (not with --bucket)")
     ap.add_argument("--workloads", default=",".join(ORDER))
     ap.add_argument(
         "--setup-only",
         choices=["cold", "many", "stream"],
         help="write the objects of a cell below --root and leave them there",
     )
+    ap.add_argument(
+        "--bucket", choices=["make", "remove"], help="only do that with --root"
+    )
     a = ap.parse_args(argv)
+    if a.bucket:
+        fs = make_fs(a.target, a.impl)
+        if a.bucket == "make":
+            fs.mkdir(a.root)
+        else:
+            fs.rm(a.root, recursive=True)
+        return 0
+    if not a.params:
+        ap.error("--params is needed")
     try:
         client = http_client(os.environ.get(HTTP_CLIENT_ENV))
     except ValueError as e:
@@ -1193,6 +1266,10 @@ def main(argv: list[str] | None = None) -> int:
     doc["results"] = w.results
     doc["wall_s"] = round(time.monotonic() - t0, 3)
     doc["max_rss_mib"] = peak_rss_mib()
+    # The build that was really imported (bench/oldnew.py compares it).
+    if core := sys.modules.get("fsfast._core"):
+        with open(core.__file__, "rb") as f:
+            doc["binary"] = hashlib.file_digest(f, "sha256").hexdigest()
     print(json.dumps(doc))
     return 0
 

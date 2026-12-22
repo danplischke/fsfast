@@ -114,6 +114,10 @@ def obstore_store(
 class ObstoreFS:
     """obstore for one bucket; paths are ``bucket/key`` (or a URL for http)."""
 
+    #: How the cells of the HTTP client call it, for the report.
+    many_read_method = "get_async per object"
+    stream_read_method = "one GET, read as a stream"
+
     def __init__(
         self,
         target: str,
@@ -133,6 +137,9 @@ class ObstoreFS:
         self._parallel: bool | None = None
         self.large_read_method: str | None = None
         self.large_write_method = WHOLE if target == "gcs" and not real else None
+        self.stream_write_method = "put() from the file, " + (
+            WHOLE if self.large_write_method else f"{PART >> 20} MiB parts in turn"
+        )
 
     def key(self, path: str) -> str:
         assert path == self.bucket or path.startswith(self.bucket + "/"), path
@@ -362,6 +369,10 @@ class OpendalFS:
     """
 
     gather = ObstoreFS.gather
+    many_read_method = "AsyncOperator.read per object"
+    stream_read_method = (
+        "one reader, a chunk per read() (one GET or several: see requests)"
+    )
 
     def __init__(
         self,
@@ -384,6 +395,11 @@ class OpendalFS:
         self._parallel: bool | None = None
         self.large_read_method: str | None = None
         self.large_write_method = WHOLE if target == "gcs" and not real else None
+        self.stream_write_method = (
+            f"the whole file read into memory, then one write(): {WHOLE}"
+            if self.large_write_method
+            else f"writer, {PART >> 20} MiB parts in turn"
+        )
 
     def key(self, path: str) -> str:
         assert path == self.bucket or path.startswith(self.bucket + "/"), path
