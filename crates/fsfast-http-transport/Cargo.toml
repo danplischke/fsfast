@@ -10,6 +10,8 @@ repository.workspace = true
 [dependencies]
 fsfast-core.workspace = true
 fsfast-engine.workspace = true
+# Methods, status codes and header fields; re-exported.
+fsfast-http-proto.workspace = true
 bytes.workspace = true
 futures.workspace = true
 parking_lot.workspace = true
@@ -21,6 +23,8 @@ tracing.workspace = true
 # to the bytes on the wire, see docs/adr/0002-http-client.md).
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream"] }
 httpdate = "1"
+# Re-exported as `Url`: part of our API, and the type reqwest takes.
+url = "2"
 tokio-util = { version = "0.7", default-features = false, features = ["io"] }
 # Only to recognise TLS failures in error chains (not retried); same version
 # reqwest uses, so no second copy is built.

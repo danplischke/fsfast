@@ -10,11 +10,11 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request as AxRequest, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header, header::AUTHORIZATION};
 use axum::response::{IntoResponse, Response as AxResponse};
 use bytes::Bytes;
 use fsfast_core::{ByteRange, Detail, ErrorKind};
-use fsfast_http_transport::header::{AUTHORIZATION, HeaderMap as ReqHeaderMap};
+use fsfast_http_transport::header::HeaderMap as ReqHeaderMap;
 use fsfast_http_transport::{
     ErrorParser, HttpClient, HttpConfig, ProxyConfig, Request, RequestBody, ServiceError,
 };

@@ -50,6 +50,7 @@ pub mod range;
 pub mod request;
 pub mod resolver;
 pub mod response;
+mod wire;
 
 pub use client::{HttpClient, HttpClientBuilder};
 pub use config::{AuthEncoding, BasicAuth, HttpConfig, ProxyConfig};
@@ -61,5 +62,7 @@ pub use request::{BodyLengthMismatch, Request, RequestBody, redact_url};
 pub use resolver::RotatingResolver;
 pub use response::{BodyStream, RangeBody, RangeFill, Response};
 
-/// Re-exported HTTP types (from the `http` crate via reqwest).
-pub use reqwest::{Method, StatusCode, Url, Version, header};
+/// Re-exported HTTP types.
+pub use fsfast_http_proto::{Method, StatusCode, Version, header};
+/// Re-exported URL type.
+pub use url::Url;

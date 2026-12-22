@@ -19,8 +19,8 @@ use std::time::{Duration, SystemTime};
 
 use fsfast_core::{Detail, Error, ErrorKind};
 use fsfast_engine::retry::RetryAfter;
-use reqwest::StatusCode;
-use reqwest::header::{CONTENT_TYPE, HeaderMap, RETRY_AFTER};
+use fsfast_http_proto::StatusCode;
+use fsfast_http_proto::header::{CONTENT_TYPE, HeaderMap, RETRY_AFTER};
 
 /// What an [`ErrorParser`] extracted from a service error response.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -294,7 +294,7 @@ fn find_in_chain<'a, T: std::error::Error + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::header::HeaderValue;
+    use fsfast_http_proto::header::HeaderValue;
 
     #[test]
     fn kinds_and_retryability() {

@@ -13,7 +13,8 @@
 //! * **differential** where a reference is cheap: the S3 and Azure XML
 //!   parsers against each other, the three ISO 8601 parsers against each
 //!   other, the ssh_config glob matcher against a reference matcher, the
-//!   DEFLATE decoders against flate2.
+//!   DEFLATE decoders against flate2, the HTTP value types against the
+//!   `http` crate.
 //!
 //! The same functions are driven by libFuzzer (`fuzz/fuzz_targets/*.rs`,
 //! nightly, `cargo fuzz`) and by a deterministic replay of the committed
@@ -28,6 +29,7 @@ pub mod alloc;
 pub mod config;
 pub mod deflate;
 pub mod http;
+pub mod http_fields;
 pub mod objstore;
 pub mod sftp;
 pub mod smb;
@@ -57,6 +59,7 @@ pub const TARGETS: &[Target] = &[
     ("gcs_json", objstore::gcs_json),
     ("http_links", http::http_links),
     ("http_headers", http::http_headers),
+    ("http_fields", http_fields::http_fields),
     ("ssh_config", sftp::ssh_config),
     ("known_hosts", sftp::known_hosts),
     ("sftp_url", sftp::sftp_url),
@@ -99,6 +102,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     out.extend(sftp::seeds());
     out.extend(objstore::seeds());
     out.extend(http::seeds());
+    out.extend(http_fields::seeds());
     out.extend(config::seeds());
     out.extend(deflate::seeds());
     out.extend(ssh::seeds());

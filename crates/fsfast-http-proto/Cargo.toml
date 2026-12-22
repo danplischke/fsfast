@@ -1,0 +1,19 @@
+[package]
+name = "fsfast-http-proto"
+description = "HTTP value types (methods, status codes, header fields) for fsfast's HTTP client, without I/O"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# No I/O, no clock, no runtime: nothing but `bytes` (plan, X13).
+[dependencies]
+bytes.workspace = true
+
+[dev-dependencies]
+# The oracle of the differential tests: the types reqwest and hyper use.
+http = "1"
+
+[lints]
+workspace = true

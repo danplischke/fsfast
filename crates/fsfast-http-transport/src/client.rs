@@ -15,9 +15,10 @@ use fsfast_engine::tune::options::Mode;
 use fsfast_engine::tune::pins::{KnobSource, PinClass, source_for};
 use fsfast_engine::tune::registry::{EndpointRegistry, HostHandle, HostKey, TuneContext};
 use fsfast_engine::tune::signals::is_speculative;
-use reqwest::header::{CONTENT_LENGTH, HeaderValue};
-use reqwest::{Method, Proxy, Url, redirect};
+use fsfast_http_proto::{Method, Version};
+use reqwest::{Proxy, redirect};
 use tokio::time::Instant;
+use url::Url;
 
 use crate::config::{HttpConfig, ProxyConfig};
 use crate::error::{
@@ -27,6 +28,7 @@ use crate::idle::{self, Activity};
 use crate::request::{Request, redact_url};
 use crate::resolver::RotatingResolver;
 use crate::response::{Response, TuneGuard};
+use crate::wire::legacy;
 
 /// A shared HTTP client: connection pool (HTTP/1.1 and HTTP/2), proxy and
 /// TLS configuration, retries with backoff for retry-safe requests, an
@@ -107,7 +109,7 @@ impl HttpClientBuilder {
         }
         cfg.validate()?;
         let mut b = reqwest::Client::builder()
-            .default_headers(cfg.effective_headers()?)
+            .default_headers(legacy::headers(&cfg.effective_headers()?)?)
             .user_agent(
                 cfg.user_agent
                     .clone()
@@ -429,13 +431,13 @@ impl HttpClient {
                 && matches!(req.method, Method::PUT | Method::POST | Method::PATCH))
             .then_some(0)
         });
-        let mut headers = req.headers.clone();
+        let mut headers = legacy::headers(&req.headers)?;
         if let Some(len) = explicit_len {
-            headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+            headers.insert(reqwest::header::CONTENT_LENGTH, len.into());
         }
         let mut rb = inner
             .client
-            .request(req.method.clone(), url)
+            .request(legacy::method(&req.method)?, url)
             .headers(headers);
         if let Some(b) = body {
             rb = rb.body(b);
@@ -447,12 +449,14 @@ impl HttpClient {
         let started = Instant::now();
         let read_timeout = inner.config.read_timeout;
         let sent = match idle::until_idle(rb.send(), read_timeout, &activity).await {
-            Ok(r) => r.map_err(|e| from_reqwest(e, &path)),
+            Ok(r) => r
+                .map_err(|e| from_reqwest(e, &path))
+                .and_then(|r| Ok((legacy::head(&r)?, r))),
             Err(elapsed) => Err(elapsed.into_error("waiting for the response", &path)),
         };
         let elapsed = started.elapsed();
         record.latency = elapsed;
-        let resp = match sent {
+        let (head, resp) = match sent {
             Ok(r) => r,
             Err(err) => {
                 inner.stats.record(&record);
@@ -475,9 +479,9 @@ impl HttpClient {
                 return Err(err);
             }
         };
-        let status = resp.status();
-        let version = match resp.version() {
-            reqwest::Version::HTTP_2 | reqwest::Version::HTTP_3 => HttpVersion::Http2,
+        let status = head.status;
+        let version = match head.version {
+            Version::HTTP_2 | Version::HTTP_3 => HttpVersion::Http2,
             _ => HttpVersion::Http1,
         };
         host.note_http_version(version);
@@ -487,12 +491,12 @@ impl HttpClient {
             record.ok = true;
             let resp = Response::new(
                 resp,
+                head,
                 permit,
                 inner.stats.clone(),
                 path,
                 req.method.clone(),
                 read_timeout,
-                None,
             );
             record.bytes_in = resp.expected_body_len().unwrap_or(0);
             inner.stats.record(&record);
@@ -527,13 +531,12 @@ impl HttpClient {
                 _ => resp,
             });
         }
-        let headers = resp.headers().clone();
         let body = read_error_body(resp, read_timeout).await;
         inner.stats.record(&record);
         let parser = req.parser.as_deref().or(inner.parser.as_deref());
         let err = from_status(
             status,
-            &headers,
+            &head.headers,
             &body,
             &ErrorContext {
                 path: &path,

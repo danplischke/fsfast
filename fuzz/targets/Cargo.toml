@@ -21,6 +21,7 @@ fsfast-azure.workspace = true
 fsfast-gcs.workspace = true
 fsfast-http.workspace = true
 fsfast-http-transport.workspace = true
+fsfast-http-proto.workspace = true
 fsfast-cli = { path = "../../crates/fsfast-cli" }
 fsfast-deflate = { path = "../../crates/fsfast-deflate" }
 fsfast-ssh = { path = "../../crates/fsfast-ssh" }
@@ -34,6 +35,8 @@ serde_json = "1"
 # The oracle of the DEFLATE differential (plan decision D4), with its default
 # backend, miniz_oxide: the one fsfast-deflate's own tests compare with.
 flate2 = "1"
+# The oracle of the HTTP value types: the crate they replace.
+http = "1"
 
 # Not on the workspace lints yet (root Cargo.toml, [workspace.lints]): moving a
 # crate over is a change of its own that fixes what they report.
