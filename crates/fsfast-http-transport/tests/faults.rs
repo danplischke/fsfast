@@ -187,8 +187,10 @@ async fn stalling_server() -> SocketAddr {
     addr
 }
 
-/// A server that reads a whole (Content-Length) request body as it
-/// arrives and answers with its length.
+/// A server that reads a whole request body as it arrives and answers with
+/// the number of octets it read (of a chunked body: with its framing). It
+/// must read to the end: closing a socket with unread data resets the
+/// connection, which the client may see before the reply.
 async fn draining_server() -> SocketAddr {
     throttled_server(None).await
 }
@@ -215,15 +217,22 @@ async fn throttled_server(pace: Option<Duration>) -> SocketAddr {
                     .lines()
                     .find_map(|l| l.strip_prefix("content-length:"))
                     .map_or(0, |v| v.trim().parse().unwrap());
+                let chunked = head.contains("transfer-encoding: chunked");
                 let mut got = 0;
                 let mut buf = vec![0u8; 64 << 10];
-                while got < len {
+                // The last octets read, to find the last chunk.
+                let mut tail: Vec<u8> = Vec::new();
+                while got < len || (chunked && !tail.ends_with(b"\r\n0\r\n\r\n")) {
                     if let Some(p) = pace {
                         tokio::time::sleep(p).await;
                     }
                     match sock.read(&mut buf).await {
                         Ok(0) | Err(_) => return,
-                        Ok(n) => got += n,
+                        Ok(n) => {
+                            got += n;
+                            tail.extend_from_slice(&buf[n.saturating_sub(7)..n]);
+                            tail.drain(..tail.len().saturating_sub(7));
+                        }
                     }
                 }
                 let body = format!("got {got}");
@@ -267,8 +276,10 @@ async fn read_timeout_does_not_cut_off_slow_uploads() {
             .await
             .expect("a slow but active upload succeeds");
         let body = resp.bytes().await.unwrap();
-        if len.is_some() {
-            assert_eq!(&body[..], b"got 12000");
+        match len {
+            Some(_) => assert_eq!(&body[..], b"got 12000"),
+            // The count includes the chunk framing.
+            None => assert_ne!(&body[..], b"got 0", "answered before the upload"),
         }
     }
 
