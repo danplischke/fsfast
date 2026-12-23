@@ -1,5 +1,245 @@
 //! The boundary between the client's policy and the HTTP stack below it.
-//! Above it are only the types of `fsfast-http-proto`; the stack's own types
-//! are named below it.
+//! Above it are only the types of `fsfast-http-proto` (and `url::Url`); the
+//! stack's own types are named below it.
+//!
+//! [`Stack::send`] takes a [`WireRequest`] and returns, in two stages, a
+//! [`WireResponse`]: status, version, headers and a source of `Bytes` chunks.
+//! The stages are apart because the caller treats their failures
+//! differently: a request that cannot be built is returned at once, while a
+//! failed exchange is counted, reported to the tuner and the limiter.
+//!
+//! Which stack a client uses is decided once, when it is built. Both are
+//! named by enums, not trait objects, so the seam costs a request no
+//! allocation and no indirect call.
 
 pub(crate) mod legacy;
+
+use std::ffi::OsString;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use fsfast_core::{Error, ErrorKind, Result};
+use fsfast_engine::stats::Stats;
+use fsfast_http_proto::header::HeaderMap;
+use fsfast_http_proto::{Method, StatusCode, Version};
+use futures::stream::BoxStream;
+use url::Url;
+
+use crate::config::HttpConfig;
+use crate::idle::Activity;
+use crate::request::RequestBody;
+
+/// The variable that selects the stack while there are two
+/// (docs/phases/http-client-plan.md, section 8).
+const ENV_HTTP_CLIENT: &str = "FSFAST_HTTP_CLIENT";
+
+/// What the choice of stack reads from the process environment, as a value,
+/// so that a test passes its own instead of changing the process.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Environment {
+    /// `FSFAST_HTTP_CLIENT`.
+    pub(crate) http_client: Option<OsString>,
+}
+
+impl Environment {
+    /// The process environment: the only place [`ENV_HTTP_CLIENT`] is read.
+    pub(crate) fn from_process() -> Self {
+        Environment {
+            // dst-allow(environment): read once per client; tests pass an Environment instead
+            http_client: std::env::var_os(ENV_HTTP_CLIENT),
+        }
+    }
+}
+
+/// The HTTP stack of one client, with its connection pool.
+pub(crate) enum Stack {
+    /// reqwest.
+    Legacy(legacy::Client),
+}
+
+/// One attempt of a request, as the policy above hands it down.
+pub(crate) struct WireRequest<'a> {
+    pub(crate) method: &'a Method,
+    /// With the client's query parameters.
+    pub(crate) url: Url,
+    pub(crate) headers: &'a HeaderMap,
+    /// A one-shot stream is taken out of it when the request is built.
+    pub(crate) body: &'a RequestBody,
+    /// The request's own total timeout.
+    pub(crate) timeout: Option<Duration>,
+    /// Counts the body bytes sent.
+    pub(crate) stats: &'a Arc<Stats>,
+    /// Marked by the body as the stack takes it (see [`crate::idle`]).
+    pub(crate) activity: &'a Activity,
+}
+
+/// A request that is built and not yet sent.
+pub(crate) enum Pending {
+    Legacy(legacy::Pending),
+}
+
+/// A response: what stands before the body, and the body to be read.
+pub(crate) struct WireResponse {
+    pub(crate) head: Head,
+    pub(crate) body: Body,
+}
+
+/// What stands before the body of a response.
+#[derive(Debug)]
+pub(crate) struct Head {
+    pub(crate) status: StatusCode,
+    pub(crate) version: Version,
+    pub(crate) headers: HeaderMap,
+}
+
+/// The body of a response, read chunk by chunk.
+pub(crate) enum Body {
+    Legacy(legacy::Body),
+}
+
+impl Stack {
+    /// The stack `env` asks for, set up for `cfg`.
+    pub(crate) fn new(cfg: &HttpConfig, env: &Environment) -> Result<Self> {
+        match env.http_client.as_ref().map(|v| v.to_string_lossy()) {
+            None => {}
+            Some(v) if v.is_empty() || v == "reqwest" => {}
+            Some(v) if v == "native" => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!("{ENV_HTTP_CLIENT}=native: the native HTTP client is not built yet"),
+                ));
+            }
+            Some(v) => {
+                return Err(Error::invalid_input(format!(
+                    "{ENV_HTTP_CLIENT} must be `reqwest` or `native`, not {v:?}"
+                )));
+            }
+        }
+        legacy::Client::new(cfg).map(Stack::Legacy)
+    }
+
+    /// The value of [`ENV_HTTP_CLIENT`] that names this stack.
+    #[cfg(test)]
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Stack::Legacy(_) => "reqwest",
+        }
+    }
+
+    /// Build `req`. Nothing is sent yet.
+    pub(crate) fn send(&self, req: WireRequest<'_>) -> Result<Pending> {
+        match self {
+            Stack::Legacy(c) => c.request(req).map(Pending::Legacy),
+        }
+    }
+}
+
+impl Pending {
+    /// Send the request and wait for the response head. `path` is what a
+    /// failure reports.
+    pub(crate) fn response(self, path: &str) -> impl Future<Output = Result<WireResponse>> {
+        match self {
+            Pending::Legacy(p) => p.response(path),
+        }
+    }
+}
+
+impl Body {
+    /// The URL that answered, after redirects.
+    pub(crate) fn url(&self) -> &Url {
+        match self {
+            Body::Legacy(b) => b.url(),
+        }
+    }
+
+    /// The next chunk, `None` at the end. No timeout: the caller sets one.
+    pub(crate) async fn chunk(&mut self, path: &str) -> Result<Option<Bytes>> {
+        match self {
+            Body::Legacy(b) => b.chunk(path).await,
+        }
+    }
+
+    /// The rest of the body as a stream.
+    pub(crate) fn into_stream(self, path: Arc<str>) -> BoxStream<'static, Result<Bytes>> {
+        match self {
+            Body::Legacy(b) => b.into_stream(path),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use fsfast_core::ErrorKind;
+
+    use super::*;
+    use crate::{HttpClient, HttpConfig};
+
+    fn build(value: Option<&str>) -> fsfast_core::Result<HttpClient> {
+        HttpClient::builder(HttpConfig::default())
+            .environment(Environment {
+                http_client: value.map(OsString::from),
+            })
+            .build()
+    }
+
+    // plan: K3
+    // spec: none
+    // docs/phases/http-client-plan.md, section 8, "How the client is chosen":
+    // unset and `reqwest` are today's client. An empty value counts as unset,
+    // as for the autotune variables.
+    #[test]
+    fn k3_unset_and_reqwest_select_todays_client() {
+        for value in [None, Some(""), Some("reqwest")] {
+            assert_eq!(build(value).unwrap().wire_name(), "reqwest", "{value:?}");
+        }
+    }
+
+    // plan: K3
+    // spec: none
+    // Section 8, step 3.3a: selecting `native` is an error "not built", not a
+    // quiet fall back to reqwest.
+    #[test]
+    fn k3_native_is_not_built_yet() {
+        let e = build(Some("native")).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        assert!(e.message().contains("FSFAST_HTTP_CLIENT=native"), "{e}");
+        assert!(e.message().contains("not built"), "{e}");
+    }
+
+    // plan: K3
+    // spec: none
+    // Section 8: "another value is an error when a client is built".
+    #[test]
+    fn k3_another_value_is_an_error() {
+        for value in ["hyper", "Native", "reqwest ", "1"] {
+            let e = build(Some(value)).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{value:?}");
+            assert!(e.message().contains("FSFAST_HTTP_CLIENT"), "{e}");
+            assert!(e.message().contains(value), "{e}");
+        }
+    }
+
+    // plan: K3
+    // spec: none
+    // The process's own variable is what a client built without a snapshot
+    // follows: a run "under native" cannot silently use reqwest. This holds
+    // whatever the variable is set to, and changes nothing in the process.
+    #[test]
+    fn k3_a_client_follows_the_process_variable() {
+        let set = std::env::var_os("FSFAST_HTTP_CLIENT");
+        let built = HttpClient::new(HttpConfig::default());
+        match set.as_deref().map(|v| v.to_str()) {
+            None | Some(Some("" | "reqwest")) => {
+                assert_eq!(built.unwrap().wire_name(), "reqwest");
+            }
+            Some(Some("native")) => {
+                assert_eq!(built.unwrap_err().kind(), ErrorKind::Unsupported);
+            }
+            _ => assert_eq!(built.unwrap_err().kind(), ErrorKind::InvalidInput),
+        }
+    }
+}

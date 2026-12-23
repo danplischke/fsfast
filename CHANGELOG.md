@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- **HTTP: the variable `FSFAST_HTTP_CLIENT`** chooses the HTTP client while
+  fsfast's own is being built: `reqwest` (the default) is the only one that
+  works. `native` fails with "not built yet", and any other value is an
+  error when a client is created.
+
 ### Fixed
 
 - **HTTP: an upload of unknown length could lose its data and be reported

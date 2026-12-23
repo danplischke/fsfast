@@ -216,6 +216,34 @@ jobs:
       # No services here: every service-backed test prints a skip and passes.
       - name: cargo test (production features, without fsfast-sim)
         run: cargo test --workspace --exclude fsfast-sim --locked --no-fail-fast
+      # The two crates of our own HTTP client once more, under it (see the
+      # native-client job).
+      - name: cargo test (HTTP crates, FSFAST_HTTP_CLIENT=native)
+        if: success() || failure()
+        shell: bash
+        run: python scripts/http-native-tests.py fsfast-http-proto fsfast-http-transport
+
+  # While fsfast has two HTTP clients, the suites of the crates that use one
+  # run under both (docs/phases/http-client-plan.md, section 8). This job
+  # selects the native one. The tests it cannot run yet are listed in
+  # scripts/http-native-excluded.txt, and the script fails if a listed test
+  # passes. No services: nothing that needs one can run natively yet.
+  native-client:
+    name: cargo test (native HTTP client)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-client
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: >-
+          python3 scripts/http-native-tests.py
+          fsfast-http-transport fsfast-http fsfast-s3 fsfast-gcs fsfast-azure
 
   services:
     name: integration tests (live services) + Python tests
