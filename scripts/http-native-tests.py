@@ -13,6 +13,7 @@ passes is stale. CI's two jobs that use this say which crates they run
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -29,8 +30,11 @@ def excluded():
         fields = line.split()
         if not fields or fields[0].startswith("#"):
             continue
-        if len(fields) != 3:
-            sys.exit(f"{LIST}:{number}: expected `crate target test`")
+        if len(fields) not in (3, 4):
+            sys.exit(f"{LIST}:{number}: expected `crate target test [program]`")
+        # Without its program the test skips itself, and so passes.
+        if len(fields) == 4 and not shutil.which(fields[3]):
+            continue
         out.setdefault((fields[0], fields[1]), []).append(fields[2])
     for key, names in out.items():
         if "*" in names and len(names) > 1:

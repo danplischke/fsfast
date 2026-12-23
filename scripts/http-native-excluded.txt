@@ -2,7 +2,8 @@
 # (scripts/http-native-tests.py; docs/phases/http-client-plan.md, section 8).
 #
 # One line per test: crate, test target (`lib` for the unit tests), test name,
-# or `*` for every test of the target. The script runs the listed tests too and
+# or `*` for every test of the target; then the program the test needs, if it
+# skips itself without one. The script runs the listed tests too and
 # fails if one of them passes, or if a named test no longer exists (Linux), so
 # the list can only be kept or shrunk by hand; it grows only in a change that
 # says why.
@@ -39,6 +40,7 @@ fsfast-http logging *
 fsfast-http lost_response *
 fsfast-http midpage aligned_on_the_wire
 fsfast-http midpage no_stall_against_model_server
+fsfast-http midpage no_stall_against_nginx nginx
 fsfast-http-transport autotune *
 fsfast-http-transport baseline children::a_socks_url_in_all_proxy
 fsfast-http-transport baseline children::ssl_cert_file_names_trusted_roots
