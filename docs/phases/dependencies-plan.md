@@ -278,7 +278,7 @@ core's traits, so tier 2 migrates them in the same steps.
 | 1.8 | `memchr` | a word-at-a-time byte search and a substring search (`memmem`) in `fsfast-py/src/file.rs` | Medium: `readline` speed; benchmark decides |
 | 1.9 | `arc-swap` | see below | Medium: fork safety, and it is on every call from Python |
 | 1.10 | `regex` | hand-written matchers: fsspec's two link patterns, four S3 ARN patterns | Medium: Unicode whitespace must match what fsspec's patterns accept |
-| 1.11 | `clap` | an argument parser in `fsfast-cli` | Low; help and error texts change |
+| 1.11 | `clap` | an argument parser in `fsfast-cli` | Low; help and error texts change. **Done on 2026-12-22: section 19** |
 | 1.12 | `crc32c` | `fsfast-text`: hardware CRC through `std::arch` with runtime detection, a table fallback, and `combine` | Medium: GCS checksums every byte; one audited `unsafe` module (D9) |
 | 1.13 | `encoding_rs` | **Deferred** (D6, 2026-12-22): kept for now, staged for a later reimplementation | None while it is kept |
 | 1.14 | `flate2` | a gzip **encoder** only (RFC 1952 container, DEFLATE with fixed Huffman codes and matching): its one use is writing `.gz` traces in `fsfast-py/src/record.rs` | Low. A decoder is written only if step 4.2 needs zlib. The crate stays in the lockfile while russh does |
@@ -1035,6 +1035,141 @@ trace-shaped JSON lines with a sync flush every 64 lines, level 6: ours
 
 Behaviour: the gzip header's OS byte is 255 (unknown) on every system;
 flate2 wrote the build system's. Readers do not use it.
+
+## 19. Step 1.11 done: `clap` out of `fsf` (2026-12-22)
+
+`fsfast-cli/src/args.rs` is the parser: a table of commands and options
+(`cli::PROGRAM`), a reader, and the help and error texts made from the same
+table. `cargo tree -p fsfast-cli -e normal` no longer contains `clap`,
+`clap_builder`, `clap_lex`, `anstyle` or `strsim` (537 lines before, 532
+after). `strsim` left the lockfile (441 packages before, 440 after); the
+other four stay in it, because `criterion` (a dev-dependency of
+`fsfast-engine`) uses clap. `forgecheck.deps` loses the lines
+`direct fsfast-cli normal clap@4.6.9` and `package strsim@0.11.1`.
+
+Tests before the change: `fsfast-cli/tests/args.rs` pins what a command
+line means (the parsed structure for valid lines; rejection, exit code and
+stream for the others) and passed against clap first: 27 tests, about 330
+command lines through the library and about 90 through the binary. Among them: options on both sides of the subcommand and of
+positionals, `--`, repeated options, bundled short options, `--name=` with
+an empty value, values that start with `-`, a missing value, arguments
+that are not UTF-8, abbreviations and case. It then passed unchanged
+against our parser. Seven assertions about help inside a bundle and help
+as a value were added afterwards and checked by hand against the clap
+binary, as were 120 further command lines whose exit code and stream are
+equal for both binaries. Three tests are new with the parser: the help of
+every command lists exactly the options the parser accepts (both
+directions, with short form, value name, default and description); a
+default the help states is the default the program uses; errors name the
+argument and point to the command's help.
+
+Rules of the old command line that are now ours on purpose, each pinned:
+an argument that starts with `-` is never the value of the option before
+it (`--start -5` is an error, `--start=-5` reaches the option); a program
+option given on both sides of the subcommand is not added up (`-v ls -vv`
+is 2), except `--opt`, which collects; `--record` twice on one side is an
+error, once on each side is not; after `help` everything is a subcommand
+name, so `help --help` is an error.
+
+What a user notices: texts only (CHANGELOG.md). Help shows positionals in
+upper case and a command's own options first; errors start with
+`fsf: error:`, show a plain usage line and point to `fsf COMMAND --help`;
+hints are worded differently; the program name in these texts no longer
+follows a renamed binary.
+
+Measured (Apple M1 Max, macOS, rustc 1.100.0, release profile with thin
+LTO, `-j 4`, one build each; load average 9 to 18 from other builds):
+
+| | with clap | ours |
+|---|---|---|
+| `fsf`, as built (debug = 1) | 20,027,008 bytes | 19,703,232 bytes |
+| `fsf`, stripped | 15,245,408 bytes | 14,977,456 bytes |
+| Compile units of the release build | 229 | 224 |
+| Compiling the five packages | 4.79 s | none |
+| Compiling the `fsfast-cli` library | 5.75 s | 5.74 s |
+| `fsf --version`, median of 500 alternating runs | 5.34 ms | 5.31 ms |
+| `fsf bench --help`, median of 300 alternating runs | 5.46 ms | 5.37 ms |
+
+The stripped binary is 267,952 bytes (1.8%) smaller. Start-up is equal
+within the noise: creating the process is what takes the time. The
+compile times are from `cargo build --timings` of one build each; a clean
+build of the whole binary was not timed twice.
+
+Why not a small parser crate (`lexopt`, `pico-args`), the strongest real
+alternative to clap here: either would take over the splitting of one
+argument into names and values, which is under a third of the reader's
+310 lines of code (an estimate: no such version was written), and
+neither has help texts, the table that keeps help and parser together,
+or the rules above, which are the rest of the 660 lines of `args.rs`.
+Under D1 a crate outside the kept set needs a reason to stay, and a
+parser crate would be a new direct dependency of a non-test crate for
+that third. D4 would allow clap to stay as a dev-only oracle; it does
+not, because the characterisation tests hold its behaviour as data, and
+a second definition of the command line in clap would have to be kept in
+step by hand.
+
+Not verified: Windows. `std::env::args_os` does the splitting of the
+command line there, as it did under clap, and an argument with an
+unpaired surrogate takes the same path as one that is not UTF-8 on Unix
+(`OsString::into_string` fails, a usage error with exit code 2); that is
+reasoned, not run, and `fsfast-cli` is not among the crates the gate
+checks for Windows. No test constructs such an argument on Windows.
+
+## 20. After the merge: review of the SSH tests, and two decisions (2026-12-22)
+
+**Owner's decision: a default known_hosts file that cannot be reached is
+skipped with a warning.** `crates/fsfast-sftp/src/ssh/known_hosts.rs`
+("Reading the files"). A default location whose path cannot be walked
+(`ENOTDIR`: the home directory or a component is a file, as with
+`HOME=/dev/null`; `EACCES`/`EPERM` on a directory above it, so that
+whether the file exists cannot be found out) is left out; the warning
+names the path and the error, once per path in a process and at debug
+level after that. Still fatal: every file the user names (the
+`known_hosts` option, `UserKnownHostsFile`, `GlobalKnownHostsFile`),
+whatever the error, and a default file that exists and cannot be read
+(`EACCES` on the file, `EISDIR`, an I/O error). The two refusals are told
+apart by asking for the entry (`symlink_metadata`) after the failed read,
+with `std::io::ErrorKind`, not error numbers. Windows reports a path
+through a file as "path not found", which was already a silent skip.
+`Target::known_hosts_files` carries for each file whether it is a default.
+
+Not covered by the decision, and found while testing it: with the home
+directory a file, the default `~/.ssh/config` is read first
+(`ssh/config.rs`, `process_file`) and its `ENOTDIR` fails
+`Target::resolve` before any known_hosts file is opened (run with
+`HOME=/dev/null`: "Not a directory ... '/dev/null/.ssh/config'"). Such a
+process connects only with `ssh_config=False` until the same question is
+decided for the default ssh_config and the default identity files.
+
+**Owner's decision: the RSA minimum of 2,048 bits stays**, for user keys
+and host keys. It is now tested with genuine signatures of a 1,024-bit
+key (which a verifier with a lower minimum accepts), not with garbage.
+
+**The review of the SSH tests and fuzz oracles** (the files section 17
+lists as not read). Each corrected test was run against a deliberately
+wrong implementation and failed there:
+
+- Fuzz oracles that failed on correct behaviour: the channel model after
+  a stored protocol error (keepalive, EOF and the other calls return the
+  stored error), and the login model for a bad message after
+  `USERAUTH_SUCCESS`. Three regressions under `fuzz/regressions/`.
+- Fuzz oracles that could not fail: the transport model now requires
+  every payload of the caller to be sent or held, every ping answered,
+  and a key exchange to complete only with the host key the caller
+  accepted; the key-exchange targets compare against a second, plain
+  implementation of modular exponentiation (`fuzz/targets/src/naive.rs`)
+  instead of the code under test; the seed tests state for each seed what
+  it reaches.
+- Tests that asserted nothing or the wrong thing: padding lengths under
+  the minimum, the reply to `IGNORE`, the disconnect table, the host key
+  failures (each now reaches the check it names), the window arithmetic
+  of the reply pipeline, agent identities of unknown types (a real
+  certificate), the exposure warning, the OpenSSH log line.
+- Spec tags moved to tests that prove the row (RFC 8332 5.1, RFC 9142
+  3.1.3) or removed (RFC 4251 9.1: the randomness of the generator is
+  not ours to test).
+- The live OpenSSH tests skip loudly and fail on Linux CI when `sshd` is
+  missing; they take the user name from the system.
 
 ## 21. Steps 1.1 to 1.3 done: `fsfast-text` (2026-12-22)
 

@@ -24,6 +24,7 @@ pub mod alloc;
 pub mod config;
 pub mod deflate;
 pub mod http;
+mod naive;
 pub mod objstore;
 pub mod sftp;
 pub mod smb;

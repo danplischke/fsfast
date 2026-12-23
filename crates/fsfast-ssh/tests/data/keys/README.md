@@ -38,9 +38,11 @@ adjusted.
 | `<key>.sshsig` | `ssh-keygen -Y sign -n fsfast-test message.txt` | the signature file (OpenSSH PROTOCOL.sshsig) without its armour |
 | `pem_rsa_2048.rsa-sha2-256.sig`, `.rsa-sha2-512.sig` | `openssl dgst -sha256 -sign`, `-sha512` | bare RSASSA-PKCS1-v1_5 signatures of `message.txt` |
 | `pem_rsa_2048.ssh-rsa.sig`, `openssh_rsa_<2048,3072,4096>.ssh-rsa.sig` | `openssl dgst -sha1 -sign` (the OpenSSH keys rewritten as PKCS#1 with `ssh-keygen -p -m PEM` on a copy) | bare RSASSA-PKCS1-v1_5 signatures of `message.txt` with SHA-1: what `ssh-rsa` signs |
+| `openssh_rsa_1024.rsa-sha2-256.sig`, `.rsa-sha2-512.sig` | `openssl dgst -sha256 -sign`, `-sha512` (the key rewritten as PKCS#1 with `ssh-keygen -p -m PEM` on a copy) | genuine bare signatures of `message.txt` by the key below our minimum: the verifier refuses them for the key's size alone (`transport_codec.rs`, `genuine_signatures_of_a_1024_bit_rsa_key_are_refused`) |
 | `<key>.ssh-rsa.sig`, `.rsa-sha2-256.sig`, `.rsa-sha2-512.sig` of the four keys above | `openssl dgst -sha1 -sign`, `-sha256`, `-sha512` (for the OpenSSH files with the file they were copied from) | the same three kinds of bare signature of `message.txt` |
 | `message_leading_zero.txt`, `pem_rsa_2048.ssh-rsa.leading-zero.sig` | a search loop over `openssl dgst -sha1 -sign` | a message whose SHA-1 signature begins with a zero byte, and that signature |
 | `openssl_pkcs8_ed25519.ed25519.sig` | `openssl pkeyutl -sign -rawin` | bare Ed25519 signature of `message.txt` |
+| `openssh_ed25519.cert.blob` | `ssh-keygen -s` (the P-256 key as certificate authority, on copies), then `base64 -d` of the line's second field | the key blob of an `ssh-ed25519-cert-v01@openssh.com` user certificate for `openssh_ed25519`: well formed, and refused because we do not support certificates (`agent_codec.rs`) |
 | `ecparams_<curve>.der` | `openssl ecparam -name <curve> -param_enc explicit -outform DER` | the explicit parameters of the three curves |
 
 ## Values pinned in the source

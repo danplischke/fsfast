@@ -198,9 +198,15 @@ fn a_host_key_the_caller_rejects_ends_the_connection_with_openssh() {
     let mut rest = Vec::new();
     use std::io::Read;
     conn.tcp.read_to_end(&mut rest).unwrap_or(0);
+    // sshd's own line for it: "Received disconnect from <address> port
+    // <port>:9: <our description>", with the reason code in front of the
+    // text we sent.
     let log = sshd.log();
     assert!(
-        log.contains("the server's host key was rejected") || log.contains("disconnect"),
+        log.lines().any(|line| {
+            line.starts_with("Received disconnect from 127.0.0.1 port ")
+                && line.contains(":9: the server's host key was rejected")
+        }),
         "{log}"
     );
 }

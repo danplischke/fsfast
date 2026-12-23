@@ -21,7 +21,6 @@ direct fsfast-chaos normal tokio@1.54.1 registry+https://github.com/rust-lang/cr
 direct fsfast-chaos normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-cli dev tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-cli normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
-direct fsfast-cli normal clap@4.6.9 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-cli normal fastrand@2.5.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-cli normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-cli normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
@@ -553,7 +552,6 @@ package ssh-cipher@0.3.0 registry+https://github.com/rust-lang/crates.io-index
 package ssh-encoding@0.3.0 registry+https://github.com/rust-lang/crates.io-index
 package ssh-key@0.7.0-rc.12 registry+https://github.com/rust-lang/crates.io-index
 package stable_deref_trait@1.2.1 registry+https://github.com/rust-lang/crates.io-index
-package strsim@0.11.1 registry+https://github.com/rust-lang/crates.io-index
 package subtle@2.6.1 registry+https://github.com/rust-lang/crates.io-index
 package syn@2.0.119 registry+https://github.com/rust-lang/crates.io-index
 package syn@3.0.10 registry+https://github.com/rust-lang/crates.io-index

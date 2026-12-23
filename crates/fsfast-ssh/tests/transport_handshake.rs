@@ -51,9 +51,9 @@ fn our_identification_string_is_followed_at_once_by_kexinit() {
     let out = ssh.output();
     let line = b"SSH-2.0-fsfast_1.2.3\r\n";
     assert_eq!(&out[..line.len()], line);
+    // (No comment and no null: the bytes are exactly the line above. What
+    // a software version with such bytes becomes is the next test.)
     assert_eq!(ssh.client_identification(), b"SSH-2.0-fsfast_1.2.3");
-    assert!(!out.contains(&0) || out[line.len()..].contains(&0));
-    assert!(!line.contains(&0));
     let packet = &out[line.len()..];
     let length = u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize;
     assert_eq!(packet.len(), 4 + length, "one packet, no MAC");
@@ -62,7 +62,19 @@ fn our_identification_string_is_followed_at_once_by_kexinit() {
     let padding = packet[4] as usize;
     assert!((4..=11).contains(&padding));
     assert_eq!(packet[5], msg::KEXINIT);
-    assert_eq!(length, 1 + (length - padding - 1) + padding);
+    // packet_length = 1 + payload + padding: what is left between the
+    // padding length and the padding is one whole SSH_MSG_KEXINIT (cookie,
+    // ten name-lists, first_kex_packet_follows, the reserved word) and
+    // nothing else.
+    let payload = &packet[5..4 + length - padding];
+    let mut r = Reader::new(&payload[1..]);
+    r.take(16).unwrap();
+    for _ in 0..10 {
+        r.string().unwrap();
+    }
+    assert_eq!(r.u8().unwrap(), 0);
+    assert_eq!(r.u32().unwrap(), 0);
+    assert!(r.is_empty(), "bytes between the KEXINIT and the padding");
 }
 
 // spec: RFC4253:4.2:5
@@ -354,7 +366,7 @@ fn a_configuration_with_an_unusable_list_is_refused() {
     }
 }
 
-// spec: RFC4253:6.2:6 RFC4253:6.3:5 RFC4253:6.3:6 RFC4253:6.4:12 RFC4253:6.4:13 RFC4253:6.5:4 RFC4253:6.5:5 RFC4253:7.1:22 RFC4253:7.1:23 RFC4253:7.1:25 RFC4253:7.1:31 RFC4253:7.1:33 RFC4253:7.1:36 RFC4253:7.1:39 RFC4344:4:1 RFC6668:2:9 RFC8308:2.2:6 RFC4251:4.3:1 RFC4251:9.3.8:1 RFC9142:3.1.3:14 RFC9142:3.3:1
+// spec: RFC4253:6.2:6 RFC4253:6.3:5 RFC4253:6.3:6 RFC4253:6.4:12 RFC4253:6.4:13 RFC4253:6.5:4 RFC4253:6.5:5 RFC4253:7.1:22 RFC4253:7.1:23 RFC4253:7.1:25 RFC4253:7.1:31 RFC4253:7.1:33 RFC4253:7.1:36 RFC4253:7.1:39 RFC4344:4:1 RFC6668:2:9 RFC8308:2.2:6 RFC4251:4.3:1 RFC4251:9.3.8:1 RFC9142:3.3:1
 // RFC 4253, 7.1: each algorithm is the first on our list that the server
 // has too, whatever the server's order, and each direction is chosen on
 // its own: a different cipher, MAC and compression each way works.
@@ -788,9 +800,26 @@ fn a_rejected_host_key_ends_the_connection() {
 // not verify, a host key of another type than the negotiated algorithm
 // needs, a certificate or unknown key type and a malformed reply all end
 // the key exchange with KEY_EXCHANGE_FAILED before any key is used and
-// before the caller is asked about the key.
+// before the caller is asked about the key: the pipes here do not answer
+// `Event::HostKey` (`accept` is off), so a transport that asked first
+// would wait for the decision instead of failing.
 #[test]
 fn a_bad_signature_or_host_key_fails_the_key_exchange() {
+    let pipe = || {
+        let mut p = pipe();
+        p.accept = false;
+        p
+    };
+    // The control: with an honest reply these pipes are asked, and wait.
+    let mut p = pipe();
+    let init = p.exchange_kexinit().unwrap();
+    let reply = p
+        .server
+        .ecdh_reply(&p.client_kexinit.clone(), &p.server_kexinit.clone(), &init);
+    let events = p.send(&reply).unwrap();
+    assert!(matches!(events[..], [Ev::HostKey(..)]), "{events:?}");
+    assert!(p.client.is_awaiting_host_key_decision());
+
     // One bit of the signature.
     let mut p = pipe();
     p.server.corrupt_signature = true;
@@ -800,13 +829,15 @@ fn a_bad_signature_or_host_key_fails_the_key_exchange() {
     assert!(e.message().contains("signature"), "{e}");
     assert_eq!(disconnect_reason(&mut p), Some(3));
     assert!(p.client.session_id().is_none());
+    assert!(!p.client.is_awaiting_host_key_decision());
 
     // The signature is right, but over another H: the server hashed
     // another identification string than the one it sent.
     let mut p = pipe();
     let init = p.exchange_kexinit().unwrap();
     p.server.identification = b"SSH-2.0-scripted_1.1".to_vec();
-    expect_error(p.finish_kex(&init), TransportErrorKind::KeyExchange);
+    let e = expect_error(p.finish_kex(&init), TransportErrorKind::KeyExchange);
+    assert!(e.message().contains("signature"), "{e}");
 
     // rsa-sha2-512 negotiated, an Ed25519 key presented.
     let mut p = Pipe::new(
@@ -816,27 +847,109 @@ fn a_bad_signature_or_host_key_fails_the_key_exchange() {
             ..ServerLists::default()
         },
     );
+    p.accept = false;
     let init = p.exchange_kexinit().unwrap();
     let e = p.finish_kex(&init).unwrap_err();
     assert_eq!(e.kind(), TransportErrorKind::KeyExchange);
     assert!(e.message().contains("rsa-sha2-512"), "{e}");
 
-    // A key type we do not have (a certificate), and a reply with bytes
-    // after the signature.
-    for tamper in [0usize, 1] {
+    // A key type we do not have: a certificate's and an unknown one. The
+    // server presents the blob and computes H over the same blob, and its
+    // signature on that H is good: the key type is all that is wrong, and
+    // it is what the error names.
+    let own = p.server.host_key.public_key().blob().to_vec();
+    let public = &own[4 + 11..];
+    for name in ["ssh-ed25519-cert-v01@openssh.com", "ssh-Ed25519"] {
         let mut p = pipe();
         let init = p.exchange_kexinit().unwrap();
-        let mut reply =
-            p.server
-                .ecdh_reply(&p.client_kexinit.clone(), &p.server_kexinit.clone(), &init);
-        if tamper == 0 {
-            // string K_S: its first field is the key type; change a letter.
-            reply[1 + 4 + 4] ^= 0x20;
-        } else {
-            reply.push(0);
-        }
-        let e = expect_error(p.send(&reply), TransportErrorKind::KeyExchange);
+        let mut blob = Vec::new();
+        fsfast_ssh::wire::put_string(&mut blob, name.as_bytes()).unwrap();
+        blob.extend_from_slice(public);
+        p.server.presented_host_key = Some(blob);
+        let e = p.finish_kex(&init).unwrap_err();
+        assert_eq!(e.kind(), TransportErrorKind::KeyExchange);
         assert_eq!(e.reason().unwrap().0, 3);
+        assert!(
+            e.message().contains("host key") && e.message().contains(name),
+            "{name}: {e}"
+        );
+        assert!(!p.client.is_awaiting_host_key_decision());
+    }
+
+    // A reply with bytes after the signature.
+    let mut p = pipe();
+    let init = p.exchange_kexinit().unwrap();
+    let mut reply =
+        p.server
+            .ecdh_reply(&p.client_kexinit.clone(), &p.server_kexinit.clone(), &init);
+    reply.push(0);
+    let e = expect_error(p.send(&reply), TransportErrorKind::KeyExchange);
+    assert_eq!(e.reason().unwrap().0, 3);
+    assert!(e.message().contains("bytes after the signature"), "{e}");
+}
+
+// spec: RFC9142:3.1.3:14
+// RFC 9142, 3.1.3: "It is advisable to match the Elliptic Curve Digital
+// Signature Algorithm (ECDSA) and ECDH algorithm to use the same curve".
+// We do not enforce the advice: the key exchange method and the host key
+// algorithm are negotiated each from its own list, so (with an
+// `ecdh-sha2-nistp*` method configured) a server whose
+// ECDSA host key is on another curve than its ECDH method is taken, with
+// either one the larger, as is one where the two match.
+#[test]
+fn the_curves_of_ecdh_and_of_an_ecdsa_host_key_are_negotiated_independently() {
+    use fsfast_ssh::kex::Method;
+    for (method, host_key_algorithm, key_file) in [
+        (
+            Method::EcdhSha2Nistp256,
+            "ecdsa-sha2-nistp384",
+            "openssh_ecdsa_p384",
+        ),
+        (
+            Method::EcdhSha2Nistp521,
+            "ecdsa-sha2-nistp256",
+            "openssh_ecdsa_p256",
+        ),
+        (
+            Method::EcdhSha2Nistp384,
+            "ecdsa-sha2-nistp384",
+            "openssh_ecdsa_p384",
+        ),
+    ] {
+        let what = format!("{} with {host_key_algorithm}", method.name());
+        let mut p = Pipe::new(
+            // The `ecdh-sha2-nistp*` methods are not in our default list.
+            Config {
+                kex: names(&[method.name()]),
+                ..Config::default()
+            },
+            ServerLists {
+                kex: format!("{},kex-strict-s-v00@openssh.com", method.name()),
+                host_key: host_key_algorithm.into(),
+                ..ServerLists::default()
+            },
+        );
+        p.server.method = method;
+        p.server.host_key_algorithm = host_key_algorithm;
+        p.server.host_key = transport_common::test_key(key_file);
+        let events = p.handshake().unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(events.contains(&Ev::KexDone), "{what}: {events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Ev::HostKey(key, algorithm)
+                if key == p.server.host_key.public_key().blob()
+                    && *algorithm == host_key_algorithm)),
+            "{what}: {events:?}"
+        );
+        let n = *p.client.negotiated().unwrap();
+        assert_eq!((n.kex, n.host_key), (method.name(), host_key_algorithm));
+        // The keys both sides derived are the same: a packet arrives.
+        assert_eq!(
+            p.send(&[6, 1, 2, 3]).unwrap(),
+            [Ev::Payload(0, vec![6, 1, 2, 3])],
+            "{what}"
+        );
     }
 }
 
