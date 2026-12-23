@@ -1,0 +1,8 @@
+to origin:
+  "GET /a HTTP/1.1\r\n"
+  "x-request: two\r\n"
+  "accept: text/plain\r\n"
+  "x-default: one\r\n"
+  "user-agent: fsfast/{version}\r\n"
+  "host: 127.0.0.1:{origin}\r\n"
+  "\r\n"

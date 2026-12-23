@@ -72,9 +72,9 @@ next step as a batch replay of the corpus through one Python process.
 ## Oracles
 
 * **No panic**: any panic in the code under test is a crash.
-* **Bounded allocation** (`fuzz/targets/src/alloc.rs`): a counting global
-  allocator records, per thread, the peak of live heap bytes during the
-  call. The budget is `1 MiB + 128 bytes per input byte` (plus twice the
+* **Bounded allocation** (`fuzz/targets/src/alloc.rs`, with the measuring
+  allocator of `fsfast_testkit::alloc`): a global allocator records, per
+  thread, the peak of live heap bytes during the call. The budget is `1 MiB + 128 bytes per input byte` (plus twice the
   size of legitimately produced output, e.g. a successful decompression).
   An over-budget run is repeated once so that one-time lazy initialisation
   (a compiled regex) is not reported. While measuring, a single allocation

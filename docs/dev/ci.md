@@ -120,6 +120,14 @@ The script works on `ubuntu-latest`:
 
 A separate CI variant of the script was not needed.
 
+### The optional group `web`
+
+`scripts/test-services.sh start web` starts HTTP servers and forward proxies that are not ours, for the HTTP client (group L of `docs/phases/http-client-plan.md`): nginx, Caddy, nghttpd, squid and Envoy (an HTTPS proxy that speaks HTTP/2). A bare `start` never starts them, no CI job does yet, and `stop web` removes these containers and their network only. They listen on 127.0.0.1; the ports are at the head of the script.
+
+* `env web` prints `FSFAST_TEST_WEB_*` for the services that are up, and the test CA (`FSFAST_TEST_WEB_CA`), which the first start makes with `openssl`. `*_PROXIED` is the URL under which a server is reached through the proxies: they run in containers, where 127.0.0.1 is not the host.
+* Images are pinned by the digest of their multi-architecture index. To update one, change tag and digest together: `docker buildx imagetools inspect <name>:<tag>`.
+* nghttpd and squid have no image from Docker's official set or their own project, so the script names none and `start web` ends with an error after starting the others. `start web nginx caddy envoy` starts only what is pinned; `FSFAST_NGHTTPD_IMAGE` and `FSFAST_SQUID_IMAGE` (`name@sha256:...`) supply the other two. Their configurations have not been run.
+
 ### What ci-services.sh adds
 
 `.github/scripts/ci-services.sh` wraps the script and adds only what a fresh runner needs:
