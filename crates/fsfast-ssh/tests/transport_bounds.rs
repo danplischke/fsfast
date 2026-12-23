@@ -725,17 +725,34 @@ fn modes_open_to_prefix_truncation_are_named_without_strict_key_exchange() {
         ..with("aes128-gcm@openssh.com", None, false)
     };
     assert!(one.prefix_truncation_exposure().is_some());
-    // A real handshake with a server that does not offer strict key
-    // exchange, and our default algorithms.
-    let p = connected(Config::default(), ServerLists::not_strict());
-    let negotiated = p.client.negotiated().unwrap();
-    assert!(!negotiated.strict_kex);
-    assert_eq!(
-        negotiated.prefix_truncation_exposure().is_some(),
-        negotiated.cipher_client_to_server == chacha
-            || negotiated
-                .mac_client_to_server
-                .is_some_and(|mac| mac.ends_with("-etm@openssh.com")),
-        "{negotiated:?}"
-    );
+    // Real handshakes with a server that does not offer strict key
+    // exchange: what is negotiated is what the server has, and the answer
+    // is the one for that mode.
+    for (cipher, mac, exposed) in [
+        (chacha, "hmac-sha2-256", Some(chacha)),
+        ("aes128-gcm@openssh.com", "hmac-sha2-256", None),
+        ("aes128-ctr", "hmac-sha2-256", None),
+        (
+            "aes128-ctr",
+            "hmac-sha2-256-etm@openssh.com",
+            Some("hmac-sha2-256-etm@openssh.com"),
+        ),
+    ] {
+        let lists = ServerLists {
+            cipher_c2s: cipher.into(),
+            cipher_s2c: cipher.into(),
+            mac_c2s: mac.into(),
+            mac_s2c: mac.into(),
+            ..ServerLists::not_strict()
+        };
+        let p = connected(Config::default(), lists);
+        let negotiated = p.client.negotiated().unwrap();
+        assert!(!negotiated.strict_kex);
+        assert_eq!(negotiated.cipher_client_to_server, cipher);
+        assert_eq!(
+            negotiated.prefix_truncation_exposure(),
+            exposed,
+            "{negotiated:?}"
+        );
+    }
 }
