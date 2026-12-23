@@ -126,6 +126,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "h1_response"
+path = "fuzz_targets/h1_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h1_body"
+path = "fuzz_targets/h1_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ssh_config"
 path = "fuzz_targets/ssh_config.rs"
 test = false

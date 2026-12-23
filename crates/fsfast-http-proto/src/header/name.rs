@@ -78,6 +78,13 @@ impl HeaderName {
         Ok(HeaderName(Repr::Shared(src)))
     }
 
+    /// For the response parser, which has checked that `src` is a token of
+    /// at most `MAX_LEN` octets and has put it into lower case.
+    pub(crate) fn from_checked(src: Bytes) -> Self {
+        debug_assert!(is_token(&src) && !src.iter().any(u8::is_ascii_uppercase));
+        HeaderName(Repr::Shared(src))
+    }
+
     /// The name in lower case.
     #[must_use]
     pub fn as_str(&self) -> &str {

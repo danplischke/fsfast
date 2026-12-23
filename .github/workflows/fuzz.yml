@@ -45,6 +45,8 @@ jobs:
             targets: sftp_packet sftp_frames sftp_roundtrip ssh_config known_hosts sftp_url
           - group: objstore-http
             targets: s3_xml azure_xml gcs_json http_links http_headers
+          - group: http1-parse
+            targets: h1_response h1_body
           - group: http-fields
             targets: http_fields
           - group: config-cli
