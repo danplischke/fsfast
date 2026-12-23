@@ -21,12 +21,8 @@ pub(crate) fn decode(wire: &[u8]) -> Option<(Vec<u8>, usize)> {
         let size = line(wire, &mut at)?;
         let digits: String = size.chars().take_while(char::is_ascii_hexdigit).collect();
         let tail = size[digits.len()..].trim_start_matches([' ', '\t']);
-        if digits.is_empty()
-            || !(tail.is_empty() || tail.starts_with(';'))
-            || tail
-                .chars()
-                .any(|c| c.is_control() && c != '\t' && u32::from(c) < 0x80)
-        {
+        // What follows ";" is not looked into.
+        if digits.is_empty() || !(tail.is_empty() || tail.starts_with(';')) {
             return None;
         }
         let n = usize::try_from(u64::from_str_radix(&digits, 16).ok()?).ok()?;

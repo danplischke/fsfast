@@ -5,8 +5,9 @@
 
 use ::http as theirs;
 use bytes::Bytes;
+use bytes::BytesMut;
 use fsfast_http_proto::h1::{
-    RequestBody, RequestHead, Target, chunked_is_final, content_length, encode_request_head,
+    BodyKind, DecodeError, RequestBody, RequestHead, ResponseParser, Target, encode_request_head,
     has_option,
 };
 use fsfast_http_proto::header::{HeaderMap, HeaderName, HeaderValue};
@@ -84,19 +85,36 @@ fn elements(fields: &HeaderMap, name: &str) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// The list-based fields, read by `has_option` and, for the two that frame a
+/// message, by the response parser: `fields` in an HTTP/1.1 response.
 fn lists(fields: &HeaderMap) {
     let options = elements(fields, "connection");
     assert_eq!(
         has_option(fields, "close"),
         options.iter().any(|e| e.eq_ignore_ascii_case(b"close"))
     );
+    let mut wire = b"HTTP/1.1 200 OK\r\n".to_vec();
+    let mut lines = 0;
+    for (name, value) in fields {
+        if ["connection", "transfer-encoding", "content-length"].contains(&name.as_str()) {
+            lines += 1;
+            for part in [name.as_bytes(), b": ", value.as_bytes(), b"\r\n"] {
+                wire.extend_from_slice(part);
+            }
+        }
+    }
+    wire.extend_from_slice(b"\r\n");
+    if lines > 100 {
+        return;
+    }
+    let got = ResponseParser::new(&Method::GET).parse(&mut BytesMut::from(&wire[..]));
+    let close = options.iter().any(|e| e.eq_ignore_ascii_case(b"close"));
     let coding = fields.contains_key("transfer-encoding").then(|| {
         elements(fields, "transfer-encoding")
             .iter()
             .rfind(|e| !e.is_empty())
             .is_some_and(|e| e.eq_ignore_ascii_case(b"chunked"))
     });
-    assert_eq!(chunked_is_final(fields), coding);
     let lengths: Option<Vec<Option<u64>>> = fields.contains_key("content-length").then(|| {
         elements(fields, "content-length")
             .iter()
@@ -107,12 +125,20 @@ fn lists(fields: &HeaderMap) {
             })
             .collect()
     });
-    let want = match lengths {
-        None => Ok(None),
-        Some(all) if all.iter().all(|n| n.is_some() && *n == all[0]) => Ok(all[0]),
-        Some(_) => Err(()),
+    let want = match (coding, lengths) {
+        (Some(true), length) => Ok((BodyKind::Chunked, !close && length.is_none())),
+        (Some(false), _) => Ok((BodyKind::UntilClose, false)),
+        (None, None) => Ok((BodyKind::UntilClose, false)),
+        (None, Some(all)) => match all[0] {
+            Some(n) if all.iter().all(|m| *m == Some(n)) => Ok((BodyKind::Length(n), !close)),
+            _ => Err(DecodeError::ContentLength),
+        },
     };
-    assert_eq!(content_length(fields).map_err(|_| ()), want);
+    // A head that the values make longer than the limit says nothing.
+    if wire.len() <= 400_000 {
+        let got = got.map(|head| head.map(|h| (h.body, h.persistent)));
+        assert_eq!(got, want.map(Some));
+    }
 }
 
 /// What the encoder writes holds CR LF only as line ends, and reads back as

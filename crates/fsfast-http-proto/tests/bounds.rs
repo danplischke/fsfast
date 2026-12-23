@@ -115,8 +115,9 @@ fn d1_a_head_has_at_most_100_field_lines() {
     );
 }
 
+/// `n` octets of extensions after the ";" of each size line, over all chunks,
+/// the last chunk's included.
 fn extensions(n: usize, chunks: usize) -> Vec<u8> {
-    // `n` octets of extensions over all chunks, the last chunk's included.
     let each = n / chunks;
     let mut wire = Vec::new();
     for i in 0..chunks {
@@ -126,7 +127,7 @@ fn extensions(n: usize, chunks: usize) -> Vec<u8> {
             each
         };
         let size = if i + 1 == chunks { "0" } else { "1" };
-        wire.extend_from_slice(format!("{size};{}\r\n", "e".repeat(len - 1)).as_bytes());
+        wire.extend_from_slice(format!("{size};{}\r\n", "e".repeat(len)).as_bytes());
         if size == "1" {
             wire.extend_from_slice(b"x\r\n");
         }
@@ -137,28 +138,41 @@ fn extensions(n: usize, chunks: usize) -> Vec<u8> {
 
 // plan: D1
 // spec: none
-// Plan 7.8 (hyper's limit): 16,384 octets of chunk extensions per body,
-// however many chunks share them; whitespace before ";" is part of them.
+// Plan 7.8, as today's client (hyper 1.13.1) counts: the octets after the
+// first ";" of a size line, 16,383 per body however many chunks share them.
 #[test]
-fn d1_chunk_extensions_have_at_most_16_kib_per_body() {
-    const MESSAGE: &str = "more than 16384 octets of chunk extensions (limit)";
+fn d1_chunk_extensions_have_at_most_16383_octets_per_body() {
     for chunks in [1, 7] {
         both(
             body,
+            &extensions(16_383, chunks),
             &extensions(16_384, chunks),
-            &extensions(16_385, chunks),
             Limit::ChunkExtensions,
-            MESSAGE,
+            "more than 16383 octets of chunk extensions (limit)",
         );
     }
-    let spaces = |n: usize| format!("0{}\r\n\r\n", " ".repeat(n)).into_bytes();
+    // The ";" is not counted: 9,000 chunks with ";a" have 9,000 octets.
+    let many = format!("{}0\r\n\r\n", "1;a\r\nx\r\n".repeat(9000));
+    assert_eq!(body(many.as_bytes(), 4096), Ok(true));
+}
+
+// plan: D1
+// spec: none
+// The SP and HTAB after a chunk size, before ";" or CR, are not extensions.
+// Today's client skips any number of them; we skip 16,384 on each size line,
+// which holds no memory but must end somewhere.
+#[test]
+fn d1_padding_after_a_chunk_size_has_at_most_16_kib_per_line() {
+    let line = |n: usize| format!("0{}\r\n\r\n", " ".repeat(n)).into_bytes();
     both(
         body,
-        &spaces(16_384),
-        &spaces(16_385),
-        Limit::ChunkExtensions,
-        MESSAGE,
+        &line(16_384),
+        &line(16_385),
+        Limit::ChunkPadding,
+        "more than 16384 octets of padding after a chunk size (limit)",
     );
+    let many = format!("1{}\r\nx\r\n", "\t".repeat(16_000)).repeat(3) + "0\r\n\r\n";
+    assert_eq!(body(many.as_bytes(), 4096), Ok(true));
 }
 
 // plan: D1

@@ -37,37 +37,62 @@ fn pieces(data: &[u8], seed: u16) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// A head, its body and the framing, or the refusal.
-type Body = (Vec<u8>, Result<bool, DecodeError>);
+/// What a body decoder made of a stream: the content, and the octets left
+/// over after the end, `None` if there was no end, or the refusal.
+#[derive(Debug, PartialEq)]
+struct Body {
+    content: Vec<u8>,
+    rest: Result<Option<Vec<u8>>, DecodeError>,
+}
 
 /// Run a body decoder over `buf` as far as it goes; true at the end.
-fn drain(decoder: &mut BodyDecoder, buf: &mut BytesMut, body: &mut Vec<u8>) -> Option<Body> {
+fn drain(
+    decoder: &mut BodyDecoder,
+    buf: &mut BytesMut,
+    content: &mut Vec<u8>,
+) -> Result<bool, DecodeError> {
     loop {
         match decoder.decode(buf) {
-            Ok(Decoded::Data(d)) => body.extend_from_slice(&d),
-            Ok(Decoded::More) => return None,
-            Ok(Decoded::End) => return Some((std::mem::take(body), Ok(true))),
+            Ok(Decoded::Data(d)) => content.extend_from_slice(&d),
+            Ok(Decoded::More) => return Ok(false),
+            Ok(Decoded::End) => return Ok(true),
             Err(e) => {
                 assert_eq!(decoder.decode(buf), Err(e), "an error is final");
-                assert_eq!(decoder.eof(true), Err(e), "an error is final");
-                return Some((std::mem::take(body), Err(e)));
+                return Err(e);
             }
         }
     }
 }
 
-/// Decode a body that arrives in `pieces`.
-fn body<'a>(kind: BodyKind, pieces: impl Iterator<Item = &'a [u8]>) -> Body {
+/// Decode a body that arrives in `pieces`. Without an end, the connection is
+/// then closed cleanly or not, which must settle it.
+fn body<'a>(kind: BodyKind, mut pieces: impl Iterator<Item = &'a [u8]>) -> Body {
     let mut decoder = BodyDecoder::new(kind);
     let mut buf = BytesMut::new();
-    let mut body = Vec::new();
-    for piece in pieces.chain([&[][..]]) {
-        buf.extend_from_slice(piece);
-        if let Some(done) = drain(&mut decoder, &mut buf, &mut body) {
-            return done;
+    let mut content = Vec::new();
+    let mut fed = 0;
+    let rest = loop {
+        match drain(&mut decoder, &mut buf, &mut content) {
+            Err(e) => break Err(e),
+            Ok(true) => {
+                let mut rest = buf.to_vec();
+                for piece in pieces {
+                    rest.extend_from_slice(piece);
+                }
+                break Ok(Some(rest));
+            }
+            Ok(false) => {}
         }
-    }
-    (body, Ok(false))
+        let Some(piece) = pieces.next() else {
+            decoder.eof(fed % 2 == 0);
+            let end = drain(&mut decoder, &mut buf, &mut content);
+            assert_ne!(end, Ok(false), "no more octets will come");
+            break Ok(None);
+        };
+        fed += piece.len();
+        buf.extend_from_slice(piece);
+    };
+    Body { content, rest }
 }
 
 type Head = Result<Option<(ResponseHead, usize)>, DecodeError>;
@@ -167,9 +192,15 @@ fn against_httparse(wire: &[u8], ours: &Head) {
         (Ok(Some((ours, taken))), Ok(httparse::Status::Complete(n))) => {
             assert_eq!((*taken, Some(ours.status.as_u16())), (n, theirs.code));
             let mut a = fields(ours);
+            // We drop the Content-Length that Transfer-Encoding overrides.
+            let coded = theirs
+                .headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("transfer-encoding"));
             let mut b: Vec<_> = theirs
                 .headers
                 .iter()
+                .filter(|h| !(coded && h.name.eq_ignore_ascii_case("content-length")))
                 .map(|h| (h.name.to_ascii_lowercase(), h.value.to_vec()))
                 .collect();
             a.sort();
@@ -194,7 +225,13 @@ fn against_httparse(wire: &[u8], ours: &Head) {
                 .any(|w| w[0] == b'\n' && (w[1] == b' ' || w[1] == b'\t')),
             "they alone refuse: {e}"
         ),
-        _ => {}
+        // Neither may see a whole head where the other waits for more. The
+        // interim responses, which we read past, have returned above.
+        (Ok(Some(_)), Ok(httparse::Status::Partial)) => panic!("we end the head early"),
+        (Ok(None), Ok(httparse::Status::Complete(_))) => panic!("we miss the end of the head"),
+        // Both refuse, both wait, or one refuses what is not yet complete.
+        (Err(_), Err(_) | Ok(httparse::Status::Partial)) => {}
+        (Ok(None), Ok(httparse::Status::Partial) | Err(_)) => {}
     }
 }
 
@@ -216,7 +253,7 @@ pub fn h1_response(data: &[u8]) {
             let rest = &wire[*taken..];
             let at_once = body(h.body, std::iter::once(rest));
             assert_eq!(at_once, body(h.body, pieces(rest, seed)));
-            assert!(at_once.0.len() <= rest.len());
+            assert!(at_once.content.len() <= rest.len());
         }
         0
     });
@@ -225,12 +262,17 @@ pub fn h1_response(data: &[u8]) {
 /// The reference decoder on the same chunked octets.
 fn against_reference(wire: &[u8], ours: &Body) {
     let theirs = reference::decode(wire);
-    match &ours.1 {
-        Ok(true) => {
-            let (content, _) = theirs.expect("we alone accept a chunked body");
-            assert_eq!(ours.0, content);
+    match &ours.rest {
+        Ok(Some(rest)) => {
+            let (content, taken) = theirs.expect("we alone accept a chunked body");
+            assert_eq!(ours.content, content);
+            assert_eq!(
+                rest[..],
+                wire[taken..],
+                "octets taken past the end, or left"
+            );
         }
-        Ok(false) => assert_eq!(theirs, None, "we wait for more of a whole body"),
+        Ok(None) => assert_eq!(theirs, None, "we wait for more of a whole body"),
         // It knows no limits and no field syntax.
         Err(e) => assert!(
             theirs.is_none()
@@ -262,15 +304,18 @@ pub fn h1_body(data: &[u8]) {
         };
         let whole = body(kind, std::iter::once(wire));
         assert_eq!(whole, body(kind, pieces(wire, u16::from_be_bytes([a, b]))));
-        assert!(whole.0.len() <= wire.len(), "more content than octets");
+        assert!(
+            whole.content.len() <= wire.len(),
+            "more content than octets"
+        );
         match kind {
             BodyKind::Chunked => against_reference(wire, &whole),
             BodyKind::Length(n) => {
                 let n = usize::try_from(n).unwrap_or(usize::MAX);
-                assert_eq!(whole.0, wire[..n.min(wire.len())]);
-                assert_eq!(whole.1, Ok(wire.len() >= n));
+                assert_eq!(whole.content, wire[..n.min(wire.len())]);
+                assert_eq!(whole.rest, Ok(wire.get(n..).map(<[u8]>::to_vec)));
             }
-            _ => assert_eq!((&whole.0[..], whole.1), (wire, Ok(false))),
+            _ => assert_eq!((&whole.content[..], whole.rest), (wire, Ok(None))),
         }
         0
     });

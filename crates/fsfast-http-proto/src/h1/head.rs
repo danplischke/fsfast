@@ -4,7 +4,9 @@ use std::ops::Range;
 
 use bytes::BytesMut;
 
-use super::fields::{chunked_is_final, content_length, field_line, has_option, trim_ows};
+use super::fields::{
+    TRANSFER_ENCODING, chunked_is_final, content_length, field_line, has_option, trim_ows,
+};
 use super::limits::{MAX_FIELD_LINES, MAX_HEAD, MAX_INTERIM};
 use super::{DecodeError, Limit};
 use crate::header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue};
@@ -33,7 +35,9 @@ pub struct ResponseHead {
     pub version: Version,
     /// The status code.
     pub status: StatusCode,
-    /// The fields as received; their values share the read buffer.
+    /// The fields as received, their values sharing the read buffer. A
+    /// `Content-Length` next to a `Transfer-Encoding`, which overrides it,
+    /// is left out.
     pub headers: HeaderMap,
     /// How the body that follows is delimited.
     pub body: BodyKind,
@@ -74,6 +78,9 @@ pub struct ResponseParser {
     close: bool,
     done: bool,
     failed: Option<DecodeError>,
+    /// Octets that were searched for a line end, all calls together.
+    #[cfg(test)]
+    searched: usize,
 }
 
 impl ResponseParser {
@@ -91,6 +98,8 @@ impl ResponseParser {
             close: false,
             done: false,
             failed: None,
+            #[cfg(test)]
+            searched: 0,
         }
     }
 
@@ -98,19 +107,24 @@ impl ResponseParser {
     /// Between calls the caller only appends to it.
     ///
     /// `Ok(None)` means the head is not complete. With the head, its octets
-    /// (and those of interim responses before it) are taken from `buf`.
+    /// (and those of interim responses before it) are taken from `buf`, and
+    /// the parser is done: asked again it says
+    /// [`DecodeError::HeadAlreadyRead`].
     pub fn parse(&mut self, buf: &mut BytesMut) -> Result<Option<ResponseHead>, DecodeError> {
         if let Some(e) = self.failed {
             return Err(e);
         }
         if self.done {
-            return Ok(None);
+            return Err(DecodeError::HeadAlreadyRead);
         }
         self.lines(buf).inspect_err(|e| self.failed = Some(*e))
     }
 
     /// The connection ended before the head was complete.
     pub fn eof(&mut self) -> DecodeError {
+        if self.done {
+            return DecodeError::HeadAlreadyRead;
+        }
         *self.failed.get_or_insert(DecodeError::Incomplete)
     }
 
@@ -120,7 +134,12 @@ impl ResponseParser {
                 check_start(buf.get(self.line_start..buf.len().min(MAX_HEAD)))?;
             }
             let unscanned = buf.get(self.scanned..).unwrap_or_default();
-            let Some(lf) = find_lf(unscanned) else {
+            let found = find_lf(unscanned);
+            #[cfg(test)]
+            {
+                self.searched += found.map_or(unscanned.len(), |lf| lf + 1);
+            }
+            let Some(lf) = found else {
                 self.scanned = buf.len();
                 if buf.len() > MAX_HEAD {
                     return Err(DecodeError::Limit(Limit::HeadSize));
@@ -237,6 +256,11 @@ impl ResponseParser {
         let keeps =
             !self.close && (version == Version::HTTP_11 || has_option(&headers, "keep-alive"));
         let (body, persistent) = self.framing(version, status, &headers, keeps)?;
+        // Transfer-Encoding overrides Content-Length, and as today's client
+        // we do not pass on the field that was overridden.
+        if headers.contains_key(TRANSFER_ENCODING) {
+            headers.remove(CONTENT_LENGTH);
+        }
         self.done = true;
         Ok(Some(ResponseHead {
             version,
@@ -340,4 +364,30 @@ fn status_line(line: &[u8]) -> Result<(Version, StatusCode), DecodeError> {
         return Err(DecodeError::StatusLine);
     }
     Ok((version, status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // plan: C5
+    // spec: none
+    // A head that arrives octet by octet is searched for line ends once: a
+    // count, not a time.
+    #[test]
+    fn every_octet_of_a_head_is_searched_once() {
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\nx: {}\r\ny: 1\r\n 2\r\n\r\n",
+            "v".repeat(5000)
+        );
+        let mut parser = ResponseParser::new(&Method::GET);
+        let mut buf = BytesMut::new();
+        let mut done = false;
+        for octet in wire.bytes() {
+            buf.extend_from_slice(&[octet]);
+            done |= matches!(parser.parse(&mut buf), Ok(Some(_)));
+        }
+        assert!(done);
+        assert_eq!(parser.searched, wire.len());
+    }
 }

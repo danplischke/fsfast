@@ -153,7 +153,10 @@ pub fn encode_request_head(head: &RequestHead<'_>, out: &mut Vec<u8>) -> Result<
     let target = target_text(head.method, head.target).ok_or(EncodeError::Target)?;
     let mut hosts = head.headers.get_all(HOST).iter();
     let host = match (hosts.next(), hosts.next()) {
-        (Some(value), None) => value.as_bytes(),
+        (Some(value), None) => match value.to_str() {
+            Ok(host) if is_authority_host(host) => host.as_bytes(),
+            _ => return Err(EncodeError::Host),
+        },
         (None, _) if is_authority_host(head.host) => head.host.as_bytes(),
         _ => return Err(EncodeError::Host),
     };

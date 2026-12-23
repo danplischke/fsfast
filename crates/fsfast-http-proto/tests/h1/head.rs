@@ -88,7 +88,7 @@ fn c3_a_version_is_two_digits_and_a_period() {
 }
 
 // plan: C3
-// spec: RFC9110:2.5:2
+// spec: none
 // RFC 9110, 6.2 says to process a higher minor version as the highest one
 // known. Today's client refuses it (tests/baseline/interpretation.rs), and
 // decision O16 line 5 keeps that: a deviation.
@@ -168,7 +168,7 @@ fn head_of(fields: &str) -> super::Outcome {
 }
 
 // plan: C4
-// spec: RFC9112:5:1 RFC9112:5:2 RFC9112:5.1:6 RFC9112:5.1:1 RFC9110:5.5:5 RFC9110:5.6.3:10 RFC9110:5.5:2 RFC9110:5.5:6
+// spec: RFC9112:5:1 RFC9112:5:2 RFC9112:5.1:6 RFC9110:5.5:5 RFC9110:5.6.3:10 RFC9110:5.5:2 RFC9110:5.5:6
 // RFC 9112, 5: field-line = field-name ":" OWS field-value OWS. The value
 // does not include the whitespace around it; OWS is SP and HTAB.
 #[test]
@@ -267,7 +267,7 @@ fn c4_white_space_before_the_colon_is_refused() {
 }
 
 // plan: C4
-// spec: RFC9112:5:2 RFC9110:2.1:2 RFC9112:1.2:2 RFC9110:5.5:10
+// spec: RFC9112:5:2 RFC9110:2.1:2 RFC9112:1.2:2 RFC9110:5.5:10 RFC9110:5.5:9
 // A line without a colon, without a name, or with another octet in the name
 // or a control octet in the value. All 256 octets in each place.
 #[test]
@@ -313,7 +313,7 @@ fn c4_white_space_before_the_first_field_is_refused() {
 }
 
 // plan: C4
-// spec: RFC9112:5.2:1 RFC9112:5.2:5 RFC9112:1.2:1
+// spec: RFC9112:5.2:1 RFC9112:5.2:5
 // RFC 9112, 5.2: obs-fold = OWS CRLF RWS, which a user agent replaces by SP
 // before it interprets the value.
 #[test]
@@ -398,6 +398,8 @@ fn c4_the_head_agrees_with_httparse() {
         }
         wire.extend_from_slice(b"\r\n");
         both += usize::from(same_as_httparse(&wire));
+        // The same head cut off.
+        same_as_httparse(&wire[..next(wire.len())]);
     }
     assert!(both > 10_000, "too few accepted heads: {both}");
 }
@@ -418,9 +420,15 @@ fn same_as_httparse(wire: &[u8]) -> bool {
                 .iter()
                 .map(|(n, v)| (n.to_string(), v.as_bytes().to_vec()))
                 .collect();
+            // We drop the Content-Length that Transfer-Encoding overrides.
+            let coded = theirs
+                .headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("transfer-encoding"));
             let mut b: Vec<(String, Vec<u8>)> = theirs
                 .headers
                 .iter()
+                .filter(|h| !(coded && h.name.eq_ignore_ascii_case("content-length")))
                 .map(|h| (h.name.to_ascii_lowercase(), h.value.to_vec()))
                 .collect();
             a.sort();
@@ -444,7 +452,19 @@ fn same_as_httparse(wire: &[u8]) -> bool {
             assert!(folded, "they alone refuse {}: {e}", show(wire));
             false
         }
-        _ => false,
+        // Neither may see a whole head where the other waits for more.
+        (Ok(Some(_)), Ok(httparse::Status::Partial)) => {
+            panic!("we end the head early: {}", show(wire))
+        }
+        (Ok(None), Ok(httparse::Status::Complete(_))) => {
+            // We read past an interim response and wait for the next one.
+            let interim = theirs.code.is_some_and(|c| c != 101 && c < 200);
+            assert!(interim, "we miss the end of the head: {}", show(wire));
+            false
+        }
+        // Both refuse, both wait, or one refuses what is not yet complete.
+        (Err(_), Err(_) | Ok(httparse::Status::Partial))
+        | (Ok(None), Err(_) | Ok(httparse::Status::Partial)) => false,
     }
 }
 
@@ -487,11 +507,11 @@ fn c5_octets_are_not_decoded_as_text() {
 
 // plan: C5
 // spec: none
-// Plan 7.5: the head is split off the read buffer, its values are not copied,
-// and a long head that arrives octet by octet is not scanned again each time
-// (quadratic would be minutes here).
+// Plan 7.5: the head is split off the read buffer and its values are not
+// copied, also when a long head arrives octet by octet. That it is searched
+// once is checked by count in the crate's own test (h1/head.rs).
 #[test]
-fn c5_values_share_the_read_buffer_and_a_slow_head_is_scanned_once() {
+fn c5_values_share_the_read_buffer() {
     let value = "v".repeat(limits::MAX_HEAD - 100);
     let wire = format!("HTTP/1.1 200 OK\r\nx: {value}\r\n\r\nrest");
     let octets: Vec<&[u8]> = wire.as_bytes().chunks(1).collect();
@@ -539,16 +559,17 @@ fn c11_interim_responses_are_skipped() {
 // plan: C11
 // plan: D1
 // spec: none
-// Plan 7.8: 16 interim responses, and the seventeenth is one too many.
+// Plan 7.8: 1,000 interim responses, which today's client is recorded to
+// skip (O16 line 11), and one more is too many.
 #[test]
-fn c11_at_most_16_interim_responses() {
-    assert_eq!(limits::MAX_INTERIM, 16);
-    let out = get(format!("{}{OK}", interim(16)).as_bytes());
+fn c11_at_most_1000_interim_responses() {
+    assert_eq!(limits::MAX_INTERIM, 1000);
+    let out = get(format!("{}{OK}", interim(1000)).as_bytes());
     assert_eq!(out.status(), 200);
-    let e = get(format!("{}{OK}", interim(17)).as_bytes()).refused();
+    let e = get(format!("{}{OK}", interim(1001)).as_bytes()).refused();
     assert_eq!(
         e.to_string(),
-        "more than 16 interim (1xx) responses (limit)"
+        "more than 1000 interim (1xx) responses (limit)"
     );
 }
 
@@ -622,7 +643,7 @@ fn c13_426_is_an_ordinary_response() {
 }
 
 // plan: C3
-// spec: RFC9112:9.6:1 RFC9110:7.6.1:1 RFC9110:7.6.1:2 RFC9110:5.6.1.2:1 RFC9110:5.6.1.2:3 RFC9110:5.6.1.2:4 RFC9110:5.6.1.2:5 RFC9110:5.6.1.2:6
+// spec: RFC9112:9.6:1 RFC9110:7.6.1:1 RFC9110:7.6.1:2 RFC9110:5.6.1.2:1 RFC9110:5.6.1.2:3 RFC9110:5.6.1.2:4 RFC9110:5.6.1.2:6
 // RFC 9112, 9.6: "close" among the comma-separated options of any Connection
 // line, in any case.
 #[test]
@@ -688,6 +709,12 @@ fn c5_a_parser_reads_one_response() {
     assert!(parser.parse(&mut buf).unwrap().is_some());
     buf.clear();
     buf.extend_from_slice(OK.as_bytes());
-    assert!(parser.parse(&mut buf).unwrap().is_none());
+    for _ in 0..2 {
+        assert_eq!(
+            parser.parse(&mut buf).err(),
+            Some(DecodeError::HeadAlreadyRead)
+        );
+    }
+    assert_eq!(parser.eof(), DecodeError::HeadAlreadyRead);
     assert_eq!(buf, OK.as_bytes());
 }

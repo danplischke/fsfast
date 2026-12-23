@@ -3,9 +3,11 @@
 use bytes::{Buf, Bytes, BytesMut};
 
 use super::fields::{field_line, trim_ows};
-use super::limits::{MAX_CHUNK_EXTENSIONS, MAX_CHUNK_SIZE_DIGITS, MAX_TRAILER_LINES, MAX_TRAILERS};
+use super::limits::{
+    MAX_CHUNK_EXTENSIONS, MAX_CHUNK_PADDING, MAX_CHUNK_SIZE_DIGITS, MAX_TRAILER_LINES, MAX_TRAILERS,
+};
 use super::{BodyKind, DecodeError, Limit};
-use crate::validate::{is_field_octet, is_field_value};
+use crate::validate::is_field_value;
 
 /// What [`BodyDecoder::decode`] found.
 #[derive(Debug, PartialEq, Eq)]
@@ -51,11 +53,18 @@ pub struct BodyDecoder {
     state: State,
     /// Octets of chunk extensions so far.
     extensions: usize,
+    /// Octets of padding on the size line that is being read.
+    padding: usize,
+    /// The connection ended, cleanly or not.
+    ended: Option<bool>,
     /// Octets of complete trailer lines, and their number.
     trailers: usize,
     trailer_lines: usize,
     /// Octets of the incomplete trailer line already searched for its end.
     scanned: usize,
+    /// Octets that were searched for a trailer line end, all calls together.
+    #[cfg(test)]
+    searched: usize,
 }
 
 impl BodyDecoder {
@@ -71,9 +80,13 @@ impl BodyDecoder {
         BodyDecoder {
             state,
             extensions: 0,
+            padding: 0,
+            ended: None,
             trailers: 0,
             trailer_lines: 0,
             scanned: 0,
+            #[cfg(test)]
+            searched: 0,
         }
     }
 
@@ -85,27 +98,33 @@ impl BodyDecoder {
 
     /// Take the next content out of `buf`, which holds what arrived and is
     /// not taken yet. Between calls the caller only appends to it.
+    ///
+    /// After [`BodyDecoder::eof`] this is never [`Decoded::More`]: once the
+    /// content in `buf` is taken it is the end, or
+    /// [`DecodeError::Incomplete`].
     pub fn decode(&mut self, buf: &mut BytesMut) -> Result<Decoded, DecodeError> {
-        self.step(buf)
-            .inspect_err(|e| self.state = State::Failed(*e))
+        let result = match (self.step(buf), self.ended) {
+            (Ok(Decoded::More), Some(clean)) => {
+                // Only an until-close body is completed by the close.
+                if clean && matches!(self.state, State::UntilClose) {
+                    self.state = State::End;
+                    Ok(Decoded::End)
+                } else {
+                    Err(DecodeError::Incomplete)
+                }
+            }
+            (result, _) => result,
+        };
+        result.inspect_err(|e| self.state = State::Failed(*e))
     }
 
-    /// The connection ended: `clean` for a FIN over plain TCP and for
-    /// `close_notify` over TLS, not for a reset or a TLS end without it
-    /// (RFC 9112, 9.8). Only an until-close body is completed by that.
-    pub fn eof(&mut self, clean: bool) -> Result<(), DecodeError> {
-        match self.state {
-            State::End => Ok(()),
-            State::UntilClose if clean => {
-                self.state = State::End;
-                Ok(())
-            }
-            State::Failed(e) => Err(e),
-            _ => {
-                self.state = State::Failed(DecodeError::Incomplete);
-                Err(DecodeError::Incomplete)
-            }
-        }
+    /// Note that the connection ended: `clean` for a FIN over plain TCP and
+    /// for `close_notify` over TLS, not for a reset or a TLS end without it
+    /// (RFC 9112, 9.8). Nothing is decided here, so that no octet still in
+    /// the buffer is lost: [`BodyDecoder::decode`] says what became of the
+    /// body once it has given out what is there.
+    pub fn eof(&mut self, clean: bool) {
+        self.ended.get_or_insert(clean);
     }
 
     fn step(&mut self, buf: &mut BytesMut) -> Result<Decoded, DecodeError> {
@@ -178,30 +197,47 @@ impl BodyDecoder {
         })
     }
 
-    /// Extensions are not looked into (RFC 9112, 7.1.1), only that nothing in
-    /// them can end the line but CRLF.
+    /// What follows the digits of a chunk size. Extensions are not looked
+    /// into (RFC 9112, 7.1.1): as today's client, any octet but LF is taken
+    /// in them, and CR ends the line. Before the ";" only SP and HTAB stand.
     fn after_size(&mut self, size: u64, in_extension: bool, b: u8) -> Result<State, DecodeError> {
-        let in_extension = match b {
-            b'\r' => return Ok(State::SizeLf { size }),
+        match b {
+            b'\r' => {
+                self.padding = 0;
+                return Ok(State::SizeLf { size });
+            }
             b'\n' => return Err(DecodeError::ChunkFraming),
-            b';' => true,
-            b' ' | b'\t' => in_extension,
-            _ if !in_extension => return Err(DecodeError::ChunkSize),
-            _ if is_field_octet(b) => true,
-            _ => return Err(DecodeError::ChunkFraming),
-        };
-        if self.extensions == MAX_CHUNK_EXTENSIONS {
-            return Err(DecodeError::Limit(Limit::ChunkExtensions));
+            _ if in_extension => {
+                if self.extensions == MAX_CHUNK_EXTENSIONS {
+                    return Err(DecodeError::Limit(Limit::ChunkExtensions));
+                }
+                self.extensions += 1;
+            }
+            b';' => {}
+            b' ' | b'\t' => {
+                if self.padding == MAX_CHUNK_PADDING {
+                    return Err(DecodeError::Limit(Limit::ChunkPadding));
+                }
+                self.padding += 1;
+            }
+            _ => return Err(DecodeError::ChunkSize),
         }
-        self.extensions += 1;
-        Ok(State::Extension { size, in_extension })
+        Ok(State::Extension {
+            size,
+            in_extension: in_extension || b == b';',
+        })
     }
 
     /// The trailer fields are checked line by line and dropped.
     fn trailer_section(&mut self, buf: &mut BytesMut) -> Result<Decoded, DecodeError> {
         loop {
             let unscanned = buf.get(self.scanned..).unwrap_or_default();
-            let Some(lf) = unscanned.iter().position(|b| *b == b'\n') else {
+            let found = unscanned.iter().position(|b| *b == b'\n');
+            #[cfg(test)]
+            {
+                self.searched += found.map_or(unscanned.len(), |lf| lf + 1);
+            }
+            let Some(lf) = found else {
                 self.scanned = buf.len();
                 if self.trailers + buf.len() > MAX_TRAILERS {
                     return Err(DecodeError::Limit(Limit::TrailerSize));
@@ -243,5 +279,27 @@ impl BodyDecoder {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // plan: C8
+    // spec: none
+    // A trailer section that arrives octet by octet is searched for line
+    // ends once.
+    #[test]
+    fn every_octet_of_a_trailer_section_is_searched_once() {
+        let trailers = format!("x: {}\r\ny: 1\r\n\r\n", "v".repeat(5000));
+        let mut decoder = BodyDecoder::new(BodyKind::Chunked);
+        let mut buf = BytesMut::from(&b"0\r\n"[..]);
+        for octet in trailers.bytes() {
+            assert_eq!(decoder.decode(&mut buf), Ok(Decoded::More));
+            buf.extend_from_slice(&[octet]);
+        }
+        assert_eq!(decoder.decode(&mut buf), Ok(Decoded::End));
+        assert_eq!(decoder.searched, trailers.len());
     }
 }

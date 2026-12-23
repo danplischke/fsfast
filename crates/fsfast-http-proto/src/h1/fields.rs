@@ -4,7 +4,7 @@ use super::DecodeError;
 use crate::header::{CONNECTION, CONTENT_LENGTH, HeaderMap, HeaderName};
 use crate::validate::{is_field_value, is_token};
 
-const TRANSFER_ENCODING: HeaderName = HeaderName::from_static("transfer-encoding");
+pub(super) const TRANSFER_ENCODING: HeaderName = HeaderName::from_static("transfer-encoding");
 
 /// `s` without SP and HTAB at its ends (`OWS`, RFC 9110, 5.6.3).
 pub(super) fn trim_ows(mut s: &[u8]) -> &[u8] {
@@ -63,7 +63,7 @@ pub fn has_option(headers: &HeaderMap, option: &str) -> bool {
 /// Whether there is a `Transfer-Encoding` field, and if there is, whether
 /// `chunked`, without parameters, is its final coding.
 #[must_use]
-pub fn chunked_is_final(headers: &HeaderMap) -> Option<bool> {
+pub(super) fn chunked_is_final(headers: &HeaderMap) -> Option<bool> {
     headers.get(TRANSFER_ENCODING)?;
     let last = elements(headers, &TRANSFER_ENCODING).last();
     Some(last.is_some_and(|c| c.eq_ignore_ascii_case(b"chunked")))
@@ -71,7 +71,7 @@ pub fn chunked_is_final(headers: &HeaderMap) -> Option<bool> {
 
 /// The length the `Content-Length` lines state, if there are any. A list of
 /// equal numbers is that number; anything else is an error (RFC 9112, 6.3).
-pub fn content_length(headers: &HeaderMap) -> Result<Option<u64>, DecodeError> {
+pub(super) fn content_length(headers: &HeaderMap) -> Result<Option<u64>, DecodeError> {
     let mut length = None;
     for line in headers.get_all(CONTENT_LENGTH).iter() {
         for element in line.as_bytes().split(|b| *b == b',') {

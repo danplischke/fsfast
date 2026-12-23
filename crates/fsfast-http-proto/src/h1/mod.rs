@@ -22,7 +22,7 @@ pub use encode::{
     CHUNK_END, ChunkHead, ChunkedEncoder, EncodeError, RequestBody, RequestHead, Target,
     encode_request_head,
 };
-pub use fields::{chunked_is_final, content_length, has_option};
+pub use fields::has_option;
 pub use head::{BodyKind, ResponseHead, ResponseParser};
 
 /// What a server may send at most (plan, 7.8). The values are those of
@@ -32,12 +32,17 @@ pub mod limits {
     pub const MAX_HEAD: usize = 417_792;
     /// Field lines of a response head; continuation lines do not count.
     pub const MAX_FIELD_LINES: usize = 100;
-    /// Interim (1xx) responses before the final one.
-    pub const MAX_INTERIM: usize = 16;
+    /// Interim (1xx) responses before the final one: what today's client is
+    /// recorded to skip (plan 7.8, O16 line 11).
+    pub const MAX_INTERIM: usize = 1000;
     /// Hex digits of a chunk size: what a `u64` holds.
     pub const MAX_CHUNK_SIZE_DIGITS: u8 = 16;
-    /// Octets of chunk extensions, and the whitespace before them, per body.
-    pub const MAX_CHUNK_EXTENSIONS: usize = 16 * 1024;
+    /// Octets of chunk extensions per body: those after the first ";" of a
+    /// chunk size line, up to its CR, as today's client counts them.
+    pub const MAX_CHUNK_EXTENSIONS: usize = 16 * 1024 - 1;
+    /// SP and HTAB between a chunk size and ";" or CR, per size line. They
+    /// are not kept; the limit only ends a line that does not.
+    pub const MAX_CHUNK_PADDING: usize = 16 * 1024;
     /// Octets of a trailer section, its final empty line included.
     pub const MAX_TRAILERS: usize = 16 * 1024 - 1;
     /// Field lines of a trailer section.
@@ -57,6 +62,8 @@ pub enum Limit {
     ChunkSizeDigits,
     /// [`limits::MAX_CHUNK_EXTENSIONS`]
     ChunkExtensions,
+    /// [`limits::MAX_CHUNK_PADDING`]
+    ChunkPadding,
     /// [`limits::MAX_TRAILERS`]
     TrailerSize,
     /// [`limits::MAX_TRAILER_LINES`]
@@ -82,6 +89,10 @@ impl fmt::Display for Limit {
             Limit::ChunkExtensions => write!(
                 f,
                 "more than {MAX_CHUNK_EXTENSIONS} octets of chunk extensions"
+            ),
+            Limit::ChunkPadding => write!(
+                f,
+                "more than {MAX_CHUNK_PADDING} octets of padding after a chunk size"
             ),
             Limit::TrailerSize => write!(f, "trailer section above {MAX_TRAILERS} octets"),
             Limit::TrailerLines => write!(f, "more than {MAX_TRAILER_LINES} trailer lines"),
@@ -125,6 +136,9 @@ pub enum DecodeError {
     ChunkFraming,
     /// The connection ended before the message did.
     Incomplete,
+    /// Not a fault of the server: the parser was asked for a second head
+    /// after it returned the final one.
+    HeadAlreadyRead,
 }
 
 impl fmt::Display for DecodeError {
@@ -145,6 +159,7 @@ impl fmt::Display for DecodeError {
             DecodeError::ChunkSize => "invalid chunk size",
             DecodeError::ChunkFraming => "invalid chunked framing",
             DecodeError::Incomplete => "incomplete message",
+            DecodeError::HeadAlreadyRead => "the response head was already read",
         };
         f.write_str(text)
     }

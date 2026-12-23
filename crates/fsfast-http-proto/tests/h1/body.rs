@@ -94,7 +94,7 @@ fn c6_a_2xx_to_connect_is_a_tunnel() {
 }
 
 // plan: C6
-// spec: RFC9112:6.3:6 RFC9112:6.3:7 RFC9112:6.1:14 RFC9112:6.3:9
+// spec: RFC9112:6.3:6 RFC9112:6.1:14 RFC9112:6.3:9
 // RFC 9112, 6.3 case 3: Transfer-Encoding overrides Content-Length. The
 // response is delivered and the connection is not used again.
 #[test]
@@ -109,6 +109,15 @@ fn c6_transfer_encoding_overrides_content_length() {
         assert_eq!((out.body.as_slice(), out.end), (&b"ok"[..], End::Complete));
         assert_eq!(out.rest, NEXT);
         assert!(!out.persistent(), "{fields}");
+        // As today's client: the field that was overridden is not passed on.
+        assert_eq!(out.fields, ["transfer-encoding: chunked"], "{fields}");
+    }
+    for (method, coding) in [(Method::GET, "gzip"), (Method::HEAD, "chunked")] {
+        let wire =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: {coding}\r\n\r\n");
+        let out = every_split(&method, wire.as_bytes());
+        assert_eq!(out.fields, [format!("transfer-encoding: {coding}")]);
+        assert!(!out.persistent() || method == Method::HEAD);
     }
     let out = framed(
         &Method::GET,
@@ -174,6 +183,26 @@ fn c14_chunked_as_the_final_coding_is_removed() {
         assert_eq!(out.body, b"\x1f\x8b", "{fields}");
         assert_eq!(out.rest, NEXT);
         assert!(out.persistent());
+    }
+}
+
+// plan: C14
+// spec: RFC9110:5.6.1.2:2
+// RFC 9110, 5.6.1.2: empty elements are ignored, and RFC 9110, 5.5 makes
+// obs-text opaque, so chunked is the final coding of all three. Today's
+// client, hyper 1.13.1, was run on them: it looks at the text after the last
+// comma of the last line and reads all three to the close.
+#[test]
+fn c14_empty_elements_and_obs_text_do_not_hide_chunked() {
+    for coding in [
+        &b"Transfer-Encoding: chunked, ,\r\n"[..],
+        b"Transfer-Encoding: chunked\r\nTransfer-Encoding:\r\n",
+        b"Transfer-Encoding: \xff, chunked\r\n",
+    ] {
+        let wire = [b"HTTP/1.1 200 OK\r\n", coding, b"\r\n2\r\nok\r\n0\r\n\r\n"].concat();
+        let out = every_split(&Method::GET, &wire);
+        assert_eq!(out.kind(), BodyKind::Chunked, "{}", super::show(coding));
+        assert_eq!((out.body.as_slice(), out.end), (&b"ok"[..], End::Complete));
     }
 }
 
@@ -306,7 +335,12 @@ fn c10_a_length_delimited_body_cut_off_is_incomplete() {
             let (mut decoder, body) = feed(BodyKind::Length(5), &b"hello"[..n]);
             assert_eq!(body, &b"hello"[..n]);
             assert!(!decoder.is_end());
-            assert_eq!(decoder.eof(clean), Err(DecodeError::Incomplete), "{n}");
+            decoder.eof(clean);
+            assert_eq!(
+                decoder.decode(&mut BytesMut::new()),
+                Err(DecodeError::Incomplete),
+                "{n}"
+            );
             let mut more = BytesMut::from(&b"hello"[n..]);
             assert_eq!(
                 decoder.decode(&mut more),
@@ -317,7 +351,8 @@ fn c10_a_length_delimited_body_cut_off_is_incomplete() {
         // Complete: how the connection ends afterwards does not matter.
         let (mut decoder, _) = feed(BodyKind::Length(5), b"hello");
         assert!(decoder.is_end());
-        assert_eq!(decoder.eof(clean), Ok(()));
+        decoder.eof(clean);
+        assert_eq!(decoder.decode(&mut BytesMut::new()), Ok(Decoded::End));
     }
 }
 
@@ -331,11 +366,17 @@ fn c10_a_chunked_body_cut_off_is_incomplete() {
     for clean in [true, false] {
         for n in 0..wire.len() {
             let (mut decoder, _) = feed(BodyKind::Chunked, &wire[..n]);
-            assert_eq!(decoder.eof(clean), Err(DecodeError::Incomplete), "{n}");
+            decoder.eof(clean);
+            assert_eq!(
+                decoder.decode(&mut BytesMut::new()),
+                Err(DecodeError::Incomplete),
+                "{n}"
+            );
         }
         let (mut decoder, body) = feed(BodyKind::Chunked, wire);
         assert_eq!(body, b"abcde");
-        assert_eq!(decoder.eof(clean), Ok(()));
+        decoder.eof(clean);
+        assert_eq!(decoder.decode(&mut BytesMut::new()), Ok(Decoded::End));
     }
 }
 
@@ -352,14 +393,45 @@ fn c10_a_close_delimited_body_needs_a_clean_end() {
     assert_eq!(out.body, b"all\r\n0\r\n\r\n\x00\xff");
     assert!(!out.persistent());
     let (mut decoder, _) = feed(BodyKind::UntilClose, b"abc");
-    assert_eq!(decoder.eof(true), Ok(()));
+    decoder.eof(true);
     assert_eq!(decoder.decode(&mut BytesMut::new()), Ok(Decoded::End));
     let (mut decoder, _) = feed(BodyKind::UntilClose, b"abc");
-    assert_eq!(decoder.eof(false), Err(DecodeError::Incomplete));
+    decoder.eof(false);
     assert_eq!(
         decoder.decode(&mut BytesMut::new()),
         Err(DecodeError::Incomplete)
     );
+}
+
+// plan: C10
+// spec: none
+// What was read before the connection ended is content: eof does not decide
+// anything while octets are still in the buffer.
+#[test]
+fn c10_the_end_of_the_connection_drops_no_buffered_octet() {
+    let chunks = &b"2\r\nok\r\n0\r\n\r\n"[..];
+    for (kind, wire, content) in [
+        (BodyKind::UntilClose, &b"the end"[..], &b"the end"[..]),
+        (BodyKind::Length(7), b"the end", b"the end"),
+        (BodyKind::Chunked, chunks, b"ok"),
+    ] {
+        for clean in [true, false] {
+            let mut decoder = BodyDecoder::new(kind);
+            let mut buf = BytesMut::from(wire);
+            decoder.eof(clean);
+            let mut got = Vec::new();
+            let end = loop {
+                match decoder.decode(&mut buf) {
+                    Ok(Decoded::Data(d)) => got.extend_from_slice(&d),
+                    Ok(Decoded::More) => panic!("nothing more will come"),
+                    other => break other,
+                }
+            };
+            assert_eq!(got, content, "{kind:?}");
+            let complete = clean || kind != BodyKind::UntilClose;
+            assert_eq!(end.is_ok(), complete, "{kind:?} {clean}");
+        }
+    }
 }
 
 // plan: C6

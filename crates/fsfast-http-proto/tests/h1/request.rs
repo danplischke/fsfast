@@ -45,7 +45,7 @@ fn get(target: Target<'_>, host: &str) -> Result<String, EncodeError> {
 }
 
 // plan: C1
-// spec: RFC9112:3:1 RFC9112:3.2:5 RFC9112:3.2.1:4 RFC9112:5.1:5 RFC9112:2.1:1 RFC9112:2.3:1 RFC9112:2.2:9 RFC9112:2.2:6 RFC9110:5.3:7 RFC9110:2.5:3 RFC9112:3.2.1:1 RFC9110:5.6.3:1 RFC9110:5.6.3:2 RFC9110:6.2:8 RFC9112:C.2.1:1 RFC9110:6.2:1
+// spec: RFC9112:3:1 RFC9112:3.2:5 RFC9112:3.2.1:4 RFC9112:5.1:5 RFC9112:2.1:1 RFC9112:2.2:9 RFC9112:2.2:6 RFC9110:5.3:7 RFC9110:2.5:3 RFC9112:3.2.1:1 RFC9110:5.6.3:1 RFC9110:5.6.3:2 RFC9110:6.2:8 RFC9112:C.2.1:1 RFC9110:6.2:1
 // RFC 9112, 3 and 3.2.1: the example request of the origin-form.
 #[test]
 fn c1_the_request_of_rfc_9112_3_2_1() {
@@ -77,7 +77,7 @@ fn c1_the_request_of_rfc_9112_3_2_1() {
 }
 
 // plan: C1
-// spec: RFC9112:3.2.2:3 RFC9112:3.2.2:4 RFC9112:3.2.3:4 RFC9112:3.2.4:2 RFC9112:3.2:1 RFC9110:9.3.6:3 RFC9110:9.3.6:5 RFC9110:9.3.6:19 RFC9112:3.2.4:1
+// spec: RFC9112:3.2.2:3 RFC9112:3.2.2:4 RFC9112:3.2.3:4 RFC9112:3.2.4:2 RFC9112:3.2:1 RFC9110:9.3.6:3 RFC9110:9.3.6:5 RFC9112:3.2.4:1
 // RFC 9112, 3.2.2 to 3.2.4: absolute-form, authority-form, asterisk-form.
 #[test]
 fn c1_the_other_forms_of_the_target() {
@@ -359,6 +359,42 @@ fn c2_no_octet_of_a_target_or_host_ends_the_line() {
 }
 
 // plan: C2
+// spec: none
+// A Host of the caller takes the place of ours and is checked like it: no
+// space, no user information, no path.
+#[test]
+fn c2_a_host_of_the_caller_is_checked() {
+    let with = |value: &str| {
+        encode(
+            &Method::GET,
+            Target::Origin("/"),
+            "real",
+            &[("host", value)],
+            RequestBody::Empty,
+        )
+    };
+    for value in [
+        "",
+        "a b",
+        "u@evil",
+        "a b, u@evil",
+        "h/p",
+        "h?q",
+        "h#f",
+        "h\t",
+        "\u{e9}",
+    ] {
+        assert_eq!(with(value), Err(EncodeError::Host), "{value:?}");
+    }
+    for value in ["h", "h:81", "[::1]:8080"] {
+        assert_eq!(
+            with(value).unwrap(),
+            format!("GET / HTTP/1.1\r\nhost: {value}\r\n\r\n")
+        );
+    }
+}
+
+// plan: C2
 // spec: RFC9112:3.2:1 RFC9112:3.2.3:1 RFC9112:3.2.3:2 RFC9112:3.2.2:2
 // Each form takes only what its grammar allows: no fragment, no userinfo, an
 // explicit port for CONNECT, "*" for OPTIONS alone.
@@ -432,7 +468,7 @@ fn c2_the_target_has_the_shape_of_its_form() {
 }
 
 // plan: C2
-// spec: RFC9112:6.2:3 RFC9112:6.1:3 RFC9112:7.4:1 RFC9112:7.4:6 RFC9110:10.1.4:2 RFC9110:8.6:3 RFC9110:6.5.1:4
+// spec: RFC9112:6.2:3 RFC9112:6.1:3 RFC9112:7.4:1 RFC9112:7.4:6 RFC9110:8.6:3 RFC9110:9.3.6:19
 // Plan C2 and 6.1: the framing fields are the client's. A caller's
 // Transfer-Encoding or TE is refused, and a Content-Length that does not
 // state the length of the body.
