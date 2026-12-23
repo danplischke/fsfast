@@ -82,6 +82,8 @@ pub(crate) struct Activity {
     last: Arc<AtomicU64>,
     /// hyper is waiting for the request body's producer, not for the server.
     producer_wait: Arc<AtomicBool>,
+    /// hyper has asked a [`Tracked`] body for data at least once.
+    body_polled: Arc<AtomicBool>,
     /// How much producer-paced time a [`Tracked`] body may count towards
     /// its tail allowance (see there); zero unless set.
     producer_credit: Duration,
@@ -94,6 +96,7 @@ impl Activity {
             base: Instant::now(),
             last: Arc::new(AtomicU64::new(0)),
             producer_wait: Arc::new(AtomicBool::new(false)),
+            body_polled: Arc::new(AtomicBool::new(false)),
             producer_credit: Duration::ZERO,
         }
     }
@@ -120,6 +123,12 @@ impl Activity {
     pub(crate) fn defer(&self, d: Duration) {
         let nanos = u64::try_from((self.base.elapsed() + d).as_nanos()).unwrap_or(u64::MAX);
         self.last.fetch_max(nanos, Ordering::Relaxed);
+    }
+
+    /// Whether hyper has asked a [`Tracked`] body for data: if not once
+    /// before the response came, the request went out without it.
+    pub(crate) fn body_was_polled(&self) -> bool {
+        self.body_polled.load(Ordering::Relaxed)
     }
 
     fn waiting_for_producer(&self) -> bool {
@@ -253,6 +262,7 @@ where
     type Item = S::Item;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
+        self.activity.body_polled.store(true, Ordering::Relaxed);
         self.polled(Instant::now());
         let polled = self.inner.poll_next_unpin(cx);
         let waiting = polled.is_pending();
