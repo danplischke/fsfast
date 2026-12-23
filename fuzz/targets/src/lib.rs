@@ -30,6 +30,7 @@ pub mod config;
 pub mod deflate;
 pub mod http;
 pub mod http_fields;
+mod naive;
 pub mod objstore;
 pub mod sftp;
 pub mod smb;

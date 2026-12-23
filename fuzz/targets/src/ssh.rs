@@ -8,6 +8,7 @@
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use fsfast_ssh::ErrorKind;
 use fsfast_ssh::kex::dh::{self, DhClient, GexRequest, Group};
 use fsfast_ssh::kex::ecdh::EcdhClient;
 use fsfast_ssh::kex::hybrid_mlkem::{self, MlKem768X25519Client};
@@ -15,9 +16,9 @@ use fsfast_ssh::kex::{Method, Reply, SharedSecret, encode_init};
 use fsfast_ssh::keys::verify::{SIGNATURE_ALGORITHMS, key_algorithm_of, verify};
 use fsfast_ssh::keys::{PrivateKey, PublicKey, public_key_from_openssh_file};
 use fsfast_ssh::wire::{Reader, put_mpint, put_string};
-use fsfast_ssh::{ErrorKind, bignum};
 
 use crate::alloc::{Budget, check};
+use crate::naive;
 
 /// The passphrase of every encrypted key under
 /// `crates/fsfast-ssh/tests/data/keys` (its README).
@@ -214,6 +215,29 @@ fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
 /// test keys.
 pub fn ssh_private_key(data: &[u8]) {
     check("ssh_private_key", data.len(), Budget::DEFAULT, || {
+        run_private_key(data);
+        0
+    });
+}
+
+/// What became of a key file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyFile {
+    /// It loads without a passphrase.
+    Plain,
+    /// It is encrypted, and the passphrase of the test keys opens it.
+    Opened,
+    /// It is encrypted, and its key derivation is more work than the
+    /// target does.
+    NotTried,
+    /// It was refused: without a passphrase, or, if that error was
+    /// `PassphraseRequired`, with the passphrase of the test keys.
+    Refused(ErrorKind),
+}
+
+/// The body of `ssh_private_key`.
+fn run_private_key(data: &[u8]) -> KeyFile {
+    {
         let plain = timed("PrivateKey::from_bytes", || {
             PrivateKey::from_bytes(data, None)
         });
@@ -253,37 +277,66 @@ pub fn ssh_private_key(data: &[u8]) {
                     .unwrap_or_else(|e| panic!("a passphrase breaks an unencrypted file: {e}"));
                 assert_eq!(with.public_key(), key.public_key());
                 assert_eq!(with.comment(), key.comment());
+                KeyFile::Plain
             }
             Err(e) if e.kind() == ErrorKind::PassphraseRequired => {
                 assert!(
                     cost != KdfCost::Cheap || pem_body(data).is_some(),
                     "an encrypted file that is no PEM block"
                 );
-                if cheap {
-                    // bcrypt is the slow derivation: one run of it, with
-                    // the passphrase that opens the test keys.
-                    let wrong: &[u8] = b"not the passphrase";
-                    let tries = if matches!(cost, KdfCost::Bcrypt(_)) {
-                        1
-                    } else {
-                        2
-                    };
-                    for passphrase in [PASSPHRASE, wrong].into_iter().take(tries) {
-                        match PrivateKey::from_bytes(data, Some(passphrase)) {
-                            Ok(key) => {
-                                private_key_invariants(&key);
-                                if let Ok(public) = &public {
-                                    assert_eq!(key.public_key(), public);
-                                }
-                            }
-                            Err(e) => assert_ne!(
-                                e.kind(),
-                                ErrorKind::PassphraseRequired,
-                                "PassphraseRequired with a passphrase"
-                            ),
+                if !cheap {
+                    return KeyFile::NotTried;
+                }
+                // The passphrase that opens the test keys: the key, or
+                // one of the errors an encrypted file can have. The file
+                // is the fuzzer's, so it may be encrypted for another
+                // passphrase (`WrongPassphrase`), ask for a cipher or a
+                // derivation we do not have (`Unsupported`), not follow
+                // its format (`Malformed`), or hold a key that aws-lc
+                // refuses (`Crypto`). Nothing else: not
+                // `PassphraseRequired` (one was given), not `InvalidInput`
+                // (the arguments are ours and valid).
+                let allowed = |e: &fsfast_ssh::Error, passphrase: &str| {
+                    assert!(
+                        matches!(
+                            e.kind(),
+                            ErrorKind::WrongPassphrase
+                                | ErrorKind::Unsupported
+                                | ErrorKind::Malformed
+                                | ErrorKind::Crypto
+                        ),
+                        "an encrypted file with {passphrase} passphrase: {:?}: {e}",
+                        e.kind()
+                    );
+                };
+                let outcome = match PrivateKey::from_bytes(data, Some(PASSPHRASE)) {
+                    Ok(key) => {
+                        private_key_invariants(&key);
+                        if let Ok(public) = &public {
+                            assert_eq!(key.public_key(), public);
                         }
+                        KeyFile::Opened
+                    }
+                    Err(e) => {
+                        allowed(&e, "the test keys'");
+                        KeyFile::Refused(e.kind())
+                    }
+                };
+                // Another passphrase never opens the file. bcrypt is the
+                // slow derivation: a file that uses it gets the one run
+                // above.
+                if !matches!(cost, KdfCost::Bcrypt(_)) {
+                    match PrivateKey::from_bytes(data, Some(b"not the passphrase")) {
+                        Ok(_) if outcome == KeyFile::Opened => {
+                            panic!("two passphrases open the same encrypted file")
+                        }
+                        // The fuzzer's file, encrypted for this very
+                        // passphrase: possible, and not a finding.
+                        Ok(key) => private_key_invariants(&key),
+                        Err(e) => allowed(&e, "another"),
                     }
                 }
+                outcome
             }
             // Everything else is decided before the passphrase is used.
             Err(e) => {
@@ -296,10 +349,10 @@ pub fn ssh_private_key(data: &[u8]) {
                         "a passphrase changes the error of a file that needs none"
                     );
                 }
+                KeyFile::Refused(e.kind())
             }
         }
-        0
-    });
+    }
 }
 
 /// base64 (RFC 4648, section 4), to put a blob into a `.pub` line.
@@ -646,21 +699,26 @@ fn secret_is_mpint(k: &SharedSecret, at_most: usize) {
 }
 
 /// `f^x mod p` for a client: the result is an error or a secret that is
-/// in range and equal to what the plain exponentiation gives.
-fn dh_finish(client: &DhClient, f: &[u8]) {
+/// in range and equal to what the plain exponentiation gives, computed
+/// here by other code and another method ([`naive::mod_exp`]; the crate's
+/// own `bignum::mod_exp` is what the client computes with). Returns
+/// whether there was a secret.
+fn dh_finish(client: &DhClient, f: &[u8]) -> bool {
     let p = client.group().p();
     match client.shared_secret(f) {
         Ok(k) => {
             assert_eq!(k.len(), p.len(), "K is not as long as p");
-            let expected = bignum::mod_exp(f, &EXPONENT, p).expect("mod_exp");
+            let expected = naive::mod_exp(f, &EXPONENT, p);
             assert!(*k == expected, "K is not f^x mod p");
             let encoded = client.finish(f).expect("finish after shared_secret");
             secret_is_mpint(&encoded, p.len());
             assert_eq!(Reader::new(encoded.encoded()).mpint().ok(), Some(strip(&k)));
+            true
         }
         Err(e) => {
             assert_eq!(e.kind(), ErrorKind::InvalidPeerValue, "{e}");
             assert!(client.finish(f).is_err());
+            false
         }
     }
 }
@@ -673,10 +731,17 @@ fn dh_finish(client: &DhClient, f: &[u8]) {
 /// constructor from a fixed private key (the ones it has are
 /// `#[cfg(test)]`), and `finish` consumes the client.
 pub fn ssh_kex(data: &[u8]) {
-    let Some((&selector, rest)) = data.split_first() else {
-        return;
-    };
     check("ssh_kex", data.len(), Budget::DEFAULT, || {
+        run_kex(data);
+        0
+    });
+}
+
+/// The body of `ssh_kex`; returns whether the method took the fuzzer's
+/// value (`None`: no input).
+fn run_kex(data: &[u8]) -> Option<bool> {
+    let (&selector, rest) = data.split_first()?;
+    {
         let server_value = Reply::parse(rest).map_or(rest, |reply| reply.server_value);
         match selector % 6 {
             method @ 0..=4 => {
@@ -689,16 +754,32 @@ pub fn ssh_kex(data: &[u8]) {
                 ][usize::from(method)];
                 let client = EcdhClient::new(method).expect("key generation");
                 assert_eq!(client.method(), method);
-                let own = client.public_key().to_vec();
-                match client.finish(server_value) {
-                    Ok(k) => secret_is_mpint(&k, field_len),
-                    Err(e) => assert_eq!(e.kind(), ErrorKind::InvalidPeerValue, "{e}"),
-                }
-                // Our own public value is one the method accepts: a second
-                // client agrees with it (the fuzzer's bytes play no part;
-                // this keeps the accepting path covered for every curve).
-                let peer = EcdhClient::new(method).expect("key generation");
-                secret_is_mpint(&peer.finish(&own).expect("a public key of ours"), field_len);
+                let taken = match client.finish(server_value) {
+                    Ok(k) => {
+                        secret_is_mpint(&k, field_len);
+                        true
+                    }
+                    Err(e) => {
+                        assert_eq!(e.kind(), ErrorKind::InvalidPeerValue, "{e}");
+                        false
+                    }
+                };
+                // Two clients of ours agree: each takes the other's
+                // public value and both come to the same K (the fuzzer's
+                // bytes play no part; this keeps the accepting path
+                // covered for every curve).
+                let one = EcdhClient::new(method).expect("key generation");
+                let other = EcdhClient::new(method).expect("key generation");
+                let (public_one, public_other) =
+                    (one.public_key().to_vec(), other.public_key().to_vec());
+                let k_one = one.finish(&public_other).expect("a public key of ours");
+                let k_other = other.finish(&public_one).expect("a public key of ours");
+                secret_is_mpint(&k_one, field_len);
+                assert!(
+                    k_one.encoded() == k_other.encoded(),
+                    "the two sides of an exchange disagree about K"
+                );
+                Some(taken)
             }
             _ => {
                 let client = MlKem768X25519Client::new().expect("key generation");
@@ -709,13 +790,16 @@ pub fn ssh_kex(data: &[u8]) {
                         let mut r = Reader::new(k.encoded());
                         assert_eq!(r.string().map(<[u8]>::len).ok(), Some(32));
                         assert!(r.is_empty());
+                        Some(true)
                     }
-                    Err(e) => assert_eq!(e.kind(), ErrorKind::InvalidPeerValue, "{e}"),
+                    Err(e) => {
+                        assert_eq!(e.kind(), ErrorKind::InvalidPeerValue, "{e}");
+                        Some(false)
+                    }
                 }
             }
         }
-        0
-    });
+    }
 }
 
 /// `ssh_kex_dh`: the finite-field methods. Byte 0 even: the client of
@@ -728,37 +812,44 @@ pub fn ssh_kex(data: &[u8]) {
 /// range checks costs exponentiations of 2048 bits or more, in a build
 /// with overflow checks and coverage counters in the inner loops.
 pub fn ssh_kex_dh(data: &[u8]) {
-    let Some((&selector, rest)) = data.split_first() else {
-        return;
-    };
     check("ssh_kex_dh", data.len(), Budget::DEFAULT, || {
+        run_kex_dh(data);
+        0
+    });
+}
+
+/// The body of `ssh_kex_dh`; returns whether a secret was computed.
+fn run_kex_dh(data: &[u8]) -> bool {
+    let Some((&selector, rest)) = data.split_first() else {
+        return false;
+    };
+    {
         if selector % 2 == 0 {
             let f = dh::parse_kexdh_reply(rest).map_or(rest, |reply| reply.f);
-            dh_finish(&GROUP14_CLIENT, f);
-            return 0;
+            return dh_finish(&GROUP14_CLIENT, f);
         }
         let Some((len, tail)) = rest.split_first_chunk::<2>() else {
-            return 0;
+            return false;
         };
         let at = usize::from(u16::from_be_bytes(*len)).min(tail.len());
         let (group, reply) = tail.split_at(at);
         // Up to 3072 bits: the cost grows with the square of the size.
         let request = GexRequest::new(2048, 2048, 3072).expect("a valid request");
         let Ok(group) = dh::parse_gex_group(group, request) else {
-            return 0;
+            return false;
         };
         group_invariants(&group, request);
         // The server's group may be anything odd; a client either refuses
         // the exponent for it or computes with it.
         if let Ok(client) = DhClient::from_private_exponent(&group, &EXPONENT) {
             assert_eq!(client.e().len(), group.p().len());
-            let e = bignum::mod_exp(group.g(), &EXPONENT, group.p()).expect("mod_exp");
+            let e = naive::mod_exp(group.g(), &EXPONENT, group.p());
             assert!(client.e() == e, "e is not g^x mod p");
             let f = dh::parse_gex_reply(reply).map_or(reply, |reply| reply.f);
-            dh_finish(&client, f);
+            return dh_finish(&client, f);
         }
-        0
-    });
+        false
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -963,4 +1054,111 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         .concat(),
     ));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn of(target: &str) -> Vec<Vec<u8>> {
+        seeds()
+            .into_iter()
+            .filter(|(name, _)| *name == target)
+            .map(|(_, seed)| seed)
+            .collect()
+    }
+
+    // The key files are what their names say, in the order of
+    // `PRIVATE_KEY_FILES`: the unencrypted ones load, the encrypted ones
+    // open with the test passphrase (so the target's "right passphrase"
+    // branch is reached with a file it opens), and the ones we refuse are
+    // refused as unsupported.
+    #[test]
+    fn private_key_seeds_reach_what_they_are_for() {
+        use KeyFile::{NotTried, Opened, Plain, Refused};
+        let unsupported = Refused(ErrorKind::Unsupported);
+        let expected = [
+            Plain,       // openssh_ed25519
+            Plain,       // openssh_ecdsa_p256
+            Plain,       // openssh_ecdsa_p384
+            Plain,       // openssh_ecdsa_p521
+            Plain,       // openssh_rsa_2048
+            unsupported, // openssh_rsa_1024: below the minimum
+            Opened,      // openssh_ecdsa_p256_enc
+            NotTried,    // openssh_ed25519_rounds16: above FUZZ_MAX_BCRYPT_ROUNDS
+            Opened,      // openssh_ed25519_enc_aes256-ctr
+            Opened,      // openssh_ed25519_enc_aes128-cbc
+            Opened,      // openssh_ed25519_enc_aes256-gcm
+            Opened,      // openssh_ed25519_enc_chacha20-poly1305
+            unsupported, // openssh_ed25519_enc_3des-cbc
+            Plain,       // pem_rsa_2048
+            Opened,      // pem_rsa_2048_enc
+            Plain,       // pem_ecdsa_p256
+            Opened,      // pem_ecdsa_p256_enc
+            Plain,       // pkcs8_ecdsa_p256
+            Opened,      // pkcs8_ecdsa_p256_enc
+            Opened,      // pkcs8_rsa_2048_enc
+            Plain,       // openssl_pkcs8_ed25519
+            Opened,      // openssl_pkcs8_ed25519_enc_aes256_sha256
+            unsupported, // openssl_pkcs8_rsa_enc_scrypt
+            unsupported, // openssl_pkcs8_rsa_enc_des3
+            Plain,       // openssl_sec1_p256_explicit_params
+            Plain,       // openssl_sec1_p256_no_public
+            Plain,       // openssl_sec1_p384
+            Opened,      // openssl_legacy_ecdsa_p521_aes256
+            Opened,      // openssl_legacy_rsa_aes128
+            unsupported, // a PuTTY file
+        ];
+        let seeds = of("ssh_private_key");
+        assert_eq!(seeds.len(), PRIVATE_KEY_FILES.len() + 1);
+        let outcomes: Vec<_> = seeds.iter().map(|s| run_private_key(s)).collect();
+        assert_eq!(outcomes, expected);
+    }
+
+    // The key exchange seeds: which server values the methods take. For
+    // the finite-field ones a value that is taken is also one whose K was
+    // compared with the oracle's own exponentiation (`naive`).
+    #[test]
+    fn kex_seeds_reach_what_they_are_for() {
+        let taken: Vec<_> = of("ssh_kex").iter().map(|s| run_kex(s)).collect();
+        assert_eq!(
+            taken,
+            [
+                Some(true),  // X25519: the base point
+                Some(true),  // the same inside a reply
+                Some(false), // X25519: zero, a point of small order
+                Some(true),  // a point of P-256
+                Some(true),  // of P-384
+                Some(true),  // of P-521
+                Some(true),  // ML-KEM-768 with X25519: a reply of the right length
+                Some(false), // and one of 39 bytes
+            ]
+        );
+        let computed: Vec<_> = of("ssh_kex_dh").iter().map(|s| run_kex_dh(s)).collect();
+        assert_eq!(
+            computed,
+            [
+                true,  // group 14: a reply with f
+                false, // f = 1
+                false, // f = 2: fewer than four bits set
+                false, // f = 0x0e
+                true,  // f = 0x0f
+                true,  // f = p - 2
+                false, // f = p - 1
+                false, // f = p
+                true,  // group exchange with group 14
+            ]
+        );
+    }
+
+    // The plain exponentiation and the client agree where the answer is
+    // known without either: 2^x mod p is the client's own public value e
+    // (group 14 has the generator 2).
+    #[test]
+    fn the_plain_exponentiation_agrees_with_the_client() {
+        let client = &*GROUP14_CLIENT;
+        let p = client.group().p();
+        assert_eq!(client.group().g(), [2]);
+        assert!(client.e() == naive::mod_exp(&[2], &EXPONENT, p));
+    }
 }

@@ -310,7 +310,18 @@ impl Auth {
                     matches!(e.kind(), ErrorKind::Malformed | ErrorKind::InvalidPeerValue),
                     "{e}"
                 );
-                self.model = AuthModel::Failed;
+                // `Authenticator::receive`: "An error before
+                // `Event::Success` ends authentication [...]. After it,
+                // an error (a message that is not an authentication
+                // message) changes nothing": the login is not taken back.
+                if before == AuthModel::Done {
+                    assert!(
+                        !payload.first().is_some_and(|n| (50..=79).contains(n)),
+                        "an authentication message after success is ignored, not an error: {e}"
+                    );
+                } else {
+                    self.model = AuthModel::Failed;
+                }
                 return;
             }
         };
@@ -545,7 +556,11 @@ struct Channel {
     eof_received: bool,
     subsystem_requested: bool,
     keepalives: u32,
-    failed: bool,
+    /// The protocol error that ended the connection: kind and text. Once
+    /// set, every call that would send or receive returns this error
+    /// (`Connection::receive` stores it; `tests/channel_messages.rs`,
+    /// `nothing_is_sent_after_a_protocol_error`).
+    failed: Option<(ErrorKind, String)>,
 }
 
 impl Channel {
@@ -567,16 +582,40 @@ impl Channel {
             eof_received: false,
             subsystem_requested: false,
             keepalives: 0,
-            failed: false,
+            failed: None,
         }
     }
 
     /// Whether the channel may carry anything of ours.
     fn usable(&self) -> bool {
-        self.open.is_some() && !self.close_sent && !self.closed && !self.failed
+        self.open.is_some() && !self.close_sent && !self.closed && self.failed.is_none()
     }
 
-    fn refused<T: std::fmt::Debug>(result: Result<T, Error>, what: &str) {
+    /// After a protocol error every operation returns that error and
+    /// nothing else: true when `result` was checked against it, false
+    /// when the connection has not failed and the caller's own rules
+    /// apply.
+    fn after_failure<T: std::fmt::Debug>(&self, result: &Result<T, Error>, what: &str) -> bool {
+        let Some((kind, text)) = &self.failed else {
+            return false;
+        };
+        match result {
+            Err(e) => assert_eq!(
+                (e.kind(), &e.to_string()),
+                (*kind, text),
+                "{what} after a protocol error: not the stored error"
+            ),
+            Ok(sent) => panic!("{what} was allowed after a protocol error: {sent:?}"),
+        }
+        true
+    }
+
+    /// A refusal for a reason of the caller's (the wrong state, an
+    /// impossible argument) on a connection that has not failed.
+    fn refused<T: std::fmt::Debug>(&self, result: Result<T, Error>, what: &str) {
+        if self.after_failure(&result, what) {
+            return;
+        }
         match result {
             Err(e) => assert_eq!(e.kind(), ErrorKind::InvalidInput, "{what}: {e}"),
             Ok(sent) => panic!("{what} was allowed: {sent:?}"),
@@ -585,7 +624,11 @@ impl Channel {
 
     fn do_open(&mut self) {
         let fresh = !self.opening && self.open.is_none() && !self.closed;
-        match self.machine.open() {
+        let result = self.machine.open();
+        if self.after_failure(&result, "SSH_MSG_CHANNEL_OPEN") {
+            return;
+        }
+        match result {
             Ok(payload) => {
                 assert!(fresh, "a second SSH_MSG_CHANNEL_OPEN");
                 let mut expected = vec![channel::msg::CHANNEL_OPEN];
@@ -606,11 +649,11 @@ impl Channel {
     fn subsystem(&mut self, name: &str) {
         let result = self.machine.request_subsystem(name);
         if !self.usable() || self.subsystem_requested {
-            return Self::refused(result, "a subsystem request");
+            return self.refused(result, "a subsystem request");
         }
         let valid = !name.is_empty() && name.len() <= channel::MAX_SUBSYSTEM_NAME_LEN;
         if !valid {
-            return Self::refused(result, "a subsystem of an impossible name");
+            return self.refused(result, "a subsystem of an impossible name");
         }
         {
             let payload = result.expect("a subsystem request on an open channel");
@@ -626,7 +669,11 @@ impl Channel {
     }
 
     fn keepalive(&mut self) {
-        match self.machine.keepalive() {
+        let result = self.machine.keepalive();
+        if self.after_failure(&result, "a keepalive") {
+            return;
+        }
+        match result {
             Ok(payload) => {
                 assert_eq!(payload.first(), Some(&channel::msg::GLOBAL_REQUEST));
                 self.keepalives += 1;
@@ -634,6 +681,7 @@ impl Channel {
             }
             Err(e) => {
                 assert_eq!(self.keepalives, channel::MAX_PENDING_KEEPALIVES, "{e}");
+                assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
             }
         }
     }
@@ -676,11 +724,18 @@ impl Channel {
         if !rest.is_empty() {
             assert_eq!(self.machine.sendable(), 0);
         }
+        if self.failed.is_some() {
+            assert_eq!(packets, 0, "data after a protocol error");
+        }
     }
 
     fn header(&mut self, len: usize) {
         let sendable = self.machine.sendable();
-        match self.machine.data_header(len) {
+        let result = self.machine.data_header(len);
+        if self.after_failure(&result, "a data header") {
+            return;
+        }
+        match result {
             Ok(header) => {
                 assert!(len <= sendable);
                 self.sent_data(header, len);
@@ -695,7 +750,7 @@ impl Channel {
     fn eof(&mut self) {
         let result = self.machine.eof();
         if !self.usable() || self.eof_sent {
-            return Self::refused(result, "EOF");
+            return self.refused(result, "EOF");
         }
         let (remote, _) = self.open.expect("open");
         let mut expected = vec![channel::msg::CHANNEL_EOF];
@@ -707,7 +762,7 @@ impl Channel {
     fn close(&mut self) {
         let result = self.machine.close();
         if !self.usable() {
-            return Self::refused(result, "close");
+            return self.refused(result, "close");
         }
         let (remote, _) = self.open.expect("open");
         let mut expected = vec![channel::msg::CHANNEL_CLOSE];
@@ -759,18 +814,21 @@ impl Channel {
     }
 
     fn receive(&mut self, payload: &[u8]) {
-        let received = match self.machine.receive(payload) {
+        let result = self.machine.receive(payload);
+        if self.after_failure(&result, "a received message") {
+            return;
+        }
+        let received = match result {
             Ok(received) => received,
             Err(e) => {
                 assert!(
                     matches!(e.kind(), ErrorKind::Malformed | ErrorKind::InvalidPeerValue),
                     "{e}"
                 );
-                self.failed = true;
+                self.failed = Some((e.kind(), e.to_string()));
                 return;
             }
         };
-        assert!(!self.failed, "{:?} after a protocol error", received.event);
         let reply = received.reply.as_ref().map(channel::Reply::as_bytes);
         if let Some(reply) = reply {
             assert!(!reply.is_empty() && reply.len() <= 63);
@@ -884,11 +942,18 @@ impl Channel {
             assert_eq!(self.machine.remote_channel(), remote);
             assert_eq!(self.machine.remote_max_packet(), max_packet);
         }
+        // `Connection::sendable`: "the smallest of the server's window,
+        // the server's maximum packet size and our own limit; 0 when the
+        // channel is not open, after our EOF".
         let sendable = self.machine.sendable() as u64;
-        assert!(sendable <= self.send_window);
-        if !self.usable() || self.eof_sent {
-            assert_eq!(sendable, 0);
-        }
+        let expected = match self.open {
+            Some((_, max_packet)) if self.usable() && !self.eof_sent => self
+                .send_window
+                .min(u64::from(max_packet))
+                .min(u64::from(self.config.max_send_data)),
+            _ => 0,
+        };
+        assert_eq!(sendable, expected);
     }
 }
 
@@ -1706,12 +1771,33 @@ mod tests {
             .map(|s| run_channel(s).expect("a seed"))
             .collect();
         // The session: closed in order, both windows used.
-        assert!(ends[0].closed && !ends[0].failed && ends[0].eof_received);
+        assert!(ends[0].closed && ends[0].failed.is_none() && ends[0].eof_received);
         assert!(ends[0].send_window < 2 << 20);
         // Small windows: ours was given back, then the overflowing adjust.
-        assert!(ends[1].failed && ends[1].open.is_some());
+        assert!(ends[1].failed.is_some() && ends[1].open.is_some());
         // Megabytes of data, then one byte too many in a packet.
-        assert!(ends[4].failed);
-        assert!(ends.iter().filter(|c| c.failed).count() == 2);
+        assert!(ends[4].failed.is_some());
+        assert!(ends.iter().filter(|c| c.failed.is_some()).count() == 2);
+    }
+
+    // Oracle regressions (review of 2026-12-22): inputs on which the
+    // model, not the code, was wrong. The same bytes are in
+    // `fuzz/regressions/`.
+    #[test]
+    fn a_keepalive_after_a_protocol_error_is_the_stored_error() {
+        let end = run_channel(&[0x00, 0x00, 0x00, 0x00, 0x03]).expect("input");
+        assert!(end.failed.is_some());
+    }
+
+    #[test]
+    fn an_eof_after_a_protocol_error_is_the_stored_error() {
+        let end = run_channel(&[0, 0, 0, 0, 6]).expect("input");
+        assert!(end.failed.is_some());
+    }
+
+    #[test]
+    fn a_bad_message_after_success_leaves_the_login_done() {
+        let end = run_auth(&[13, 0x00, 0x00, 0x01, 52, 0x00, 0x00, 0x00]);
+        assert_eq!(end, Some(AuthModel::Done));
     }
 }

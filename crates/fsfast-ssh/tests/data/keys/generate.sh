@@ -144,7 +144,7 @@ askpass=$(mktemp); printf '#!/bin/sh\necho %s\n' "$P" > "$askpass"; chmod 700 "$
 for f in openssh_* pem_* pkcs8_* openssl_legacy_rsa_aes128 openssl_sec1_* \
          openssl_pkcs8_ecdsa_p256 openssl_pkcs8_ecdsa_p384 openssl_pkcs8_ecdsa_p521 \
          openssl_pkcs8_rsa_2048 openssl_pkcs8_rsa_2048_e3; do
-  case $f in *.pub|*.sshsig|*.sig|*3des*|*_1024) continue ;; esac
+  case $f in *.pub|*.sshsig|*.sig|*.blob|*3des*|*_1024) continue ;; esac
   rm -f message.txt.sig
   SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force \
     ssh-keygen -q -Y sign -f "$f" -n fsfast-test message.txt </dev/null
@@ -169,6 +169,14 @@ for f in openssh_rsa_2048 openssh_rsa_3072 openssh_rsa_4096; do
   ssh-keygen -q -p -m PEM -N "" -f "$tmp/$f"
   openssl dgst -sha1 -sign "$tmp/$f" -out "$f.ssh-rsa.sig" message.txt
 done
+# Genuine rsa-sha2-256 and rsa-sha2-512 signatures by the 1024-bit key: what
+# our verifier must refuse because of the key's size and for no other
+# reason (tests/transport_codec.rs).
+f=openssh_rsa_1024
+cp "$f" "$tmp/$f"; chmod 600 "$tmp/$f"
+ssh-keygen -q -p -m PEM -N "" -f "$tmp/$f"
+openssl dgst -sha256 -sign "$tmp/$f" -out "$f.rsa-sha2-256.sig" message.txt
+openssl dgst -sha512 -sign "$tmp/$f" -out "$f.rsa-sha2-512.sig" message.txt
 rm -rf "$tmp"
 # The same three kinds of signature for the keys of section 4b. openssl
 # signs with the file it can read; the OpenSSH file holds the same key.
@@ -189,6 +197,16 @@ while :; do
   [ "$(head -c 1 pem_rsa_2048.ssh-rsa.leading-zero.sig | xxd -p)" = 00 ] && break
   i=$((i + 1))
 done
+# A certificate as OpenSSH writes it (PROTOCOL.certkeys): the Ed25519 key
+# signed by the P-256 key as certificate authority; the blob without the
+# base64 of the `-cert.pub` line. We do not support certificates: the
+# tests need a well-formed one to show that it is refused for being one.
+tmp=$(mktemp -d)
+cp openssh_ecdsa_p256 "$tmp/ca"; chmod 600 "$tmp/ca"
+cp openssh_ed25519.pub "$tmp/user.pub"
+ssh-keygen -q -s "$tmp/ca" -I "fsfast test certificate" -n fsfast "$tmp/user.pub"
+cut -d' ' -f2 "$tmp/user-cert.pub" | base64 -d > openssh_ed25519.cert.blob
+rm -rf "$tmp"
 # The explicit parameters of the three curves as openssl writes them, for
 # the test of the digests in src/keys/pkcs.rs.
 for c in prime256v1 secp384r1 secp521r1; do

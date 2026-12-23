@@ -111,9 +111,19 @@ impl Scanning {
             return;
         }
         FREED.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: the caller hands over a live block of `len` bytes, and
-        // every byte of it was initialised: `alloc` below hands out
-        // zeroed memory only.
+        // SAFETY: the caller hands over a live block of `len` bytes, so
+        // the pointer is valid for reads of that many. That every byte
+        // is initialised is NOT established: `alloc` below hands out
+        // zeroed memory, but the owner may since have written a value
+        // with padding or a `MaybeUninit` into it, which makes those
+        // bytes uninitialised again, and reading them as `u8` is then
+        // undefined by the letter of the language. This test binary
+        // tolerates that, and only this binary: the bytes are physically
+        // there and were physically zeroed, the read only compares them
+        // with a marker, a wrong "found" or "not found" on such bytes
+        // would be a test failure and nothing else, and an allocator
+        // has no other way to look at what a freed block still holds.
+        // Miri would report it; the scan is not a pattern for other code.
         let block = unsafe { std::slice::from_raw_parts(ptr, len) };
         if block.windows(MARKER.len()).any(|w| w == MARKER) {
             LEAKED.fetch_add(1, Ordering::Relaxed);
@@ -230,9 +240,13 @@ fn live_blocks_with_the_marker() -> usize {
         }
         // SAFETY: the slot holds a block of `len` bytes that this thread
         // was handed and has not freed (`dealloc` empties the slot
-        // first); it was zeroed when handed out, so every byte is
-        // initialised; and the test that calls this runs alone and has
-        // given none of its blocks to another thread.
+        // first), so the pointer is valid for reads of that many; and the
+        // test that calls this runs alone and has given none of its
+        // blocks to another thread, so nothing writes them meanwhile. As
+        // in `look`, the bytes were zeroed when handed out but a later
+        // write of a padded value may have made some of them
+        // uninitialised again: reading those as `u8` is tolerated in
+        // this test binary only, for the reasons given there.
         let block = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
         if block.windows(MARKER.len()).any(|w| w == MARKER) {
             found += 1;
@@ -651,6 +665,13 @@ fn a_payload_built_in_the_output_buffer_is_never_left_in_freed_memory() {
 // kept by the fix of open item 2: once the output buffer has grown to the
 // packet size, sending allocates nothing, whether the builder reserves
 // or not, and whether the payload is copied in or built in place.
+//
+// What is counted: allocations through Rust's global allocator, which is
+// every allocation of fsfast-ssh's own code and of the Rust crates under
+// it. What is not: aws-lc is C and allocates with its own `malloc`
+// (OPENSSL_malloc), which does not pass through `GlobalAlloc`, so an
+// allocation inside the cipher or the MAC would not be seen here. The
+// zero is a statement about our code, not about the whole process.
 #[test]
 fn sending_allocates_nothing_once_the_buffer_has_grown() {
     let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());

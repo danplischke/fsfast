@@ -561,11 +561,11 @@ fn signatures_made_by_openssh_and_openssl_verify() {
     }
 }
 
-// spec: RFC4253:6.6:8 RFC4253:6.6:13 RFC4253:6.6:14 RFC4253:6.6:22 RFC8332:3:12 RFC8332:3.1:3 RFC8332:5.1:1
+// spec: RFC4253:6.6:8 RFC4253:6.6:13 RFC4253:6.6:14 RFC4253:6.6:22 RFC8332:3:12 RFC8332:3.1:3
 // RFC 4253, 6.6 and our limits: the key must be of the type the
 // negotiated algorithm needs; an algorithm we do not have, a signature
-// that names another algorithm, signature blobs of the wrong shape and
-// RSA keys under 2048 bits are refused; an RSA signature with its
+// that names another algorithm and signature blobs of the wrong shape
+// are refused; an RSA signature with its
 // leading zero bytes removed is taken, as OpenSSH takes it, and one
 // longer than the modulus is not.
 #[test]
@@ -696,9 +696,57 @@ fn signatures_of_the_wrong_shape_are_refused() {
         kind(rsa.public_key(), "rsa-sha2-256", &signature(&[])),
         ErrorKind::Crypto
     );
+}
 
-    // A 1024-bit key: whatever the signature, not accepted.
+// spec: RFC8332:5.1:1
+// RFC 8332, 5.1 "Key Size and Signature Hash": the advice is NIST's
+// minimum of 2048 bits for RSA. A signature that a 1024-bit key really
+// made (openssl made it; aws-lc's parameters without the floor accept it
+// here) is refused by our verifier, with both hashes; the same kind of
+// signature by a 2048-bit key is accepted. The size of the key is the
+// only reason left for the refusal.
+#[test]
+fn genuine_signatures_of_a_1024_bit_rsa_key_are_refused() {
+    use aws_lc_rs::signature::{
+        RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
+        RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY, RsaPublicKeyComponents,
+    };
+    let message = keys_common::data("message.txt");
+    let wrap = |algorithm: &str, bare: &[u8]| {
+        let mut out = Vec::new();
+        wire::put_string(&mut out, algorithm.as_bytes()).unwrap();
+        wire::put_string(&mut out, bare).unwrap();
+        out
+    };
     let (small, _) = keys_common::public("openssh_rsa_1024");
-    let e = verify(&small, "rsa-sha2-256", data, &signature(&[1; 128])).unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Crypto);
+    let (large, _) = keys_common::public("pem_rsa_2048");
+    let mut k = wire::Reader::new(small.blob());
+    k.string().unwrap();
+    let e = k.mpint().unwrap();
+    let n = k.mpint().unwrap();
+    assert_eq!(n.len(), 128, "the fixture is a 1024-bit key");
+    for (algorithm, floorless) in [
+        (
+            "rsa-sha2-256",
+            &RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
+        ),
+        (
+            "rsa-sha2-512",
+            &RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY,
+        ),
+    ] {
+        let bare = keys_common::data(&format!("openssh_rsa_1024.{algorithm}.sig"));
+        assert_eq!(bare.len(), 128);
+        // The signature is genuine: without a floor of 2048 bits it
+        // verifies.
+        RsaPublicKeyComponents { n, e }
+            .verify(floorless, &message, &bare)
+            .unwrap_or_else(|_| panic!("{algorithm}: the fixture is not a genuine signature"));
+        let error = verify(&small, algorithm, &message, &wrap(algorithm, &bare)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Crypto, "{algorithm}: {error}");
+        // The control: the same construction with a key of 2048 bits.
+        let bare = keys_common::data(&format!("pem_rsa_2048.{algorithm}.sig"));
+        verify(&large, algorithm, &message, &wrap(algorithm, &bare))
+            .unwrap_or_else(|e| panic!("{algorithm} with 2048 bits: {e}"));
+    }
 }

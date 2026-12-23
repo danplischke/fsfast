@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use fsfast_ssh::kex::ecdh::EcdhClient;
-use fsfast_ssh::kex::{self, HashAlg, KeyDeriver, KeyUse, Method, Transcript};
+use fsfast_ssh::kex::{self, KeyDeriver, KeyUse, Method, Transcript};
 use fsfast_ssh::keys::PrivateKey;
 use fsfast_ssh::transport::codec::{Opened, Opener, Sealer};
 use fsfast_ssh::transport::{
@@ -91,7 +91,16 @@ impl Drop for TempDir {
 
 const SSHD: &str = "/usr/sbin/sshd";
 
-/// Whether the tests against OpenSSH can run here. Prints why not.
+/// Whether the tests against OpenSSH can run here. Says why not, loudly:
+/// a test that returns early passes, and nothing else tells the reader
+/// that it proved nothing.
+///
+/// On a Linux CI runner (`CI` is set, as GitHub Actions sets it) a
+/// missing OpenSSH is a failure and not a skip: those runners have sshd,
+/// and these tests ran there before, so its absence means the tests
+/// stopped running without anybody deciding that. Not so on macOS and
+/// Windows: a macOS runner need not have Remote Login's sshd binary where
+/// we look, and Windows has no `/usr/sbin`.
 pub fn sshd_available() -> bool {
     let ok = Path::new(SSHD).exists()
         && Command::new("ssh-keygen")
@@ -101,9 +110,42 @@ pub fn sshd_available() -> bool {
             .status()
             .is_ok();
     if !ok {
-        eprintln!("skipped: {SSHD} or ssh-keygen is not available on this system");
+        let test = std::thread::current().name().unwrap_or("a test").to_owned();
+        let must_run = cfg!(target_os = "linux") && std::env::var_os("CI").is_some();
+        assert!(
+            !must_run,
+            "{test}: {SSHD} or ssh-keygen is missing on a Linux CI runner: the tests against \
+             OpenSSH would pass without running"
+        );
+        eprintln!(
+            "\n*** SKIPPED: {test} did not run: {SSHD} or ssh-keygen is not available on \
+             this system. Nothing was tested. ***\n"
+        );
     }
     ok
+}
+
+/// The name of the user the tests run as, for a login at the test
+/// server: `USER`, then `LOGNAME` (POSIX names that one; a container or a
+/// CI step may set neither), then what `id -un` prints.
+pub fn current_user() -> String {
+    for name in ["USER", "LOGNAME"] {
+        if let Ok(user) = std::env::var(name)
+            && !user.is_empty()
+        {
+            return user;
+        }
+    }
+    let output = Command::new("id")
+        .arg("-un")
+        .output()
+        .expect("USER and LOGNAME are not set and `id -un` cannot be run");
+    let user = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    assert!(
+        output.status.success() && !user.is_empty(),
+        "USER and LOGNAME are not set and `id -un` gave no name"
+    );
+    user
 }
 
 /// What the test server is told to do.
@@ -402,7 +444,7 @@ impl Conn {
     /// connection: one signed request, and `SSH_MSG_USERAUTH_SUCCESS`.
     pub fn authenticate(&mut self, key: &PrivateKey) -> Result<(), PumpError> {
         self.request_userauth_service()?;
-        let user = std::env::var("USER").expect("USER is set");
+        let user = current_user();
         let algorithm = key.algorithm().signature_algorithms()[0];
         let mut request = vec![50];
         wire::put_string(&mut request, user.as_bytes()).unwrap();
@@ -523,6 +565,15 @@ pub struct Server {
     pub lists: ServerLists,
     pub identification: Vec<u8>,
     pub host_key: PrivateKey,
+    /// The signature algorithm the host key signs H with
+    /// (`ssh-ed25519` unless a test sets another with its key).
+    pub host_key_algorithm: &'static str,
+    /// The method the server computes with (`curve25519-sha256` unless a
+    /// test sets another ECDH method; the lists must lead to it).
+    pub method: Method,
+    /// Presented as K_S in place of the host key's own blob, in the reply
+    /// and in H alike, so that the blob is the only thing wrong.
+    pub presented_host_key: Option<Vec<u8>>,
     pub sealer: Sealer,
     pub opener: Opener,
     pub send_sequence: u32,
@@ -542,7 +593,7 @@ pub struct Server {
     pub corrupt_signature: bool,
 }
 
-fn test_key(name: &str) -> PrivateKey {
+pub fn test_key(name: &str) -> PrivateKey {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/data/keys")
         .join(name);
@@ -556,6 +607,9 @@ impl Server {
             lists,
             identification: b"SSH-2.0-scripted_1.0".to_vec(),
             host_key: test_key("openssh_ed25519"),
+            host_key_algorithm: "ssh-ed25519",
+            method: Method::Curve25519Sha256,
+            presented_host_key: None,
             sealer: Sealer::clear(),
             opener: Opener::clear(),
             send_sequence: 0,
@@ -635,11 +689,15 @@ impl Server {
         let mut r = Reader::new(init);
         assert_eq!(r.u8().unwrap(), 30);
         let q_c = r.string().unwrap().to_vec();
-        // X25519 is the same computation on both sides.
-        let ours = EcdhClient::new(Method::Curve25519Sha256).unwrap();
+        // ECDH is the same computation on both sides.
+        let hash = self.method.hash();
+        let ours = EcdhClient::new(self.method).unwrap();
         let q_s = ours.public_key().to_vec();
         let k = ours.finish(&q_c).unwrap();
-        let host_key = self.host_key.public_key().blob().to_vec();
+        let host_key = self
+            .presented_host_key
+            .clone()
+            .unwrap_or_else(|| self.host_key.public_key().blob().to_vec());
         let transcript = Transcript {
             client_id: self.client_identification.as_ref().unwrap(),
             server_id: &self.identification,
@@ -647,19 +705,22 @@ impl Server {
             server_kexinit,
             host_key: &host_key,
         };
-        let h = kex::exchange_hash(HashAlg::Sha256, &transcript, &q_c, &q_s, &k).unwrap();
+        let h = kex::exchange_hash(hash, &transcript, &q_c, &q_s, &k).unwrap();
         let session_id = self
             .session_id
             .get_or_insert_with(|| h.as_bytes().to_vec())
             .clone();
-        let mut signature = self.host_key.sign("ssh-ed25519", h.as_bytes()).unwrap();
+        let mut signature = self
+            .host_key
+            .sign(self.host_key_algorithm, h.as_bytes())
+            .unwrap();
         if self.corrupt_signature {
             *signature.last_mut().unwrap() ^= 1;
         }
 
         let lists = self.lists.clone();
         let first = |list: &str| list.split(',').next().unwrap().to_owned();
-        let deriver = KeyDeriver::new(HashAlg::Sha256, k.encoded(), h.as_bytes());
+        let deriver = KeyDeriver::new(hash, k.encoded(), h.as_bytes());
         let derive = |key_use, len: usize| {
             if len == 0 {
                 Vec::new()
