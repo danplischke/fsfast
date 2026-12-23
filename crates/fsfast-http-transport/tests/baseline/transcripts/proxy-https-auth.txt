@@ -1,0 +1,12 @@
+to proxy:
+  "CONNECT localhost:{secure} HTTP/1.1\r\n"
+  "Host: localhost:{secure}\r\n"
+  "user-agent: fsfast/{version}\r\n"
+  "proxy-authorization: Basic cHJveHk6aHVudGVyMg==\r\n"
+  "\r\n"
+to secure:
+  "GET /a?b HTTP/1.1\r\n"
+  "accept: */*\r\n"
+  "user-agent: fsfast/{version}\r\n"
+  "host: localhost:{secure}\r\n"
+  "\r\n"

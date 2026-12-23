@@ -1,0 +1,6 @@
+# GET: ConnectionFailed, retryable: connection failed
+to proxy:
+  "CONNECT [2001:db8::1]:443 HTTP/1.1\r\n"
+  "Host: [2001:db8::1]:443\r\n"
+  "user-agent: fsfast/{version}\r\n"
+  "\r\n"

@@ -1,0 +1,8 @@
+to origin:
+  "POST /a/b HTTP/1.1\r\n"
+  "accept: */*\r\n"
+  "user-agent: fsfast/{version}\r\n"
+  "host: 127.0.0.1:{origin}\r\n"
+  "content-length: 12\r\n"
+  "\r\n"
+  "in one piece"

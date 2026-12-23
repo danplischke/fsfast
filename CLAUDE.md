@@ -67,6 +67,9 @@ file is the day-to-day contract.
   - SFTP: OpenSSH on 127.0.0.1:2222, user `fsfast` / `fsfastpw`.
   - GCS: fake-gcs-server on `$FSFAST_TEST_GCS_ENDPOINT` (http, no auth).
   - Azure: Azurite blob service, `$FSFAST_TEST_AZURE_*` (no ADLS Gen2/DFS).
+  - Foreign web servers and proxies (nginx, Caddy, Envoy; optional, only by
+    `start web`): `eval "$(scripts/test-services.sh env web)"` sets
+    `FSFAST_TEST_WEB_*`; `stop web` stops this group alone.
   - `scripts/test-services.sh status` shows what is listening; `start` only
     starts services that are down, so it is always safe to run.
 - Local services need `NO_PROXY=127.0.0.1,localhost` (outbound HTTPS goes via

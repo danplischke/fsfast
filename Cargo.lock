@@ -1163,6 +1163,7 @@ dependencies = [
  "fsfast-smb",
  "fsfast-smb-proto",
  "fsfast-ssh",
+ "fsfast-testkit",
  "fsfast-text",
  "serde_json",
 ]

@@ -20,6 +20,10 @@
 //! corpora and regressions on the pinned stable toolchain
 //! (`tests/replay.rs`). See `docs/dst/fuzzing.md`.
 
+/// Installs the allocator that [`alloc::check`] measures with, in the final
+/// binary.
+pub use fsfast_testkit::install_measuring_allocator as install_counting_allocator;
+
 pub mod alloc;
 pub mod config;
 pub mod deflate;

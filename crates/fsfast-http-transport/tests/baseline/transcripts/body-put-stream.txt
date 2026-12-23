@@ -1,0 +1,13 @@
+to origin:
+  "PUT /a/b HTTP/1.1\r\n"
+  "accept: */*\r\n"
+  "user-agent: fsfast/{version}\r\n"
+  "host: 127.0.0.1:{origin}\r\n"
+  "transfer-encoding: chunked\r\n"
+  "\r\n"
+  "6\r\n"
+  "first \r\n"
+  "6\r\n"
+  "second\r\n"
+  "0\r\n"
+  "\r\n"

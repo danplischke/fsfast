@@ -25,6 +25,8 @@ fsfast-text.workspace = true
 fsfast-cli = { path = "../../crates/fsfast-cli" }
 fsfast-deflate = { path = "../../crates/fsfast-deflate" }
 fsfast-ssh = { path = "../../crates/fsfast-ssh" }
+# The measuring allocator behind the bounded-allocation oracle.
+fsfast-testkit.workspace = true
 bytes.workspace = true
 # Structure-aware inputs (the crate cargo-fuzz itself uses).
 arbitrary = "1"

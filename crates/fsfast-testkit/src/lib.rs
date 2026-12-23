@@ -68,6 +68,7 @@ macro_rules! ensure_eq {
     }};
 }
 
+pub mod alloc;
 mod checks;
 mod ctx;
 pub mod ledger;
