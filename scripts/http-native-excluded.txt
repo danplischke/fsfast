@@ -41,6 +41,7 @@ fsfast-http midpage aligned_on_the_wire
 fsfast-http midpage no_stall_against_model_server
 fsfast-http-transport autotune *
 fsfast-http-transport baseline children::a_socks_url_in_all_proxy
+fsfast-http-transport baseline children::ssl_cert_file_names_trusted_roots
 fsfast-http-transport baseline connections::a_cold_burst_over_tls_opens_a_connection_per_request_of_the_first_window
 fsfast-http-transport baseline connections::a_request_not_started_on_a_closed_connection_is_sent_again
 fsfast-http-transport baseline connections::a_wait_for_a_handshake_ends_with_the_read_timeout

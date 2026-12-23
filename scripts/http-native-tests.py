@@ -38,7 +38,7 @@ def excluded():
     return out
 
 
-def targets(crates):
+def targets(crates, listed):
     """[(crate, target, cargo's arguments that select it)]"""
     meta = json.loads(
         subprocess.check_output(
@@ -48,6 +48,10 @@ def targets(crates):
     )
     packages = {p["name"]: p for p in meta["packages"]}
     out = []
+    # The crates of the list too: a misspelled one would exclude nothing.
+    for crate in listed:
+        if crate not in packages:
+            sys.exit(f"{LIST}: no such crate: {crate}")
     for crate in crates:
         if crate not in packages:
             sys.exit(f"no such crate: {crate}")
@@ -69,6 +73,8 @@ def test(crate, select, harness, capture):
         cwd=ROOT,
         env=ENV,
         stdout=subprocess.PIPE if capture else None,
+        # cargo ends the expected failures with "error: test failed".
+        stderr=subprocess.STDOUT if capture else None,
         encoding="utf-8",
         errors="replace",
     )
@@ -78,7 +84,7 @@ def main(crates):
     if not crates:
         sys.exit(__doc__)
     listed = excluded()
-    found = targets(crates)
+    found = targets(crates, {crate for crate, _ in listed})
     known = {(crate, target) for crate, target, _ in found}
     problems = [
         f"{crate} {target}: listed, but the crate has no such test target"
@@ -105,12 +111,14 @@ def main(crates):
             problems.append(f"{crate} {target}: the listed tests did not run")
             continue
         passed, failed = map(int, summaries[-1])
-        print(f"listed: {failed} failed, {passed} passed")
+        print(f"listed: {failed} failed, {passed} passed", flush=True)
         if passed:
             print(run.stdout)
             problems.append(
                 f"{crate} {target}: {passed} listed test(s) pass; take them off the list"
             )
+        elif names == ["*"] and not failed:
+            problems.append(f"{crate} {target}: listed, but it has no tests")
         # Some tests exist on Linux only, so a missing name is judged there.
         elif sys.platform == "linux" and names != ["*"] and failed != len(names):
             problems.append(

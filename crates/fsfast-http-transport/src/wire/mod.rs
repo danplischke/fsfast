@@ -71,7 +71,9 @@ pub(crate) struct WireRequest<'a> {
     pub(crate) timeout: Option<Duration>,
     /// Counts the body bytes sent.
     pub(crate) stats: &'a Arc<Stats>,
-    /// Marked by the body as the stack takes it (see [`crate::idle`]).
+    /// Marked by the body as the stack takes it (see [`crate::idle`]). A
+    /// stack that never marks it makes the caller report a streamed upload as
+    /// lost when HTTP/1.0 or a redirect answers.
     pub(crate) activity: &'a Activity,
 }
 
