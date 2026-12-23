@@ -18,6 +18,17 @@
   - **Breaking: a `known_hosts` file that exists and cannot be read fails
     the connection** instead of being skipped. A bad line costs only that
     line and is logged as a warning.
+    One exception: a default location (`~/.ssh/known_hosts`,
+    `/etc/ssh/ssh_known_hosts` and their `2` variants) that cannot be
+    reached at all, because the home directory is not a directory
+    (`HOME=/dev/null`) or a directory above the file may not be searched,
+    is left out with a warning naming the path and the error. A file
+    named by the `known_hosts` option or by `UserKnownHostsFile` or
+    `GlobalKnownHostsFile` in `ssh_config` is never left out, and neither
+    is a default file that is there and cannot be read.
+  - Without a home directory (Windows without `HOME`), an `ssh_config` that
+    sets only `UserKnownHostsFile` no longer drops the system's
+    `known_hosts` files and the keys pinned in them.
   - Keyboard-interactive answers the password only to a single prompt that
     does not echo; other shapes are refused (stricter than paramiko).
   - An encrypted OpenSSH key with more than 1,024 bcrypt rounds is refused.

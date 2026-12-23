@@ -258,28 +258,49 @@ proptest! {
 // spec: RFC4254:5.1:7
 // RFC 4254, 5.1: "The 'initial window size' specifies how many bytes of
 // channel data can be sent to the sender of this message without adjusting
-// the window." With the default sizes the replies to the deepest SFTP
-// pipeline fsfast-sftp allows (`max_inflight` 1024 reads of 32 KiB, each
-// reply with 13 bytes of SFTP header: 33.5 MiB) fit the initial grant
-// with room to spare, so a server that sends them all before it has seen
-// a single adjust of ours is not throttled; and with the adjusts processed
-// it has more than half of the window at every moment.
+// the window." The numbers below are fsfast-sftp's (that crate depends on
+// this one, so they are repeated here and not imported;
+// `fsfast-sftp/src/options.rs`): `max_inflight` is at most 1024 and 64 by
+// default, and a READ asks for 32 KiB unless the server's
+// `limits@openssh.com` allows more (OpenSSH: 261,120 bytes) or
+// `read_chunk_size` says otherwise (up to 4 MiB).
+//
+// What holds: the replies to 1024 reads of 32 KiB (33.5 MiB with 13 bytes
+// of SFTP header each), and to the default 64 reads of OpenSSH's largest
+// size (16 MiB), fit the initial grant of 64 MiB, so a server that sends
+// them all before it has seen a single adjust of ours is not throttled;
+// and with the adjusts processed it has more than half of the window at
+// every moment. What does not hold, and is not claimed: 1024 reads of
+// 261,120 bytes are 255 MiB. A pipeline that deep is throttled by the
+// window, which is what a window is for; the server continues as our
+// adjusts arrive.
 #[test]
 fn a_full_pipeline_of_replies_fits_the_window() {
+    const SFTP_DATA_HEADER: u64 = 13;
+    // fsfast-sftp: the upper bound of `max_inflight`, and its default.
+    const MAX_INFLIGHT: u64 = 1024;
+    const DEFAULT_INFLIGHT: u64 = 64;
+    // A READ without `limits@openssh.com`, and OpenSSH's maximum with it.
+    const READ: u64 = 32_768;
+    const OPENSSH_READ: u64 = 261_120;
+
     let mut conn = Connection::new();
     let mut peer = Peer::accept(&mut conn, 2 << 20, 32_768);
     let granted = peer.may_send;
     assert_eq!(granted, 64 << 20);
-    let reply = 32_768 + 13;
-    let pipeline = 1024 * reply as u64;
+    let reply = READ + SFTP_DATA_HEADER;
+    let pipeline = MAX_INFLIGHT * reply;
     assert!(
         pipeline < granted,
         "the pipeline alone would empty the window"
     );
+    assert!(DEFAULT_INFLIGHT * (OPENSSH_READ + SFTP_DATA_HEADER) < granted);
+    // The deepest pipeline of the largest reads does not fit: see above.
+    assert!(MAX_INFLIGHT * (OPENSSH_READ + SFTP_DATA_HEADER) > granted);
     let mut sent = 0u64;
     while sent < 4 * pipeline {
-        let len = peer.send(&mut conn, reply, false);
-        assert_eq!(len, reply);
+        let len = peer.send(&mut conn, reply as usize, false);
+        assert_eq!(len as u64, reply);
         sent += len as u64;
         assert!(peer.may_send > granted / 2);
     }
