@@ -174,16 +174,20 @@ fn a_received_disconnect_is_final_and_carries_reason_and_description() {
     assert_eq!(DisconnectReason(11).name(), Some("BY_APPLICATION"));
     assert_eq!(DisconnectReason(16).name(), None);
 
-    // Cut short at every point.
-    for message in [
-        &[1u8][..],
-        &[1, 0, 0],
-        &[1, 0, 0, 0, 11],
-        &[1, 0, 0, 0, 11, 0, 0, 0, 2, b'o', b'k'],
+    // Cut short at every point: the reason code is the one that was
+    // there to read, or 0 when it was not, and the description what was
+    // complete.
+    for (message, reason, description) in [
+        (&[1u8][..], 0, &b""[..]),
+        (&[1, 0, 0], 0, b""),
+        (&[1, 0, 0, 0, 11], 11, b""),
+        (&[1, 0, 0, 0, 11, 0, 0, 0, 2, b'o'], 11, b""),
+        (&[1, 0, 0, 0, 11, 0, 0, 0, 2, b'o', b'k'], 11, b"ok"),
     ] {
         let mut p = pipe();
         let e = expect_error(p.send(message), TransportErrorKind::Disconnected);
-        assert!(matches!(e.reason().unwrap().0, 0 | 11));
+        assert_eq!(e.reason().unwrap().0, reason, "{message:?}");
+        assert_eq!(e.description(), description, "{message:?}");
     }
     // A long description is cut, not refused.
     let mut p = pipe();
@@ -547,7 +551,14 @@ fn packet_lengths_at_the_limits_with_every_cipher() {
             [Ev::Payload(2, payload.clone())],
             "{what}"
         );
-        assert!(p.client.recv_buf().len() + packet.len() >= max);
+        // The buffer grew to hold that packet and no further: the room
+        // it offers is within one packet of the largest size.
+        let room = p.client.recv_buf().len();
+        assert!(
+            room <= max + 4 + tag,
+            "{what}: {room} bytes of room after a packet of {}",
+            packet.len()
+        );
 
         // One block more: refused from the first bytes alone.
         payload.resize(payload.len() + block, 94);
@@ -613,12 +624,17 @@ fn padding_lengths_at_the_limits() {
     for padding in [4usize, 12, 255] {
         let payload = vec![2u8; (8 - (5 + padding) % 8) % 8 + 8];
         let mut p = start();
+        // What the client sent before (its KEXINIT) is taken first, so
+        // that what is left is its answer to the packet: none.
+        let before = p.client_sent();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0][0], 20);
         assert_eq!(
             p.deliver(&clear_packet(&payload, padding as u8, padding))
                 .unwrap(),
             []
         );
-        assert!(p.client.output().is_empty() || p.client_sent()[0][0] == 20);
+        assert_eq!(p.client_sent(), Vec::<Vec<u8>>::new(), "padding {padding}");
     }
     // A payload that is read to its last byte and no further: DEBUG.
     let mut debug = vec![4, 1];
@@ -630,14 +646,30 @@ fn padding_lengths_at_the_limits() {
         p.deliver(&clear_packet(&debug, 4, 4)).unwrap(),
         [Ev::Debug(true, b"0123456789abc".to_vec())]
     );
-    // Three bytes of padding; a padding length that covers the payload;
-    // one that points past the packet.
-    for (padding, total) in [(3u8, 3usize), (0, 8), (11, 11), (12, 11), (255, 11)] {
+    // Fewer than four bytes of padding in a packet that is otherwise in
+    // order: a packet_length of 12 (at least the minimum, the whole a
+    // multiple of the block) and a payload (SSH_MSG_IGNORE) of 11 to 8
+    // bytes, so that the padding length is the only thing wrong.
+    for padding in 0usize..4 {
+        let payload = vec![2u8; 11 - padding];
+        let bytes = clear_packet(&payload, padding as u8, padding);
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(bytes[..4], [0, 0, 0, 12]);
+        let mut p = start();
+        let e = expect_error(p.deliver(&bytes), TransportErrorKind::Protocol);
+        assert_eq!(e.reason().unwrap().0, 2, "padding {padding}");
+        assert!(e.message().contains("padding length"), "{padding}: {e}");
+    }
+    // A padding length that covers the payload; one that points past the
+    // packet.
+    for (padding, total) in [(11u8, 11usize), (12, 11), (255, 11)] {
         let payload = [2u8; 0];
         let mut p = start();
         let bytes = clear_packet(&payload, padding, total + (8 - (5 + total) % 8) % 8);
+        assert_eq!(bytes[..4], [0, 0, 0, 12]);
         let e = expect_error(p.deliver(&bytes), TransportErrorKind::Protocol);
         assert_eq!(e.reason().unwrap().0, 2, "padding {padding}");
+        assert!(e.message().contains("padding length"), "{padding}: {e}");
     }
 }
 
@@ -1160,7 +1192,38 @@ fn a_packet_that_cannot_be_finished_leaves_no_plaintext_in_the_output() {
     }
 }
 
-// spec: RFC4253:6:12 RFC4253:7.1:2 RFC4253:7.1:19 RFC4344:6.2:1 RFC4251:9.1:1 RFC4251:9.1:2 RFC4251:9.1:3
+// spec: none
+// What can be seen of the default source of randomness from outside (our
+// own expectation; that the generator behind it, aws-lc's, is
+// cryptographically secure is not something a test of ours can show):
+// transports made without an injected source each send a cookie of their
+// own, so the default is a generator and not a fixed stream.
+#[test]
+fn the_default_random_source_gives_each_transport_its_own_cookie() {
+    let now = std::time::Instant::now();
+    let cookie = || {
+        let ssh = Transport::new(Config::default(), now).unwrap();
+        let out = ssh.output();
+        let line = out.iter().position(|b| *b == b'\n').unwrap() + 1;
+        // uint32 packet_length, byte padding_length, byte SSH_MSG_KEXINIT,
+        // byte[16] cookie.
+        assert_eq!(out[line + 5], 20);
+        out[line + 6..line + 22].to_vec()
+    };
+    let cookies: Vec<Vec<u8>> = (0..8).map(|_| cookie()).collect();
+    for (i, one) in cookies.iter().enumerate() {
+        assert!(
+            one.iter().any(|b| *b != one[0]),
+            "a cookie of one byte value"
+        );
+        assert!(
+            !cookies[..i].contains(one),
+            "two transports sent the same cookie"
+        );
+    }
+}
+
+// spec: RFC4253:6:12 RFC4253:7.1:2 RFC4253:7.1:19 RFC4344:6.2:1 RFC4251:9.1:1 RFC4251:9.1:3
 // RFC 4253, 6 ("The padding SHOULD consist of random bytes") and 7.1
 // ("The 'cookie' MUST be a random value generated by the sender"), seen
 // from inside: with the caller's source of randomness in place of the

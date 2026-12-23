@@ -4,6 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 mod auth_common;
+#[path = "keys_common/mod.rs"]
+mod keys_common;
 
 use auth_common::*;
 use fsfast_ssh::ErrorKind;
@@ -195,25 +197,68 @@ fn the_key_count_must_match_the_keys() {
 // A listed blob of a type we do not use (a certificate, a security key, a
 // DSA key) does not fail the listing: the codec hands it out, and the key
 // parser refuses that one identity, which the caller skips. RFC 4252, 7:
-// "The 'public key blob' may contain certificates": we never offer one.
+// "The 'public key blob' may contain certificates": the one here is a
+// real one (ssh-keygen signed it, `tests/data/keys/README.md`), so that
+// what refuses it is its type and not a mistake in its encoding; the
+// same goes for the key types we do not have. (The caller that skips is
+// fsfast-sftp's, `src/ssh/auth.rs`.)
 #[test]
 fn an_identity_of_an_unknown_type_is_skipped_not_fatal() {
-    let certificate = cat(&[
-        &string(b"ssh-ed25519-cert-v01@openssh.com"),
+    let certificate = keys_common::data("openssh_ed25519.cert.blob");
+    // The certificate is one for the key we do take, and well formed: a
+    // nonce, the public key, and at its end the authority's key and
+    // signature.
+    let (plain, _) = keys_common::public("openssh_ed25519");
+    let ed25519 = plain.blob().to_vec();
+    let mut r = fsfast_ssh::wire::Reader::new(&certificate);
+    assert_eq!(r.string().unwrap(), b"ssh-ed25519-cert-v01@openssh.com");
+    assert_eq!(r.string().unwrap().len(), 32);
+    assert_eq!(string(r.string().unwrap()), ed25519[4 + 11..]);
+    // An sk-ssh-ed25519@openssh.com key: the public key and the
+    // application string (PROTOCOL.u2f).
+    let security_key = cat(&[
+        &string(b"sk-ssh-ed25519@openssh.com"),
         &string(&[9; 32]),
+        &string(b"ssh:"),
     ]);
-    let security_key = cat(&[&string(b"sk-ssh-ed25519@openssh.com"), &string(&[9; 32])]);
-    let ed25519 = cat(&[&string(b"ssh-ed25519"), &string(&[9; 32])]);
+    // ssh-dss: p, q, g, y (RFC 4253, 6.6).
+    let dsa = cat(&[
+        &string(b"ssh-dss"),
+        &string(&[0x7f; 129]),
+        &string(&[0x7f; 21]),
+        &string(&[2]),
+        &string(&[0x7f; 128]),
+    ]);
+    for (what, blob) in [
+        ("a certificate", &certificate),
+        ("a security key", &security_key),
+        ("a DSA key", &dsa),
+    ] {
+        let e = PublicKey::from_blob(blob).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unsupported, "{what}: {e}");
+        assert!(e.message().contains("key type"), "{what}: {e}");
+    }
+    assert_eq!(
+        PublicKey::from_blob(b"garbage").unwrap_err().kind(),
+        ErrorKind::Malformed
+    );
     let answer = identities_answer(&[
         (&certificate, b"cert"),
         (&ed25519, b"plain"),
         (&security_key, b"sk"),
+        (&dsa, b"dsa"),
         (b"garbage", b"junk"),
     ]);
-    let usable: Vec<Vec<u8>> = Reply::parse(&answer)
+    let listed: Vec<Identity<'_>> = Reply::parse(&answer)
         .unwrap()
         .into_identities()
         .unwrap()
+        .collect();
+    // The listing hands out all five, the certificate unchanged.
+    assert_eq!(listed.len(), 5);
+    assert_eq!(listed[0].key_blob, certificate);
+    let usable: Vec<Vec<u8>> = listed
+        .iter()
         .filter(|id| PublicKey::from_blob(id.key_blob).is_ok())
         .map(|id| id.comment.to_vec())
         .collect();
@@ -318,10 +363,19 @@ proptest! {
     // spec: none
     // Our own robustness requirement: no reply makes the parser panic, and
     // a listing that parses yields exactly the announced number of keys.
+    // Random bytes almost never are a listing, so half of the bodies are
+    // one: well-formed entries with random contents, with a count that is
+    // right, too large or too small, and sometimes cut short.
     #[test]
     fn arbitrary_replies_never_panic(
         number in prop_oneof![Just(5u8), Just(12u8), Just(14u8), any::<u8>()],
         body in proptest::collection::vec(any::<u8>(), 0..200),
+        keys in proptest::collection::vec(
+            (proptest::collection::vec(any::<u8>(), 0..40),
+             proptest::collection::vec(any::<u8>(), 0..20)), 0..8),
+        miscount in -2i64..=2,
+        cut in proptest::option::weighted(0.3, any::<proptest::sample::Index>()),
+        listing in any::<bool>(),
         header in any::<[u8; 4]>(),
     ) {
         let mut reply = vec![number];
@@ -329,6 +383,37 @@ proptest! {
         if let Ok(Reply::Identities(ids)) = Reply::parse(&reply) {
             let announced = ids.len();
             prop_assert_eq!(ids.count(), announced);
+        }
+        if listing {
+            let count = (keys.len() as i64 + miscount).max(0) as u32;
+            let mut reply = cat(&[&[12], &u32be(count)]);
+            for (blob, comment) in &keys {
+                reply.extend_from_slice(&string(blob));
+                reply.extend_from_slice(&string(comment));
+            }
+            let whole = cut.is_none();
+            if let Some(cut) = cut {
+                reply.truncate(1 + cut.index(reply.len()));
+            }
+            match Reply::parse(&reply) {
+                Ok(Reply::Identities(ids)) => {
+                    // Never more entries than were written; all of them
+                    // when the count is right and nothing was cut off;
+                    // entries after the announced count are not read.
+                    let announced = ids.len();
+                    prop_assert!(announced <= keys.len());
+                    prop_assert_eq!(announced, count as usize);
+                    let read: Vec<_> = ids.map(|id| (id.key_blob.to_vec(), id.comment.to_vec())).collect();
+                    prop_assert_eq!(&read[..], &keys[..announced]);
+                }
+                Ok(other) => prop_assert!(false, "a listing was read as {:?}", other),
+                Err(e) => {
+                    prop_assert_eq!(e.kind(), ErrorKind::Malformed);
+                    // A whole listing with a count that its entries cover
+                    // is not refused.
+                    prop_assert!(!whole || count as usize > keys.len(), "{}", e);
+                }
+            }
         }
         if let Ok(len) = agent::reply_len(header) {
             prop_assert!((1..=MAX_REPLY_LEN).contains(&len));

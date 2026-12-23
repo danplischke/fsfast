@@ -18,6 +18,17 @@
   - **Breaking: a `known_hosts` file that exists and cannot be read fails
     the connection** instead of being skipped. A bad line costs only that
     line and is logged as a warning.
+    One exception: a default location (`~/.ssh/known_hosts`,
+    `/etc/ssh/ssh_known_hosts` and their `2` variants) that cannot be
+    reached at all, because the home directory is not a directory
+    (`HOME=/dev/null`) or a directory above the file may not be searched,
+    is left out with a warning naming the path and the error. A file
+    named by the `known_hosts` option or by `UserKnownHostsFile` or
+    `GlobalKnownHostsFile` in `ssh_config` is never left out, and neither
+    is a default file that is there and cannot be read.
+  - Without a home directory (Windows without `HOME`), an `ssh_config` that
+    sets only `UserKnownHostsFile` no longer drops the system's
+    `known_hosts` files and the keys pinned in them.
   - Keyboard-interactive answers the password only to a single prompt that
     does not echo; other shapes are refused (stricter than paramiko).
   - An encrypted OpenSSH key with more than 1,024 bcrypt rounds is refused.
@@ -31,6 +42,23 @@
     ("Terrapin") is negotiated with a server without strict key exchange.
   - Memory: a reader that stops reading can have its queue plus one 64 MiB
     channel window buffered per connection.
+- **`fsf` reads its command line with a parser of its own instead of
+  clap.** What a command line means is unchanged (pinned by
+  `crates/fsfast-cli/tests/args.rs`, which passed against clap first), and
+  so are exit codes and streams. The texts changed:
+  - Help: positional arguments are shown in upper case (`<URL>`, `<SRC>
+    <DST>`, `<URLS>...`); a command's own options come first, then the
+    program's; defaults are stated the same way everywhere
+    (`[default: 8]`), and `bench --seed` now states its default.
+  - Errors start with `fsf: error:` (was `error:`), show the usage line
+    without the options already given, and point to `fsf COMMAND --help`
+    (was `--help`). Hints are worded differently; an invalid value
+    (`--start x`) now points to the command's help too.
+  - The program is always called `fsf` in these texts, also when the
+    binary was renamed.
+  - Library: `fsfast_cli::cli::command()` is gone (use
+    `fsfast_cli::cli::PROGRAM`), and `parse_args` returns
+    `fsfast_cli::args::Stop` where it returned `clap::Error`.
 
 ### Added
 

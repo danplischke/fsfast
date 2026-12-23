@@ -51,8 +51,8 @@ fsfast-azure = { workspace = true, optional = true }
 # not a workspace dependency of production crates).
 fsfast-sim = { path = "../fsfast-sim", optional = true }
 arc-swap = "1"
-# gzip for `.gz` trace files (pure-Rust miniz_oxide backend).
-flate2 = "1"
+# gzip for `.gz` trace files.
+fsfast-deflate = { path = "../fsfast-deflate" }
 bytes.workspace = true
 futures.workspace = true
 memchr = "2"

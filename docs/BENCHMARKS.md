@@ -999,6 +999,21 @@ with thin LTO and one codegen unit, while other builds were running (load
 average 3 to 30, stated per table). Loopback only: they measure CPU and
 request overhead, not a network.
 
+### Trace recording to `.gz`: fsfast-deflate against flate2
+
+What `fsfast.tuning.record("t.jsonl.gz")` does: JSON lines, a sync flush
+every 64 lines, level 6. 22.9 MiB of generated lines, release build, best
+of 5, Apple M1 Max, load average 28 (other work on the machine).
+
+| encoder | MiB/s | output bytes |
+|---|---|---|
+| flate2 1.1.11 (miniz_oxide), what the wheel used | 44.4 | 4,819,759 |
+| fsfast-deflate | 95.1 | 4,809,706 |
+
+flate2's default backend is the alternative here because it is what the
+wheel shipped; libdeflate has no streaming encoder with sync flush, and
+zlib-ng was not measured.
+
 ### SFTP end to end: fsfast on fsfast-ssh against fsfast on russh
 
 Rootless OpenSSH 10.6 `sshd` with `internal-sftp` on loopback, key
