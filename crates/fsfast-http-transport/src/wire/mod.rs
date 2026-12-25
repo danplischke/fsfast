@@ -13,6 +13,14 @@
 //! allocation and no indirect call.
 
 pub(crate) mod legacy;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the HTTP/1.1 driver (step 3.3d) calls the connector"
+    )
+)]
+mod native;
 
 use std::ffi::OsString;
 use std::future::Future;

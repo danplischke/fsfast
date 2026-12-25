@@ -26,9 +26,14 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "h
 # Re-exported as `Url`: part of our API, and the type reqwest takes.
 url = "2"
 tokio-util = { version = "0.7", default-features = false, features = ["io"] }
-# Only to recognise TLS failures in error chains (not retried); same version
-# reqwest uses, so no second copy is built.
-rustls = { version = "0.23", default-features = false }
+# TLS of our own connector (and to recognise TLS failures in error chains).
+# The versions reqwest uses, so no second copy is built.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+rustls-platform-verifier = "0.7"
+# Socket options of a dialed connection; "all" for keepalive probes and
+# TCP_USER_TIMEOUT.
+socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio"] }

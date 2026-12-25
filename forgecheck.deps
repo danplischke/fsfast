@@ -110,7 +110,10 @@ direct fsfast-http-transport normal bytes@1.12.2 registry+https://github.com/rus
 direct fsfast-http-transport normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport normal reqwest@0.13.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal rustls-platform-verifier@0.7.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport normal rustls@0.23.46 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal socket2@0.6.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal tokio-rustls@0.26.6 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport normal tokio-util@0.7.20 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index

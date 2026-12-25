@@ -1247,6 +1247,8 @@ dependencies = [
  "proptest",
  "reqwest",
  "rustls",
+ "rustls-platform-verifier",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",
