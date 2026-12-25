@@ -2,10 +2,10 @@
 
 use std::fmt;
 
-use bitflags::bitflags;
 use bytes::{BufMut, BytesMut};
 
 use crate::error::{ProtoError, Result};
+use crate::flags::flag_set;
 use crate::status::NtStatus;
 use crate::wire::Reader;
 
@@ -91,9 +91,8 @@ impl fmt::Debug for Command {
     }
 }
 
-bitflags! {
+flag_set! {
     /// Header `Flags` ([MS-SMB2] §2.2.1.2).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct HeaderFlags: u32 {
         /// The message is a response.
         const SERVER_TO_REDIR = 0x0000_0001;

@@ -21,6 +21,12 @@ fsfast-memory.workspace = true
 # conformance suite under the simulator.
 fsfast-engine = { workspace = true, features = ["sim"] }
 fsfast-testkit.workspace = true
+# Group N of the HTTP client plan: the shipped client over SimNet, with its
+# `sim` seams, against hyper servers (the versions already in the lockfile).
+fsfast-http-transport = { workspace = true, features = ["sim"] }
+hyper = { version = "1.13", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+http-body-util = "0.1.5"
 async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true

@@ -469,6 +469,17 @@ impl<S> FaultStream<S> {
         }
     }
 
+    /// The same stream under `plan` instead; for a plan changed before the
+    /// first octet.
+    pub fn with_plan(mut self, plan: FaultPlan, id: u64) -> Self {
+        if plan != self.plan {
+            self.trace
+                .record_fmt(Tag::Fault, format_args!("stream {id} plan now {plan:?}"));
+        }
+        self.plan = plan;
+        self
+    }
+
     /// Bytes delivered to the reader so far.
     pub fn bytes_read(&self) -> u64 {
         self.read

@@ -1235,6 +1235,38 @@ Measured on 2026-11-25 between 22:12 and 23:34 UTC. The documents are `bench/res
 * **Local target.** `/dev/shm` (tmpfs). The VM's ext4 disk creates new files at only 2–3k/s, and that rate swung by 20× between runs.
 * **Native tools.** smbclient 4.19.5, OpenSSH 9.6p1 `sftp` (through `sshpass`), curl 8.5.0, GNU coreutils.
 
+## Locks and log events (2026-12-25)
+
+`fsfast_core::sync` against `parking_lot` 0.12.5 and `fsfast_core::log`
+against `tracing` 0.1.44 with `tracing-subscriber` 0.3.23 (what we use until
+the callers are migrated). Linux x86-64 VM, Xeon at 2.1 GHz, 4 cores,
+release build, load average 3 to 12 from other builds. One process, 15
+alternating runs of each side; the table gives the least and the
+greatest median of four such processes. The machine was busy: single runs vary by a factor of 2, under
+contention by up to 10.
+`cargo test -p fsfast-core --release --test log_sync_throughput -- --ignored --nocapture`
+
+| Operation | Ours | Replaced |
+|---|---|---|
+| `Mutex`, free, lock and unlock | 20.2 to 31.5 ns | 20.8 to 32.0 ns |
+| `ForkMutex`, free, against `Mutex` | 18.8 to 26.7 ns | 19.6 to 26.4 ns |
+| `RwLock`, free, read | 19.9 to 29.6 ns | 21.2 to 30.5 ns |
+| `RwLock`, free, write | 18.8 to 29.7 ns | 19.9 to 29.4 ns |
+| `Mutex`, 2 threads, nothing else done | 25 to 48 M/s | 30 to 56 M/s |
+| `Mutex`, 2 threads, short work in and between | 3.9 to 8.8 M/s | 4.9 to 8.9 M/s |
+| `Mutex`, 4 threads, nothing else done | 13 to 33 M/s | 19 to 43 M/s |
+| `Mutex`, 4 threads, short work in and between | 4.5 to 7.8 M/s | 3.9 to 9.9 M/s |
+| `RwLock`, 2 threads, one writes | 5.3 to 8.0 M/s | 6.0 to 11.0 M/s |
+| `RwLock`, 4 threads, one writes | 4.8 to 10.4 M/s | 4.8 to 9.7 M/s |
+| event below the wanted level | 0.33 to 0.45 ns, once 1.9 | 0.34 to 0.37 ns |
+| event whose target is filtered out | 0.70 to 0.93 ns | 0.68 to 1.03 ns |
+| event rendered and thrown away | 428 to 598 ns | 1,141 to 1,296 ns |
+
+`parking_lot` was ahead in most, not all, medians under contention
+(at most 2.3 times, in one of four processes with four threads that do
+nothing but lock; behind in another). It spins longer before it sleeps. No
+caller does that: our locks are held for a few instructions once per request.
+
 ## Text codecs (2026-12-23)
 
 `fsfast-text` against the crates it replaced (`base64` 0.23.1, `hex` 0.4.3,
@@ -1281,6 +1313,188 @@ Slower, in base64 only:
 
 Reproduce: `cargo test -p fsfast-text --release --test throughput --
 --ignored --nocapture`.
+
+## CRC-32C (2026-12-25)
+
+`fsfast_text::crc32c` against the crate it replaced (`crc32c` 0.6.9) and the
+strongest competitor (`crc-fast` 1.10.0, which folds with AVX-512 here).
+"Table" is the path for a CPU without CRC-32C instructions. Intel Xeon at
+2.1 GHz (Sapphire Rapids, 4 virtual cores), Linux, rustc 1.100.0, release
+build with thin LTO, load average 7 from other builds. One process, 151
+rounds in changing order, three runs; median of the three medians, per call.
+
+| Size | Ours | `crc32c` | `crc-fast` | Ours, table | `crc32c`, table |
+|---|---|---|---|---|---|
+| 64 B | 5.7 ns | 8.5 ns | 6.1 ns | 19.8 ns | 25.0 ns |
+| 1 KiB | 47.9 ns | 55.9 ns | 18.8 ns | 493 ns | 625 ns |
+| 64 KiB | 2.93 us | 2.95 us | 0.72 us | 32.2 us | 40.3 us |
+| 1 MiB | 49.7 us (21 GB/s) | 57.1 us | 18.4 us | 567 us | 699 us |
+| 16 MiB | 1.33 ms | 1.46 ms | 1.50 ms | 10.5 ms | 12.4 ms |
+
+The spread between the quartiles is 5 to 15% up to 1 MiB and 40 to 60% at
+16 MiB, where neighbours share the memory: ours and `crc32c` are level from
+64 KiB on, whatever the medians say. Slower than `crc-fast` from 1 KiB to
+1 MiB (`docs/PLAN.md`, status note of 2026-12-25). `combine` takes 1.0 to
+1.2 us for 8 MiB, the old crate 66 to 94 us. aarch64 was not measured.
+
+Reproduce ours against `crc32c`: `cargo test -p fsfast-text --release --test
+throughput -- --ignored --nocapture crc32c`. `crc-fast` and the table paths
+were measured in a throwaway program that is not in the tree.
+
+## JSON (2026-12-25)
+
+`fsfast_text::json` against `serde_json` 1.0.157, which it is to replace,
+and the strongest competitors, `sonic-rs` 0.5.12 and `simd-json` 0.19.0
+(which writes into its input, so the copy it needs is included). The input is
+a made-up `objects.list` page of 1,000 objects with 18 members each, indented
+as the service sends it, 1,168,085 bytes. Intel Xeon at 2.1 GHz (4 virtual
+cores), Linux, rustc 1.100.0, release build with full LTO and without
+`target-cpu`, load average 6 from other builds. One process, 15 alternating
+rounds, three runs; median of the three medians. "Allocations" counts
+reallocations too.
+
+| | Ours | `serde_json` | `sonic-rs` | `simd-json` |
+|---|---|---|---|---|
+| Parse the page into a tree | 1.36 ms | 3.79 ms | 0.98 ms | 1.58 ms |
+| allocations | 3,013 | 43,017 | 15 | 4,011 |
+| bytes allocated | 1.24 MB | 3.55 MB | 11.6 MB | 7.4 MB |
+| Parse it and make an owned map of each item | 4.13 ms | 5.14 ms | | |
+| allocations | 45,014 | 49,018 | | |
+| Write the tree | 0.55 ms | 1.14 ms | 0.54 ms | 0.86 ms |
+| Read one trace line (`serde`: derived) | 0.93 us | 0.71 us | | |
+| Write one trace line (`serde`: derived) | 0.37 us | 0.23 us | | |
+
+The medians of one contender differ by up to 40% between the runs, the order
+only between ours and `sonic-rs` when writing. A token response of 75 bytes
+takes 154 ns to parse (`serde_json` 240 ns) and 72 ns to write (level). Arrays
+of 400 numbers are slower than with `serde_json`: integers 12.5 us against
+9.6 to read and 5.8 against 4.2 to write, floats 22 against 14 and 42 against
+10. What would close the gaps: `docs/PLAN.md`, status note of 2026-12-25.
+aarch64 was not measured, nor a listing from the real service.
+
+Reproduce ours against `serde_json`: `cargo test -p fsfast-text --release
+--test throughput -- --ignored --nocapture json`. The table comes from a
+throwaway program that is not in the tree.
+
+## Link and ARN matchers (2026-12-25)
+
+The matchers for fsspec's link patterns and s3fs's ARN patterns against the
+`regex` crate (1.13.2) they replaced, with the same patterns. Intel Xeon
+2.10 GHz (4-core VM), Linux, release build, load average about 6 from other
+builds; one process, 15 alternating runs of each, median (fastest to
+slowest). An S3 run is 20,000 calls; the time is per call of `split_path`.
+
+| Input | Ours | `regex` |
+|---|---|---|
+| nginx-like listing, 10,000 links, 910 KB | 0.94 ms (0.82 to 1.04) | 8.7 ms (7.9 to 9.8) |
+| HTML table listing, 10,000 links, 2.2 MB | 2.1 ms (1.9 to 2.3) | 7.9 ms (7.4 to 8.4) |
+| 10,000 absolute links, 840 KB | 2.1 ms (2.0 to 2.4) | 18.2 ms (17.4 to 18.8) |
+| `bucket/key` | 88 ns (85 to 90) | 96 ns (90 to 102) |
+| `s3://bucket/key` | 89 ns (84 to 93) | 96 ns (91 to 102) |
+| access point ARN | 145 ns (133 to 154) | 1,423 ns (1,329 to 1,466) |
+| access point ARN, 0.9 KB key | 529 ns (500 to 608) | 20.5 us (19.9 to 21.3) |
+| Outposts ARN | 158 ns (152 to 183) | 1,898 ns (1,833 to 1,950) |
+| Object Lambda ARN | 140 ns (132 to 149) | 2,191 ns (2,051 to 2,248) |
+| ARN that no pattern matches | 118 ns (116 to 126) | 164 ns (161 to 169) |
+
+Ordinary paths never reached the patterns, before or now; the difference
+there is within what two versions of the surrounding code show.
+
+Reproduce: `cargo test --release -p fsfast-http --test link_patterns --
+--ignored --nocapture`, and `-p fsfast-s3 --test arn_patterns`.
+
+## Stream combinators (2026-12-25)
+
+`fsfast_core::stream` against the `futures` crate 0.3.34, which it replaces
+and which is also the strongest competitor in the lockfile (tokio's
+`JoinSet` spawns a task per future; `futures-buffered` is not a dependency
+and was not measured). Intel Xeon 2.1 GHz, 4 cores, shared with other builds
+(load average 9 to 17), release build. One process, 31 alternating runs of
+each, three times; the cells are the ranges of the three medians of
+*ours / futures*, time per future. The machine was busy: the middle half of
+one side's runs often spans a factor of 1.5, so only differences above some
+10 % mean something.
+
+| Futures in flight | Size | Ready at once | Woken one by one, 1 and 3 waits | All woken at once, 3 waits |
+|---|---|---|---|---|
+| `buffered`, 16 | 16 B | 0.80-0.86 | 0.72-0.90 | 0.53-0.93 |
+| `buffered`, 16 | 4 KiB | 0.46-0.88 | 0.82-0.93 | 0.67-0.85 |
+| `buffered`, 64 | 16 B | 0.77-0.82 | 0.82-0.93 | 0.66-0.76 |
+| `buffered`, 64 | 4 KiB | 0.95-1.00 | 0.86-1.12 | 0.80-0.96 |
+| `buffered`, 1,000 | 16 B | 0.81-0.83 | 0.85-0.92 | 0.71-0.78 |
+| `buffered`, 1,000 | 4 KiB | 0.98-1.18 | 0.93-1.06 | 0.87-0.91 |
+| `buffer_unordered`, 16 | 16 B | 0.62-0.69 | 0.42-0.84 | 0.58-0.78 |
+| `buffer_unordered`, 16 | 4 KiB | 0.46-0.90 | 0.73-0.90 | 0.76-0.79 |
+| `buffer_unordered`, 64 | 16 B | 0.68-0.70 | 0.83-0.88 | 0.63-0.75 |
+| `buffer_unordered`, 64 | 4 KiB | 0.92-0.98 | 0.84-1.13 | 0.73-0.81 |
+| `buffer_unordered`, 1,000 | 16 B | 0.66-0.69 | 0.78-0.87 | 0.64-0.69 |
+| `buffer_unordered`, 1,000 | 4 KiB | 1.00-1.05 | 0.83-1.03 | 0.90-0.93 |
+
+In absolute numbers a small future costs 58 to 100 ns when it is ready (the
+crate: 85 to 129) and 184 to 458 ns when it waits once (235 to 511).
+
+Slower:
+
+- `join_all` of 16 small futures: 1.26 to 1.33 (57 ns instead of 44 per
+  future in the quietest run, 0.2 us per call). Without `unsafe` an array of
+  futures cannot be pinned as a whole, so it takes five allocations instead of
+  two. fsfast calls it to close connections and to await responses.
+- 1,000 futures of 4 KiB in flight: up to 1.18 in one cell, and `join_all`
+  of 1,000 of them 1.04 to 1.11. Above 512 B a future and its waker are two
+  allocations instead of one; a place that is used again allocates nothing.
+  The spread of these cells is larger than the difference.
+
+Allocations are in `docs/resource-ledger.tsv`, `core.buffered.*`.
+
+Reproduce: `cargo test -p fsfast-core --release --test stream_bench --
+--ignored --nocapture`.
+
+## Python bridge (2026-12-25)
+
+Steps 1.8, 1.9 and 4.1 of `docs/phases/dependencies-plan.md`. Intel Xeon
+2.10 GHz (4 shared cores, load average 4 to 13 from other builds), release
+builds, x86-64. The machine was busy, so the numbers are noisy.
+
+Reading the runtime slot, in one process, 11 alternating runs of 2 million
+reads, median (2nd to 10th value):
+
+| Threads | `arc-swap` (before) | Ours | `RwLock<Arc>` |
+|---|---|---|---|
+| 1 | 32.4 ns (31.6 to 36.8) | 2.5 ns (2.4 to 2.5) | 24.9 ns |
+| 2 | 123 ns (63 to 237) | 4.5 ns (2.6 to 5.3) | 228 ns |
+| 4 | 207 ns (128 to 482) | 10.4 ns (7.2 to 14.6) | 203 ns |
+
+Whole calls from Python, old and new wheel in alternating processes, 15 runs
+each; "old again" is a second set of runs of the old wheel, i.e. the noise:
+
+| Call | New / old | Old again / old |
+|---|---|---|
+| `info`, memory, sync | 0.94 | 0.93 |
+| `info`, local, sync | 0.98 | 0.95 |
+| `cat_file`, 100 B, local, sync | 1.07 (0.90 and 1.00 in two other sessions) | 1.01 |
+| `_cat_file`, 100 B, local, async | 1.05 | 1.04 |
+| the same, `gather` of 100 | 0.99 | 1.02 |
+| async through `call_soon_threadsafe` | 0.90 | 0.94 |
+| the same, `gather` of 100 | 1.03 | 0.89 |
+
+Finding a delimiter in safe code against the `memchr` crate (**not adopted**).
+In one process, 15 alternating runs, median:
+
+| Delimiter and distance | Safe code | `memchr` |
+|---|---|---|
+| 1 B after 20 B | 4.0 ns | 4.0 ns |
+| 1 B after 100 B | 8.4 ns | 6.3 ns |
+| 1 B after 1000 B | 21 ns | 12 ns |
+| 1 B after 1 MiB, in cache | 17 us | 11 us |
+| 1 B not in 1 MiB, just copied | 65 to 69 us | 39 to 41 us |
+| 2 B after 20 B | 9 ns | 41 ns |
+| 2 B after 1 MiB | 39 us | 35 us |
+| 31 B after 100 B | 21 ns | 79 ns |
+
+`readline` through the wheel, new / old: 0.99 to 1.10 for lines of 20 B to
+1000 B and 0.92 for 8 KiB (the old wheel against itself: 0.95 to 1.05), but
+1.12 and 1.13 for lines of 1 MiB in a local file in two sessions (1.01 in a
+third, very busy one) and 1.29 in the memory filesystem.
 
 ## Results per backend
 

@@ -11,8 +11,8 @@ on:
   workflow_dispatch:
     inputs:
       time_budget:
-        description: "Seconds of seeded runs per world (6 worlds; at most 280 so the job fits its 40-minute limit)"
-        default: "280"
+        description: "Seconds of seeded runs per world (8 timed worlds; at most 220 so the job fits its 40-minute limit)"
+        default: "220"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -71,12 +71,12 @@ jobs:
         run: |
           budget="${{ github.event.inputs.time_budget }}"
           [ -n "$budget" ] || budget="$PR_TIME_BUDGET"
-          # Six worlds run in sequence inside the job's 40-minute limit
+          # Eight worlds run in sequence inside the job's 40-minute limit
           # (the build and canaries take ~5 minutes), so cap the per-world
           # budget; a larger input would only get the job cancelled.
-          if [ "$budget" -gt 280 ]; then
-            echo "::warning title=DST::time_budget $budget s capped at 280 s per world"
-            budget=280
+          if [ "$budget" -gt 220 ]; then
+            echo "::warning title=DST::time_budget $budget s capped at 220 s per world"
+            budget=220
           fi
           # A fresh seed base per run (printed), so CI explores new seeds.
           base="${GITHUB_SHA:0:12}-${GITHUB_RUN_ATTEMPT}"
@@ -85,10 +85,14 @@ jobs:
           # (not only on the self-check's fixed seeds). It halves the seeds
           # explored per budget.
           status=0
-          for w in memory net core engine testkit tune; do
+          for w in memory net core engine testkit tune http http-timers; do
             target/sim/release/dst run --world "$w" --time-budget "${budget}s" \
               --seed-base "$base" --jobs 2 --check-determinism || status=1
           done
+          # The seed of this world is the fault's place (octet, fault,
+          # protocol), so it runs every place once from 0, not a fresh base.
+          target/sim/release/dst run --world http-octets --seeds 7000 \
+            --jobs 2 --check-determinism || status=1
           exit $status
       - name: Upload failing cases
         if: always()

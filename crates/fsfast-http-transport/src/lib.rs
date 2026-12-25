@@ -62,6 +62,24 @@ pub use request::{BodyLengthMismatch, Request, RequestBody, redact_url};
 pub use resolver::RotatingResolver;
 pub use response::{BodyStream, RangeBody, RangeFill, Response};
 
+/// The seams of our own client for a simulated world
+/// (`fsfast-sim`), and what a world may look at. Test-only.
+#[cfg(feature = "sim")]
+pub mod sim {
+    pub use crate::wire::native::connect::{Dial, Resolve, Stream};
+
+    /// What the connection pool holds.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PoolState {
+        /// Idle HTTP/1.1 connections.
+        pub idle_http1: usize,
+        /// HTTP/2 connections that take new streams.
+        pub http2_connections: usize,
+        /// Streams open on those.
+        pub http2_streams: usize,
+    }
+}
+
 /// Re-exported HTTP types.
 pub use fsfast_http_proto::{Method, StatusCode, Version, header};
 /// Re-exported URL type.

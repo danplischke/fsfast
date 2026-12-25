@@ -264,6 +264,36 @@ What it does not show (docs/autotune/a1a-status.md, "Final gate"):
   `finding:<tag>` on the scenarios of F-a1a-1, -2 and -4; `tune-strict`
   fails on them.
 
+## The HTTP client worlds (plan step 3.4g, group N)
+
+`src/worlds/http.rs`, `src/worlds/http_timers.rs` and `src/simhttp.rs`. The
+client is the shipped `HttpClient` with `FSFAST_HTTP_CLIENT=native`, built
+through the `sim` feature of `fsfast-http-transport` (resolver, dialer and
+environment builder methods); the servers are hyper over `SimNet`, the
+client's connections are `FaultStream`s behind a wrapper that follows the
+HTTP/1.1 and HTTP/2 framing of the octets.
+
+- `http`: HTTP/1.1 and HTTP/2, redirects, a forwarding proxy, uploads of
+  every body kind, cancellation, faults from the swarm stream. A success has
+  its own octets; an error is `ConnectionFailed` or `Timeout` and only where
+  the network lost something (or was both slow and fragmented, or a server
+  refused a stream of a one-shot body before its `SETTINGS`); no connection
+  is used after a failed read or write; no call outlives its timeouts; all
+  permits, streams and tuner tickets return.
+- `http-octets`: one fault at one octet of a pooled connection. The seed is
+  `octet * 10 + fault * 2 + h2`, so `--seeds 7000` takes every place.
+- `http-timers`: idle expiry, the `PING` probe and address fallback fire in
+  virtual time at their times.
+
+`tests/http_world.rs` runs a few hundred seeds of each. Its `http-timers`
+run leaves the std clock real (`--no-interpose-clock`), so that a timer read
+from it fails there.
+
+Not covered: TLS, and so `CONNECT` tunnels; hyper's server side reads the std
+clock. The servers never shrink the HTTP/2 window below 65,535: `h2` 0.4.20
+sends no `WINDOW_UPDATE` when shrinking frees capacity, and an upload stalls
+(22 of 3000 seeds; none with 0.4.21).
+
 ## Determinism self-check
 
 `check.rs` and `dst selfcheck`:

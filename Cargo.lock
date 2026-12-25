@@ -91,15 +91,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
-name = "arc-swap"
-version = "1.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "argon2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1061,7 +1052,6 @@ name = "fsfast-cli"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "fastrand",
  "fsfast-azure",
  "fsfast-core",
  "fsfast-engine",
@@ -1090,12 +1080,16 @@ dependencies = [
  "async-trait",
  "bytes",
  "fastrand",
+ "fsfast-testkit",
  "futures",
  "getrandom 0.4.3",
  "libc",
+ "parking_lot",
  "pin-project-lite",
  "proptest",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1270,8 +1264,8 @@ dependencies = [
  "fsfast-core",
  "fsfast-testkit",
  "futures",
+ "libc",
  "proptest",
- "rustix",
  "tempfile",
  "tokio",
  "tracing",
@@ -1307,7 +1301,6 @@ dependencies = [
 name = "fsfast-py"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "bytes",
  "fsfast-azure",
  "fsfast-core",
@@ -1326,7 +1319,6 @@ dependencies = [
  "memchr",
  "parking_lot",
  "pyo3",
- "pyo3-async-runtimes",
  "tokio",
  "tracing",
 ]
@@ -1372,7 +1364,6 @@ dependencies = [
  "hmac",
  "parking_lot",
  "proptest",
- "rustix",
  "sha1",
  "sha2",
  "tempfile",
@@ -1389,6 +1380,7 @@ dependencies = [
  "bytes",
  "fsfast-core",
  "fsfast-engine",
+ "fsfast-http-transport",
  "fsfast-memory",
  "fsfast-testkit",
  "futures",
@@ -1485,10 +1477,13 @@ name = "fsfast-text"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "crc32c",
+ "fsfast-testkit",
  "hex",
  "httpdate",
  "percent-encoding",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]
@@ -2709,20 +2704,6 @@ dependencies = [
  "pyo3-build-config",
  "pyo3-ffi",
  "pyo3-macros",
-]
-
-[[package]]
-name = "pyo3-async-runtimes"
-version = "0.30.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b877331c7817ccb6379e9d19a06993160141f1d0a386e55276128717df85e3fc"
-dependencies = [
- "futures-channel",
- "futures-util",
- "once_cell",
- "pin-project-lite",
- "pyo3",
- "tokio",
 ]
 
 [[package]]

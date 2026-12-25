@@ -3,9 +3,13 @@
 use std::fmt;
 
 use crate::Method;
-use crate::header::{CONTENT_LENGTH, HeaderMap, HeaderName};
+use crate::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue,
+};
+use crate::validate::is_token;
 
 const HOST: HeaderName = HeaderName::from_static("host");
+const PROXY_AUTHORIZATION: HeaderName = HeaderName::from_static("proxy-authorization");
 const TE: HeaderName = HeaderName::from_static("te");
 const TRANSFER_ENCODING: HeaderName = HeaderName::from_static("transfer-encoding");
 
@@ -63,6 +67,11 @@ pub enum EncodeError {
     /// A `Transfer-Encoding` or `TE` field, which only the client sets, or a
     /// `Content-Length` that does not state the body's length.
     FramingField,
+    /// Content on a TRACE request, or on an OPTIONS request without a valid
+    /// `Content-Type`.
+    Content,
+    /// A credential on a TRACE request, which the response would repeat.
+    Credential,
     /// A chunk after the last one.
     ChunkAfterEnd,
 }
@@ -73,6 +82,8 @@ impl fmt::Display for EncodeError {
             EncodeError::Target => "invalid request target",
             EncodeError::Host => "invalid Host",
             EncodeError::FramingField => "a framing field that contradicts the request body",
+            EncodeError::Content => "content that the method does not allow",
+            EncodeError::Credential => "a credential on a TRACE request",
             EncodeError::ChunkAfterEnd => "a chunk after the last chunk",
         })
     }
@@ -139,6 +150,37 @@ fn caller_length(head: &RequestHead<'_>) -> Result<bool, EncodeError> {
     Ok(true)
 }
 
+/// `type "/" subtype`, with or without parameters.
+fn is_media_type(value: &HeaderValue) -> bool {
+    let essence = value.as_bytes().split(|&b| b == b';').next();
+    let mut parts = essence
+        .unwrap_or_default()
+        .trim_ascii()
+        .splitn(2, |&b| b == b'/');
+    parts.next().is_some_and(is_token) && parts.next().is_some_and(is_token)
+}
+
+/// What RFC 9110 asks of a client that sends TRACE (9.3.8) or OPTIONS (9.3.7).
+fn check_method(head: &RequestHead<'_>) -> Result<(), EncodeError> {
+    if *head.method == Method::TRACE {
+        if head.body != RequestBody::Empty {
+            return Err(EncodeError::Content);
+        }
+        let secret = [AUTHORIZATION, PROXY_AUTHORIZATION, COOKIE];
+        if (head.headers.iter()).any(|(n, v)| v.is_sensitive() || secret.contains(n)) {
+            return Err(EncodeError::Credential);
+        }
+    }
+    let content = !matches!(head.body, RequestBody::Empty | RequestBody::Length(0));
+    if *head.method == Method::OPTIONS
+        && content
+        && !head.headers.get(CONTENT_TYPE).is_some_and(is_media_type)
+    {
+        return Err(EncodeError::Content);
+    }
+    Ok(())
+}
+
 fn field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     for part in [name, b": ", value, b"\r\n"] {
         out.extend_from_slice(part);
@@ -166,6 +208,7 @@ pub fn encode_request_head(head: &RequestHead<'_>, out: &mut Vec<u8>) -> Result<
     if *head.method == Method::CONNECT && head.body != RequestBody::Empty {
         return Err(EncodeError::FramingField);
     }
+    check_method(head)?;
     let has_length = caller_length(head)?;
 
     let fields: usize = head

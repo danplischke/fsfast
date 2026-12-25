@@ -406,6 +406,9 @@ impl Conn {
             let n = match self.tcp.read(self.ssh.recv_buf()) {
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => 0,
+                // A signal, not the server; a read with a time limit returns
+                // on one even where others are restarted (signal(7)).
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => panic!("reading from the server: {e}"),
             };
             if n == 0 {

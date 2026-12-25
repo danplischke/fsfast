@@ -21,8 +21,8 @@
 #          group L), all with one test CA made on the first start:
 #          nginx   http :18080, https :18443 (8 streams and 100 requests per
 #                  connection, WebDAV PUT and DELETE under /dav/)
-#          caddy   http :18081, https :18444
-#          nghttpd https :18445
+#          caddy   http :18081, https :18444 (2 s idle timeout, /echo-body)
+#          nghttpd http :18082, https :18445 (HTTP/2 only; small windows, 8 streams, echoes uploads)
 #          squid   http proxy :13128, Basic auth fsfast / fsfastpw
 #          envoy   https proxy speaking HTTP/2 :13129
 #          front   TLS with HTTP/2 in front of the emulators, which speak
@@ -33,11 +33,10 @@
 #          bench   nginx for bench/run.py, without the limits of `nginx`:
 #                  http :18448, https :18449, PUT and DELETE, serving
 #                  $FSFAST_TEST_STATE/web-bench
-#          The images are pinned by digest. nghttpd and squid have no image
-#          from Docker's official set or their own project, so none is named
-#          here: FSFAST_NGHTTPD_IMAGE and FSFAST_SQUID_IMAGE take one
-#          (`name@sha256:...`), and without it `start web` starts the others
-#          and then fails.
+#          The images are pinned by digest; squid's is Canonical's. nghttpd
+#          has no image and runs on the host, from the system's package
+#          (Ubuntu: nghttp2-server); without it `start web` starts the
+#          others and then fails.
 #            start web             start all          env web   the settings
 #            start web nginx envoy start only these
 #            stop web              stop this group and nothing else (a bare
@@ -59,13 +58,12 @@ WEB_SERVICES="nginx:18443 caddy:18444 nghttpd:18445 squid:13128 envoy:13129 fron
 NGINX_IMAGE="nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce"
 CADDY_IMAGE="caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
 ENVOY_IMAGE="envoyproxy/envoy:distroless-v1.39.6@sha256:1cac8b3a2f72d5a0918f54d7b49e68aae0b0ba325c2d50c8a9a3fff7a4d1f994"
+# Canonical's; there is no official one.
+SQUID_IMAGE="ubuntu/squid:latest@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029"
 # Azurite's published key, the same for everybody.
 AZURITE_KEY="Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
 GCS_UPSTREAM="${FSFAST_WEB_GCS_UPSTREAM:-4443}"
 AZURE_UPSTREAM="${FSFAST_WEB_AZURE_UPSTREAM:-10000}"
-# No official image: see the head of this file.
-NGHTTPD_IMAGE="${FSFAST_NGHTTPD_IMAGE:-}"
-SQUID_IMAGE="${FSFAST_SQUID_IMAGE:-}"
 
 start_s3() {
   ensure_docker
@@ -256,6 +254,17 @@ http {
     keepalive_requests 100;
     client_max_body_size 0;
     root /web/www;
+    # Which connection served the request, and as its how manyth.
+    add_header X-Fsfast-Connection $connection always;
+    add_header X-Fsfast-Requests $connection_requests always;
+    # No length: chunked over HTTP/1.1. The text to replace is never there.
+    location /chunked/ {
+      alias /web/www/;
+      sub_filter_types *;
+      sub_filter "not-in-any-file-fsfast" "";
+    }
+    # What the origin was told of the proxy's credentials.
+    location = /echo-proxy-auth { return 200 "proxy-auth=$http_proxy_authorization\n"; }
     location /dav/ {
       root /tmp;
       dav_methods PUT DELETE;
@@ -373,10 +382,28 @@ CONF
 {
   admin off
   auto_https off
+  # Go gives an idle connection up with GOAWAY or a close; the tests wait it out.
+  servers {
+    timeouts {
+      idle 2s
+    }
+  }
 }
 (site) {
   root * /web/www
+  # Which connection served the request.
+  header X-Fsfast-Connection "{http.request.remote.port}"
   redir /redirect /hello.txt 302
+  # An upload's answer is what was read of it.
+  respond /echo-body "{http.request.body}" 200
+  # No length: chunked over HTTP/1.1.
+  handle_path /chunked/* {
+    header {
+      -Content-Length
+      defer
+    }
+    file_server
+  }
   file_server
 }
 http://:18081 {
@@ -497,31 +524,47 @@ start_web_envoy() {
   web_run envoy -p 127.0.0.1:13129:13129 "$ENVOY_IMAGE" -c /web/conf/envoy.yaml --log-level warning
 }
 
+# On the host: see the head of this file.
 start_web_nghttpd() {
-  pinned nghttpd FSFAST_NGHTTPD_IMAGE "$NGHTTPD_IMAGE" || return 1
-  web_run nghttpd -p 127.0.0.1:18445:18445 --entrypoint nghttpd "$NGHTTPD_IMAGE" \
-    -d /web/www 18445 /web/tls/server.key /web/tls/server.pem
+  command -v nghttpd >/dev/null || {
+    echo "ERROR: nghttpd is not installed (Ubuntu: apt-get install nghttp2-server)" >&2
+    return 1
+  }
+  mkdir -p "$STATE/web/log"
+  stop_nghttpd
+  # Uploads belong on the port without TLS: over TLS nghttpd reads 8 KiB of a
+  # record per event and forgets the rest, so an upload that ends in a longer
+  # record never ends (1.59.0, HttpServer.cc, read_tls).
+  local opts="-a 127.0.0.1 --echo-upload -w 14 -W 16 -m 8"
+  # shellcheck disable=SC2086 # the options are words
+  nohup nghttpd $opts -d "$STATE/web/www" 18445 "$STATE/web/tls/server.key" \
+    "$STATE/web/tls/server.pem" >"$STATE/web/log/nghttpd.log" 2>&1 </dev/null &
+  echo $! >"$STATE/web/nghttpd.pid"
+  # shellcheck disable=SC2086
+  nohup nghttpd $opts -d "$STATE/web/www" --no-tls 18082 \
+    >"$STATE/web/log/nghttpd-clear.log" 2>&1 </dev/null &
+  echo $! >"$STATE/web/nghttpd-clear.pid"
+}
+
+# is_nghttpd <pid file>: whether that process is an nghttpd. The number may be
+# another process's by now.
+is_nghttpd() {
+  local pid
+  pid="$(cat "$1" 2>/dev/null)" && [ -n "$pid" ] &&
+    [ "$(basename "$(ps -p "$pid" -o comm= 2>/dev/null)" 2>/dev/null)" = nghttpd ]
+}
+
+stop_nghttpd() {
+  local f
+  for f in "$STATE/web/nghttpd.pid" "$STATE/web/nghttpd-clear.pid"; do
+    if is_nghttpd "$f"; then kill "$(cat "$f")" || true; fi
+    rm -f "$f"
+  done
 }
 
 start_web_squid() {
-  pinned squid FSFAST_SQUID_IMAGE "$SQUID_IMAGE" || return 1
   web_run squid -p 127.0.0.1:13128:13128 --entrypoint squid "$SQUID_IMAGE" \
     -N -f /web/conf/squid.conf
-}
-
-# pinned <service> <variable> <image>: only an image named by its digest.
-pinned() {
-  case "$3" in
-    *@sha256:*) ;;
-    "")
-      echo "ERROR: $1 has no pinned image (neither Docker's official set nor the project publishes one); set $2=name@sha256:... to use one" >&2
-      return 1
-      ;;
-    *)
-      echo "ERROR: $2=$3 is not pinned by digest (name@sha256:...)" >&2
-      return 1
-      ;;
-  esac
 }
 
 # start_web [service...]: all of them without arguments. Leaves alone what is
@@ -546,7 +589,11 @@ start_web() {
       for _ in $(seq 30); do web_up "$name" "$port" && break; sleep 1; done
       web_up "$name" "$port" && continue
       echo "ERROR: web-$name does not listen; its log:" >&2
-      docker logs --tail 20 "fsfast-web-$name" >&2 || true
+      if [ "$name" = nghttpd ]; then
+        tail -n 20 "$STATE/web/log/nghttpd.log" >&2 || true
+      else
+        docker logs --tail 20 "fsfast-web-$name" >&2 || true
+      fi
     fi
     failed="$failed $name"
   done
@@ -556,8 +603,16 @@ start_web() {
 # Whether a web service listens. Docker's port forwarding accepts before the
 # server in the container does, so ask the container too.
 web_up() {
-  is_up "$2" && [ "$(docker inspect -f '{{.State.Running}}' "fsfast-web-$1" 2>/dev/null)" = true ] &&
+  is_up "$2" && web_runs "$1" &&
     curl -sk --noproxy '*' --max-time 5 -o /dev/null "$(web_url "$1" "$2")"
+}
+
+web_runs() {
+  if [ "$1" = nghttpd ]; then
+    is_nghttpd "$STATE/web/nghttpd.pid" && is_nghttpd "$STATE/web/nghttpd-clear.pid"
+    return
+  fi
+  [ "$(docker inspect -f '{{.State.Running}}' "fsfast-web-$1" 2>/dev/null)" = true ]
 }
 
 web_url() {
@@ -593,6 +648,7 @@ case "$cmd" in
     ;;
   stop)
     if [ "${2:-}" = "web" ]; then
+      stop_nghttpd
       for svc in $WEB_SERVICES; do
         docker rm -f "fsfast-web-${svc%%:*}" >/dev/null 2>&1 || true
       done
@@ -617,7 +673,7 @@ ENV
 nginx 18443 FSFAST_TEST_WEB_NGINX_HTTP=http://127.0.0.1:18080 FSFAST_TEST_WEB_NGINX_HTTPS=https://127.0.0.1:18443 FSFAST_TEST_WEB_NGINX_PROXIED=https://nginx.web.test:18443
 caddy 18444 FSFAST_TEST_WEB_CADDY_HTTP=http://127.0.0.1:18081 FSFAST_TEST_WEB_CADDY_HTTPS=https://127.0.0.1:18444 FSFAST_TEST_WEB_CADDY_PROXIED=https://caddy.web.test:18444
 bench 18449 FSFAST_TEST_WEB_BENCH_HTTP=http://127.0.0.1:18448 FSFAST_TEST_WEB_BENCH_HTTPS=https://127.0.0.1:18449 FSFAST_TEST_WEB_BENCH_ROOT=$STATE/web-bench FSFAST_TEST_WEB_BENCH_LOG=$STATE/web/log/bench.log
-nghttpd 18445 FSFAST_TEST_WEB_NGHTTPD_HTTPS=https://127.0.0.1:18445 FSFAST_TEST_WEB_NGHTTPD_PROXIED=https://nghttpd.web.test:18445
+nghttpd 18445 FSFAST_TEST_WEB_NGHTTPD_HTTP=http://127.0.0.1:18082 FSFAST_TEST_WEB_NGHTTPD_HTTPS=https://127.0.0.1:18445
 squid 13128 FSFAST_TEST_WEB_SQUID=http://127.0.0.1:13128 FSFAST_TEST_WEB_SQUID_USER=fsfast FSFAST_TEST_WEB_SQUID_PASSWORD=fsfastpw
 envoy 13129 FSFAST_TEST_WEB_ENVOY=https://127.0.0.1:13129
 ENV

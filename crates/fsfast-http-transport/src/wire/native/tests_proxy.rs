@@ -24,9 +24,9 @@ use crate::wire::Environment;
 use crate::{AuthEncoding, BasicAuth, HttpClient, HttpConfig, Method, ProxyConfig, Request};
 
 /// The port of a plain proxy and of a TLS one.
-const PROXY: u16 = 3128;
+pub(super) const PROXY: u16 = 3128;
 const TLS_PROXY: u16 = 3129;
-const ADDRESS: &str = "http://10.0.0.9:3128";
+pub(super) const ADDRESS: &str = "http://10.0.0.9:3128";
 
 /// What a proxy and the origins behind it got: `seen` under the port dialled,
 /// 0 for what came through a tunnel.
@@ -58,7 +58,7 @@ async fn proxy_or_origin<S: AsyncRead + AsyncWrite + Unpin + Send>(
 }
 
 /// Proxies on [`PROXY`] and [`TLS_PROXY`], origins on every other port.
-fn network(reply: fn(u16, &str) -> String) -> (Arc<World>, Seen) {
+pub(super) fn network(reply: fn(u16, &str) -> String) -> (Arc<World>, Seen) {
     let seen = Seen::default();
     let s = seen.clone();
     let w = world(1 << 17, move |_, addr: SocketAddr, stream| {
@@ -87,7 +87,7 @@ fn done(_: u16, _: &str) -> String {
     DONE.to_owned()
 }
 
-fn through(url: &str, auth: Option<BasicAuth>, cfg: HttpConfig) -> HttpConfig {
+pub(super) fn through(url: &str, auth: Option<BasicAuth>, cfg: HttpConfig) -> HttpConfig {
     HttpConfig {
         proxy: ProxyConfig::Url {
             url: url.to_owned(),
@@ -107,6 +107,7 @@ fn from_environment(cfg: HttpConfig, variables: ProxyVariables, w: &Arc<World>) 
         http_client: Some("native".into()),
         proxy: variables,
         dialer: Some(crate::wire::Dialer(Arc::new(w.clone()))),
+        resolver: None,
         ..Environment::default()
     })
     .build()
@@ -198,6 +199,7 @@ async fn an_empty_path_is_sent_as_a_slash() {
 // plan: E8
 // plan: A2
 // plan: E12
+// spec: RFC9110:9.3.6:7
 // spec: RFC9112:3.2.3:3
 // spec: RFC9112:3.2.1:2
 // spec: RFC9110:9.3.6:1
@@ -333,6 +335,7 @@ async fn a_refused_tunnel_is_an_error_and_nothing_more_is_sent() {
 }
 
 // plan: E8
+// spec: RFC9110:3.7:1 RFC9110:15.3.1:3
 // spec: RFC9110:11.7.3:2
 // RFC 9110, 9.3.6: any 2xx opens the tunnel, a `Content-Length` or
 // `Transfer-Encoding` on it is ignored, and what follows the head is the

@@ -482,3 +482,129 @@ fn budget_mutants_are_caught() {
         model(budget_resize_vs_resize!(resize_store_unlocked))
     });
 }
+
+// ---------------------------------------------------------------------------
+// The ready queue of `fsfast_core::stream::FuturesUnordered`
+// ---------------------------------------------------------------------------
+
+/// The task that polls the set. A std atomic: it is the observer and not
+/// part of the model. It is asked, not waited for, because loom aborts the
+/// process on a deadlock and a mutant could not be reported as caught.
+struct Task(std::sync::atomic::AtomicBool);
+
+impl std::task::Wake for Task {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// One future that waits for two threads. Each makes its part visible with a
+/// relaxed store and wakes. `Waker::wake` promises a poll that begins after
+/// the wake-up and sees what came before it, also when two wake-ups become
+/// one poll. The loop is `FuturesUnordered::poll_next` with an executor.
+macro_rules! ready_two_wakers {
+    ($v:ident) => {
+        || {
+            use loom::sync::atomic::{AtomicBool, Ordering};
+            use m::$v::stream_ready::{Node, ReadyQueue};
+            use std::collections::VecDeque;
+            use std::sync::Arc as StdArc;
+
+            let task = StdArc::new(Task(false.into()));
+            let parent = Waker::from(task.clone());
+            let queue = StdArc::new(ReadyQueue::new());
+            let node = StdArc::new(Node::new(queue.clone(), 0, 1));
+            let parts = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
+            // The first poll of the future gave its waker away.
+            let threads = parts.clone().map(|part| {
+                let waker = Waker::from(node.clone());
+                thread::spawn(move || {
+                    part.store(true, Ordering::Relaxed);
+                    waker.wake();
+                })
+            });
+            let mut local: VecDeque<m::$v::stream_ready::Entry> = VecDeque::new();
+            // Poll until the future is done (`true`) or the task sleeps.
+            let mut run = |begin: bool| {
+                if begin {
+                    node.begin_poll();
+                    if parts.iter().all(|p| p.load(Ordering::Relaxed)) {
+                        return true;
+                    }
+                }
+                loop {
+                    if let Some(entry) = local.pop_front() {
+                        assert_eq!((entry.slot, entry.key), (0, 1));
+                        node.begin_poll();
+                        if parts.iter().all(|p| p.load(Ordering::Relaxed)) {
+                            return true;
+                        }
+                    } else if queue.park(&parent, &mut local) {
+                        return false;
+                    }
+                }
+            };
+            let mut done = run(true);
+            for t in threads {
+                t.join().unwrap();
+            }
+            while !done {
+                let woken = task.0.swap(false, std::sync::atomic::Ordering::SeqCst);
+                assert!(woken, "a wake-up was lost: the task sleeps for ever");
+                done = run(false);
+            }
+        }
+    };
+}
+
+/// A future completes while another thread wakes it. `FuturesUnordered`
+/// gives the node to the next future if `retire` says that no entry is left,
+/// so none may turn up afterwards.
+macro_rules! ready_retire_vs_wake {
+    ($v:ident) => {
+        || {
+            use m::$v::stream_ready::{Node, ReadyQueue};
+            use std::collections::VecDeque;
+            use std::sync::Arc as StdArc;
+
+            let queue = StdArc::new(ReadyQueue::new());
+            let node = StdArc::new(Node::new(queue.clone(), 0, 1));
+            let waker = Waker::from(node.clone());
+            let other = thread::spawn(move || {
+                waker.wake_by_ref();
+                waker.wake();
+            });
+            let entry_left = node.retire();
+            other.join().unwrap();
+            let mut local = VecDeque::new();
+            queue.drain_into(&mut local);
+            assert_eq!(local.len(), usize::from(entry_left));
+        }
+    };
+}
+
+#[test]
+fn ready_two_wakers_base() {
+    model(ready_two_wakers!(base));
+}
+
+#[test]
+fn ready_retire_vs_wake_base() {
+    model(ready_retire_vs_wake!(base));
+}
+
+#[test]
+fn ready_mutants_are_caught() {
+    expect_caught("ready_park_races", || {
+        model(ready_two_wakers!(ready_park_races))
+    });
+    expect_caught("ready_begin_store", || {
+        model(ready_two_wakers!(ready_begin_store))
+    });
+    expect_caught("ready_begin_late", || {
+        model(ready_two_wakers!(ready_begin_late))
+    });
+    expect_caught("ready_retire_reads", || {
+        model(ready_retire_vs_wake!(ready_retire_reads))
+    });
+}

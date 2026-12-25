@@ -298,6 +298,7 @@ async fn the_redirect_limit_is_exact() {
 }
 
 // plan: E5
+// spec: RFC9110:9.3.4:11
 // spec: RFC9110:15.4:1
 // spec: RFC9110:15.4:3
 // spec: RFC9110:15.4:4

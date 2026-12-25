@@ -16,7 +16,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use bytes::Bytes;
 use fsfast_core::{
     ByteRange, CoalescedRange, DynFileSystem, Error, ErrorKind, FileInfo, FindOptions, IoHints,
@@ -31,6 +30,7 @@ use pyo3::PyResult;
 
 use crate::errors::invalid;
 use crate::file::{RustReader, RustWriter};
+use crate::generations::Generations;
 use crate::knobs::{ReadKnobs, WriteKnobs};
 use crate::out::{Item, PyOut};
 use crate::registry::{AnyFs, Backend, BackendTune};
@@ -40,10 +40,8 @@ use fsfast_engine::tune::hints::LiveKnobs;
 use fsfast_engine::tune::options::{AutotuneEnv, AutotuneOptions};
 use fsfast_engine::tune::registry::TuneContext;
 
-/// The backend instance together with the fork generation it was built in
-/// (see [`crate::runtime::fork_generation`]).
+/// The backend instance with what it reports about itself.
 struct FsSlot {
-    generation: u64,
     fs: DynFileSystem,
     any: AnyFs,
     wire: Option<Arc<Stats>>,
@@ -55,7 +53,9 @@ pub(crate) struct FsInner {
     pub backend: &'static Backend,
     pub protocol: String,
     pub options: Options,
-    slot: ArcSwap<FsSlot>,
+    /// The backend instance by the fork generation it was built in (see
+    /// [`crate::runtime::fork_generation`]).
+    slots: Generations<FsSlot>,
     pub stats: Arc<Stats>,
     /// Readahead counters of this instance's readers (`stats()`).
     pub readahead: Arc<ReadaheadStats>,
@@ -122,17 +122,21 @@ impl FsInner {
         // `fsfast.tuning.record`: a transparent decorator when recording.
         // `any` stays the bare backend (backend-specific methods).
         let fs = crate::record::wrap(backend.protocols[0], built.fs)?;
-        Ok(FsInner {
-            backend,
-            protocol: protocol.to_owned(),
-            options,
-            slot: ArcSwap::from_pointee(FsSlot {
-                generation: crate::runtime::fork_generation(),
+        let slots = Generations::new();
+        slots.insert(
+            crate::runtime::fork_generation(),
+            FsSlot {
                 fs,
                 any: built.any,
                 wire: built.wire,
                 tune: built.tune,
-            }),
+            },
+        );
+        Ok(FsInner {
+            backend,
+            protocol: protocol.to_owned(),
+            options,
+            slots,
             stats: Arc::new(Stats::new()),
             readahead: Arc::default(),
             coalescing: Arc::default(),
@@ -167,10 +171,14 @@ impl FsInner {
         self.slot().ok().and_then(|s| s.tune.clone())
     }
 
-    fn slot(&self) -> Result<Arc<FsSlot>> {
-        let slot = self.slot.load_full();
+    fn slot(&self) -> Result<&FsSlot> {
         let generation = crate::runtime::fork_generation();
-        if slot.generation == generation || !self.backend.rebuild_after_fork {
+        let slot = if self.backend.rebuild_after_fork {
+            self.slots.get(generation)
+        } else {
+            self.slots.first()
+        };
+        if let Some(slot) = slot {
             return Ok(slot);
         }
         // A fresh registry (the parent's limiters hold permits of threads
@@ -178,15 +186,14 @@ impl FsInner {
         let mut ctx = TuneContext::for_new_client();
         ctx.live = self.live.clone();
         let built = (self.backend.build)(self.options.clone(), &ctx)?;
-        let fresh = Arc::new(FsSlot {
-            generation,
+        let fresh = FsSlot {
             fs: built.fs,
             any: built.any,
             wire: built.wire,
             tune: built.tune,
-        });
-        self.slot.store(fresh.clone());
-        Ok(fresh)
+        };
+        let (slot, _unused) = self.slots.insert(generation, fresh);
+        Ok(slot)
     }
 }
 

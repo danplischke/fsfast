@@ -33,6 +33,7 @@ use fsfast_http_proto::h2::conn::{Config, Connection, Event, Failure, Request, S
 use fsfast_http_proto::h2::frame::StreamId;
 use fsfast_http_proto::header::HeaderMap;
 
+use super::OrderedByHistory;
 use super::connect::Stream;
 use super::h1::Source;
 use super::pool::Origin;
@@ -93,7 +94,7 @@ pub(crate) struct H2Conn {
 
 struct State {
     h2: Connection,
-    slots: HashMap<u32, Slot>,
+    slots: OrderedByHistory<u32, Slot>,
     /// Streams with content to frame, in turn.
     sending: VecDeque<u32>,
     /// Streams whose `HEADERS` no write has been offered yet.
@@ -355,7 +356,7 @@ impl H2Conn {
         let conn = Arc::new(H2Conn {
             state: Mutex::new(State {
                 h2,
-                slots: HashMap::new(),
+                slots: OrderedByHistory::default(),
                 sending: VecDeque::new(),
                 opened: Vec::new(),
                 used: now,

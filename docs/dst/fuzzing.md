@@ -72,6 +72,7 @@ regressions, so a crasher found once is checked on every pull request.
 | `text_codecs` | `fsfast-text`: `base64` (four codecs), `hex`, `percent` | Text to decode, and data to encode | What a base64 or hex decoder accepts is exactly what the encoder writes for the result; `decode(encode(x)) == x`; percent-decoded text is never longer; the encoders write only unreserved characters and triplets |
 | `no_proxy` | `fsfast_http_transport` (native proxy rules) | Line 1 = URL, line 2 = a proxy variable, rest = `NO_PROXY` | A usable proxy is bypassed exactly where a second implementation of the list says; no value makes a covered host use a proxy |
 | `http_date` | `fsfast_text::date` | Bytes 0-3 = current time, rest = date | Whatever parses lies in the years 1 to 9999, formats and parses again to the same second; an IMF-fixdate without a leap second formats to itself; the clock is asked for two-digit years only, and their date is at most 50 calendar years ahead of it and less than 50 behind |
+| `json` | `fsfast_text::json` | A document | Read or refused as by `serde_json`, with the same value (floats at most two units in the last place apart, because it does not round every one correctly); written as it writes it, plain and indented (the last digit of a float half-way between two shortest texts aside), and read back as the same value |
 
 Differential oracles against Python references (smbprotocol for SMB
 frames, paramiko and sshfs for ssh_config, fsspec's regexes run by

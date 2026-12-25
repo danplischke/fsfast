@@ -45,6 +45,7 @@ fn get(target: Target<'_>, host: &str) -> Result<String, EncodeError> {
 }
 
 // plan: C1
+// spec: RFC9110:7.2:5
 // spec: RFC9112:3:1 RFC9112:3.2:5 RFC9112:3.2.1:4 RFC9112:5.1:5 RFC9112:2.1:1 RFC9112:2.2:9 RFC9112:2.2:6 RFC9110:5.3:7 RFC9110:2.5:3 RFC9112:3.2.1:1 RFC9110:5.6.3:1 RFC9110:5.6.3:2 RFC9110:6.2:8 RFC9112:C.2.1:1 RFC9110:6.2:1
 // RFC 9112, 3 and 3.2.1: the example request of the origin-form.
 #[test]
@@ -53,6 +54,12 @@ fn c1_the_request_of_rfc_9112_3_2_1() {
     assert_eq!(
         got,
         "GET /where?q=now HTTP/1.1\r\nhost: www.example.org\r\n\r\n"
+    );
+    // The example of RFC 9110, 7.2.
+    let got = get(Target::Origin("/pub/WWW/"), "www.example.org").unwrap();
+    assert_eq!(
+        got,
+        "GET /pub/WWW/ HTTP/1.1\r\nhost: www.example.org\r\n\r\n"
     );
     let got = encode(
         &Method::GET,
@@ -544,4 +551,111 @@ fn c2_framing_fields_of_the_caller_must_agree_with_the_body() {
         );
         assert_eq!(got, Err(EncodeError::FramingField), "{fields:?} {body:?}");
     }
+}
+
+// spec: RFC9110:9.3.8:2 RFC9110:9.3.8:4
+// RFC 9110, 9.3.8 "TRACE": no content, and no field with sensitive data,
+// which the response would repeat: the two fields of credentials, cookies,
+// and what a caller marked as sensitive. Refused before an octet is written.
+#[test]
+fn a_trace_request_has_no_content_and_no_credentials() {
+    let trace = |fields: &[(&str, &str)], body| {
+        encode(&Method::TRACE, Target::Origin("/"), "h", fields, body)
+    };
+    for body in [
+        RequestBody::Length(0),
+        RequestBody::Length(4),
+        RequestBody::Chunked,
+    ] {
+        assert_eq!(trace(&[], body), Err(EncodeError::Content), "{body:?}");
+    }
+    for name in ["Authorization", "proxy-authorization", "Cookie"] {
+        assert_eq!(
+            trace(&[("x-a", "1"), (name, "secret")], RequestBody::Empty),
+            Err(EncodeError::Credential),
+            "{name}"
+        );
+    }
+    let mut headers = map(&[("x-key", "k")]);
+    let encoded = |headers: &HeaderMap| {
+        let head = RequestHead {
+            method: &Method::TRACE,
+            target: Target::Origin("/"),
+            host: "h",
+            headers,
+            body: RequestBody::Empty,
+        };
+        encode_request_head(&head, &mut Vec::new())
+    };
+    assert_eq!(encoded(&headers), Ok(()));
+    let name = HeaderName::from_static("x-key");
+    headers.get_mut(&name).unwrap().set_sensitive(true);
+    assert_eq!(encoded(&headers), Err(EncodeError::Credential));
+    // What is left is a request without a framing field.
+    let got = trace(&[("max-forwards", "0")], RequestBody::Empty).unwrap();
+    assert_eq!(
+        got,
+        "TRACE / HTTP/1.1\r\nhost: h\r\nmax-forwards: 0\r\n\r\n"
+    );
+    // No other method is held to it.
+    let secret = [("authorization", "s"), ("cookie", "c")];
+    for method in [Method::GET, Method::OPTIONS, Method::PUT] {
+        assert!(
+            encode(
+                &method,
+                Target::Origin("/"),
+                "h",
+                &secret,
+                RequestBody::Empty
+            )
+            .is_ok()
+        );
+    }
+}
+
+// spec: RFC9110:9.3.7:6
+// RFC 9110, 9.3.7 "OPTIONS": a client that generates an OPTIONS request
+// containing content MUST send a valid Content-Type.
+#[test]
+fn an_options_request_with_content_has_a_content_type() {
+    let options = |fields: &[(&str, &str)], body| {
+        encode(&Method::OPTIONS, Target::Origin("/"), "h", fields, body)
+    };
+    for body in [RequestBody::Length(4), RequestBody::Chunked] {
+        assert_eq!(options(&[], body), Err(EncodeError::Content), "{body:?}");
+        for invalid in [
+            "",
+            "text",
+            "/",
+            "text/",
+            "/plain",
+            "te xt/plain",
+            "a/b/c",
+            ";a/b",
+        ] {
+            let got = options(&[("content-type", invalid)], body);
+            assert_eq!(got, Err(EncodeError::Content), "{invalid:?}");
+        }
+        for valid in [
+            "text/plain",
+            "Text/Plain ; charset=utf-8",
+            "application/a+b",
+        ] {
+            let got = options(&[("content-type", valid)], body).unwrap();
+            assert!(got.contains(&format!("content-type: {valid}\r\n")), "{got}");
+        }
+    }
+    for body in [RequestBody::Empty, RequestBody::Length(0)] {
+        assert!(options(&[], body).is_ok(), "no content, no type");
+    }
+    assert!(
+        encode(
+            &Method::PUT,
+            Target::Origin("/"),
+            "h",
+            &[],
+            RequestBody::Length(4)
+        )
+        .is_ok()
+    );
 }

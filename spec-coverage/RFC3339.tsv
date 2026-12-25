@@ -1,0 +1,19 @@
+# id	quote	status	note
+RFC3339:3:1	Internet Protocols MUST generate four digit years in dates.	tested	fsfast_core::log: a time outside the years 0 to 9999 is written as `<unknown time>`.
+RFC3339:3:2	all dates and times used in Internet protocols MUST be fully qualified	tested	fsfast_core::log: the time always ends in Z.
+RFC3339:5.1:1	all times have the same number of fractional second digits, then the date and time strings may be sorted as strings	tested	fsfast_core::log: always six digits.
+RFC3339:5.4:1	the day of week should not be included in a date/time format	tested	fsfast_core::log: it is not.
+RFC3339:5.6:1	date-fullyear = 4DIGIT	tested	fsfast_core::log: written.
+RFC3339:5.6:2	time-hour = 2DIGIT ; 00-23	tested	fsfast_core::log: written.
+RFC3339:5.6:3	time-secfrac = "." 1*DIGIT	tested	fsfast_core::log: written, six digits.
+RFC3339:5.6:4	time-offset = "Z" / time-numoffset	tested	fsfast_core::log: Z is written, never an offset. The readers of S3, Azure and GCS times have no rows yet.
+RFC3339:5.6:5	partial-time = time-hour ":" time-minute ":" time-second [time-secfrac]	tested	fsfast_core::log: written.
+RFC3339:5.6:6	full-date = date-fullyear "-" date-month "-" date-mday	tested	fsfast_core::log: written.
+RFC3339:5.6:7	full-time = partial-time time-offset	tested	fsfast_core::log: written.
+RFC3339:5.6:8	date-time = full-date "T" full-time	tested	fsfast_core::log: written.
+RFC3339:5.6:9	Applications that generate this format SHOULD use upper case letters.	tested	fsfast_core::log: T and Z.
+RFC3339:5.7:1	The maximum value varies based on the month and year	tested	fsfast_core::log: the ends of February in 1900, 2000, 2024 and 2100, and of the year.
+RFC3339:5.7:2	Applications should not generate timestamps involving inserted leap seconds until after the leap seconds are announced.	tested	fsfast_core::log: never: the system's clock does not count them, and the second after 23:59:59 is that of the next day.
+RFC3339:5.7:3	this profile of ISO 8601 only allows values between "00" and "23" for the hour	tested	fsfast_core::log: midnight is 00 of the next day.
+RFC3339:5.8:1	1985-04-12T23:20:50.52Z	tested	fsfast_core::log: the same time, with six digits of the fraction.
+RFC3339:5.8:2	1996-12-20T00:39:57Z	tested	fsfast_core::log: the same time, with six digits of the fraction.

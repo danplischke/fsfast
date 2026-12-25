@@ -13,8 +13,9 @@
 //!   first use, because a `pthread_atfork` handler counts every fork
 //!   ([`fork_generation`]; an atomic load per call instead of a `getpid`
 //!   system call).
-//!   The runtime slot is an [`ArcSwapOption`], so no lock can be held across
-//!   a fork. Locks inside backends are kept out of the child by the fork
+//!   Runtimes are kept by generation ([`Generations`]): reading takes no
+//!   lock, and the one taken to add a runtime is never held across a fork.
+//!   Locks inside backends are kept out of the child by the fork
 //!   gate ([`crate::gate`]): the `before` hook ([`before_fork`]) waits until
 //!   no backend future is being polled.
 //! * **Sync calls** ([`block_on`], [`block_on_inline`]) detach from the
@@ -33,15 +34,14 @@
 //!   after a bounded busy-wait for a short blocking step) and otherwise
 //!   resolve the asyncio future from the loop's own selector through an
 //!   eventfd completion queue (see the section comment before
-//!   [`spawn_async`]). Loops that cannot watch descriptors fall back to
-//!   `pyo3-async-runtimes` ([`future_into_py`]), whose generic runtime
-//!   traits are implemented on top of the same fork-aware runtime
-//!   ([`FsfastRuntime`]).
+//!   [`spawn_async`]). Loops that cannot watch descriptors get a tokio task
+//!   and `call_soon_threadsafe` instead ([`future_into_py`]).
 //! * **Switches** (read once per process, for diagnosis and for measuring
 //!   what each mechanism saves; see `tests/python/bench_overhead.py
 //!   --compare`): `FSFAST_SYNC_INLINE=0` (no inline blocking steps in sync
 //!   calls), `FSFAST_ASYNC_SPIN_US=<µs>` (busy-wait budget of async calls,
-//!   0 disables), `FSFAST_ASYNC_COMPLETION=pyo3` (no completion queue).
+//!   0 disables), `FSFAST_ASYNC_COMPLETION=pyo3` (no completion queue; the
+//!   value is the name of the crate that used to do this).
 
 use std::future::Future;
 use std::pin::{Pin, pin};
@@ -50,22 +50,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwapOption;
 use pyo3::prelude::*;
-use pyo3_async_runtimes::TaskLocals;
-use pyo3_async_runtimes::generic::{ContextExt, Runtime as AsyncRuntime};
+use pyo3::sync::PyOnceLock;
 use tokio::runtime::{Handle, Runtime};
 
 use crate::gate;
+use crate::generations::{self, Generations};
 
 /// How often a blocked sync call re-attaches to the interpreter to check for
 /// pending signals (Ctrl-C).
 pub(crate) const SIGNAL_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The runtime together with the process (and fork generation) that built it.
+/// The runtime together with the process that built it.
 pub(crate) struct RuntimeSlot {
     pid: u32,
-    generation: u64,
     rt: Runtime,
 }
 
@@ -81,7 +79,10 @@ impl RuntimeSlot {
     }
 }
 
-static RUNTIME: ArcSwapOption<RuntimeSlot> = ArcSwapOption::const_empty();
+/// The runtime of this process, after those inherited from its ancestors.
+/// Those are never dropped (a static's value is not): their threads do not
+/// exist in this process, and dropping a runtime joins them.
+static RUNTIMES: Generations<RuntimeSlot> = Generations::new();
 
 /// Incremented in every forked child, by a `pthread_atfork` child handler
 /// ([`watch_forks`]) that sees each `fork()` made through the C library,
@@ -93,8 +94,8 @@ static RUNTIME: ArcSwapOption<RuntimeSlot> = ArcSwapOption::const_empty();
 /// every operation.
 static FORK_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the `pthread_atfork` handler is installed. If registering it
-/// failed, the Python `after_in_child` hook counts forks instead.
+/// Whether the `pthread_atfork` handlers are installed. If registering them
+/// failed, the Python fork hooks do their work instead.
 static ATFORK_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// The current fork generation (see [`FORK_GENERATION`]); one atomic load.
@@ -103,15 +104,29 @@ pub(crate) fn fork_generation() -> u64 {
 }
 
 fn note_fork() {
+    fsfast_core::entropy::forget_after_fork();
     FORK_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// `pthread_atfork` handler before the fork, on the forking thread.
+#[cfg(unix)]
+extern "C" fn on_fork_prepare() {
+    generations::before_fork();
+}
+
+/// `pthread_atfork` parent handler.
+#[cfg(unix)]
+extern "C" fn on_fork_parent() {
+    generations::after_fork();
 }
 
 /// `pthread_atfork` child handler. Runs in the child inside `fork()`, where
 /// only async-signal-safe operations are allowed: a lock-free atomic
-/// increment is one.
+/// increment is one, and see [`generations::after_fork`].
 #[cfg(unix)]
 extern "C" fn on_fork_child() {
     note_fork();
+    generations::after_fork();
 }
 
 /// Install the fork watcher (once per process; cheap after the first call).
@@ -122,11 +137,16 @@ pub(crate) fn watch_forks() {
     ONCE.call_once(|| {
         #[cfg(unix)]
         {
-            // SAFETY: registers a `'static` handler that performs a single
-            // atomic increment, which is async-signal-safe as required for
-            // code running in a child between `fork()` and its return.
+            // SAFETY: registers `'static` handlers. The one that runs in the
+            // child between `fork()` and its return only loads and stores
+            // lock-free atomics and a thread-local flag without a
+            // destructor, which is async-signal-safe as required there.
             let rc = unsafe {
-                libc::pthread_atfork(None, None, Some(on_fork_child as unsafe extern "C" fn()))
+                libc::pthread_atfork(
+                    Some(on_fork_prepare as unsafe extern "C" fn()),
+                    Some(on_fork_parent as unsafe extern "C" fn()),
+                    Some(on_fork_child as unsafe extern "C" fn()),
+                )
             };
             if rc == 0 {
                 ATFORK_INSTALLED.store(true, Ordering::Release);
@@ -165,7 +185,7 @@ fn sync_inline_enabled() -> bool {
 
 /// Whether async calls complete through the event loop's own selector
 /// ([`spawn_async`]); `FSFAST_ASYNC_COMPLETION=pyo3` uses
-/// `pyo3-async-runtimes` for every pending call instead (a diagnostic
+/// [`future_into_py`] for every pending call instead (a diagnostic
 /// switch, also used to measure the saving). Read once.
 fn completion_queue_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -192,53 +212,23 @@ fn build_runtime() -> Runtime {
 }
 
 /// The current process's runtime, building it on first use (or after a
-/// fork). Cheap: two atomic loads on the fast path.
-pub(crate) fn runtime() -> Arc<RuntimeSlot> {
-    loop {
-        let generation = fork_generation();
-        let current = RUNTIME.load_full();
-        if let Some(slot) = &current
-            && slot.generation == generation
-        {
-            return slot.clone();
-        }
-        let fresh = Arc::new(RuntimeSlot {
-            pid: std::process::id(),
-            rt: build_runtime(),
-            // Read after `build_runtime` installed the fork watcher.
-            generation: fork_generation(),
-        });
-        let prev = RUNTIME.compare_and_swap(&current, Some(fresh.clone()));
-        let won = match (&*prev, &current) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        drop(prev);
-        if won {
-            if let Some(inherited) = current {
-                // Built by the parent before the fork (the Python hook did
-                // not run, or has not run yet).
-                abandon(inherited);
-            }
-            return fresh;
-        }
-        // Another thread installed a runtime first: discard ours and retry.
-        if let Ok(slot) = Arc::try_unwrap(fresh) {
-            slot.rt.shutdown_background();
-        }
+/// fork). Cheap: two atomic loads on the fast path, plus one for every
+/// runtime inherited across forks.
+pub(crate) fn runtime() -> &'static RuntimeSlot {
+    if let Some(slot) = RUNTIMES.get(fork_generation()) {
+        return slot;
     }
-}
-
-/// Leak a runtime inherited from the parent process: its threads do not
-/// exist in this process, so it must never be dropped (dropping joins them).
-/// Leaking one strong reference keeps the count above zero forever.
-fn abandon(slot: Arc<RuntimeSlot>) {
-    tracing::debug!(
-        parent_pid = slot.pid,
-        "fsfast: abandoning runtime inherited across fork"
-    );
-    std::mem::forget(slot);
+    let fresh = RuntimeSlot {
+        pid: std::process::id(),
+        rt: build_runtime(),
+    };
+    // Read after `build_runtime` installed the fork watcher.
+    let (slot, unused) = RUNTIMES.insert(fork_generation(), fresh);
+    if let Some(ours) = unused {
+        // Another thread was first.
+        ours.rt.shutdown_background();
+    }
+    slot
 }
 
 /// `os.register_at_fork(before=...)` hook: wait, with the interpreter
@@ -246,28 +236,29 @@ fn abandon(slot: Arc<RuntimeSlot>) {
 /// operations from starting until the fork is done (see [`crate::gate`]).
 pub(crate) fn before_fork(py: Python<'_>) {
     py.detach(gate::close_for_fork);
+    if !ATFORK_INSTALLED.load(Ordering::Acquire) {
+        generations::before_fork();
+    }
 }
 
 /// `os.register_at_fork(after_in_parent=...)` hook: let operations resume.
 pub(crate) fn after_fork_parent() {
+    if !ATFORK_INSTALLED.load(Ordering::Acquire) {
+        generations::after_fork();
+    }
     gate::reopen_after_fork();
 }
 
-/// `os.register_at_fork(after_in_child=...)` hook: reset the fork gate and
-/// forget the parent's runtime; the next call builds a fresh one.
+/// `os.register_at_fork(after_in_child=...)` hook: reset the fork gate. The
+/// next call builds a runtime, because the fork generation has changed.
 pub(crate) fn after_fork_child() {
     let child = gate::reset_in_child();
-    if child && !ATFORK_INSTALLED.load(Ordering::Acquire) {
-        // The `pthread_atfork` handler is missing: count the fork here.
-        note_fork();
-    }
-    if let Some(old) = RUNTIME.swap(None) {
-        if old.generation != fork_generation() {
-            abandon(old);
-        } else {
-            // Not actually inherited (hook called by hand): keep it.
-            RUNTIME.store(Some(old));
+    if !ATFORK_INSTALLED.load(Ordering::Acquire) {
+        if child {
+            // The `pthread_atfork` handler is missing: count the fork here.
+            note_fork();
         }
+        generations::after_fork();
     }
 }
 
@@ -283,7 +274,7 @@ where
     let slot = runtime();
     py.detach(move || {
         let _watch = crate::watch("py.sync block_on");
-        drive_with(&slot, fut, false)
+        drive_with(slot, fut, false)
     })
 }
 
@@ -302,7 +293,7 @@ where
     let inline = sync_inline_enabled();
     py.detach(move || {
         let _watch = crate::watch("py.sync block_on_inline");
-        drive_with(&slot, fut, inline)
+        drive_with(slot, fut, inline)
     })
 }
 
@@ -497,80 +488,15 @@ fn run_with_signal_checks<F: Future>(
     }
 }
 
-tokio::task_local! {
-    /// asyncio event loop and contextvars of the Python task awaiting a
-    /// Rust future (what `pyo3-async-runtimes` needs to resolve it).
-    static TASK_LOCALS: TaskLocals;
-}
-
-/// `pyo3-async-runtimes` runtime adapter over [`runtime`].
-pub(crate) struct FsfastRuntime;
-
-impl AsyncRuntime for FsfastRuntime {
-    type JoinError = tokio::task::JoinError;
-    type JoinHandle = tokio::task::JoinHandle<()>;
-
-    fn spawn<F>(fut: F) -> Self::JoinHandle
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        runtime().handle().spawn(fut)
-    }
-
-    fn spawn_blocking<F>(f: F) -> Self::JoinHandle
-    where
-        F: FnOnce() + Send + 'static,
-    {
-        runtime().handle().spawn_blocking(f)
-    }
-}
-
-impl ContextExt for FsfastRuntime {
-    fn scope<F, R>(locals: TaskLocals, fut: F) -> Pin<Box<dyn Future<Output = R> + Send>>
-    where
-        F: Future<Output = R> + Send + 'static,
-    {
-        Box::pin(TASK_LOCALS.scope(locals, fut))
-    }
-
-    fn get_task_locals() -> Option<TaskLocals> {
-        TASK_LOCALS.try_with(Clone::clone).ok()
-    }
-}
-
-/// Wrap `fut` in an asyncio future bound to `event_loop` (the running loop,
-/// looked up by the caller), with the caller's contextvars. The result is
-/// converted to Python (with the interpreter attached) when the future
-/// completes; cancelling the asyncio future drops `fut`.
-pub(crate) fn future_into_py<'py, F, T>(
-    py: Python<'py>,
-    event_loop: Bound<'py, PyAny>,
-    fut: F,
-) -> PyResult<Bound<'py, PyAny>>
-where
-    F: Future<Output = PyResult<T>> + Send + 'static,
-    T: for<'a> IntoPyObject<'a> + Send + 'static,
-{
-    let locals = TaskLocals::new(event_loop).copy_context(py)?;
-    // Only `fut` runs inside the fork gate: the wrapper around it attaches
-    // to the interpreter to resolve the asyncio future, which must never
-    // happen while holding a gate entry (the forking thread waits for gate
-    // entries and then needs the interpreter back).
-    pyo3_async_runtimes::generic::future_into_py_with_locals::<FsfastRuntime, _, T>(
-        py,
-        locals,
-        gate::Gated(Box::pin(fut)),
-    )
-}
-
 // ---------------------------------------------------------------------------
 // Async calls: completion through the event loop's own selector.
 //
-// `pyo3-async-runtimes` resolves an asyncio future in three hops after the
-// Rust future is ready: a tokio worker polls it, a blocking-pool thread takes
-// the interpreter to convert the result, and `call_soon_threadsafe` wakes the
-// event loop. With a backend that itself waits on the blocking pool (local
-// files) that is ~150 µs per call. Here, instead:
+// The usual bridge ([`future_into_py`], which every loop supports) resolves an
+// asyncio future in three hops after the Rust future is ready: a tokio worker
+// polls it, a blocking-pool thread takes the interpreter to convert the
+// result, and `call_soon_threadsafe` wakes the event loop. With a backend that
+// itself waits on the blocking pool (local files) that is ~150 µs per call.
+// Here, instead:
 //
 // * The operation is polled once on the calling (event-loop) thread with a
 //   real waker. Ready at once (memory, caches): an already-resolved future
@@ -600,12 +526,20 @@ where
 //
 // Cancelling the asyncio future drops the Rust future (or aborts its tokio
 // task). Loops without `add_reader` (Windows' proactor loop) fall back to
-// `pyo3-async-runtimes`.
+// [`future_into_py`].
 // ---------------------------------------------------------------------------
 
 /// The future of an async operation, with its result converted to Python
 /// on the event-loop thread.
 pub(crate) type OpFuture = Pin<Box<dyn Future<Output = crate::out::Converted> + Send>>;
+
+/// The running event loop of this thread (`RuntimeError` without one).
+fn running_loop(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    static GET_RUNNING_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    GET_RUNNING_LOOP
+        .import(py, "asyncio", "get_running_loop")?
+        .call0()
+}
 
 /// Return an asyncio awaitable for `fut`, bound to the running event loop
 /// (`RuntimeError` without one, before anything is polled).
@@ -614,13 +548,13 @@ pub(crate) type OpFuture = Pin<Box<dyn Future<Output = crate::out::Converted> + 
 /// released; if that completes it, the result is returned as an
 /// already-resolved asyncio future.
 pub(crate) fn spawn_async<'py>(py: Python<'py>, fut: OpFuture) -> PyResult<Bound<'py, PyAny>> {
-    let event_loop = pyo3_async_runtimes::get_running_loop(py)?;
+    let event_loop = running_loop(py)?;
     let slot = runtime();
     if !completion_queue_enabled() {
-        return spawn_async_fallback(py, event_loop, &slot, fut);
+        return spawn_async_fallback(py, event_loop, slot, fut);
     }
     let Some(completer) = completer_for(py, &event_loop)? else {
-        return spawn_async_fallback(py, event_loop, &slot, fut);
+        return spawn_async_fallback(py, event_loop, slot, fut);
     };
     let spin = completer.spin_budget(py);
     let task = Arc::new(Task {
@@ -630,10 +564,10 @@ pub(crate) fn spawn_async<'py>(py: Python<'py>, fut: OpFuture) -> PyResult<Bound
         scheduled: AtomicBool::new(false),
         spin: std::sync::atomic::AtomicU8::new(SPIN_ARMED),
     });
-    let (polled, spun) = py.detach(|| task.first_polls(&slot, spin));
+    let (polled, spun) = py.detach(|| task.first_polls(slot, spin));
     match polled {
         Polled::Ready(out) => {
-            let fut = resolved_future(py, &event_loop, out.into_pyobject(py))?;
+            let fut = resolved_future(py, &event_loop, outcome_into_py(py, out))?;
             if spun {
                 task.completer.note_spun(&fut);
             }
@@ -653,7 +587,7 @@ pub(crate) fn spawn_async<'py>(py: Python<'py>, fut: OpFuture) -> PyResult<Bound
 }
 
 /// `spawn_async` for loops without `add_reader`: first poll here (no-op
-/// waker), then `pyo3-async-runtimes`.
+/// waker), then [`future_into_py`].
 fn spawn_async_fallback<'py>(
     py: Python<'py>,
     event_loop: Bound<'py, PyAny>,
@@ -661,13 +595,157 @@ fn spawn_async_fallback<'py>(
     mut fut: OpFuture,
 ) -> PyResult<Bound<'py, PyAny>> {
     let first = py.detach(|| {
-        let _gate = gate::enter();
         let _ctx = slot.handle().enter();
-        fut.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+        poll_op(&mut fut, &mut Context::from_waker(Waker::noop()))
     });
     match first {
-        Poll::Ready(out) => resolved_future(py, &event_loop, out.into_pyobject(py)),
-        Poll::Pending => future_into_py(py, event_loop, async move { Ok(fut.await) }),
+        Poll::Ready(out) => resolved_future(py, &event_loop, outcome_into_py(py, out)),
+        Poll::Pending => future_into_py(py, &event_loop, slot, fut),
+    }
+}
+
+pyo3::create_exception!(
+    fsfast._core,
+    RustPanic,
+    pyo3::exceptions::PyException,
+    "A Rust future panicked; raised where its result is awaited."
+);
+
+/// Wrap `fut` in an asyncio future of `event_loop` (the running loop, looked
+/// up by the caller), using nothing of the loop but `call_soon_threadsafe`.
+///
+/// `fut` runs as a tokio task. Its result is converted to Python on a
+/// blocking-pool thread, because a runtime worker must not wait for the
+/// interpreter, and handed over in a callback on the loop's thread, which
+/// runs in the caller's context (`contextvars`). Cancelling the asyncio
+/// future drops `fut`.
+fn future_into_py<'py>(
+    py: Python<'py>,
+    event_loop: &Bound<'py, PyAny>,
+    slot: &RuntimeSlot,
+    mut fut: OpFuture,
+) -> PyResult<Bound<'py, PyAny>> {
+    static COPY_CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let context = COPY_CONTEXT
+        .import(py, "contextvars", "copy_context")?
+        .call0()?;
+    let py_future = event_loop.call_method0(pyo3::intern!(py, "create_future"))?;
+    let handover = Handover {
+        event_loop: event_loop.clone().unbind(),
+        py_future: py_future.clone().unbind(),
+        context: context.unbind(),
+    };
+    let task = slot.handle().spawn(async move {
+        // Only `fut` runs inside the fork gate: the handover attaches to the
+        // interpreter, which must never happen while holding a gate entry
+        // (the forking thread waits for gate entries and then needs the
+        // interpreter back).
+        let out = std::future::poll_fn(|cx| poll_op(&mut fut, cx)).await;
+        // Whatever it still holds is released before the caller goes on.
+        drop(fut);
+        tokio::task::spawn_blocking(move || {
+            // Not at the end of the process, when the interpreter is gone or
+            // going: nobody is left to be told.
+            Python::try_attach(|py| handover.finish(py, out));
+        });
+    });
+    let on_done = Bound::new(py, AbortOnCancel(task.abort_handle()))?;
+    py_future.call_method1(pyo3::intern!(py, "add_done_callback"), (on_done,))?;
+    Ok(py_future)
+}
+
+/// What brings a result from [`future_into_py`]'s task to its asyncio future.
+struct Handover {
+    event_loop: Py<PyAny>,
+    py_future: Py<PyAny>,
+    context: Py<PyAny>,
+}
+
+impl Handover {
+    /// Convert the task's result (or the panic that ended it) and have the
+    /// loop's thread resolve the asyncio future with it.
+    fn finish(self, py: Python<'_>, out: Outcome) {
+        let handed = || -> PyResult<()> {
+            if is_done(self.py_future.bind(py))? {
+                return Ok(()); // cancelled: spare the conversion
+            }
+            let result = outcome_into_py(py, out);
+            let resolve = Resolve {
+                py_future: self.py_future.clone_ref(py),
+                result: result.map(Bound::unbind),
+            };
+            let kwargs = pyo3::types::PyDict::new(py);
+            kwargs.set_item(pyo3::intern!(py, "context"), &self.context)?;
+            self.event_loop.bind(py).call_method(
+                pyo3::intern!(py, "call_soon_threadsafe"),
+                (resolve,),
+                Some(&kwargs),
+            )?;
+            Ok(())
+        };
+        if let Err(e) = handed() {
+            // The loop was closed meanwhile. The awaiting code will never
+            // run again, so all that can be done is to say so on stderr.
+            e.print_and_set_sys_last_vars(py);
+        }
+    }
+}
+
+fn is_done(py_future: &Bound<'_, PyAny>) -> PyResult<bool> {
+    py_future
+        .call_method0(pyo3::intern!(py_future.py(), "done"))?
+        .is_truthy()
+}
+
+/// The text of a panic, if it has one.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = panic.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = panic.downcast_ref::<String>() {
+        s
+    } else {
+        "unknown error"
+    }
+}
+
+/// `call_soon_threadsafe` callback: resolves the asyncio future, on the
+/// loop's thread, unless it was cancelled meanwhile.
+#[pyclass(frozen)]
+struct Resolve {
+    py_future: Py<PyAny>,
+    result: PyResult<Py<PyAny>>,
+}
+
+#[pymethods]
+impl Resolve {
+    fn __call__(&self, py: Python<'_>) -> PyResult<()> {
+        let fut = self.py_future.bind(py);
+        if is_done(fut)? {
+            return Ok(());
+        }
+        let result = match &self.result {
+            Ok(v) => Ok(v.bind(py).clone()),
+            Err(e) => Err(e.clone_ref(py)),
+        };
+        set_outcome(py, fut, result)
+    }
+}
+
+/// `add_done_callback` hook of [`future_into_py`]: a cancelled asyncio future
+/// ends the tokio task, which drops the Rust future.
+#[pyclass(frozen)]
+struct AbortOnCancel(tokio::task::AbortHandle);
+
+#[pymethods]
+impl AbortOnCancel {
+    fn __call__(&self, fut: &Bound<'_, PyAny>) -> PyResult<()> {
+        if fut
+            .call_method0(pyo3::intern!(fut.py(), "cancelled"))?
+            .is_truthy()?
+        {
+            self.0.abort();
+        }
+        Ok(())
     }
 }
 
@@ -695,6 +773,34 @@ fn set_outcome<'py>(
     Ok(())
 }
 
+/// What became of an operation: its result, or the panic that ended it.
+type Outcome = std::thread::Result<crate::out::Converted>;
+
+/// Poll `fut` inside the fork gate. A panic is an outcome like any other,
+/// because the code awaiting the operation would otherwise wait for ever;
+/// `fut` must not be polled again after it.
+fn poll_op(fut: &mut OpFuture, cx: &mut Context<'_>) -> Poll<Outcome> {
+    let poll = || {
+        let _gate = gate::enter();
+        fut.as_mut().poll(cx)
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(poll)) {
+        Ok(polled) => polled.map(Ok),
+        Err(panic) => Poll::Ready(Err(panic)),
+    }
+}
+
+/// The Python result of an operation, or the exception to raise.
+fn outcome_into_py(py: Python<'_>, out: Outcome) -> PyResult<Bound<'_, PyAny>> {
+    match out {
+        Ok(out) => out.into_pyobject(py),
+        Err(panic) => Err(RustPanic::new_err(format!(
+            "rust future panicked: {}",
+            panic_message(&*panic)
+        ))),
+    }
+}
+
 /// Where a task's future is.
 enum Stage {
     /// Polled on the event-loop thread (first and second poll).
@@ -706,7 +812,7 @@ enum Stage {
 }
 
 enum Polled {
-    Ready(crate::out::Converted),
+    Ready(Outcome),
     Pending,
     Gone,
 }
@@ -843,9 +949,8 @@ impl Task {
         };
         let waker = Waker::from(self.clone());
         let polled = {
-            let _gate = gate::enter();
             let _ctx = slot.handle().enter();
-            fut.as_mut().poll(&mut Context::from_waker(&waker))
+            poll_op(fut, &mut Context::from_waker(&waker))
         };
         match polled {
             Poll::Ready(out) => {
@@ -858,7 +963,7 @@ impl Task {
 
     /// Second poll, on the loop thread (from the completion callback).
     /// Still pending: continue on a tokio task.
-    fn poll_or_spawn(self: &Arc<Self>, slot: &RuntimeSlot) -> Option<crate::out::Converted> {
+    fn poll_or_spawn(self: &Arc<Self>, slot: &RuntimeSlot) -> Option<Outcome> {
         match self.poll_on_this_thread(slot) {
             Polled::Ready(out) => Some(out),
             Polled::Gone => None,
@@ -872,11 +977,7 @@ impl Task {
                     let handle = slot.handle().spawn(async move {
                         // Every poll inside the fork gate (as `gate::Gated`,
                         // without boxing the boxed future again).
-                        let out = std::future::poll_fn(|cx| {
-                            let _gate = gate::enter();
-                            fut.as_mut().poll(cx)
-                        })
-                        .await;
+                        let out = std::future::poll_fn(|cx| poll_op(&mut fut, cx)).await;
                         // Tier C: park a finished async call before its
                         // result is handed to the loop (C3).
                         crate::failpoint("py.async.done");
@@ -892,19 +993,19 @@ impl Task {
 
     /// Resolve the asyncio future with `out` (on the loop thread), unless
     /// it was cancelled meanwhile.
-    fn resolve(&self, py: Python<'_>, out: crate::out::Converted) -> PyResult<()> {
+    fn resolve(&self, py: Python<'_>, out: Outcome) -> PyResult<()> {
         let Some(fut) = self.py_future.get() else {
             return Ok(());
         };
         let fut = fut.bind(py);
-        if fut.call_method0(pyo3::intern!(py, "done"))?.is_truthy()? {
+        if is_done(fut)? {
             // The caller was told "cancelled" and `out` is dropped here,
             // whatever it holds (C3). Count-only: the loop thread is
             // attached.
             crate::failpoint("py.async.resolve.discarded");
             return Ok(());
         }
-        set_outcome(py, fut, out.into_pyobject(py))
+        set_outcome(py, fut, outcome_into_py(py, out))
     }
 
     /// The asyncio future was cancelled: drop the Rust future (cancelling
@@ -952,7 +1053,7 @@ enum Completion {
     /// The task was woken: poll it again.
     Poll(Arc<Task>),
     /// The task's tokio side finished: resolve its asyncio future.
-    Done(Arc<Task>, crate::out::Converted),
+    Done(Arc<Task>, Outcome),
 }
 
 /// The completion queue of one event loop, with the file descriptor the
@@ -1043,7 +1144,7 @@ impl CompletionReader {
             let r = match item {
                 Completion::Poll(task) => {
                     task.scheduled.store(false, Ordering::Release);
-                    match py.detach(|| task.poll_or_spawn(&slot)) {
+                    match py.detach(|| task.poll_or_spawn(slot)) {
                         Some(out) => task.resolve(py, out),
                         None => Ok(()),
                     }
@@ -1281,7 +1382,7 @@ mod tests {
     fn runtime_is_shared_and_pid_tagged() {
         let a = runtime();
         let b = runtime();
-        assert!(Arc::ptr_eq(&a, &b));
+        assert!(std::ptr::eq(a, b));
         assert_eq!(a.pid(), std::process::id());
         assert_eq!(a.handle().block_on(async { 1 + 1 }), 2);
     }
@@ -1310,6 +1411,47 @@ mod tests {
             "the fork was not counted in the child (status {status})"
         );
         assert_eq!(fork_generation(), before, "the parent's generation changed");
+    }
+
+    // spec: none
+    // Retry delays and temporary names come from this generator: a child that
+    // went on with its parent's numbers would use the names its parent and
+    // the parent's other children use.
+    #[cfg(unix)]
+    #[test]
+    fn a_forked_child_draws_other_numbers_than_its_parent() {
+        use fsfast_core::entropy;
+        watch_forks();
+        // Seeds the generator, and lets the operating system's source be
+        // looked up before the fork.
+        entropy::u64();
+        let mut ends = [0; 2];
+        // SAFETY: `ends` has room for the two descriptors.
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        // SAFETY: the child only makes system calls (`getrandom` for the new
+        // seed, `write`, `_exit`), as required after forking a
+        // multi-threaded process.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        let own = entropy::u64();
+        if pid == 0 {
+            // SAFETY: `own` is eight readable bytes; `_exit` ends the child.
+            unsafe {
+                let n = libc::write(ends[1], (&raw const own).cast(), 8);
+                libc::_exit(if n == 8 { 0 } else { 1 });
+            }
+        }
+        let (mut childs, mut status) = (0_u64, 0);
+        // SAFETY: waits for the child created above and reads what it wrote,
+        // eight bytes, into `childs`; the descriptors are ours to close.
+        unsafe {
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+            assert_eq!(libc::read(ends[0], (&raw mut childs).cast(), 8), 8);
+            libc::close(ends[0]);
+            libc::close(ends[1]);
+        }
+        assert_ne!(childs, own);
     }
 
     /// The sync executor's own parker (not `std::thread::park`, see
@@ -1356,7 +1498,7 @@ mod tests {
         let generation = fork_generation();
         after_fork_child();
         let b = runtime();
-        assert!(Arc::ptr_eq(&a, &b));
+        assert!(std::ptr::eq(a, b));
         // Not a fork: objects tied to the runtime must keep their state.
         assert_eq!(fork_generation(), generation);
     }
@@ -1376,7 +1518,7 @@ mod tests {
             Poll::Pending
         });
         let mut checks = 0;
-        let out = run_with_signal_checks(&slot, fut, Duration::from_millis(40), false, || {
+        let out = run_with_signal_checks(slot, fut, Duration::from_millis(40), false, || {
             checks += 1;
             Ok(())
         })
@@ -1402,7 +1544,7 @@ mod tests {
         };
         let mut checks = 0;
         let start = Instant::now();
-        let err = run_with_signal_checks(&slot, fut, Duration::from_millis(20), false, || {
+        let err = run_with_signal_checks(slot, fut, Duration::from_millis(20), false, || {
             checks += 1;
             if checks == 3 {
                 Err(pyo3::exceptions::PyKeyboardInterrupt::new_err(()))
@@ -1425,7 +1567,7 @@ mod tests {
             .handle()
             .block_on(async {
                 // Simulates Python code reached from a runtime worker.
-                drive(&runtime(), async { 7 })
+                drive(runtime(), async { 7 })
             })
             .unwrap();
         assert_eq!(out, 7);
@@ -1434,16 +1576,16 @@ mod tests {
     #[test]
     fn executor_drives_ready_timer_blocking_and_spawned_work() {
         let slot = runtime();
-        assert_eq!(drive(&slot, async { 3 }).unwrap(), 3);
+        assert_eq!(drive(slot, async { 3 }).unwrap(), 3);
         // tokio timers (driven by the runtime's workers) wake us.
-        let v = drive(&slot, async {
+        let v = drive(slot, async {
             tokio::time::sleep(Duration::from_millis(5)).await;
             4
         })
         .unwrap();
         assert_eq!(v, 4);
         // Blocking-pool and spawned tasks are reachable through the context.
-        let v = drive(&slot, async {
+        let v = drive(slot, async {
             let a = tokio::task::spawn_blocking(|| 5).await.unwrap();
             let b = tokio::spawn(async { 6 }).await.unwrap();
             a + b
@@ -1451,7 +1593,7 @@ mod tests {
         .unwrap();
         assert_eq!(v, 11);
         // Many wake-ups in a row (spin and park paths).
-        let v = drive(&slot, async {
+        let v = drive(slot, async {
             let mut n = 0;
             for i in 0..200u64 {
                 if i % 50 == 0 {
@@ -1533,10 +1675,10 @@ mod tests {
             fsfast_core::blocking(|| Ok(std::thread::current().id()))
         }
         // Single operation: the step runs on this (the calling) thread.
-        assert_eq!(drive_with(&slot, step(), true).unwrap().unwrap(), me);
+        assert_eq!(drive_with(slot, step(), true).unwrap().unwrap(), me);
         // Batch / default: the blocking pool.
-        assert_ne!(drive_with(&slot, step(), false).unwrap().unwrap(), me);
-        assert_ne!(drive(&slot, step()).unwrap().unwrap(), me);
+        assert_ne!(drive_with(slot, step(), false).unwrap().unwrap(), me);
+        assert_ne!(drive(slot, step()).unwrap().unwrap(), me);
         // The flag does not outlive the call.
         assert!(!fsfast_core::blocking::inline_allowed());
         // From inside a runtime context the helper thread drives the
@@ -1544,7 +1686,7 @@ mod tests {
         let on_worker = slot.handle().block_on(async {
             tokio::spawn(async move {
                 let worker = std::thread::current().id();
-                let ran = drive_with(&runtime(), step(), true).unwrap().unwrap();
+                let ran = drive_with(runtime(), step(), true).unwrap().unwrap();
                 (worker, ran)
             })
             .await
@@ -1587,7 +1729,18 @@ mod tests {
     /// A test operation awaited from Python: `kind` selects its shape.
     #[pyfunction]
     fn op<'py>(py: Python<'py>, kind: String, id: u64) -> PyResult<Bound<'py, PyAny>> {
-        let fut: OpFuture = Box::pin(async move {
+        spawn_async(py, op_future(kind, id))
+    }
+
+    /// `op` as loops without `add_reader` run it.
+    #[pyfunction]
+    fn fallback_op<'py>(py: Python<'py>, kind: String, id: u64) -> PyResult<Bound<'py, PyAny>> {
+        let event_loop = running_loop(py)?;
+        spawn_async_fallback(py, event_loop, runtime(), op_future(kind, id))
+    }
+
+    fn op_future(kind: String, id: u64) -> OpFuture {
+        Box::pin(async move {
             let mut mark = DropMark(id, false);
             let out = match kind.as_str() {
                 // Completes in the first poll.
@@ -1633,27 +1786,45 @@ mod tests {
                     tokio::task::yield_now().await;
                     std::future::pending().await
                 }
+                // Panics, but not in the first poll.
+                "panic" => {
+                    tokio::task::yield_now().await;
+                    panic!("boom {id}")
+                }
+                "panic_literal" => {
+                    tokio::task::yield_now().await;
+                    panic!("boom")
+                }
+                "panic_at_once" => panic!("boom"),
+                // After the operation has moved to a tokio task.
+                "panic_late" => {
+                    for _ in 0..5 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    panic!("boom")
+                }
                 other => panic!("unknown kind {other}"),
             };
             mark.1 = true;
             converted(out)
-        });
-        spawn_async(py, fut)
+        })
     }
 
+    /// Whether that future was dropped; says so once (tests run their code
+    /// more than once).
     #[pyfunction]
     fn dropped(id: u64) -> bool {
         DROPPED
             .lock()
             .unwrap()
-            .as_ref()
-            .is_some_and(|s| s.contains(&id))
+            .as_mut()
+            .is_some_and(|s| s.remove(&id))
     }
 
     /// Whether an async call made now on the running loop may busy-wait.
     #[pyfunction]
     fn spin_now(py: Python<'_>) -> PyResult<bool> {
-        let lp = pyo3_async_runtimes::get_running_loop(py)?;
+        let lp = running_loop(py)?;
         let c = completer_for(py, &lp)?.expect("loop with add_reader");
         Ok(c.spin_budget(py).is_some())
     }
@@ -1668,6 +1839,8 @@ mod tests {
         Python::attach(|py| {
             let g = pyo3::types::PyDict::new(py);
             g.set_item("op", wrap_pyfunction!(op, py).unwrap()).unwrap();
+            g.set_item("fallback_op", wrap_pyfunction!(fallback_op, py).unwrap())
+                .unwrap();
             g.set_item("dropped", wrap_pyfunction!(dropped, py).unwrap())
                 .unwrap();
             g.set_item("loops_known", wrap_pyfunction!(loops_known, py).unwrap())
@@ -1681,9 +1854,18 @@ mod tests {
         });
     }
 
+    /// `run_py` with `op` as it is and, in a second run, as [`fallback_op`]:
+    /// what a loop without `add_reader` gets must behave the same.
+    fn run_py_on_both_bridges(code: &std::ffi::CStr) {
+        run_py(code);
+        let mut fallback = b"op = fallback_op\n".to_vec();
+        fallback.extend_from_slice(code.to_bytes());
+        run_py(&std::ffi::CString::new(fallback).unwrap());
+    }
+
     #[test]
     fn async_results_errors_and_hand_off() {
-        run_py(
+        run_py_on_both_bridges(
             c"
 import asyncio
 async def main():
@@ -1786,12 +1968,12 @@ asyncio.run(main())
 
     #[test]
     fn async_without_a_running_loop_raises_before_polling() {
-        run_py(
+        run_py_on_both_bridges(
             c"
 try:
     op('never', 900)
-except RuntimeError:
-    pass
+except RuntimeError as e:
+    assert str(e) == 'no running event loop', e
 else:
     raise AssertionError('no RuntimeError')
 assert not dropped(900)
@@ -1801,7 +1983,7 @@ assert not dropped(900)
 
     #[test]
     fn cancelling_drops_the_rust_future_in_both_stages() {
-        run_py(
+        run_py_on_both_bridges(
             c"
 import asyncio, time
 async def main():
@@ -1856,7 +2038,7 @@ assert loops_known() <= 2, loops_known()
 
     #[test]
     fn event_loops_on_several_threads() {
-        run_py(
+        run_py_on_both_bridges(
             c"
 import asyncio, threading
 errors = []
@@ -1872,6 +2054,174 @@ ts = [threading.Thread(target=worker, args=(k,)) for k in range(4)]
 for t in ts: t.start()
 for t in ts: t.join()
 assert not errors, errors
+",
+        );
+    }
+
+    // ---- the bridge for loops without `add_reader` -------------------------
+
+    // spec: none
+    // Python's documentation, asyncio-platforms: `ProactorEventLoop` does not
+    // support `add_reader`. It inherits the method of `AbstractEventLoop`
+    // (Lib/asyncio/events.py), which raises `NotImplementedError`;
+    // `spawn_async` then takes the other bridge, on the same loop, for good.
+    #[test]
+    fn a_loop_without_add_reader_uses_the_fallback() {
+        run_py(
+            c"
+import asyncio
+class NoReader(asyncio.SelectorEventLoop):
+    asked = 0
+    def add_reader(self, *args):
+        self.asked += 1
+        raise NotImplementedError
+    def call_soon_threadsafe(self, *args, **kwargs):
+        self.woken = True
+        return super().call_soon_threadsafe(*args, **kwargs)
+async def main():
+    kinds = ['ready', 'hop', 'steps']
+    got = await asyncio.gather(*(op(kinds[i % 3], i) for i in range(300)))
+    want = [('ready%d', 'hop%d', 'steps%d')[i % 3] % (i * 2 if i % 3 == 1 else i)
+            for i in range(300)]
+    assert got == want
+loop = NoReader()
+loop.run_until_complete(main())
+loop.close()
+assert loop.woken
+",
+        );
+    }
+
+    // spec: none
+    // Python's documentation, asyncio-future: `set_result` "raises an
+    // InvalidStateError error if the Future is already done", and a cancelled
+    // future is done. So cancelling at any moment, also while the result is on
+    // its way, leaves nothing in the loop's exception handler.
+    #[test]
+    fn a_cancelled_fallback_future_is_left_alone() {
+        run_py(
+            c"
+import asyncio, random
+errors = []
+async def main():
+    asyncio.get_running_loop().set_exception_handler(lambda loop, ctx: errors.append(ctx))
+    rng = random.Random(7)
+    done = cancelled = 0
+    for i in range(3000):
+        f = fallback_op('hop', 10000 + i)
+        await asyncio.sleep(0)
+        for _ in range(rng.randrange(400)):
+            pass
+        if f.cancel():
+            cancelled += 1
+            assert f.cancelled()
+        else:
+            done += 1
+            assert f.result() == 'hop%d' % (20000 + 2 * i)
+    await asyncio.sleep(0.05)
+    assert cancelled > 100, (done, cancelled)
+asyncio.run(main())
+assert not errors, errors[0]
+",
+        );
+    }
+
+    // spec: none
+    // As the `pyo3-async-runtimes` crate, which this bridge replaced: a panic
+    // of the Rust future is raised where it is awaited. (Its message is ours:
+    // the crate always said "unknown error".)
+    #[test]
+    fn a_panic_is_raised_where_the_result_is_awaited() {
+        run_py_on_both_bridges(
+            c"
+import asyncio
+async def main():
+    kinds = (('panic', 'boom 20005'), ('panic_literal', 'boom'),
+             ('panic_at_once', 'boom'), ('panic_late', 'boom'))
+    for kind, message in kinds:
+        try:
+            await asyncio.wait_for(op(kind, 20005), 10)
+        except asyncio.TimeoutError:
+            raise AssertionError('never resolved')
+        except Exception as e:
+            assert type(e).__name__ == 'RustPanic', type(e)
+            assert str(e) == 'rust future panicked: ' + message, e
+        else:
+            raise AssertionError('no error')
+        assert dropped(20005)
+    # Nobody else's result is lost, also of those that end together with it.
+    many = [op('panic' if i % 3 == 0 else 'hop', 20100 + i) for i in range(60)]
+    got = await asyncio.wait_for(asyncio.gather(*many, return_exceptions=True), 10)
+    for i, x in enumerate(got):
+        want = 'rust future panicked: boom %d' if i % 3 == 0 else 'hop%d'
+        assert str(x) == want % ((20100 + i) * (1 if i % 3 == 0 else 2)), (i, x)
+    assert await op('hop', 6) == 'hop12'
+asyncio.run(main())
+",
+        );
+    }
+
+    // spec: none
+    // Python's documentation, asyncio-eventloop: `call_soon_threadsafe`
+    // "raises RuntimeError if called on a loop that's been closed. This can
+    // happen on a secondary thread when the main application is shutting
+    // down." The results of running operations are lost and nothing else
+    // suffers.
+    #[test]
+    fn a_loop_closed_before_the_result_harms_nothing() {
+        run_py_on_both_bridges(
+            c"
+import asyncio, io, sys, time
+stderr, sys.stderr = sys.stderr, io.StringIO()
+try:
+    loop = asyncio.new_event_loop()
+    async def start():
+        return [op('steps', 400 + i) for i in range(20)]
+    futs = loop.run_until_complete(start())
+    loop.close()
+    time.sleep(0.2)
+    async def main():
+        return await op('hop', 420)
+    assert asyncio.run(main()) == 'hop840'
+    assert not any(f.done() for f in futs)
+    del futs
+finally:
+    sys.stderr = stderr
+",
+        );
+    }
+
+    // spec: none
+    // PEP 567: a task keeps its own context, and `call_soon_threadsafe` runs a
+    // callback in the context it is given. The awaiting task keeps its context
+    // variables, and code that runs when the future is resolved (here a future class of the loop's own) sees
+    // them too, on the loop's thread.
+    #[test]
+    fn the_fallback_resolves_in_the_callers_context() {
+        run_py(
+            c"
+import asyncio, contextvars, threading
+var = contextvars.ContextVar('var', default='unset')
+seen = []
+class Future(asyncio.Future):
+    def set_result(self, value):
+        seen.append((var.get(), threading.get_ident()))
+        super().set_result(value)
+class Loop(asyncio.SelectorEventLoop):
+    def create_future(self):
+        return Future(loop=self)
+async def call(i):
+    var.set(i)
+    assert await fallback_op('hop', i) == 'hop%d' % (2 * i)
+    assert var.get() == i
+async def main():
+    await asyncio.gather(*(call(i) for i in range(50)))
+    assert var.get() == 'unset'
+loop = Loop()
+loop.run_until_complete(main())
+loop.close()
+assert {t for _, t in seen} == {threading.get_ident()}
+assert sorted(v for v, _ in seen) == list(range(50)), seen
 ",
         );
     }

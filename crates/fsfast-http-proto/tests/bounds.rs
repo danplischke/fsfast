@@ -70,6 +70,7 @@ fn both(
 }
 
 // plan: D1
+// spec: RFC9110:17.5:2 RFC9110:17.5:4
 // spec: RFC9110:5.4:1
 // Plan 7.8: a head of 417,792 octets passes and one octet more does not.
 #[test]
@@ -176,7 +177,7 @@ fn d1_padding_after_a_chunk_size_has_at_most_16_kib_per_line() {
 }
 
 // plan: D1
-// spec: none
+// spec: RFC9110:17.5:4
 // Plan 7.8: 16 hex digits of a chunk size.
 #[test]
 fn d1_a_chunk_size_has_at_most_16_digits() {
@@ -191,7 +192,7 @@ fn d1_a_chunk_size_has_at_most_16_digits() {
 }
 
 // plan: D1
-// spec: none
+// spec: RFC9110:17.5:4
 // Plan 7.8 and A7: a trailer section of 16,383 octets with its final empty
 // line passes, 16,384 does not; and at most 100 lines.
 #[test]

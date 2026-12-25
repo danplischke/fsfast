@@ -270,6 +270,7 @@ mod tests {
     use fsfast_http_proto::header::HeaderValue;
     use proptest::prelude::*;
 
+    // spec: RFC9110:14.1:2
     // spec: RFC9110:14.4:1, RFC9110:14.4:2
     // RFC 9110, 14.4 "Content-Range": `bytes */N` in a 416 carries the
     // current length; a value whose last-pos is below its first-pos, or
@@ -319,6 +320,126 @@ mod tests {
         ] {
             assert_eq!(parse_content_range(bad), None, "{bad:?}");
         }
+    }
+
+    // spec: RFC9110:14.4:3 RFC9110:14.4:4 RFC9110:14.4:5 RFC9110:14.4:6
+    // spec: RFC9110:14.4:7 RFC9110:14.4:8 RFC9110:14.4:12 RFC9110:14.4:13
+    // spec: RFC9110:14.4:14 RFC9110:14.4:17 RFC9110:14.1:1 RFC9110:14.1.2:3
+    // spec: RFC9110:14.1.2:13 RFC9110:14.1.2:14 RFC9110:18.7:1
+    // RFC 9110, 14.4: the examples of the text, the positions being decimal
+    // and inclusive and "*" an unknown length; and what is no Content-Range,
+    // or one that is invalid, in another unit, or beyond 64 bits.
+    #[test]
+    fn content_range_as_rfc_9110_writes_it() {
+        let bytes = |start, end, total| Some(ContentRange::Bytes { start, end, total });
+        for (value, want) in [
+            ("bytes 42-1233/1234", bytes(42, 1234, Some(1234))),
+            ("bytes 42-1233/*", bytes(42, 1234, None)),
+            (
+                "bytes */1234",
+                Some(ContentRange::Unsatisfied { total: 1234 }),
+            ),
+            ("bytes 0-499/1234", bytes(0, 500, Some(1234))),
+            ("bytes 500-999/1234", bytes(500, 1000, Some(1234))),
+            ("bytes 500-1233/1234", bytes(500, 1234, Some(1234))),
+            ("bytes 734-1233/1234", bytes(734, 1234, Some(1234))),
+            ("bytes 0-0/1", bytes(0, 1, Some(1))),
+            ("bytes */0", Some(ContentRange::Unsatisfied { total: 0 })),
+            // The largest that fits, and leading zeros.
+            (
+                "bytes 0-18446744073709551614/18446744073709551615",
+                bytes(0, u64::MAX, Some(u64::MAX)),
+            ),
+            ("bytes 007-010/0100", bytes(7, 11, Some(100))),
+        ] {
+            assert_eq!(parse_content_range(value), want, "{value}");
+        }
+        for value in [
+            // last-pos below first-pos, and complete-length not above last-pos.
+            "bytes 500-499/1234",
+            "bytes 0-1234/1234",
+            "bytes 0-1235/1234",
+            "bytes 0-0/0",
+            // A part is missing, or is no 1*DIGIT.
+            "bytes 1-/3",
+            "bytes -2/3",
+            "bytes 1/3",
+            "bytes 0-1/",
+            "bytes 0-1",
+            "bytes */",
+            "bytes */*",
+            "bytes 0x0-0x1/2",
+            "bytes 0-1.5/9",
+            "bytes 0-1/2/3",
+            "bytes=0-1/2",
+            // 2^64 and more: refused, never taken modulo 2^64.
+            "bytes 18446744073709551616-18446744073709551617/*",
+            "bytes 0-1/18446744073709551618",
+            "bytes 0-99999999999999999999999999/*",
+            "bytes */18446744073709551616",
+            // Another unit, or none.
+            "none 0-1/2",
+            "seconds 0-1/2",
+            "byte 0-1/2",
+            " 0-1/2",
+        ] {
+            assert_eq!(parse_content_range(value), None, "{value}");
+        }
+    }
+
+    // spec: RFC9110:14.4:8 RFC9110:15.3.7:2 RFC9110:15.3.7:3 RFC9110:15.3.7:5
+    // spec: RFC9110:15.3.7.1:2 RFC9110:15.3.7.2:5 RFC9110:15.5.17:3
+    // spec: RFC9110:14.4:16 RFC9110:15.3.1:1 RFC9110:14:1 RFC9110:14.3:4
+    // RFC 9110, 15.3.7: a 206 is what its Content-Type and Content-Range say:
+    // the examples of 15.3.7.1 and 15.3.7.2, and a unit we do not know, whose
+    // content is not put anywhere. Its Content-Length is that of the part and
+    // not the size. On a 200 a Content-Range means nothing (14.4), and a 200
+    // to a range is the whole, whatever the server advertised.
+    #[test]
+    fn a_response_to_a_range_is_what_its_fields_say() {
+        let whole = Some(47_022);
+        for r in [ByteRange::From(21_010), ByteRange::Suffix(26_012)] {
+            let h = headers(&[
+                ("content-range", "bytes 21010-47021/47022"),
+                ("content-length", "26012"),
+                ("content-type", "image/gif"),
+            ]);
+            let want = RangeReply::Partial {
+                start: 21_010,
+                len: Some(26_012),
+                total: whole,
+            };
+            let got = classify_range_response(StatusCode::PARTIAL_CONTENT, &h, r).unwrap();
+            assert_eq!(got, want);
+        }
+        let r = ByteRange::Bounded {
+            start: 7000,
+            end: 8000,
+        };
+        for (kind, range) in [
+            (
+                "multipart/byteranges; boundary=THIS",
+                "bytes 7000-7999/8000",
+            ),
+            ("application/pdf", "pages 7000-7999/8000"),
+            ("application/pdf", "bytes */8000"),
+            ("application/pdf", "bytes 7999-7000/8000"),
+        ] {
+            let h = headers(&[("content-type", kind), ("content-range", range)]);
+            let got = classify_range_response(StatusCode::PARTIAL_CONTENT, &h, r);
+            assert!(got.is_err(), "{kind} {range}: {got:?}");
+        }
+        let h = headers(&[
+            ("content-range", "bytes 7000-7999/8000"),
+            ("content-length", "5"),
+            ("accept-ranges", "bytes"),
+        ]);
+        let got = classify_range_response(StatusCode::OK, &h, r).unwrap();
+        assert_eq!(got, RangeReply::Full { total: Some(5) });
+        let h = headers(&[("content-range", "bytes */47022")]);
+        let r = ByteRange::From(50_000);
+        let got = classify_range_response(StatusCode::RANGE_NOT_SATISFIABLE, &h, r).unwrap();
+        assert_eq!(got, RangeReply::NotSatisfiable { total: whole });
     }
 
     proptest! {
@@ -416,6 +537,7 @@ mod tests {
         h
     }
 
+    // spec: RFC9110:8.4.1.3:2 RFC9110:5.6.1:1
     // spec: RFC9110:8.4:1 RFC9110:8.4:3 RFC9110:8.4.1:2 RFC9110:8.4.1.1:1
     // RFC 9110, 8.4 "Content-Encoding": the field is a list of content
     // codings (in one or several field lines, RFC 9110 5.3); "identity" is
@@ -497,6 +619,7 @@ mod tests {
         }
     }
 
+    // spec: RFC9110:8.3.3:4
     // spec: RFC9110:14.6:1 RFC9110:14.6:2 RFC9110:14.6:3 RFC9110:14.6:5 RFC9110:14.6:6 RFC9110:14.6:7
     // RFC 9110, 14.6 "Media Type multipart/byteranges": several ranges come
     // as a multipart body whose parts carry the Content-Range fields; the

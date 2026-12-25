@@ -61,6 +61,9 @@ struct Inner {
     /// to them ([`body_would_be_lost`]). Such servers are rare; a host stays
     /// in the set, because an idle connection to it may.
     persistent_http10: Mutex<HashSet<HostKey>>,
+    /// Tuner tickets issued, for the check that all of them come back.
+    #[cfg(feature = "sim")]
+    tickets: std::sync::atomic::AtomicU64,
 }
 
 /// How many hosts are remembered in [`Inner::persistent_http10`]. An upload
@@ -140,6 +143,46 @@ impl HttpClientBuilder {
         self
     }
 
+    /// Look names up with `resolver` instead of `getaddrinfo` (a simulated
+    /// network). Only our own client takes it: see
+    /// [`HttpClientBuilder::environment_vars`].
+    #[cfg(feature = "sim")]
+    pub fn resolver(mut self, resolver: Arc<dyn crate::sim::Resolve>) -> Self {
+        self.snapshot().resolver = Some(resolver);
+        self
+    }
+
+    /// Open connections with `dialer` instead of TCP (a simulated network).
+    /// Only our own client takes it: see
+    /// [`HttpClientBuilder::environment_vars`].
+    #[cfg(feature = "sim")]
+    pub fn dialer(mut self, dialer: Arc<dyn crate::sim::Dial>) -> Self {
+        self.snapshot().dialer = Some(crate::wire::Dialer(dialer));
+        self
+    }
+
+    /// Read `FSFAST_HTTP_CLIENT` and the proxy variables from `vars` and
+    /// not from the process. A variable that is not in `vars` is unset.
+    #[cfg(feature = "sim")]
+    pub fn environment_vars(mut self, vars: &[(&str, &str)]) -> Self {
+        let get = |name: &str| {
+            vars.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| std::ffi::OsString::from(v))
+        };
+        let snapshot = self.snapshot();
+        snapshot.http_client = get(crate::wire::ENV_HTTP_CLIENT);
+        snapshot.proxy = crate::wire::native::proxy::ProxyVariables::from_lookup(get);
+        self
+    }
+
+    /// The environment being put together: empty until something is set, so
+    /// that a simulated client reads nothing from the process.
+    #[cfg(feature = "sim")]
+    fn snapshot(&mut self) -> &mut Environment {
+        self.environment.get_or_insert_with(Environment::default)
+    }
+
     /// Record into `stats` (e.g. the filesystem's statistics).
     pub fn stats(mut self, stats: Arc<Stats>) -> Self {
         self.stats = Some(stats);
@@ -205,6 +248,8 @@ impl HttpClientBuilder {
                 config: cfg,
                 online,
                 persistent_http10: Mutex::new(HashSet::new()),
+                #[cfg(feature = "sim")]
+                tickets: Default::default(),
             }),
         })
     }
@@ -231,6 +276,26 @@ impl HttpClient {
     #[cfg(test)]
     pub(crate) fn wire_name(&self) -> &'static str {
         self.inner.stack.name()
+    }
+
+    /// The permits of `url`'s host that are out.
+    #[cfg(feature = "sim")]
+    pub fn in_flight(&self, url: &Url) -> usize {
+        self.limiter(url).in_flight()
+    }
+
+    /// The tickets the host tuners have issued for this client.
+    #[cfg(feature = "sim")]
+    pub fn tickets_issued(&self) -> u64 {
+        self.inner
+            .tickets
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// What the connection pool holds; `None` under today's client.
+    #[cfg(feature = "sim")]
+    pub fn pool_state(&self) -> Option<crate::sim::PoolState> {
+        self.inner.stack.pool_state()
     }
 
     /// The configuration the client was built from.
@@ -404,6 +469,12 @@ impl HttpClient {
         }
         let sent_to = unsized_body.then(|| url.clone());
         let ticket = host.tuner.as_ref().map(|t| t.issue());
+        #[cfg(feature = "sim")]
+        if ticket.is_some() {
+            inner
+                .tickets
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // Signals for `stats()` (observation only, ADR-0004 §7).
         let mut record = RequestRecord::new(req.op, Duration::ZERO, false);
         record.class = req.price();

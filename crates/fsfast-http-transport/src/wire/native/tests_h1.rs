@@ -41,6 +41,7 @@ pub(super) fn build(cfg: HttpConfig, stack: &str, dialer: Option<Arc<dyn Dial>>)
         .environment(Environment {
             http_client: Some(stack.into()),
             dialer: dialer.map(Dialer),
+            resolver: None,
             ..Environment::default()
         })
         .build()
@@ -1195,27 +1196,44 @@ async fn failures_before_an_exchange_have_the_classes_of_todays_client() {
 }
 
 // plan: F11
-// spec: none
+// spec: RFC9110:4.2.2:5
 // Plan 7.9, row 3: a TLS failure is not retried, at the handshake and in the
 // middle of a body.
 #[tokio::test]
 async fn a_tls_failure_is_final() {
-    let (addr, _) = serve(|_, mut s| async move {
-        let mut buf = [0; 64];
-        let _ = s.read(&mut buf).await;
-        let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
-        // To the end: closing with octets unread resets the connection, and
-        // Windows then drops the answer before the client has read it.
-        while s.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let log = got.clone();
+    let (addr, _) = serve(move |_, mut s| {
+        let log = log.clone();
+        async move {
+            let mut buf = [0; 64];
+            let n = s.read(&mut buf).await.unwrap();
+            log.lock().extend_from_slice(&buf[..n]);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            // To the end: closing with octets unread resets the connection, and
+            // Windows then drops the answer before the client has read it.
+            while let Ok(n @ 1..) = s.read(&mut buf).await {
+                log.lock().extend_from_slice(&buf[..n]);
+            }
+        }
     })
     .await;
     for stack in ["native", "reqwest"] {
-        let e = get(&build(config(), stack, None), &format!("https://{addr}/x"))
-            .await
-            .unwrap_err();
+        let e = get(
+            &build(config(), stack, None),
+            &format!("https://{addr}/marker"),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::ConnectionFailed, "{stack}: {e}");
         assert!(!e.is_retryable(), "{stack}: {e}");
         assert!(e.message().starts_with("TLS handshake failed"), "{e}");
+        // The server answered in clear; the request was not sent in clear.
+        let got = got.lock();
+        assert_eq!(got[0], 22, "a handshake record");
+        for part in [&b"GET /marker"[..], b"HTTP/1.1"] {
+            assert!(!got.windows(part.len()).any(|w| w == part));
+        }
     }
 }
 

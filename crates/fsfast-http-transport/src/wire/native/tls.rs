@@ -10,9 +10,11 @@ use std::sync::Arc;
 
 use fsfast_core::{Error, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::verify_server_name;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::ParsedCertificate;
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use rustls_platform_verifier::Verifier;
 use tokio_rustls::TlsConnector;
@@ -72,6 +74,72 @@ fn platform_verifier(
     return Err(build_failed("ca_bundle is not supported on this system"));
 }
 
+/// The verifier of a client that verifies: the system's, and on systems that
+/// may accept a name in the subject's CN field, [`BySubjectAltName`] over it.
+fn system_verifier(
+    roots: Vec<CertificateDer<'static>>,
+    provider: Arc<CryptoProvider>,
+) -> Result<Arc<dyn ServerCertVerifier>> {
+    let system = platform_verifier(roots, provider)?;
+    // Windows falls back to the CN field of a certificate without
+    // alternative names, as macOS did before 10.15. Elsewhere the verifier
+    // is webpki, which makes this very check itself.
+    Ok(if cfg!(any(windows, target_vendor = "apple")) {
+        Arc::new(BySubjectAltName(system))
+    } else {
+        Arc::new(system)
+    })
+}
+
+/// What `V` accepts, provided that a subjectAltName entry matches the host:
+/// RFC 9110, 4.3.4: "A reference identity of type CN-ID MUST NOT be used by
+/// clients."
+#[derive(Debug)]
+pub(super) struct BySubjectAltName<V>(pub(super) V);
+
+impl<V: ServerCertVerifier> ServerCertVerifier for BySubjectAltName<V> {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let verified = self.0.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        verify_server_name(&ParsedCertificate::try_from(end_entity)?, server_name)?;
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
 impl Tls {
     /// Set up for `cfg`. Reads the `ca_bundle` file, if configured.
     pub(crate) fn new(cfg: &HttpConfig) -> Result<Self> {
@@ -83,7 +151,7 @@ impl Tls {
             .dangerous();
         let mut config = if cfg.tls_verify {
             builder
-                .with_custom_certificate_verifier(Arc::new(platform_verifier(roots, provider)?))
+                .with_custom_certificate_verifier(system_verifier(roots, provider)?)
                 .with_no_client_auth()
         } else {
             tracing::warn!("TLS certificate verification is disabled");
@@ -168,7 +236,7 @@ async fn connect(
 
 /// `tls_verify=false`: any certificate, any name, any signature, as before.
 #[derive(Debug)]
-struct AcceptAny;
+pub(super) struct AcceptAny;
 
 impl ServerCertVerifier for AcceptAny {
     fn verify_server_cert(

@@ -13,7 +13,7 @@
 //! allocation and no indirect call.
 
 pub(crate) mod legacy;
-mod native;
+pub(crate) mod native;
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -37,7 +37,7 @@ use crate::request::RequestBody;
 
 /// The variable that selects the stack while there are two
 /// (docs/phases/http-client-plan.md, section 8).
-const ENV_HTTP_CLIENT: &str = "FSFAST_HTTP_CLIENT";
+pub(crate) const ENV_HTTP_CLIENT: &str = "FSFAST_HTTP_CLIENT";
 
 /// What the choice of stack reads from the process environment, as a value,
 /// so that a test passes its own instead of changing the process.
@@ -48,8 +48,11 @@ pub(crate) struct Environment {
     /// The proxy variables, for the native stack (reqwest reads its own).
     pub(crate) proxy: ProxyVariables,
     /// What the native stack opens connections with, instead of TCP.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "sim"))]
     pub(crate) dialer: Option<Dialer>,
+    /// What the native stack looks names up with, instead of `getaddrinfo`.
+    #[cfg(any(test, feature = "sim"))]
+    pub(crate) resolver: Option<Arc<dyn native::connect::Resolve>>,
     /// How the native stack makes its HTTP/2 connections.
     #[cfg(test)]
     pub(crate) h2: Option<native::h2::Options>,
@@ -62,20 +65,22 @@ impl Environment {
             // dst-allow(environment): read once per client; tests pass an Environment instead
             http_client: std::env::var_os(ENV_HTTP_CLIENT),
             proxy: ProxyVariables::from_process(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "sim"))]
             dialer: None,
+            #[cfg(any(test, feature = "sim"))]
+            resolver: None,
             #[cfg(test)]
             h2: None,
         }
     }
 }
 
-/// A dialer a test hands to the native stack.
-#[cfg(test)]
+/// A dialer a test or a simulated world hands to the native stack.
+#[cfg(any(test, feature = "sim"))]
 #[derive(Clone)]
 pub(crate) struct Dialer(pub(crate) Arc<dyn native::connect::Dial>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "sim"))]
 impl std::fmt::Debug for Dialer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Dialer")
@@ -142,9 +147,20 @@ impl Stack {
             Some(v) if v.is_empty() || v == "reqwest" => {}
             Some(v) if v == "native" => {
                 let client = native::Client::new(cfg, &env.proxy)?;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "sim"))]
                 let client = match &env.dialer {
-                    Some(dialer) => client.with_dialer(dialer.0.clone()),
+                    Some(dialer) => {
+                        let dialer = dialer.0.clone();
+                        client.with_connector(|c| c.with_dialer(dialer))?
+                    }
+                    None => client,
+                };
+                #[cfg(any(test, feature = "sim"))]
+                let client = match &env.resolver {
+                    Some(resolver) => {
+                        let resolver = resolver.clone();
+                        client.with_connector(|c| c.with_resolver(resolver))?
+                    }
                     None => client,
                 };
                 #[cfg(test)]
@@ -159,6 +175,13 @@ impl Stack {
                     "{ENV_HTTP_CLIENT} must be `reqwest` or `native`, not {v:?}"
                 )));
             }
+        }
+        // A world that replaces the network must not reach the real one.
+        #[cfg(any(test, feature = "sim"))]
+        if env.dialer.is_some() || env.resolver.is_some() {
+            return Err(Error::invalid_input(format!(
+                "a dialer or resolver needs {ENV_HTTP_CLIENT}=native"
+            )));
         }
         // Options only our own client can act on: reqwest has no such
         // thing, and a `storage_options` dict that names one stays usable.
@@ -176,6 +199,22 @@ impl Stack {
         match self {
             Stack::Legacy(_) => "reqwest",
             Stack::Native(_) => "native",
+        }
+    }
+
+    /// What the pool of our own client holds.
+    #[cfg(feature = "sim")]
+    pub(crate) fn pool_state(&self) -> Option<crate::sim::PoolState> {
+        match self {
+            Stack::Legacy(_) => None,
+            Stack::Native(c) => {
+                let (idle_http1, http2_connections, http2_streams) = c.pool_state();
+                Some(crate::sim::PoolState {
+                    idle_http1,
+                    http2_connections,
+                    http2_streams,
+                })
+            }
         }
     }
 

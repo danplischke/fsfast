@@ -1,0 +1,6 @@
+# id	quote	status	note
+MS-FSCC:2.4.43:1	This field contains one or more of the values in the following table.	tested	
+MS-FSCC:2.4.12:1	This field contains one or more of the values in the following table.	tested	
+MS-FSCC:2.6:1	The following attributes are defined for files and directories. They can be used in any combination unless noted in the description of the attribute's meaning.	tested	
+MS-FSCC:2.5.1:1	The value of this field MUST be a bitwise OR of zero or more of the following	tested	
+MS-FSCC:2.5.1:2	Any flag values not explicitly mentioned here can be set to any value, and MUST be ignored.	tested	

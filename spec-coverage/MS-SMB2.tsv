@@ -7,3 +7,30 @@ MS-SMB2:3.2.5.14.12:1	If the response is neither signed nor encrypted, the clien
 MS-SMB2:3.2.5.14.12:2	Dialect MUST be equal to Connection.Dialect.	tested	
 MS-SMB2:3.2.4.2.4:1	and Session.IsAnonymous is FALSE, the request MUST be signed	tested	Guest and anonymous sessions have no key and stay unsigned; an encrypted session encrypts instead.
 MS-SMB2:3.3.5.2.7.2:1	if the previous operation fails with an error, the server SHOULD<271> fail the current operation with the same error code returned by the previous operation.	tested	A server rule the client has to survive: the CLOSE of a related chain fails with it, so the client closes the handle with a request of its own.
+MS-SMB2:2.2.1.1:1	A flags field, which indicates how to process the operation. This field MUST be constructed using the following values:	tested	
+MS-SMB2:2.2.1.2:1	A Flags field indicates how to process the operation. This field MUST be constructed using the following values:	tested	
+MS-SMB2:2.2.3:1	The security mode field specifies whether SMB signing is enabled or required at the client. This field MUST be constructed using the following values.	tested	
+MS-SMB2:2.2.4:1	The security mode field specifies whether SMB signing is enabled, required at the server, or both. This field MUST be constructed using the following values.	tested	
+MS-SMB2:2.2.5:1	SecurityMode (1 byte): The security mode field specifies whether SMB signing is enabled or required at the client.	tested	
+MS-SMB2:2.2.3:2	If the client implements the SMB 3.x dialect family, the Capabilities field MUST be constructed using the following values.	tested	
+MS-SMB2:2.2.4:2	The Capabilities field specifies protocol capabilities for the server. This field MUST be constructed using a combination of zero or more of the following values.	tested	
+MS-SMB2:2.2.5:2	If the client implements the SMB 3.x dialect family, this field MUST be set to combination of zero or more of the following values.	tested	
+MS-SMB2:2.2.6:1	A flags field that indicates additional information about the session. This field MUST contain either 0 or one of the following values:	tested	
+MS-SMB2:2.2.9:1	In the SMB 3.1.1 dialect, this field is interpreted as the Flags field, which indicates how to process the operation.	tested	
+MS-SMB2:2.2.10:1	This field MUST contain one of the following offline caching properties:	tested	
+MS-SMB2:2.2.10:2	This field MUST contain zero or more of the following values.	tested	
+MS-SMB2:2.2.10:3	Indicates various capabilities for this share. This field MUST be constructed using the following values.	tested	
+MS-SMB2:2.2.13:1	The field MUST be constructed using a combination of zero or more of the following bit values.	tested	
+MS-SMB2:2.2.13:2	Combinations of the bit positions listed below are valid, unless otherwise noted.	tested	
+MS-SMB2:2.2.13.1.1:1	For a file, pipe, or printer, the value MUST be constructed using the following values	tested	
+MS-SMB2:2.2.13.1.2:1	For a directory, the value MUST be constructed using the following values:	tested	
+MS-SMB2:2.2.13.2.8:1	The requested lease state. This field MUST be constructed as a combination of the following values.	tested	
+MS-SMB2:2.2.14.2.10:1	The granted lease state. This field MUST be constructed using the following values.	tested	
+MS-SMB2:2.2.23.2:1	The current lease state of the open. This field MUST be constructed using the following values.	tested	
+MS-SMB2:2.2.15:1	A Flags field indicates how to process the operation. This field MUST be constructed using the following value:	tested	
+MS-SMB2:2.2.16:1	A Flags field indicates how to process the operation. This field MUST be either zero or the following value:	tested	
+MS-SMB2:2.2.19:1	For the SMB 3.0.2 and SMB 3.1.1 dialects, this field MUST contain zero or more of the following values:	tested	
+MS-SMB2:2.2.21:1	A Flags field indicates how to process the operation. This field MUST be constructed using zero or more of the following values:	tested	
+MS-SMB2:2.2.26.1:1	The description of how the range is being locked or unlocked and how to process the operation.	tested	
+MS-SMB2:2.2.33:1	This field MUST be a logical OR of the following values, or zero if none are selected:	tested	
+MS-SMB2:2.2.35:1	It is valid to choose multiple trigger conditions.	tested	

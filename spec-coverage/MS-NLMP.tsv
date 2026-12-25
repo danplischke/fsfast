@@ -1,0 +1,33 @@
+# id	quote	status	note
+MS-NLMP:2.2.2.5:1	An alternate name for this field is NTLMSSP_NEGOTIATE_56.	tested	
+MS-NLMP:2.2.2.5:2	An alternate name for this field is NTLMSSP_NEGOTIATE_KEY_EXCH.	tested	
+MS-NLMP:2.2.2.5:3	If set, requests 128-bit session key negotiation.	tested	
+MS-NLMP:2.2.2.5:4	An alternate name for this field is NTLMSSP_NEGOTIATE_VERSION.	tested	
+MS-NLMP:2.2.2.5:5	An alternate name for this field is NTLMSSP_NEGOTIATE_TARGET_INFO.	tested	
+MS-NLMP:2.2.2.5:6	An alternate name for this field is NTLMSSP_REQUEST_NON_NT_SESSION_KEY.	tested	
+MS-NLMP:2.2.2.5:7	An alternate name for this field is NTLMSSP_NEGOTIATE_IDENTIFY.	tested	
+MS-NLMP:2.2.2.5:8	An alternate name for this field is NTLMSSP_NEGOTIATE_EXTENDED_SESSIONSECURITY.	tested	
+MS-NLMP:2.2.2.5:9	An alternate name for this field is NTLMSSP_TARGET_TYPE_SERVER.	tested	
+MS-NLMP:2.2.2.5:10	An alternate name for this field is NTLMSSP_TARGET_TYPE_DOMAIN.	tested	
+MS-NLMP:2.2.2.5:11	An alternate name for this field is NTLMSSP_NEGOTIATE_ALWAYS_SIGN.	tested	
+MS-NLMP:2.2.2.5:12	An alternate name for this field is NTLMSSP_NEGOTIATE_OEM_WORKSTATION_SUPPLIED.	tested	
+MS-NLMP:2.2.2.5:13	An alternate name for this field is NTLMSSP_NEGOTIATE_OEM_DOMAIN_SUPPLIED.	tested	
+MS-NLMP:2.2.2.5:14	If set, the connection SHOULD be anonymous.	tested	
+MS-NLMP:2.2.2.5:15	An alternate name for this field is NTLMSSP_NEGOTIATE_NTLM.	tested	
+MS-NLMP:2.2.2.5:16	An alternate name for this field is NTLMSSP_NEGOTIATE_LM_KEY.	tested	
+MS-NLMP:2.2.2.5:17	An alternate name for this field is NTLMSSP_NEGOTIATE_DATAGRAM.	tested	
+MS-NLMP:2.2.2.5:18	An alternate name for this field is NTLMSSP_NEGOTIATE_SEAL.	tested	
+MS-NLMP:2.2.2.5:19	An alternate name for this field is NTLMSSP_NEGOTIATE_SIGN.	tested	
+MS-NLMP:2.2.2.5:20	An alternate name for this field is NTLMSSP_REQUEST_TARGET.	tested	
+MS-NLMP:2.2.2.5:21	An alternate name for this field is NTLM_NEGOTIATE_OEM.	tested	
+MS-NLMP:2.2.2.5:22	An alternate name for this field is NTLMSSP_NEGOTIATE_UNICODE.	tested	
+MS-NLMP:2.2.2.5:23	r1 (1 bit): This bit is unused and MUST be zero.	tested	
+MS-NLMP:2.2.2.5:24	r2 (1 bit): This bit is unused and MUST be zero.	tested	
+MS-NLMP:2.2.2.5:25	r3 (1 bit): This bit is unused and MUST be zero.	tested	
+MS-NLMP:2.2.2.5:26	r4 (1 bit): This bit is unused and MUST be zero.	tested	
+MS-NLMP:2.2.2.5:27	r5 (1 bit): This bit is unused and MUST be zero.	tested	
+MS-NLMP:2.2.2.5:28	r6 (1 bit): This bit is unused and MUST be zero.	tested	
+MS-NLMP:2.2.2.5:29	r7 (1 bit): This bit is unused and MUST be zero.	tested	
+MS-NLMP:2.2.2.5:30	r8 (1 bit): This bit is unused and SHOULD be zero.	tested	
+MS-NLMP:2.2.2.5:31	r9 (1 bit): This bit is unused and MUST be zero.	tested	
+MS-NLMP:2.2.2.5:32	r10 (1 bit): This bit is unused and MUST be zero.	tested	

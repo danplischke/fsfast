@@ -21,10 +21,9 @@ sim = []
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
-# Production defaults of the entropy seam (`entropy`): fastrand for
-# non-cryptographic draws, getrandom for `fill_secure`.
-fastrand = "2"
 futures.workspace = true
+# The entropy seam (`entropy`): `fill_secure`, and the seeds of the
+# non-cryptographic generator.
 getrandom = "0.4"
 pin-project-lite = "0.2"
 tokio.workspace = true
@@ -34,8 +33,18 @@ tokio.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+# The oracle of `entropy::Rng`, which replaced it (step 1.5 of
+# docs/phases/dependencies-plan.md). Never a normal dependency (D4).
+fastrand = "2"
 proptest = "1.5"
 tokio = { workspace = true, features = ["test-util"] }
+# The resource ledger's gate and allocation counter (tests/log_ledger.rs).
+fsfast-testkit.workspace = true
+# The crates `log` and `sync` replace, as oracles and as the other side of
+# the benchmark (dependencies plan, decision D4). Never a normal dependency.
+parking_lot.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "ansi"] }
 
 [lints.rust]
 # `cfg(kani)` gates the Kani proof harness of the range planner

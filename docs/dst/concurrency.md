@@ -45,7 +45,8 @@ count is `PROPTEST_CASES` (default 512).
 `crates/fsfast-models` is test-only (`publish = false`, and nothing
 depends on it). It does not depend on `fsfast-engine`. Its `build.rs`
 copies the production files `elastic.rs`, `sm/window.rs`, `sm/budget.rs`
-and `sm/upload.rs` and makes these changes:
+and `sm/upload.rs`, and fsfast-core's `stream/ready.rs` (the ready queue of
+`FuturesUnordered`), and makes these changes:
 
 - It cuts each file at its `#[cfg(test)] mod tests`.
 - It rewrites the `use` lines, so the atomics, `parking_lot::Mutex`,
@@ -106,6 +107,10 @@ The generated module for each mutant is `under_loom::<name>` or
 | `aimd_slow_start_past_threshold` | threshold overrun (stale read) | `sm/window.rs` `count_success`: slow start's CAS is bounded by `max_limit` only, so successes that all read a limit below the threshold each grow it past the threshold (sequentially the threshold check alone stops at it: the engine unit tests pass with it) | `aimd_slow_start_capped` (threshold 3, maximum 10) | not hunted |
 | `aimd_slow_start_forever` | missed phase change | `sm/window.rs` `count_success`: the epoch is ignored, so the limit keeps doubling after a throttle | `aimd_slow_start_vs_shrink` (also the engine unit tests `slow_start_stops_at_*`) | not hunted |
 | `aimd_set_limit_lost_update` | permit leak (lost update) | `sm/window.rs` `set_limit`: the target is written with a plain store instead of a CAS, so a concurrent increase or decrease is lost while the permit change that went with it stays applied | `aimd_set_limit_keeps_permits_in_step` | `aimd_set_limit_keeps_permits_in_step` (schedule 1-9) |
+| `ready_park_races` | lost wake-up | fsfast-core `stream/ready.rs` `park`: the lock is given up between looking for entries and storing the task's waker | `ready_two_wakers` | not hunted |
+| `ready_begin_store` | lost wake-up (memory ordering) | `stream/ready.rs` `begin_poll`: a store instead of a swap, so the poll need not see what came before a wake-up that found the flag set | `ready_two_wakers` | cannot see it (sequentially consistent only) |
+| `ready_begin_late` | lost wake-up | `stream/ready.rs` `wake_by_ref`: the flag is set after the entry is queued | `ready_two_wakers` | not hunted |
+| `ready_retire_reads` | stale wake-up | `stream/ready.rs` `retire`: only reads the flag, so a later wake-up queues a node that may serve another future by then | `ready_retire_vs_wake` | not hunted |
 
 The shuttle numbers are the schedule at which the mutant was first caught,
 over five or six runs with random seeds (random scheduler, then PCT with
@@ -144,6 +149,8 @@ loom executions, at bound 3 and exhaustive:
 | `aimd_one_decrease_per_epoch` | 4 | 4 |
 | `budget_resize_vs_resize` | 14 | 17 |
 | `budget_resize_vs_users` | 951 | 255,527 |
+| `ready_two_wakers` | 1,130 | 36,637 |
+| `ready_retire_vs_wake` | 5 | 5 |
 
 Run times in a debug build on 4 cores:
 

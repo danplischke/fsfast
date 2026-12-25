@@ -11,7 +11,7 @@
 //! connects while the protocol is not known, and who gets the next free
 //! stream.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -25,6 +25,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::OrderedByHistory;
 use super::h1::Conn;
 use super::h2::H2Conn;
 
@@ -174,7 +175,7 @@ impl Origin {
 /// The most idle connections are kept per origin, and for how long.
 pub(crate) struct Pool {
     state: Arc<Mutex<State>>,
-    origins: Mutex<HashMap<Arc<str>, Arc<Origin>>>,
+    origins: Mutex<OrderedByHistory<Arc<str>, Arc<Origin>>>,
     marks: Arc<Http1Marks>,
     per_host: usize,
     idle_timeout: Option<Duration>,
@@ -183,7 +184,7 @@ pub(crate) struct Pool {
 #[derive(Debug, Default)]
 struct State {
     /// The most recently used last.
-    idle: HashMap<Arc<str>, Vec<Idle>>,
+    idle: OrderedByHistory<Arc<str>, Vec<Idle>>,
     /// Closes expired connections; it ends when there are none.
     reaper: Option<JoinHandle<()>>,
 }
@@ -222,6 +223,22 @@ impl Pool {
             per_host,
             idle_timeout,
         }
+    }
+
+    /// Idle HTTP/1.1 connections, HTTP/2 connections that take streams, and
+    /// the streams open on those.
+    #[cfg(feature = "sim")]
+    pub(crate) fn state(&self) -> (usize, usize, usize) {
+        let idle = self.state.lock().idle.values().map(Vec::len).sum();
+        let origins: Vec<_> = self.origins.lock().values().cloned().collect();
+        let (mut connections, mut streams) = (0, 0);
+        for origin in origins {
+            for conn in &origin.known.lock().h2 {
+                connections += 1;
+                streams += conn.active_streams() as usize;
+            }
+        }
+        (idle, connections, streams)
     }
 
     /// What is shared by the requests to `key`.

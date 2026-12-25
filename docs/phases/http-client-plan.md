@@ -850,7 +850,32 @@ Rules: each step is one pull request or a short series, passes `scripts/gate.sh`
 - **`fsfast-http-proto`:** `Connection` gained `http1_required`, `settled` and `assume_max_streams`.
 - **Not run:** service-backed suites, L5, macOS, Windows, a real server that sends the code. Nothing was measured; the probe is one comparison per stream opened and is off.
 
+**Step 3.4g, foreign servers, done in part 2026-12-25.** Group L in `fsfast-http-transport/tests/web/` (and a line in `tests/live_https.rs`), gated on `FSFAST_TEST_WEB_*`; run log `docs/dev/http-web-servers-run.md`. The rest of 3.4g (group N, netem, real services, windows) is not part of this.
+
+- **Run, under `native` and reqwest:** L1 (nginx), L2 (Caddy), L3 (nghttpd), L5 with squid and Envoy (`CONNECT` over HTTP/1.1 and forwarding), L6 (curl), L9. All pass; nothing in `src` changed.
+- **Images.** On 2026-12-25 the owner allowed Canonical's `ubuntu/squid` and Ubuntu's nghttp2 package (O17). J11 and L5 over HTTP/2 wait for 3.6.
+- **A bug of nghttpd's.** Over TLS it leaves the end of an upload unread when its last record is longer than 8 KiB; with windows of 16 KiB the upload then hangs, with either client. The upload test therefore uses its clear-text port (details in the run log).
+- **Differences found.** reqwest against nginx's `keepalive_requests` (HTTP/2, 32 reads or 16 uploads at a time): 1 to 13 requests of a run fail as "connection closed" with `max_retries=0`, where ours sends them again; the tests print and accept exactly this for reqwest. A refused `CONNECT` names its status only in ours.
+- **Differs from the table.** Caddy takes no WebDAV PUT without a plugin: uploads are echoed back by it. Its "GOAWAY" is its idle timeout, set to 2 s. Only what a server says about the connection (added response fields) shows GOAWAY and stream limits; frames are not inspected.
+- **Script:** nginx names the connection and its request number, serves `/chunked/` and `/echo-proxy-auth`; Caddy has the idle timeout, the connection's port, `/echo-body` and `/chunked/`; nghttpd gets `--echo-upload -w 14 -W 16 -m 8`, on one port with TLS and one without.
+
 Order inside 3.4: a, b, c can be written in parallel (they share only `validate`); d needs all three.
+
+**Step 3.4g, simulation, done 2026-12-25.** Group N: the worlds `http`, `http-octets` and `http-timers` (`crates/fsfast-sim`, `docs/dst/simulator.md`) and `tests/http_world.rs`. The transport has a `sim` feature with the builder methods of 7.13 (`resolver`, `dialer`, `environment_vars`) and counters for the oracles. What differs from the text above, and what was not done:
+
+- `forgecheck.deps` gains `hyper`, `hyper-util` and `http-body-util` as direct normal lines of `fsfast-sim` (the dst binary serves the worlds); no new package. The step names no such line.
+- Found: the pool and the HTTP/2 task walked `HashMap`s with a random key, so the order of closes and wakes differed between runs of a seed (N1, `http` seed 7 with two origins). Now a fixed hasher; `ledger_http1` and `ledger_http2` pass unchanged.
+- Accepted by the oracle, beyond "something was lost": a `read_timeout` on a link both delayed and fragmented; `REFUSED_STREAM` for a one-shot body sent before the server's `SETTINGS` allow one stream (133 of 23,087 seeds).
+- The servers' window is never below 65,535: `h2` 0.4.20 (hyper's server, and reqwest's client) sends no `WINDOW_UPDATE` when shrinking its window frees capacity, and an upload stalls until the timeout (22 of 3,000 seeds with 1,024; none with `h2` 0.4.21). Updating `h2` is left to a change of its own.
+- Not simulated: TLS, so no `CONNECT` tunnel.
+
+**Specification rows of the client, done 2026-12-25.** The rows of RFC 9110, 9112 and 7617 that were still `planned` were read against the code; most tests are in `wire/native/tests_semantics.rs` (the grammar and the exact fields of every request the client makes, every status from 200 to 599, what is repeated, what is ignored, what is logged). Changed because the code did not comply:
+
+- A `TRACE` with content or credentials, and an `OPTIONS` with content but no valid `Content-Type`, are refused before anything is dialled (RFC 9110, 9.3.8 and 9.3.7; native client only).
+- A URL with an empty host (`http:///path`) is refused, and a `Location` like it is not followed: the `url` crate took the first path segment as the host (4.2.1). For the caller's URL this holds under either client, but not for `Request::from_url`, which S3, GCS and Azure use.
+- A refused certificate is logged as an error with host, port and reason (4.3.4; native client only).
+
+What is kept as today, against the specification, is a `deviation` row with the test that pins it. Left `planned`: 67 rows of RFC 9110, all but 2.4:1 of a consumer named in the note; RFC 9113 8.5 (step 3.6) and 9.2.3:2 (needs a foreign server).
 
 ## 9. Performance
 
@@ -1029,7 +1054,7 @@ Now answered: credentials for the real services come from the owner from 2026-12
 
 - Whether a quiet Linux machine with root exists for the netem cells that come out inconclusive on a shared runner (O15).
 - Whether a conformance tool for HTTP/2 **clients** can be run. `h2spec` is not installed and, as far as the planner and the reviewer know, tests servers only.
-- Which images to use for nghttpd and squid. nginx, Caddy and Envoy (as the HTTP/2 proxy) are pinned in `scripts/test-services.sh` and answered curl on 2026-12-22. nghttp2 and squid publish no image of their own and Docker's official set has none, and O17 allows only those; `FSFAST_NGHTTPD_IMAGE` and `FSFAST_SQUID_IMAGE` take one once the owner names it (`ubuntu/squid` is Canonical's). Until then L3 and the squid part of L5 cannot run. S3, GCS, Azure and SFTP test services were down when checked, so no emulator test was run for this plan or its revision.
+- Which images to use for nghttpd and squid: **answered 2026-12-25**, Canonical's `ubuntu/squid`, pinned by digest, and Ubuntu's nghttp2 package on the host. nginx, Caddy and Envoy (as the HTTP/2 proxy) are pinned in `scripts/test-services.sh`.
 - Which competitor is the strongest per backend and workload today. `bench/run.py` reports it per run; this plan names the candidates and did not run the benchmark.
 - Exact row counts per step for RFC 9110: its sections are shared between steps 3.2, 3.3b, 3.3d, 3.3e and 3.3f. Step 3.2 took 25 rows of sections 2, 5, 9.1 and 15 (24 `tested`, 1 `deviation`); the notes of the rows it left name their step. Section 3.3 gives counts per top-level section only.
 - (Answered by step 3.2.) One existing test needed an edit beyond imports: `verify_signature` in `crates/fsfast-azure/tests/mock.rs` copies header fields from axum's map into a `Request` and now converts them.

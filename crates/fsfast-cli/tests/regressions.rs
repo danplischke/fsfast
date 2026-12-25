@@ -257,7 +257,11 @@ fn env_set(vars: &[&str]) -> bool {
 
 #[allow(dead_code)]
 fn unique(tag: &str) -> String {
-    format!("fsf-reg-{tag}-{}-{}", std::process::id(), fastrand::u32(..))
+    format!(
+        "fsf-reg-{tag}-{}-{}",
+        std::process::id(),
+        fsfast_core::entropy::u64()
+    )
 }
 
 #[allow(dead_code)]

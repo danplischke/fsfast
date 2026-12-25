@@ -271,15 +271,19 @@ core's traits, so tier 2 migrates them in the same steps.
 | 1.1 | `hex`, `base64` | **Done 2026-12-22 (section 21).** `fsfast-text`, RFC 4648 | Low |
 | 1.2 | `httpdate` | **Done 2026-12-22 (section 21).** `fsfast-text`, RFC 9110 5.6.7 (all three date forms) | Low |
 | 1.3 | `percent-encoding` | **Done 2026-12-22 (section 21).** `fsfast-text`, RFC 3986 2; S3 already has its own, which moves here | Low; signing depends on exact output |
-| 1.4 | `bitflags` | plain constants with hand-written impls | Low |
-| 1.5 | `fastrand` | a small seeded generator in `fsfast-core/src/entropy.rs`, seeded from `getrandom` | Low: its uses are retry jitter, tuning seeds and test names; secrets use `fill_secure` (checked by the review) |
+| 1.4 | `bitflags` | **Done 2026-12-25 (section 22).** plain constants with hand-written impls | Low |
+| 1.5 | `fastrand` | **Done 2026-12-25 (section 22).** a small seeded generator in `fsfast-core/src/entropy.rs`, seeded from `getrandom` | Low: its uses are retry jitter, tuning seeds and test names; secrets use `fill_secure` (checked by the review) |
 | 1.6 | `tokio-util` | one call (`ReaderStream`); a file-chunk stream of our own | Leaves with reqwest (step 3.5): its stream feeds `reqwest::Body` |
-| 1.7 | `rustix` | `libc` calls (D9) | New `unsafe` at two sites |
+| 1.7 | `rustix` | **Done 2026-12-25 (section 24).** `libc` calls (D9) | New `unsafe` at two sites |
 | 1.8 | `memchr` | a word-at-a-time byte search and a substring search (`memmem`) in `fsfast-py/src/file.rs` | Medium: `readline` speed; benchmark decides |
 | 1.9 | `arc-swap` | see below | Medium: fork safety, and it is on every call from Python |
+| 1.10 | `regex` | **Done 2026-12-25 (section 23).** Hand-written matchers: fsspec's two link patterns, four S3 ARN patterns | Medium: Unicode whitespace must match what fsspec's patterns accept |
+| 1.7 | `rustix` | `libc` calls (D9) | New `unsafe` at two sites |
+| 1.8 | `memchr` | **Built and measured 2026-12-25, not adopted: the owner decides (section 25).** a word-at-a-time byte search and a substring search (`memmem`) in `fsfast-py/src/file.rs` | Medium: `readline` speed; benchmark decides |
+| 1.9 | `arc-swap` | **Done 2026-12-25 (section 25)**, design (a); see below | Medium: fork safety, and it is on every call from Python |
 | 1.10 | `regex` | hand-written matchers: fsspec's two link patterns, four S3 ARN patterns | Medium: Unicode whitespace must match what fsspec's patterns accept |
 | 1.11 | `clap` | an argument parser in `fsfast-cli` | Low; help and error texts change. **Done on 2026-12-22: section 19** |
-| 1.12 | `crc32c` | `fsfast-text`: hardware CRC through `std::arch` with runtime detection, a table fallback, and `combine` | Medium: GCS checksums every byte; one audited `unsafe` module (D9) |
+| 1.12 | `crc32c` | **Done 2026-12-25 (section 24).** `fsfast-text`: hardware CRC through `std::arch` with runtime detection, a table fallback, and `combine` | Medium: GCS checksums every byte; one audited `unsafe` module (D9) |
 | 1.13 | `encoding_rs` | **Deferred** (D6, 2026-12-22): kept for now, staged for a later reimplementation | None while it is kept |
 | 1.14 | `flate2` | a gzip **encoder** only (RFC 1952 container, DEFLATE with fixed Huffman codes and matching): its one use is writing `.gz` traces in `fsfast-py/src/record.rs` | Low. A decoder is written only if step 4.2 needs zlib. The crate stays in the lockfile while russh does |
 
@@ -355,7 +359,7 @@ selection. Tier 3 starts by adding both tests against the current client.
 
 ### Tier 4: the Python async helper, and russh (D2)
 
-- 4.1 `pyo3-async-runtimes`: our own fallback for event loops without
+- 4.1 **Done 2026-12-25 (section 25).** `pyo3-async-runtimes`: our own fallback for event loops without
   `add_reader` (Windows' proactor loop) and our own lookup of the running
   loop. Five uses, all in `fsfast-py/src/runtime.rs`. Can run any time
   after tier 0.
@@ -1213,3 +1217,676 @@ Measured against the old crates: `docs/BENCHMARKS.md`, "Text codecs". Base64
 of 16 and 32 bytes is slower, by 6 to 23 ns a call, and decoding 1 MiB
 takes 1.9 times as long as the `base64` crate's SIMD engine, which we did
 not use and never pass inputs of that size.
+
+## 22. Steps 1.4 and 1.5 done: `bitflags`, `fastrand` (2026-12-25)
+
+Both stay as dev-dependencies, as oracles (D4). `fastrand` is reached by
+tests only now (`fsfast-core`, `fsfast-engine`, and `tempfile`). `bitflags`
+stays in the wheel's graph: on Linux through `rustix` and `tower-http` (of
+`reqwest`), on other systems also through `security-framework` and
+`redox_syscall`. No package left the lockfile.
+
+**1.4.** One crate-private macro, `flag_set!`
+(`fsfast-smb-proto/src/flags.rs`), instead of 23 written-out copies. It
+gives the methods and operators in use and no others: `empty`, `all`,
+`is_empty`, `bits`, `from_bits_retain`, `contains`, `intersects`, `insert`,
+`remove`, `set`, `|`, `|=`, `-` (only tests use `-`). The definitions of the
+types are unedited. Every decoder used `from_bits_retain`, so every call
+site keeps unknown bits, as before; `Debug` prints the same text, the
+unknown rest in hexadecimal. In test builds the macro hands the same
+definition to `bitflags` and compares the two: all values of the 8- and
+16-bit types; for 32 bits all pairs of bits, their complements and 2,000
+pseudo-random values. A type left out of that test fails clippy as dead code.
+What callers outside this repository lose: the `bitflags::Flags` trait and
+the methods not listed.
+
+*Compared with the specifications:* MS-SMB2 (v20260928), MS-NLMP
+(v20261110) and MS-FSCC (v20251121), for the flag types only. **Every value
+and every width agrees.** The tables were extracted from the documents by a
+script and are pinned in `src/flags/spec_tests.rs`; 27 rows in MS-SMB2, 5 in
+MS-FSCC and 32 in MS-NLMP. MS-ERREF defines no flag of
+these types and was not used. What was found:
+
+- `RenameFlags` 0x4 had a wrong name, `SUPPRESS_PIDL_UPDATE`. MS-FSCC 2.4.43
+  calls it `FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE`. Renamed; nothing used
+  it.
+- **Violation, fixed:** MS-NLMP 2.2.2.5 says of ten bits "unused and MUST be
+  zero" (one of them: SHOULD). Our AUTHENTICATE message repeated the flags of
+  the challenge, so a server that set one got it back. They are masked now,
+  as pyspnego does (test `unused_bits_of_the_challenge_are_not_repeated`).
+- About undefined bits, MS-FSCC 2.5.1 (file system attributes) says any value
+  MUST be ignored, which keeping them satisfies; MS-SMB2 2.2.5 says SHOULD be
+  treated as reserved, and we send none there. Seven file system attributes
+  have a name in the document and none here.
+- `CACHING_MASK` (`ShareFlags`) is our own name for the two caching bits.
+
+`scripts/fetch-specs.sh` fetches the two new documents and repairs poppler's
+output (titles on a line of their own, prose that begins with a section
+number), so the older MS-SMB2 rows pass on Linux too. With PDFKit's text the
+new rows have not been checked. The three texts stay git-ignored.
+
+**1.5.** `fsfast_core::entropy::Rng` is wyrand (wyhash 4.2), the algorithm
+`fastrand` uses, with Lemire's unbiased ranges. The authority is the
+author's `wyhash.h`, opened at github.com/wangyi-fudan/wyhash: constants and
+step are the same, and a test holds outputs printed by that C code.
+**Seeds give the same
+benchmark data as before**, compared value for value with `fastrand`; the
+panic on an empty range has the same text. It has `with_seed`, `u64(range)`
+and `fill`, and is documented as not for secrets. Its users, all checked:
+retry jitter, a tuning seed, the test jitter of the engine, FTP's temporary
+name, `fsf`'s benchmark data and directory name, and names in tests. No key,
+nonce or challenge.
+
+- *Seed:* 8 bytes from `getrandom` on a thread's first draw; it was a hash
+  of the time and the thread id. If `getrandom` fails, that hash (with the
+  process id) is the fallback: no panic. By getrandom(2) (mirror of the Linux
+  man-pages) 8 bytes come complete and uninterrupted, and the call waits only
+  until the kernel's pool is initialised, early in the boot; the old seed
+  never waited. `fill_secure` still reports the error.
+- *Fork:* fixed after this step. The thread that called `fork` went on with
+  its parent's numbers, with `fastrand` too, so temporary names could be the
+  same in both. The child now forgets the state in the `pthread_atfork`
+  handler and seeds itself on its next draw.
+- `fsf`'s unique names now go through the entropy seam.
+
+Measured against `fastrand` 2.5.0: Xeon 2.10 GHz, 4 cores, load average 5 to
+6 from other builds, release build, one process, 31 alternating runs of each,
+the process started three times or more; range of the medians.
+
+| Operation | Ours | `fastrand` |
+|---|---|---|
+| `u64()` | 0.77 to 2.4 ns | 0.76 to 2.4 ns |
+| `u64_in(0..=10^8)` | 1.1 to 2.1 ns | 1.1 to 2.3 ns |
+| `fill`, 1 MiB | 80 to 93 us | 148 to 175 us |
+
+`u64()` compiles to the same instructions for both. In the benchmark loop
+one of the two took 2.4 ns and the other 0.8, and which one changed with
+unrelated code in the program, so that is code placement and not a
+difference. The first draw of a thread did not stand out from the cost of
+starting it (12.6 us against 12.2 us at best). The flag types were not timed.
+
+Not run: macOS and Windows, the Kani proofs, the nightly libFuzzer build (the
+corpus replay on stable passes), the live Samba tests (the service is down).
+
+## 23. Step 1.10 done: `regex` (2026-12-25)
+
+`regex` is a dev-dependency of `fsfast-http` and `fsfast-s3` only, as the
+oracle of their differential tests (D4). With it `regex-automata`,
+`regex-syntax` and `aho-corasick` left the wheel's dependency graph. No
+non-test crate has it on a normal or build edge. All four stay in the
+lockfile, which did not change: `regex` also comes through `criterion` and
+`shuttle`.
+
+- `fsfast-http/src/link_scan.rs`: fsspec's `ex` and `ex2`. A tag without an
+  `href` is skipped as a whole, because an `<a` inside it would search the
+  same text again and fail too; that makes hostile pages linear.
+- `fsfast-s3/src/arn.rs`: s3fs's four patterns in one pass over the `:` of
+  the path. The third pattern is a subset of the second and is not tried.
+- Linear time is tested by counting the bytes looked at on 28 hostile pages
+  and 13 hostile paths of 200 KB, at most 12 and 60 times the length.
+
+Tests: 73 pages and 52 paths whose results were printed by Python with the
+patterns read out of the installed fsspec and s3fs; 10,000 generated pages
+(about 55% with an `href` match) and 10,000 paths (about a third match an
+ARN pattern) against `regex`. Broken variants of the matchers (6 and 10)
+each failed at least one test. Run once and not kept: 200,000 random pages
+against fsspec's patterns in Python, no difference; 200,000 ARN paths
+against `S3FileSystem.split_path`, one kind of difference.
+
+That difference was there before and is kept, pinned by
+`a_final_line_feed_hides_the_arn`: Python's `$` also matches before a final
+line feed. For `arn:aws:s3:r:123456789012:accesspoint/ap/k\n` s3fs gives the
+access point `.../ap` and the key `k`, without the line feed; we split at
+the first `/`, so the request goes to a bucket that does not exist. s3fs
+reads a wrong key there, we fail; neither reaches the object.
+
+**Checked against the specifications.** No specification defines link
+scraping or `bucket/key` strings; the patterns of fsspec 2026.9.0
+(`implementations/http.py:27-28`) and s3fs 2026.9.0 (`core.py:516-534`)
+do. No row changed. Where they contradict the governing documents (all
+kept):
+
+- RFC 3986, 2.2 and 2.3 (read in `specs/text/`): `ex2` ends a bare URL at
+  ten characters that a URL may hold, `!$'()*,;[]`, so `http://h/a(1).txt`
+  is listed as `http://h/a`, and an IPv6 host is never found. The `href`
+  pattern is not affected. Pinned by
+  `bare_urls_end_at_ten_characters_of_rfc_3986`.
+- RFC 3986, 3.1: "An implementation should accept uppercase letters as
+  equivalent to lowercase in scheme names". `ex2` misses `HTTP://h/`.
+- RFC 3986, 2.1: `pct-encoded = "%" HEXDIG HEXDIG`. `ex2` takes any `%`.
+- Whitespace: Python's `re` documentation says that `\s` matches "the whole
+  range of Unicode whitespace characters". Over all code points Python
+  3.13 (Unicode 15.1) also matches U+001C to U+001F, which do not have the
+  property `White_Space` in Perl's Unicode 15.0 tables; the other 25 are
+  the same. We match Python. The Unicode file itself (`PropList.txt`) was
+  not read: unicode.org is not reachable here.
+- ARNs are governed by the Amazon S3 User Guide ("Referencing access
+  points"). **Not checked**: docs.aws.amazon.com is not reachable. Read
+  instead: botocore 1.43.117, which is AWS's own (`handlers.py:92-99`, and
+  the S3 API model). It allows `.` in the name of an Object Lambda access
+  point; s3fs's pattern 4 does not, so `accesspoint/my.ol/k` gives the
+  bucket `.../my` and the key `.ol/k`. It limits names to 63 characters,
+  which pattern 1 does not. The API model gives the ARN of an object as
+  `accesspoint/<name>/object/<key>`; s3fs reads `object/<key>` as the key.
+
+Measured: `docs/BENCHMARKS.md`, "Link and ARN matchers". Faster than `regex`
+in every case. No fuzz target was added: the `http_links` target covers the
+matcher, and the oracle would be one more dependency of the fuzz crate.
+Not run: macOS and Windows (the code has nothing specific to a system).
+
+## 24. Steps 1.7 and 1.12 done: `rustix` and `crc32c` (2026-12-25)
+
+Neither crate is a normal dependency of ours any more, and neither is in the
+wheel's dependency graph. Both stay in the lockfile: `crc32c` as a
+dev-dependency of `fsfast-text` (oracle) and `fsfast-gcs` (the mock servers'
+checksums, so that they check ours and not themselves, D4), `rustix`
+through `tempfile`, which only tests use.
+
+**1.12.** `fsfast_text::crc32c` has `checksum`, `append` and `combine`. The
+new `unsafe` is one block in one module, `src/crc32c/hw.rs`: the call of the
+kernel behind the run-time detection of SSE 4.2 or the aarch64 CRC
+extension. The crate repeats the workspace lints with `unsafe_code = "deny"`,
+as `fsfast-deflate` does. x86-64 and aarch64 share one kernel, three lanes
+side by side joined with lookup tables, as in the old crate; PCLMULQDQ is
+not used. All tables are computed from the generator at compile time.
+`combine` takes a `u64` length. One difference: for length 0 the old crate
+ignored the second checksum; ours adds it, which is the same for the only
+checksum an empty piece has (0).
+
+Specification: RFC 3720 is not in the tree; RFC 7143, which replaced it, is,
+and its section A.4 has the examples. Its 19 planned rows are tested now.
+Tests that broke as they should: a wrong lane distance (long and short), a
+wrong join order, one wrong tail byte, one wrong table, the generator of
+CRC-32, and a length cut to 32 bits.
+
+Measured (`docs/BENCHMARKS.md`, "CRC-32C"): level with the old crate from
+64 KiB on, faster below; the table path is a fifth faster than the old
+one's. `crc-fast` is up to four times as fast where the data is in the CPU's
+cache and level at 16 MiB (`docs/PLAN.md`, status note of the same day).
+
+**1.7.** `utimensat` with `UTIME_NOW` is one `unsafe` block in
+`fsfast-local/src/ops.rs`; `O_NONBLOCK` and `ESPIPE` are constants. For
+`getuid`, `fsfast-sftp` calls `fsfast_core::localio::current_uid`, which
+already wraps `libc::getuid`: no `unsafe` and no `libc` dependency there.
+Errors are the same `errno` values, a NUL byte in the path included
+(`EINVAL`). We only ever set "now", so no time before 1970 is passed; a file
+that has one is tested. The permission rule (write access is enough) was run
+as user `nobody` on `/dev/null`; as root its test cannot fail.
+
+One difference, on macOS 10.12 only: rustix looked `utimensat` up at run
+time and had a substitute, since that system lacks it. We link it, so there
+the module would not load or `touch` would fail. No supported Python was
+checked against that version.
+
+Not run: macOS and Windows (type-checked: `fsfast-text` and `fsfast-local`
+with their tests for aarch64 and x86-64 macOS, aarch64 Linux, x86-64
+Windows and 32-bit x86 Linux). The aarch64 kernel ran under QEMU's user
+emulation, all unit tests passing; it was never run on real hardware and its
+speed is not measured. `fsfast-gcs` and `fsfast-sftp` were not checked for
+other systems (they build aws-lc). SMB and SFTP services were down.
+
+## 25. Steps 1.9 and 4.1 done, step 1.8 measured: `fsfast-py` (2026-12-25)
+
+`arc-swap` and `pyo3-async-runtimes` are gone, from the lockfile too; no
+other package left with them. `memchr` stays a direct dependency until the
+owner decides. No new `unsafe` block and no ledger row changed.
+
+**1.9, design (a).** The runtime and a filesystem's backend instance are
+never swapped in a process, only made anew in a forked child. So they are
+kept by fork generation in a list (`src/generations.rs`): reading takes no
+lock at all, appending takes a flag for the moment of linking. The design
+differs from section 6 in who holds that lock over a fork: Python's hooks
+are not called for a `fork()` made by C code (documentation of
+`os.register_at_fork`), and the generation counter alone does **not** cover
+such a fork (without the lock the first test round hangs). The lock is
+therefore taken by a `pthread_atfork` prepare handler and released by the
+parent and child handlers, next to the one that counts forks. It is an atomic
+flag and not a mutex, because the child may only do what is
+async-signal-safe there.
+
+- Not covered, as before: a raw `clone` system call, which no handler sees.
+- Difference: a child keeps the inherited backend instance until the
+  filesystem is dropped; it used to drop it when it built its own. Each
+  inherited runtime adds one atomic load to a call.
+- Tests: children forked by plain `fork()` while three threads append
+  (500 forks, a hang fails after 10 s); in Python, grandchildren forked while
+  four threads of a child make its runtime and HTTP client. Broken on purpose
+  and caught: no lock taken before the fork, not released in the child, no
+  lock when appending.
+
+**4.1.** `future_into_py` in `src/runtime.rs`. What the old crate handled:
+
+| Case | Here |
+|---|---|
+| Looking up the running loop, `RuntimeError` without one | covered |
+| Cancelled asyncio future drops the Rust future | covered (the tokio task is aborted) |
+| No result on a cancelled future | covered; any future that is done is left alone |
+| Conversion without blocking a runtime worker | covered (blocking pool) |
+| Exceptions with their types | covered |
+| Panic becomes `RustPanic` | covered. The old crate always said "unknown error" (it inspected the box and not its content); ours has the message |
+| Loop closed before the result | covered: the `RuntimeError` is printed to stderr, as before |
+| Interpreter shutdown | covered (`try_attach`); with abi3 for 3.10 PyO3 cannot ask whether the interpreter is finalizing, as before |
+| Several loops and threads, uvloop | covered (the uvloop cases run only where it is installed; it is not among the test packages) |
+| Context variables | covered, and new: the old crate ran the resolving callback in an empty context |
+| Python awaitables as Rust futures, task-local loops, streams, `main` and test macros, async-std | not relevant: not used |
+
+Broken on purpose and caught: no abort on cancel, no check before
+`set_result`, panic not caught, context not passed, exception type lost.
+Tests run both bridges, and a loop whose `add_reader` raises
+`NotImplementedError` stands in for Windows' proactor loop.
+`FSFAST_ASYNC_COMPLETION=pyo3` keeps its name.
+
+**1.8.** A byte search and a substring search in safe code were written,
+linear on adversarial input and equal to `memchr` in differential tests. Safe
+code reaches only the baseline's vectors (SSE2); `memchr` uses AVX2. Through
+`readline`, lines up to 8 KiB showed no difference beyond the noise, but lines
+of 1 MiB took 12 to 13% longer (29% in memory), more than the 3% of
+section 11 (`docs/BENCHMARKS.md`, "Python bridge"). As this plan says that the
+benchmark decides, `memchr` was left in place. The package stays in the wheel
+either way, through `regex` and `futures-util`. The owner can (1) keep it as
+a named exception, (2) accept the slower long lines, or (3) allow one
+`unsafe` call of an AVX2 function under D9.
+
+**Checked against.** Python 3.13's documentation (`os`, `io`, `asyncio`
+event loop, future and platform pages) and PEP 567, from the CPython and PEP
+repositories; `Lib/asyncio` of 3.13.18; the source of `std::sync::OnceLock`
+1.95. POSIX (`fork`, `pthread_atfork`) was **not** checked: its publisher is
+not reachable from here. No rows: none of these is registered, the tests are
+tagged `spec: none` with their source. One contradiction, older than this
+step: Python's documentation of `os.fork` says it "has never been safe to mix
+threading with `os.fork`", and fsfast supports exactly that, as a promise of
+its own.
+
+**Found and fixed.** The descriptor bridge (the usual one) did not catch a
+panic: the asyncio future never completed, and other results of the same
+batch were lost. Both bridges raise `RustPanic` now, also for a panic in the
+first poll (test `a_panic_is_raised_where_the_result_is_awaited`).
+
+**Found, not changed.**
+
+- Closing a loop under pending calls keeps their share of the filesystem's
+  concurrency limit; 16 such calls on one `HTTPFileSystem` block every later
+  call on it.
+
+**Not run:** macOS, Windows (so the real proactor loop) and free-threaded
+builds; the SMB and SFTP tests, whose servers were down.
+
+## 26. Step 2.5, first part: `fsfast_text::json` (2026-12-25)
+
+The module only; no caller is migrated, and `serde` and `serde_json` are
+where they were. New in the lockfile are two edges of `fsfast-text`, both for
+tests: `serde_json` (oracle, D4) and `fsfast-testkit` (ledger).
+
+**What it is.** `from_slice` and `from_str` give a `Value` whose strings and
+names are slices of the text unless they hold escapes; `to_vec`, `to_string`
+and `to_string_pretty` write one, `json!` builds one, and `ObjectWriter`
+writes one object member by member without a tree. No `unsafe`, no
+dependency. The parser recurses to at most 127 levels (64 KiB of stack in a
+release build, 192 KiB in a debug build).
+
+**Specification.** RFC 8259 was read section by section against its rows:
+every MUST, SHOULD and MAY and every ABNF rule has one. Three rows were
+missing and added (1:3, 12:1, 12:2). Of 103 rows 99 are tested, 3 not
+applicable and one (11:2, no charset parameter) stays planned for the crates
+that read responses. The tests take the examples out of `specs/text`. What
+was *not* checked: ECMA-404, the RFC's other normative reference. RFC 3629
+(UTF-8), which governs 8.1, was added later the same day, with rows for its
+definition, its syntax and its examples. The decoder is the standard
+library's; tests compare it with that syntax, and with the encoding of every
+character, over all sequences of one to four edge bytes.
+
+**`serde_json` and the RFC.** No contradiction: each narrowing is one that
+section 9 allows ("An implementation may set limits on the maximum depth of
+nesting", "on the range and precision of numbers", "on the length and
+character contents of strings"). Ours has the same ones: 127 levels, no
+number beyond f64, no lone surrogate, no byte order mark, the last of equal
+names. The settled points: `preserve_order` is off, so members are iterated
+and written in the order of their names; `-0` is a float; integers are exact
+in the ranges of u64 and i64.
+
+**What differs from `serde_json`**, all of it in floats and in messages:
+
+- Numbers become the nearest f64. `serde_json`, without `float_roundtrip`,
+  is off in the last bits at times; a differential test allows two.
+- Where two shortest texts of a float are equally near (600000000000000.25),
+  ours ends in 3 and theirs in 2. Both read back as the same value.
+- The wording of errors. They name kind, line, column and offset, never the
+  text. `Debug` of a `Value` shows names and shape, not strings or numbers;
+  that of `serde_json` prints everything.
+
+**Tests that broke as they should**, each with one deliberate fault: the
+scanner missing 0x1F or a borrow, a 20-digit integer wrapping, `-0` as an
+integer, a leading zero, one level more, the first of equal names, an
+unstable sort, infinity accepted, zeros lost and 0x1F misnamed when writing,
+form feed as whitespace, a wrong surrogate range, `g` as a digit.
+
+**Ledger.** `text.json.gcs_list_page.allocs` is 3,013; `serde_json` makes
+43,017 on the same page. The page is made up in the test, because no stored
+one exists.
+
+**Measured** (`docs/BENCHMARKS.md`, "JSON"): a page of 1,000 objects parses in
+36% and is written in about half of the time of `serde_json`; with the
+conversion to owned maps that follows, 80%. Slower: a trace line by 0.1 to
+0.2 us against the derived code, long arrays of numbers, and parsing against
+`sonic-rs` (`docs/PLAN.md`, status note of the same day). **For the owner:**
+the trace line misses "not slower" of section 11, for `fsf` traces only.
+
+### Migration
+
+Lines that name `serde_json` or `json!`: 307, of them 186 in tests, which can
+keep `serde_json` (D4). Counts below are lines in `src/`, unit tests included.
+
+| Today | Lines | Becomes |
+|---|---|---|
+| `from_slice`, `from_str` (`::<Value>`) | 22 | the same names; the tree borrows from the text |
+| `to_vec` | 2 | the same, without a `Result` |
+| `to_writer_pretty(out, v)` | 2 | `out.write_all(to_string_pretty(v).as_bytes())` |
+| `Value::to_string`, `{v}` | 4 | the same |
+| `json!` | 43 | `fsfast_text::json!`; values are moved, so `&self.url` instead of `self.url` |
+| `Map::new`, `insert`, `get`, `remove`, `contains_key`, iteration | 4 (`new`) | the same; `insert` takes `&str` too |
+| `Number::from_f64(x).map_or(Null, ..)` | 3 | the same, or `Value::from(x)` |
+| `as_*`, `get`, `v["a"]`, `== "x"`, `== 1` | many | the same |
+| `v["a"] = x` | 3 | `as_object_mut()` and `insert` |
+| `Serialize`, `Deserialize` derives | 2 | by hand, see below |
+
+Sites that need thought:
+
+- `fsfast-gcs/src/client.rs`, `json` and `parse_json_object`: they return a
+  map that would now borrow from a body they own. Return the body and parse
+  at the caller, or pass a closure. `into_owned` works everywhere but gives
+  the saving back.
+- `fsfast-gcs/src/info.rs` and `list.rs`: `Json::String(s)` moves a `String`
+  into `FileInfo` today; it becomes `s.into_owned()`, one allocation that the
+  parser no longer makes. The public functions get a lifetime.
+- `fsfast-engine/src/tune/trace.rs`: write with `ObjectWriter`, because the
+  tag `t` comes first (a test holds that) and a tree would sort it. Reading
+  must ignore unknown members, refuse a number that does not fit its field,
+  and refuse a repeated member, as the derive does; a tree keeps the last
+  one instead, which is a change to decide on. `parse` returns
+  `serde_json::Error`, so its public signature changes.
+- `fsfast-cli/src/units.rs` and `bench.rs`: the last digit of some floats, as
+  above.
+
+**Secrets.** No tree is wiped today. Wiped are the texts of credential files
+(`gcs/src/auth/adc.rs`, `read_json_file`) and of GCS token responses
+(`auth/mod.rs`, `token_request`), and the fields taken out: tokens, client
+secrets, refresh tokens, the PEM body, AWS secret keys. Not wiped are the
+bodies of Azure token responses, ECS and IMDS credentials and the output of
+`credential_process`. The migration has to keep each `Zeroizing`; since
+strings without escapes are slices, wiping the text then leaves no copy in
+the tree. `private_key` has escapes and is one allocation of its own: take it
+with `remove` and put it into `Zeroizing`.
+
+**Fuzzing.** Target `json` (a document through both parsers and writers); its
+seeds are replayed on stable. It never ran under libFuzzer here (no nightly
+toolchain). `gen-seeds` also writes a new `smb_transform` seed at every run,
+which was there before and is not part of this step.
+
+Not run: macOS, Windows, aarch64, the real service.
+
+## 27. Steps 2.3 and 2.4, the modules: `fsfast_core::sync` and `fsfast_core::log` (2026-12-25)
+
+The modules, their tests, a benchmark and one ledger row. No caller is
+migrated. Neither module has `unsafe` (`forbid`) or a new package:
+`parking_lot`, `tracing` and `tracing-subscriber` are now also
+dev-dependencies of `fsfast-core`, as oracles (D4), and `fsfast-testkit`
+for the ledger's gate.
+
+Specifications: locks and logging have none, so every test is
+`// spec: none` and names its source. The sink prints times in the form
+`2026-12-25T09:30:00.000001Z`. The form is
+that of RFC 3339, 5.6; its text and the rows for what we write were added
+later the same day. The times that S3, Azure and GCS send are read by other
+code, which has no rows for RFC 3339 yet.
+
+### What is used, and what it becomes
+
+`parking_lot`: 61 files, 36 of them production code.
+
+| Used today | Count (production) | Becomes | Thought needed |
+|---|---|---|---|
+| `Mutex::new`, `Default`, statics | 111 (58), 9 in statics | `sync::Mutex`, `const fn new` | no |
+| `RwLock::new` | 3 (3), 5 fields | `sync::RwLock` | the memory store: see "Order" |
+| `lock()` | about 580 (219) | the same | the file state: see "Order" |
+| `read()`, `write()` | 19, 23 | the same | no nested `read` found |
+| `try_lock()` | 2 | the same, an `Option` | both in the two fork sites |
+| `into_inner()`, `get_mut()` | a few | the same | no |
+| `MutexGuard` | 1 file | std's, re-exported | `owned.rs` |
+| `Debug` of a lock | derived | the same text (tested) | no |
+| `force_unlock()` | 2 | see "Fork" | **yes** |
+| `Condvar`, mapped or owned guards, timeouts, `unlock_fair`, `const_mutex` | 0 | not provided | `runtime.rs` uses std's `Condvar` with std's `Mutex` already |
+
+`fsfast-models/build.rs` replaces the text `use parking_lot::Mutex;` of
+`sm/budget.rs` by loom's or shuttle's mutex; that text changes in the step
+that migrates `fsfast-engine`. Its two stand-ins have the same `new`,
+`lock` and `Default`, so nothing else does. `fsfast-sim` has its own locks
+over std and uses neither crate.
+
+`tracing`: 169 calls (`debug!` 106, `warn!` 48, `trace!` 11, `info!` 3, one
+`$lvl!`), no span, no `instrument`, no `event!`.
+
+| Used today | Count | Becomes | Thought needed |
+|---|---|---|---|
+| `tracing::warn!(..)` and the others | 168 | `fsfast_core::log::warn!(..)` | no |
+| `tracing::$lvl!(..)` in a macro | 1 (`tune/host.rs`) | `fsfast_core::log::$lvl!(..)` | no |
+| `target: ".."` | 5 | the same | no |
+| `tracing_subscriber::fmt()..` | 1 (`init_logging`, `fsfast-cli/src/cli.rs`) | `log::set_global_default(StderrSink::from_env(level))` | no |
+| `impl tracing::Subscriber` | **3, not 2**: `fsfast-http/tests/logging.rs`, `fsfast-smb/tests/common/tla_trace.rs` and `fsfast-sftp/src/ssh/known_hosts.rs` (tests) | `impl log::Sink` | rewritten: they need a sink per thread that lives across `.await` (`set_default`, `with_default`), one per process (`set_global_default`), level, target, field names in order and typed values. All are there; a `Visit` becomes a `match` on `log::Value` |
+
+Python users get no log output today: `fsfast._core` installs no
+subscriber and nothing passes events to `logging`. That stays.
+
+Tried on a throw-away copy: `sed` over the paths (`tracing::warn!` and
+`parking_lot::`) and `ForkMutex` in the registry. `cargo check` of the
+libraries of all sixteen crates (default features, Linux) then had one
+error, the `force_unlock` of `owned.rs`. Their tests were not compiled or
+run that way.
+
+### `log`
+
+- An event nobody wants costs one relaxed load. The process's sink is set
+  once (a second try is refused, as in `tracing`) and read without a lock,
+  so there is no exchange an event could meet and no lock a fork could
+  leave locked.
+- A sink that logs, or a `Display` impl it calls that logs, does not
+  recurse: the inner event is dropped. (`tracing` delivered it, or recursed
+  without end if it came from the sink's own code.) A panic in a sink
+  reaches the caller as before, and logging works afterwards.
+- Lines are those of `tracing-subscriber`, colours and times included,
+  tested for every form of call in use. **One intended difference:**
+  control characters but tab, and Unicode's line and direction marks, are
+  escaped in the message *and* in every value. The old sink escaped ESC,
+  BEL, BS, FF, DEL and C1 in the message only, so a server's text in a `%`
+  field could send terminal commands, and a line break anywhere could forge
+  a line.
+- A plain field takes numbers, `bool`, strings and `format_args!` only;
+  `Debug` is used for `?` alone, so no field shows more than today.
+- `RUST_LOG` and `NO_COLOR` mean what they meant (tested in processes next
+  to today's `init_logging`), with one difference: a directive with a field
+  *value* that is not a valid regular expression was refused and is now
+  accepted. Such directives select spans, and there are none.
+
+Kept although it looks wrong, for the owner to decide:
+
+- `RUST_LOG=""` turns off all output, warnings too.
+- Colours are written also when standard error is not a terminal.
+- A space after a comma (`warn, fsfast_s3=debug`) makes the filter invalid,
+  and then the default is used without a word; `warn, info` is read as the
+  target ` info`. The documented `[{a,b}]` cannot be written either.
+
+**Lost with the migration of `fsf`:** `RUST_LOG=h2=debug`, `hyper_util=..`
+print the events of those crates today, because they log through `tracing`.
+Ours does not hear them. That matters until reqwest goes.
+
+### Fork
+
+- *The registry* (`tune/registry.rs`): `sync::ForkMutex<State>`. In the
+  child, `renew_if_held()` puts a new lock and an empty value behind a held
+  one; the old value is neither read nor dropped, which is what
+  `force_unlock` and `mem::forget` do there now. No `unsafe`, so `after_fork`
+  need not be an `unsafe fn` any more. One atomic load more per `lock`. Tested
+  with threads that vanish while they hold the lock; also by a throw-away
+  program with real forks (500 while the lock was held, 500 while it was
+  free, another thread logging all the time: no failure). It is not in the
+  tree, because `libc::fork` needs `unsafe`, which D9 does not cover; the
+  fork test of section 8, item 5, comes with the migration. `after_fork` has
+  no caller outside its test today (`docs/autotune/a0-status.md`).
+- *The file state* (`fsfast-py/src/owned.rs`): the child must go on with the
+  value, and **safe code cannot do that**: the vanished thread's guard is a
+  live `&mut` as far as any safe type can know. Options for the owner:
+
+  | | What | Costs |
+  |---|---|---|
+  | A | The child gets an error for a file that another thread was using at the fork ("open it again") | No `unsafe` at all; takes back what finding F-p1-015 gave |
+  | B | A lock of our own in `owned.rs`: the owner word is the lock, the value is in an `UnsafeCell`, waiting is a `Condvar` and a mutex around `()`, re-created per fork generation | Behaviour as today; three or four `unsafe` sites instead of one, so an extension of D9; needs a model test |
+  | C | `parking_lot` stays for this one lock, as a named exception | Nothing changes; its packages stay in the wheel |
+
+  Recommended: B if the packages must go, else C. A narrows behaviour.
+
+A lock a parent's thread held at the fork stays locked in the child with
+both crates, for every other lock.
+
+### Order: where `parking_lot` is fairer
+
+Its documentation promises a fair hand-over about every 0.5 ms and after
+every critical section longer than 1 ms, for both locks, and a task-fair
+`RwLock`. std promises nothing. Callers this could matter to:
+
+- **The file state** (`owned.rs`): held for a whole read or write. Two
+  Python threads that loop over calls on one file now take turns; with std
+  the one that unlocks may take the lock again at once, repeatedly. To be
+  tested in the migration; option B can hand over by itself.
+- **The memory store** (`fsfast-memory`, `RwLock<Inner>`): `find` and `ls`
+  walk the store under `read`. A writer among looping readers, or readers
+  among looping writers, have no promise any more.
+- The rest hold a lock for a few instructions, once per request or
+  completion (the completion queue of `runtime.rs`, the tuner's gate, the
+  pending maps of SMB, SFTP and HTTP/2): no thread loops on them alone.
+
+### Measured
+
+`tests/log_sync_throughput.rs`, results in `docs/BENCHMARKS.md`, "Locks and
+log events". A free lock costs the same as `parking_lot`'s. Under contention
+the medians lie on both sides and the spread is larger than the difference.
+A disabled event costs the same, a rendered line under half.
+Ledger: `core.log.disabled.allocs` is 0, with `tracing` too.
+
+### Not run, and left
+
+macOS and Windows (only Linux here). The migration of the callers, the fork
+tests in it, and the 0.3 check that the oracles stay out of the wheel: the
+`cargo tree` of `fsfast-core` with normal edges does not show them.
+
+## 28. Step 2.2, the module: `fsfast_core::stream` (2026-12-25)
+
+The replacement of `futures` is there; no caller was migrated. `futures`
+stays a normal dependency of `fsfast-core` until then (`fs.rs`, `localio.rs`)
+and a dev-dependency afterwards, for the differential tests (D4). New is one
+dev-dependency of `fsfast-core`, our own `fsfast-testkit`; `forgecheck.deps`
+does not change.
+
+**Design.** `FuturesUnordered` keeps its futures in blocks of 8 (one box each
+above 512 B), pinned through `pin-project-lite`; no `unsafe`. Each future has
+a waker of its own (`std::task::Wake` on an `Arc`), which puts it into a
+queue behind a mutex. Only woken futures are polled. A place that is used
+again keeps its memory, and its waker if nobody holds a clone. Everything
+that runs on several threads is in `stream/ready.rs`, and `fsfast-models`
+checks that text under loom, with four planted mutants, all caught.
+
+**Order.** The traces are those of `futures` 0.3.34 in every respect the
+differential tests see: which future is polled when, what comes out, when
+`Pending` is returned to be fair, and in which order a dropped set drops its
+futures (last polled first). So the simulator's schedules should not move
+with the migration; that is to be checked then with its stored seeds.
+
+**Checked against the documented contracts** (there is no other
+specification): `Future::poll`, `Poll`, `Waker`, `Wake` and `Context` of
+rust-lang/rust at tag 1.100.0, and `Stream` of futures-core 0.3.34. The tests
+are tagged `// spec: none` with file and clause. `doc.rust-lang.org` is not
+reachable here; the sources it is generated from were read. Where the
+`futures` crate contradicts them, ours differs:
+
+| `futures` 0.3.34 | The contract | Ours |
+|---|---|---|
+| `buffered(0)` and `buffer_unordered(0)` return `Pending` and nobody ever wakes the task | "Implementations will ensure that the current task will be notified" (`Stream::poll_next`) | 0 counts as 1. No caller passes 0 today: all use `.max(1)` or a constant |
+| `Shared`: a clone that comes while another one polls misses a wake-up that came just before, and hangs if the other is dropped | "the function *must* also ensure that the current task is scheduled to be awoken" (`Poll::Pending`) | It is woken when that poll ends |
+| `FuturesOrdered` reports the end after a future panicked and loses the outputs behind it | None: a panic is not covered | The outputs behind it are yielded |
+| `Unfold` panics when it is polled after its end | Allowed ("may panic") | `Ready(None)` again, as all streams of the module |
+
+Also different, and not visible to a correct caller: the task is woken only
+when the set has returned `Pending`, not also for wake-ups during its poll.
+
+**Migration table.** Lines, recounted: production code without
+`fsfast-http-transport` and `fsfast-sim`, then tests, examples and the
+simulator. `X` is `fsfast_core::stream`.
+
+| Used | Src | Tests | Becomes |
+|---|---|---|---|
+| `StreamExt`, `stream::iter` | 33 | 33 | the same names in `X` |
+| `.buffered(n)` | 17 | 1 | the same |
+| `.buffer_unordered(n)` | 16 | 25 | the same |
+| `.next()`, `.map`, `.collect()`, `.boxed()` | many | many | the same |
+| `.try_collect()`, `.try_filter_map` | 3, 1 | 0 | the same (`X::TryStreamExt`) |
+| `FuturesUnordered` | 5 | 0 | the same; `push` takes `&mut self`, which every caller has |
+| `FuturesOrdered` (`push_back`) | 2 | 0 | the same, as above |
+| `stream::once`, `stream::unfold` | 2, 1 | 0 | the same |
+| `BoxFuture`, `BoxStream` | 16, 3 | 2, 1 | the same; `BoxStream` changes the type of `ls_pages` and `find_pages` (D8) |
+| `join_all` | 5 | 26 | the same |
+| `.shared()`, `Shared`, `.peek()` | 1 | 0 | the same; the future must be `Unpin` (it is a `BoxFuture`) |
+| `.now_or_never()` | 4 | 6 | the same (`X::FutureExt`) |
+| `.catch_unwind()` | 1 | 2 | the same |
+| `executor::block_on` | 2 | 0 | `X::block_on` |
+| `join!` | 4 | 4 | `tokio::join!(biased; ..)`. **`biased;` is needed**: tokio rotates which one it polls first |
+| `future::try_join` | 1 | 0 | `tokio::try_join!(biased; a, b)` |
+| `abortable`, `AbortHandle` | 1 | 0 | `tokio::sync::oneshot` and `tokio::select!` with `biased;` (tested as a recipe in `tests/stream/small.rs`) |
+| `task::noop_waker` | 1 | 0 | `std::task::Waker::noop()` |
+| `future::pending`, `ready`, `poll_fn` | few | few | `std::future` |
+| `stream::poll_fn` | 1 | 0 | stays with the transport, below |
+| `.fold` | 0 | 1 | a `while let` loop (`fsfast-smb` `tests/bench.rs`) |
+| `select`, `Either` | 0 | 5 | `tokio::select! { biased; .. }`: `fsfast-sim` (`perf.rs`, `tests/spike_shuttle.rs`) |
+| `select_all`, and `select` around it | 0 | 2 | `fsfast-models` keeps `futures`: a test-only crate |
+
+Sites that need thought:
+
+- `fsfast-http` `src/lib.rs:349` and `:718` (`Response::into_stream`) and
+  `src/write.rs:220` (`RequestBody::stream`): streams of the transport, which
+  keep the `futures` trait until step 3.5. The adapter belongs into
+  `fsfast-http-transport`, which then has both traits in one place.
+- `fsfast-py` `src/ops.rs:624`: `StopHelper` becomes the `oneshot` sender
+  itself; its drop stops the helper.
+- `fsfast-azure` `src/ops.rs:223`, `:294`, `:510` and `fsfast-local`
+  `src/handles.rs:308`: the four `join!`.
+- Test servers with `axum::Body::from_stream` need the `futures` trait: there
+  the crate stays as a dev-dependency.
+- `fsfast-memory` and `fsfast-chaos` list `futures` and do not use it.
+- `engine.read_parallel_into.native_8x1mib.allocations` should fall when
+  `fsfast-engine` moves; the row has to be lowered then.
+
+`fsfast-http-transport` additionally uses `empty`, `try_unfold`, `map_ok`,
+`try_flatten`, `filter_map`, `chain`, `Either` as a future, `poll!` and
+`AtomicWaker`. They are not in the module: step 3.5 adds what is still used
+when reqwest goes.
+
+**Measured.** `core.buffered.16.allocs`: 18 with `futures`, 7 with ours (the
+row). A second row, `core.buffered.960x16.waiting.allocs`: 963 against 24. A
+single round of 16 futures that wait takes 24 against 19. Times:
+`docs/BENCHMARKS.md`, "Stream combinators": as fast or faster for `buffered`
+and `buffer_unordered`, with 1,000 futures of 4 KiB level within the noise;
+`join_all` of 16 small futures is slower by about 13 ns each. By section 11
+that one needs the owner's word, or an exception for `join_all`.
+
+**Not run**: macOS and Windows, real backends, the simulator, Miri (no
+`unsafe`). `Shared` has thread tests but no loom model, because `OnceLock` is
+not in loom.
+
+## 29. Decisions of the owner on sections 22 to 28 (2026-12-25)
+
+1. `join_all` of our own is accepted at 13 to 18 ns per future more than that
+   of `futures` (section 28).
+2. Trace lines are accepted at 0.93 us to read and 0.37 us to write, against
+   0.71 and 0.23 us with `serde`'s derives (section 26); they are only
+   written when a trace is recorded.
+3. `memchr` stays a direct dependency of `fsfast-py` (step 1.8, section 25):
+   ours was slower on long lines, and other packages bring it anyway.
+4. `parking_lot` stays for the one lock of an open file's state that a forked
+   child must find with its value (section 27).

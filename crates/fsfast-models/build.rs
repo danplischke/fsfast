@@ -8,6 +8,7 @@
 //! * `src/sm/window.rs` (AIMD limit/epoch/success CAS loops),
 //! * `src/sm/budget.rs` (memory budget accounting, resize, resize-aware wait),
 //! * `src/sm/upload.rs` (part-uploader scheduling policy),
+//! * fsfast-core's `src/stream/ready.rs` (which futures of a set were woken),
 //!
 //! with their `use` lines pointed at the checker's primitives
 //! (`crate::<checker>_rt`), the production tests cut off, inner doc comments
@@ -73,6 +74,21 @@ const SOURCES: &[Source] = &[
         module: "upload",
         path: "sm/upload.rs",
         imports: &[],
+    },
+    // The ready queue of `fsfast_core::stream::FuturesUnordered`.
+    Source {
+        module: "stream_ready",
+        path: "../../fsfast-core/src/stream/ready.rs",
+        imports: &[
+            (
+                "use std::sync::atomic::{AtomicBool, Ordering};",
+                "use ::{rt}::sync::atomic::{AtomicBool, Ordering};",
+            ),
+            (
+                "use std::sync::{Mutex, MutexGuard, PoisonError};",
+                "use ::{rt}::sync::{Mutex, MutexGuard};\nuse std::sync::PoisonError;",
+            ),
+        ],
     },
 ];
 
@@ -230,6 +246,38 @@ const MUTANTS: &[Mutant] = &[
         what: "the uploader admits one part more than its concurrency (off by one in the slot check)",
         from: "    in_flight >= concurrency",
         to: "    in_flight > concurrency // MUTANT: off by one",
+    },
+    Mutant {
+        id: "ready_park_races",
+        module: "stream_ready",
+        class: "lost wake-up",
+        what: "park looks for entries and stores the task's waker in two critical sections: a wake-up in between is not seen and finds no waker",
+        from: "        // Only the waker of the most recent poll is to be woken",
+        to: "        drop(state); // MUTANT: the lock is given up in between\n        let mut state = self.lock();\n        // Only the waker of the most recent poll is to be woken",
+    },
+    Mutant {
+        id: "ready_begin_store",
+        module: "stream_ready",
+        class: "lost wake-up (memory ordering)",
+        what: "begin_poll clears the flag with a store instead of a swap: what a thread wrote before a wake-up that found the flag set need not be visible to the poll",
+        from: "        self.queued.swap(false, Ordering::AcqRel);",
+        to: "        self.queued.store(false, Ordering::Release); // MUTANT: no swap",
+    },
+    Mutant {
+        id: "ready_begin_late",
+        module: "stream_ready",
+        class: "lost wake-up",
+        what: "a wake-up sets the flag after it has queued the future: the poll in between clears a flag that is not set yet, and later wake-ups find it set with no entry",
+        from: "        if !self.queued.swap(true, Ordering::AcqRel) {\n            self.queue.enqueue(Entry {\n                slot: self.slot,\n                key: self.key,\n            });\n        }",
+        to: "        // MUTANT: the flag is set last\n        if !self.queued.load(Ordering::Acquire) {\n            self.queue.enqueue(Entry {\n                slot: self.slot,\n                key: self.key,\n            });\n            self.queued.store(true, Ordering::Release);\n        }",
+    },
+    Mutant {
+        id: "ready_retire_reads",
+        module: "stream_ready",
+        class: "stale wake-up",
+        what: "retire only looks whether the node is queued instead of marking it: a later wake-up queues a node whose future is done, and which may serve another by then",
+        from: "        self.queued.swap(true, Ordering::AcqRel)\n",
+        to: "        self.queued.load(Ordering::Acquire) // MUTANT: not marked\n",
     },
 ];
 
