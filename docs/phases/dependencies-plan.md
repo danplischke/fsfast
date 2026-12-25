@@ -1878,3 +1878,15 @@ that one needs the owner's word, or an exception for `join_all`.
 **Not run**: macOS and Windows, real backends, the simulator, Miri (no
 `unsafe`). `Shared` has thread tests but no loom model, because `OnceLock` is
 not in loom.
+
+## 29. Decisions of the owner on sections 22 to 28 (2026-12-25)
+
+1. `join_all` of our own is accepted at 13 to 18 ns per future more than that
+   of `futures` (section 28).
+2. Trace lines are accepted at 0.93 us to read and 0.37 us to write, against
+   0.71 and 0.23 us with `serde`'s derives (section 26); they are only
+   written when a trace is recorded.
+3. `memchr` stays a direct dependency of `fsfast-py` (step 1.8, section 25):
+   ours was slower on long lines, and other packages bring it anyway.
+4. `parking_lot` stays for the one lock of an open file's state that a forked
+   child must find with its value (section 27).
