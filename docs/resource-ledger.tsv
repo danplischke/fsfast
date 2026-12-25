@@ -46,4 +46,4 @@ http.retry.stale_connection.requests	1	requests	one GET that meets a connection 
 http.resend.unstarted.requests	1	requests	one POST that meets a kept connection which takes no octet: request heads the server reads (fsfast-http-transport src/wire/native/tests_h1.rs)
 http1.upload.8mib.body_copies	0	copies	whether any octet of an 8 MiB Bytes body was written from a buffer other than the caller's (fsfast-http-transport src/wire/native/tests_h1.rs)
 http1.read_range.8mib.wire_bytes_per_1000	1000	bytes per 1000 delivered	octets read from the socket for an 8 MiB response over HTTP/1.1 (fsfast-http-transport src/wire/native/tests_h1.rs)
-http1.request.small.allocs	29	allocations	one GET of 2 octets on a kept connection by the native client, request built and body collected, current-thread runtime, lowest of 5 (fsfast-http-transport tests/ledger_http1.rs)
+http1.request.small.allocs	30	allocations	one GET of 2 octets on a kept connection by the native client, request built and body collected, current-thread runtime, lowest of 5 (fsfast-http-transport tests/ledger_http1.rs)
