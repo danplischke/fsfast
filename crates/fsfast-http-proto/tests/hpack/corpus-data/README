@@ -1,0 +1,4 @@
+Stories 00, 01, 02, 06, 16 and 24 of each encoder's directory of
+https://github.com/http2jp/hpack-test-case, commit
+8a1406e7d14bfcb6c046021f13cc15cfb162726d, unchanged. Licence: LICENSE.
+The whole corpus runs with FSFAST_HPACK_CORPUS set to a checkout of it.
