@@ -24,7 +24,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use bytes::Bytes;
 use fsfast_core::{
     ByteRange, Detail, Error, ErrorKind, FileInfo, IoHints, RangeRead, ReadHandle, ReadOptions,
@@ -63,9 +62,7 @@ pub fn goog_hash_crc32c(resp_headers: &fsfast_http_transport::header::HeaderMap)
         let Ok(s) = v.to_str() else { continue };
         for part in s.split(',') {
             if let Some(b64) = part.trim().strip_prefix("crc32c=") {
-                let raw = base64::engine::general_purpose::STANDARD
-                    .decode(b64.trim())
-                    .ok()?;
+                let raw = fsfast_text::base64::STANDARD.decode(b64.trim()).ok()?;
                 let arr: [u8; 4] = raw.try_into().ok()?;
                 return Some(u32::from_be_bytes(arr));
             }
@@ -76,7 +73,7 @@ pub fn goog_hash_crc32c(resp_headers: &fsfast_http_transport::header::HeaderMap)
 
 /// The base64 CRC32C GCS uses in object resources and headers.
 pub fn crc32c_b64(crc: u32) -> String {
-    base64::engine::general_purpose::STANDARD.encode(crc.to_be_bytes())
+    fsfast_text::base64::STANDARD.encode(crc.to_be_bytes())
 }
 
 /// Whether the body is the stored bytes, so the object's hash, size and

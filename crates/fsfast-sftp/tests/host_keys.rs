@@ -17,7 +17,6 @@ mod common;
 
 use std::path::Path;
 
-use base64::Engine as _;
 use fsfast_core::{Detail, ErrorKind, FileSystem, Value};
 use fsfast_sftp::ssh::known_hosts::forget_learned_keys;
 use hmac::{Hmac, KeyInit, Mac};
@@ -30,7 +29,7 @@ fn hashed(name: &str) -> String {
     let salt = b"fsfast-known-hosts-salt!";
     let mut mac = Hmac::<sha1::Sha1>::new_from_slice(salt).unwrap();
     mac.update(name.as_bytes());
-    let b64 = base64::engine::general_purpose::STANDARD;
+    let b64 = fsfast_text::base64::STANDARD;
     format!(
         "|1|{}|{}",
         b64.encode(salt),

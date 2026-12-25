@@ -11,7 +11,6 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use base64::Engine as _;
 use bytes::Bytes;
 use common::mock::{Mock, Reply, Seen};
 use common::{connection_string, destroy_container, filesystem, skip, unique_container};
@@ -190,7 +189,7 @@ async fn block_list_append_keeps_committed_blocks() {
     let p = format!("{c}/b");
     let url = format!("{endpoint}/{c}/b");
     // A block blob with a block list whose IDs another tool chose.
-    let id = base64::engine::general_purpose::STANDARD.encode("block-000000000001");
+    let id = fsfast_text::base64::STANDARD.encode("block-000000000001");
     let q = |id: &str| {
         format!(
             "{url}?comp=block&blockid={}",
@@ -520,7 +519,7 @@ async fn append_position_conflict_is_not_mistaken_for_success() {
 async fn block_list_append_matches_adlfs_block_ids() {
     let (cs, fs, c) = setup!("adlfsids");
     let url = format!("{}/{c}/b", fs.endpoint());
-    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let b64 = |s: &str| fsfast_text::base64::STANDARD.encode(s);
     let ids = [
         b64("0123456789abcdef0123456789abcdef"),
         b64("fedcba9876543210fedcba9876543210"),
@@ -565,12 +564,7 @@ async fn block_list_append_matches_adlfs_block_ids() {
     let got = committed_ids(&body);
     assert_eq!(got.len(), 3);
     assert_eq!(&got[..2], &ids[..]);
-    let dec = |s: &str| {
-        base64::engine::general_purpose::STANDARD
-            .decode(s)
-            .unwrap()
-            .len()
-    };
+    let dec = |s: &str| fsfast_text::base64::STANDARD.decode(s).unwrap().len();
     assert_eq!(got[2].len(), ids[0].len());
     assert_eq!(dec(&got[2]), 32);
     destroy_container(&fs, &c).await;

@@ -103,9 +103,9 @@ pub fn signed_url_v4(
         "UNSIGNED-PAYLOAD",
     ]
     .join("\n");
-    let hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+    let hash = fsfast_text::hex::encode(Sha256::digest(canonical_request.as_bytes()));
     let string_to_sign = format!("GOOG4-RSA-SHA256\n{timestamp}\n{scope}\n{hash}");
-    let sig = hex::encode(key.sign(string_to_sign.as_bytes())?);
+    let sig = fsfast_text::hex::encode(key.sign(string_to_sign.as_bytes())?);
     Ok(format!(
         "{endpoint}{resource}?{query}&X-Goog-Signature={sig}"
     ))

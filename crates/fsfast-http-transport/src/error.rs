@@ -94,7 +94,7 @@ pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
         return Some(Duration::from_secs(v.parse().unwrap_or(u64::MAX)));
     }
-    let when = httpdate::parse_http_date(v).ok()?;
+    let when = fsfast_text::date::parse_http_date(v, || now)?;
     Some(when.duration_since(now).unwrap_or(Duration::ZERO))
 }
 
@@ -271,6 +271,9 @@ mod tests {
         }
     }
 
+    // spec: RFC9110:10.2.3:4
+    // RFC 9110, 10.2.3 "Retry-After": digits are seconds, anything else has
+    // to be an HTTP-date, in any of the three forms of 5.6.7.
     #[test]
     fn retry_after_forms() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(784_111_777);
@@ -283,6 +286,24 @@ mod tests {
         assert_eq!(
             parse_retry_after("Sun, 06 Nov 1994 08:49:47 GMT", now),
             Some(Duration::from_secs(10))
+        );
+        // The obsolete forms of the same instant.
+        for date in ["Sunday, 06-Nov-94 08:49:47 GMT", "Sun Nov  6 08:49:47 1994"] {
+            assert_eq!(
+                parse_retry_after(date, now),
+                Some(Duration::from_secs(10)),
+                "{date}"
+            );
+        }
+        // A two-digit year is read against `now`, not the wall clock: from
+        // 1994, "70" is 1970 (a Thursday), which is past, and "99" is 1999.
+        assert_eq!(
+            parse_retry_after("Thursday, 01-Jan-70 00:00:00 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse_retry_after("Saturday, 06-Nov-99 08:49:37 GMT", now),
+            Some(Duration::from_secs(1_826 * 86_400))
         );
         // A date in the past means "now".
         assert_eq!(

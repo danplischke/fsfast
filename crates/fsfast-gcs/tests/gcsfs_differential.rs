@@ -136,7 +136,7 @@ fn canonical(v: &J) -> J {
 }
 
 fn sha256_hex(d: &[u8]) -> String {
-    hex::encode(sha2::Sha256::digest(d))
+    fsfast_text::hex::encode(sha2::Sha256::digest(d))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

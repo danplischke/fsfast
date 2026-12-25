@@ -372,10 +372,13 @@ fn multipart_etag<'a>(part_etags: impl ExactSizeIterator<Item = &'a str>) -> Opt
     for e in part_etags {
         let hex_md5 = e.trim().trim_matches('"');
         let mut raw = [0u8; 16];
-        hex::decode_to_slice(hex_md5, &mut raw).ok()?;
+        fsfast_text::hex::decode_to_slice(hex_md5, &mut raw).ok()?;
         h.update(raw);
     }
-    Some(format!("\"{}-{n}\"", hex::encode(h.finalize())))
+    Some(format!(
+        "\"{}-{n}\"",
+        fsfast_text::hex::encode(h.finalize())
+    ))
 }
 
 /// ETags compared without quotes and case (some servers send uppercase hex
@@ -1094,13 +1097,13 @@ mod tests {
         let parts: [&[u8]; 2] = [b"hello ", b"world"];
         let etags: Vec<String> = parts
             .iter()
-            .map(|p| format!("\"{}\"", hex::encode(Md5::digest(p))))
+            .map(|p| format!("\"{}\"", fsfast_text::hex::encode(Md5::digest(p))))
             .collect();
         let mut cat = Vec::new();
         for p in parts {
             cat.extend_from_slice(&Md5::digest(p));
         }
-        let want = format!("\"{}-2\"", hex::encode(Md5::digest(&cat)));
+        let want = format!("\"{}-2\"", fsfast_text::hex::encode(Md5::digest(&cat)));
         let got = multipart_etag(etags.iter().map(String::as_str)).unwrap();
         assert_eq!(got, want);
         // Unquoted / uppercase part ETags give the same result.

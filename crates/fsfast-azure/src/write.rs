@@ -37,7 +37,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
 use fsfast_core::{
     Error, ErrorKind, OptionReader, ReadHandle, ReadOptions, Result, Value, WriteHandle, WriteMode,
@@ -100,9 +99,7 @@ impl BlockIds {
     /// checks the decoded value). `None` if `existing` is not base64 or
     /// too short to leave room for a unique prefix and a block number.
     pub fn matching(existing: &str) -> Option<Self> {
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(existing)
-            .ok()?;
+        let raw = fsfast_text::base64::STANDARD.decode(existing).ok()?;
         let ids = Self::with_raw_len(raw.len())?;
         (ids.id(1).len() == existing.len()).then_some(ids)
     }
@@ -130,7 +127,7 @@ impl BlockIds {
     pub fn id(&self, n: u32) -> String {
         let raw = format!("{}{:06}", self.prefix, n);
         debug_assert_eq!(raw.len(), self.raw_len);
-        base64::engine::general_purpose::STANDARD.encode(raw)
+        fsfast_text::base64::STANDARD.encode(raw)
     }
 }
 
@@ -186,7 +183,7 @@ impl BlobHeaders {
             match cs.value("content_md5") {
                 None => {}
                 Some(Value::Bytes(b)) => {
-                    let v = base64::engine::general_purpose::STANDARD.encode(b);
+                    let v = fsfast_text::base64::STANDARD.encode(b);
                     h.set("x-ms-blob-content-md5", &v, "content_md5")?;
                 }
                 Some(Value::Str(s)) => h.set("x-ms-blob-content-md5", &s, "content_md5")?,
@@ -1096,13 +1093,8 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(BlockIds::new().id(1), a, "prefixes are random per upload");
         // Matching an existing blob's IDs: same decoded and encoded length.
-        let b64 = |s: &[u8]| base64::engine::general_purpose::STANDARD.encode(s);
-        let dec = |s: &str| {
-            base64::engine::general_purpose::STANDARD
-                .decode(s)
-                .unwrap()
-                .len()
-        };
+        let b64 = |s: &[u8]| fsfast_text::base64::STANDARD.encode(s);
+        let dec = |s: &str| fsfast_text::base64::STANDARD.decode(s).unwrap().len();
         for existing in [
             // adlfs: uuid4().hex (32 bytes; 44 characters with padding).
             b64(b"0123456789abcdef0123456789abcdef"),

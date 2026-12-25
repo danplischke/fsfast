@@ -39,6 +39,7 @@ pub mod smb;
 pub mod ssh;
 pub mod ssh_session;
 pub mod ssh_transport;
+pub mod text;
 
 use std::path::{Path, PathBuf};
 
@@ -92,6 +93,8 @@ pub const TARGETS: &[Target] = &[
     ("ssh_channel", ssh_session::ssh_channel),
     ("ssh_agent", ssh_session::ssh_agent),
     ("ssh_verify", ssh_session::ssh_verify),
+    ("text_codecs", text::text_codecs),
+    ("http_date", text::http_date),
 ];
 
 /// The entry point of target `name`.
@@ -114,6 +117,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     out.extend(ssh::seeds());
     out.extend(ssh_transport::seeds());
     out.extend(ssh_session::seeds());
+    out.extend(text::seeds());
     out
 }
 

@@ -31,7 +31,7 @@ fn app_json() -> HeaderValue {
 fn random_token() -> String {
     let mut b = [0u8; 16];
     let _ = aws_lc_rs::rand::fill(&mut b);
-    let h = hex::encode(b);
+    let h = fsfast_text::hex::encode(b);
     format!(
         "{}-{}-{}-{}-{}",
         &h[..8],

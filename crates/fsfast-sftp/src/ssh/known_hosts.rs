@@ -94,9 +94,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
 use fsfast_ssh::keys::{KeyAlgorithm as Algorithm, PublicKey};
+use fsfast_text::base64::STANDARD as B64;
 use hmac::{Hmac, KeyInit, Mac};
 use parking_lot::Mutex;
 use sha1::Sha1;

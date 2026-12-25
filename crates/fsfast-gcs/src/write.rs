@@ -36,7 +36,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use bytes::Bytes;
 use fsfast_core::{Detail, Error, ErrorKind, Result, Value, WriteHandle, WriteMode, WriteOptions};
 use fsfast_engine::concurrency::AbortOnDrop;
@@ -214,7 +213,7 @@ impl Hasher {
             Consistency::Md5 => {
                 let want = self
                     .md5
-                    .map(|m| base64::engine::general_purpose::STANDARD.encode(m.finalize()))
+                    .map(|m| fsfast_text::base64::STANDARD.encode(m.finalize()))
                     .unwrap_or_default();
                 match obj.get("md5Hash").and_then(Json::as_str) {
                     Some(h) if h == want => Ok(()),
@@ -243,7 +242,7 @@ impl Hasher {
 fn random_boundary() -> String {
     let mut b = [0u8; 16];
     let _ = aws_lc_rs::rand::fill(&mut b);
-    format!("fsfast-{}", hex::encode(b))
+    format!("fsfast-{}", fsfast_text::hex::encode(b))
 }
 
 /// Outcome of one resumable-upload request.
