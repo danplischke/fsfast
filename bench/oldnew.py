@@ -22,7 +22,7 @@ baseline and shows how steady the machine is. Examples::
     python bench/oldnew.py --targets http-h1 http-h2 -w cells        # baseline
     python bench/oldnew.py --targets s3 -w cells,W1 \\
         --old2-python OLD2/bin/python --new-python NEW/bin/python    # two builds
-    python bench/oldnew.py --targets s3 -w cells --new-client native # from 3.3d
+    python bench/oldnew.py --targets s3 -w cells --new-client native
     sudo -E python bench/netem/netem.py exec rtt80-1g -- \\
         python bench/oldnew.py --targets gcs-h2 -w C3
     python bench/oldnew.py --report bench/results/raw/oldnew-...json
