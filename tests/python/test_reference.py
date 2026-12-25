@@ -11,7 +11,7 @@ an object the caller can hold.
 targets need their services (``eval "$(scripts/test-services.sh env)"``).
 
 Not from a specification: the expectations are fsspec's behaviour with its own
-classes, and docs/phases/reference-plan.md, section 3.
+classes.
 """
 
 from __future__ import annotations
