@@ -1983,6 +1983,9 @@ mod tests {
     /// Ids of test futures that were dropped before completing.
     static DROPPED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
+    /// What the operations of kind "gated" wait for.
+    static GATE: AtomicBool = AtomicBool::new(false);
+
     struct DropMark(u64, bool);
 
     impl Drop for DropMark {
@@ -2035,6 +2038,13 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(1)).await;
                     }
                     Ok(PyOut::Str(format!("steps{id}")))
+                }
+                // As "steps", but not before the test opens the gate.
+                "gated" => {
+                    while !GATE.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Ok(PyOut::Str(format!("gated{id}")))
                 }
                 // One short `fsfast_core::blocking` step (a local `stat`):
                 // the calling thread may busy-wait for it.
@@ -2089,6 +2099,12 @@ mod tests {
         })
     }
 
+    /// Let the operations of kind "gated" finish, or make new ones wait.
+    #[pyfunction]
+    fn open_gate(open: bool) {
+        GATE.store(open, Ordering::Release);
+    }
+
     /// Whether that future was dropped; says so once (tests run their code
     /// more than once).
     #[pyfunction]
@@ -2119,6 +2135,8 @@ mod tests {
             let g = pyo3::types::PyDict::new(py);
             g.set_item("op", wrap_pyfunction!(op, py).unwrap()).unwrap();
             g.set_item("fallback_op", wrap_pyfunction!(fallback_op, py).unwrap())
+                .unwrap();
+            g.set_item("open_gate", wrap_pyfunction!(open_gate, py).unwrap())
                 .unwrap();
             g.set_item("dropped", wrap_pyfunction!(dropped, py).unwrap())
                 .unwrap();
@@ -2454,10 +2472,14 @@ import asyncio, io, sys, time
 stderr, sys.stderr = sys.stderr, io.StringIO()
 try:
     loop = asyncio.new_event_loop()
+    open_gate(False)
     async def start():
-        return [op('steps', 400 + i) for i in range(20)]
+        futs = [op('gated', 400 + i) for i in range(20)]
+        await asyncio.sleep(0.02)
+        return futs
     futs = loop.run_until_complete(start())
     loop.close()
+    open_gate(True)
     time.sleep(0.2)
     async def main():
         return await op('hop', 420)
