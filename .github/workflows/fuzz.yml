@@ -47,8 +47,10 @@ jobs:
             targets: s3_xml azure_xml gcs_json http_links http_headers http_date text_codecs
           - group: http1-parse
             targets: h1_response h1_body
+          - group: http-wire
+            targets: h2_frames h2_conn hpack_decode hpack_roundtrip
           - group: http-fields
-            targets: http_fields
+            targets: http_fields no_proxy
           - group: config-cli
             targets: azure_connstr aws_config s3_paths paths cli_args
           - group: deflate

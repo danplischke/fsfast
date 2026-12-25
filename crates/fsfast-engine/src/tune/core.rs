@@ -886,7 +886,7 @@ impl TunerCore {
             self.tuned_limit = clamp_u32(bounds.clamp(u64::from(limit_now)));
         }
         let delivery_rate = (s.cost.backlogged_secs > 0.0 && s.cost.useful_units > 0)
-            .then(|| s.cost.useful_units as f64 / s.cost.backlogged_secs);
+            .then_some(s.cost.useful_units as f64 / s.cost.backlogged_secs);
         // A floor that no sample has matched for `FLOOR_MAX_AGE` moves to the
         // lowest sample since: after a lasting RTT rise the epoch length and
         // the readahead formula must not stay on the old floor.
@@ -1262,7 +1262,7 @@ impl TunerCore {
         let est = self.est.snapshot();
         let cost = self.objective.cost(&sum.cost);
         let delivery_rate = (sum.cost.backlogged_secs > 0.0 && sum.cost.useful_units > 0)
-            .then(|| sum.cost.useful_units as f64 / sum.cost.backlogged_secs);
+            .then_some(sum.cost.useful_units as f64 / sum.cost.backlogged_secs);
         let sub = SubEpoch {
             cost,
             delivery_rate,

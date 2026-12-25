@@ -14,8 +14,9 @@
 //!   parsers against each other, the three ISO 8601 parsers against each
 //!   other, the ssh_config glob matcher against a reference matcher, the
 //!   DEFLATE decoders against flate2, the HTTP value types against the
-//!   `http` crate, the HTTP/1.1 response head against `httparse` and the
-//!   chunked decoder against a second one.
+//!   `http` crate, the HTTP/1.1 response head against `httparse`, the
+//!   chunked decoder and the HPACK decoder against a second one each.
+//!   The HTTP/2 frame codec writes again what it read.
 //!
 //! The same functions are driven by libFuzzer (`fuzz/fuzz_targets/*.rs`,
 //! nightly, `cargo fuzz`) and by a deterministic replay of the committed
@@ -30,6 +31,9 @@ pub mod alloc;
 pub mod config;
 pub mod deflate;
 pub mod h1;
+pub mod h2_conn;
+pub mod h2_frames;
+pub mod hpack;
 pub mod http;
 pub mod http_fields;
 mod naive;
@@ -63,9 +67,14 @@ pub const TARGETS: &[Target] = &[
     ("gcs_json", objstore::gcs_json),
     ("http_links", http::http_links),
     ("http_headers", http::http_headers),
+    ("no_proxy", http::no_proxy),
     ("http_fields", http_fields::http_fields),
     ("h1_response", h1::h1_response),
     ("h1_body", h1::h1_body),
+    ("h2_frames", h2_frames::h2_frames),
+    ("h2_conn", h2_conn::h2_conn),
+    ("hpack_decode", hpack::hpack_decode),
+    ("hpack_roundtrip", hpack::hpack_roundtrip),
     ("ssh_config", sftp::ssh_config),
     ("known_hosts", sftp::known_hosts),
     ("sftp_url", sftp::sftp_url),
@@ -112,6 +121,9 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     out.extend(http::seeds());
     out.extend(http_fields::seeds());
     out.extend(h1::seeds());
+    out.extend(h2_frames::seeds());
+    out.extend(h2_conn::seeds());
+    out.extend(hpack::seeds());
     out.extend(config::seeds());
     out.extend(deflate::seeds());
     out.extend(ssh::seeds());

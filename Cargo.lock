@@ -1228,8 +1228,10 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "fsfast-testkit",
+ "h2",
  "http",
  "httparse",
+ "tokio",
 ]
 
 [[package]]
@@ -1241,12 +1243,16 @@ dependencies = [
  "fsfast-core",
  "fsfast-engine",
  "fsfast-http-proto",
+ "fsfast-testkit",
  "fsfast-text",
  "futures",
+ "hyper-util",
  "parking_lot",
  "proptest",
  "reqwest",
  "rustls",
+ "rustls-platform-verifier",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",

@@ -219,12 +219,68 @@ impl Cases {
         }
         // A checkout on Windows may have CRLF line ends in the file; the
         // octets of the request are escaped, so they are not affected.
-        let want = std::fs::read_to_string(&path).unwrap_or_default();
-        if !want.lines().eq(got.lines()) {
+        let mut want = std::fs::read_to_string(&path).unwrap_or_default();
+        let native = std::env::var("FSFAST_HTTP_CLIENT").is_ok_and(|v| v == "native");
+        if native {
+            want = allowed_for_native(name, want);
+        }
+        let same = if native {
+            any_field_order(&want) == any_field_order(got)
+        } else {
+            want.lines().eq(got.lines())
+        };
+        if !same {
             self.wrong
                 .push(format!("== {name}\n-- recorded\n{want}\n-- now\n{got}"));
         }
     }
+}
+
+/// The allow-list of plan K1 and 7.11: where our client is meant to write
+/// something else than what was recorded. Besides these only the order of
+/// the fields differs: ours writes `host` and the framing first (RFC 9110,
+/// 7.2), and reqwest reorders them on a redirect.
+fn allowed_for_native(name: &str, recorded: String) -> String {
+    if name != "ipv6-proxy-https" {
+        return recorded;
+    }
+    // Today's client opens the tunnel and then fails on the bracketed name;
+    // ours goes on and sends the request through it.
+    recorded.replace(
+        "# GET: ConnectionFailed, retryable: connection failed",
+        "# GET: 200 HTTP/1.1 \"\"",
+    ) + concat!(
+        "to secure:\n",
+        "  \"GET /a HTTP/1.1\\r\\n\"\n",
+        "  \"accept: */*\\r\\n\"\n",
+        "  \"user-agent: fsfast/{version}\\r\\n\"\n",
+        "  \"host: [2001:db8::1]\\r\\n\"\n",
+        "  \"\\r\\n\"\n",
+    )
+}
+
+/// The lines, the field lines of each request head sorted: the order of
+/// fields with different names means nothing (RFC 9110, 5.3), and every
+/// name here has one line.
+fn any_field_order(transcript: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    // Where the field lines of the head being read begin.
+    let mut fields = None;
+    for line in transcript.lines() {
+        if line.ends_with(" HTTP/1.1\\r\\n\"") {
+            out.push(line);
+            fields = Some(out.len());
+            continue;
+        }
+        if line.trim() == "\"\\r\\n\""
+            && let Some(at) = fields.take()
+            && let Some(head) = out.get_mut(at..)
+        {
+            head.sort_unstable();
+        }
+        out.push(line);
+    }
+    out
 }
 
 // spec: none

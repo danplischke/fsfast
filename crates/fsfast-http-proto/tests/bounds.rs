@@ -280,3 +280,9 @@ fn d1_memory_stays_within_the_limits() {
         assert!(peak < 128 * 1024, "{repeat:?}: {peak} octets");
     }
 }
+
+#[path = "bounds/hpack.rs"]
+mod hpack;
+
+#[path = "bounds/h2.rs"]
+mod h2;

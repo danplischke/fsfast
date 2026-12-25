@@ -234,7 +234,8 @@ pub struct CoalescingSnapshot {
 impl CoalescingSnapshot {
     /// `bytes_fetched / bytes_requested` (`None` before any call).
     pub fn amplification(&self) -> Option<f64> {
-        (self.bytes_requested > 0).then(|| self.bytes_fetched as f64 / self.bytes_requested as f64)
+        (self.bytes_requested > 0)
+            .then_some(self.bytes_fetched as f64 / self.bytes_requested as f64)
     }
 }
 

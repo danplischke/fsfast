@@ -97,10 +97,13 @@ direct fsfast-http normal futures@0.3.34 registry+https://github.com/rust-lang/c
 direct fsfast-http normal regex@1.13.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-proto dev h2@0.4.20 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-proto dev http@1.5.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-proto dev httparse@1.10.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-proto dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-proto normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport dev axum@0.8.9 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport dev hyper-util@0.1.21 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport dev rustls@0.23.46 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport dev tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
@@ -110,7 +113,10 @@ direct fsfast-http-transport normal bytes@1.12.2 registry+https://github.com/rus
 direct fsfast-http-transport normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport normal reqwest@0.13.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal rustls-platform-verifier@0.7.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport normal rustls@0.23.46 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal socket2@0.6.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal tokio-rustls@0.26.6 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport normal tokio-util@0.7.20 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index

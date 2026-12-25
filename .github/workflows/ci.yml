@@ -227,11 +227,12 @@ jobs:
   # run under both (docs/phases/http-client-plan.md, section 8). This job
   # selects the native one. The tests it cannot run yet are listed in
   # scripts/http-native-excluded.txt, and the script fails if a listed test
-  # passes. No services: nothing that needs one can run natively yet.
+  # passes. With the services of the `services` job, so that the
+  # service-backed tests run natively too.
   native-client:
     name: cargo test (native HTTP client)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -241,9 +242,19 @@ jobs:
         with:
           shared-key: native-client
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Built before the services start, as in the `services` job.
+      - name: Build tests
+        run: >-
+          cargo test --locked --no-run -p fsfast-http-transport -p fsfast-http
+          -p fsfast-s3 -p fsfast-gcs -p fsfast-azure
+      - name: Start test services
+        run: .github/scripts/ci-services.sh
       - run: >-
           python3 scripts/http-native-tests.py
           fsfast-http-transport fsfast-http fsfast-s3 fsfast-gcs fsfast-azure
+      - name: Service logs
+        if: failure()
+        run: sudo env FSFAST_TEST_STATE=/tmp/fsfast-test GITHUB_ACTIONS=true scripts/test-services.sh diagnose
 
   services:
     name: integration tests (live services) + Python tests

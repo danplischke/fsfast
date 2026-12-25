@@ -14,6 +14,10 @@ bytes.workspace = true
 [dev-dependencies]
 # The oracle of the differential tests: the types reqwest and hyper use.
 http = "1"
+# The foreign peer of the connection state machine and of HPACK (plan, H17
+# and G7), with a runtime to drive it.
+h2 = "0.4"
+tokio = { workspace = true, features = ["test-util"] }
 # The parser inside today's client, for the differential tests of the head.
 httparse = "1"
 # The measuring allocator behind the memory bounds (tests/bounds.rs).

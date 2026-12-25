@@ -18,7 +18,7 @@ regressions, so a crasher found once is checked on every pull request.
 | `fuzz/regressions/<target>/` | Minimised crashers. `F-fuzz-NNN-*` files are findings in `docs/dst/findings.md`. `oracle-*` files are past oracle false positives and must pass. |
 | `fuzz/regressions/known-failures.txt` | Open findings: `<target>/<file> <finding id>`. The replay test requires these inputs to still fail (so a fix is noticed) and every other input to pass. |
 | `fuzz/run.sh` | Build and run targets for a bounded time each (local and CI). |
-| `.github/workflows/fuzz.yml` | Nightly job: nine groups in parallel, a fixed time per target, corpus kept in the Actions cache, crashers uploaded as artifacts. |
+| `.github/workflows/fuzz.yml` | Nightly job: ten groups in parallel, a fixed time per target, corpus kept in the Actions cache, crashers uploaded as artifacts. |
 
 ## Targets
 
@@ -41,6 +41,10 @@ regressions, so a crasher found once is checked on every pull request.
 | `http_fields` | `fsfast-http-proto`: `HeaderName`, `HeaderValue`, `Method`, `StatusCode`, `HeaderMap`; `has_option`; the `Transfer-Encoding` and `Content-Length` lists through `ResponseParser`; the request head encoder | Bytes 0-1 = status code, rest = one name, value or method, and field lines (`=` replaces, `!` removes, else added) | **Differential** against the `http` crate: same acceptance and text of names, values and methods, same fields in the same order after every input; no accepted value holds CR, LF or NUL; the combined value is the values joined with `, `; the list parsers agree with a second reading; what the encoder writes holds CR LF only as line ends and reads back as the fields given |
 | `h1_response` | `h1::ResponseParser`, then `BodyDecoder` on what follows | Bytes 0-1 = method and piece sizes, rest = server byte stream | Same result for every split; no more than the head limit buffered; a head written out again reads the same; errors are final; **differential** against `httparse` with the differences listed in `fuzz/targets/src/h1.rs` |
 | `h1_body` | `h1::BodyDecoder`: chunked, by length, until close | Byte 0 = framing, 1-2 = piece sizes, 3-4 = length | Same result for every split; never more content than input; errors are final; chunked: **differential** against a second decoder (`crates/fsfast-http-proto/tests/h1/reference.rs`) |
+| `h2_frames` | `h2::frame::FrameDecoder` and the writers | Bytes 0-1 = piece sizes, rest = server byte stream | Same frames and errors for every split; never more than one frame of the advertised size buffered; connection errors are final; what decodes is written again as the same octets apart from padding, priority fields, reserved bits and undefined flags (SETTINGS: the same values); the input as a field block written by us reads back whole |
+| `h2_conn` | `h2::conn::Connection` with the input as the server and the caller: server octets, opening, sending, reading, cancelling, the clock | Bytes 0-1 = piece sizes, rest = operations (described in `fuzz/targets/src/h2_conn.rs`) | A second account of the windows: no DATA beyond what was granted, no more credit given back than content received; never more streams than allowed; events of a stream in order; nothing but GOAWAY after a connection error; bounded tracking of closed streams; the same result however the server's octets are cut. H17 plays the corpus to `h2::client` too |
+| `hpack_decode` | `hpack::Decoder` over a sequence of blocks, with table and list limits and settings changes | Byte 0 = limits, then blocks: setting byte, 16-bit length, octets | Table never above its size; output below the header list limit; errors are final; **differential** against a second decoder in `fuzz/targets/src/hpack.rs` that takes both tables from the text of RFC 7541 and decodes Huffman bit by bit (independent in code, not in authorship) |
+| `hpack_roundtrip` | `hpack::Encoder` and `Decoder`, structure-aware | `Unstructured` drives fields, indexing, Huffman use and table size changes | `decode(encode(v)) == v` over many blocks; both tables equal; no sensitive name or marked value in the table |
 | `ssh_config` | `resolve_str` (with `Include` lines removed, so the target never reads files), token expansion, `host_matches` | Line 1 = host alias, rest = config | **Differential**: `wildcard_match` against a reference dynamic-programming glob matcher |
 | `known_hosts` | `KnownHosts::parse` (plain, hashed, negated, markers, key blobs through `fsfast_ssh::keys::PublicKey`), `check` with three fixed keys, `algorithms_for` | Line 1 = `host[:port]`, rest = file | |
 | `sftp_url` | `strip_protocol`, `get_kwargs_from_urls`, `parent` for `sftp://` and `ssh://` | URL | |
@@ -66,6 +70,7 @@ regressions, so a crasher found once is checked on every pull request.
 | `ssh_agent` | `agent::reply_len`, `Reply::parse`, `Identities`, `sign_request`, `signature_flags`; a `SIGN_RESPONSE` goes on into `Authenticator::request_publickey` | Byte 0 even: replies with their lengths, read as the driver reads them; odd: flags, key blob and data of a request | Lengths within 256 KiB; identities bounded by the limit and by the reply, re-encode to the reply's bytes, iterator complete; request frames parse back; flags other than 0, 2, 4 refused |
 | `ssh_verify` | `keys::verify::verify` | Algorithm (index or name), key blob, signature, data | A signature that verifies (the seeds are `ssh-keygen`'s and `openssl`'s) no longer does with one bit of it flipped, with other data, or under another algorithm name; error kinds as documented |
 | `text_codecs` | `fsfast-text`: `base64` (four codecs), `hex`, `percent` | Text to decode, and data to encode | What a base64 or hex decoder accepts is exactly what the encoder writes for the result; `decode(encode(x)) == x`; percent-decoded text is never longer; the encoders write only unreserved characters and triplets |
+| `no_proxy` | `fsfast_http_transport` (native proxy rules) | Line 1 = URL, line 2 = a proxy variable, rest = `NO_PROXY` | A usable proxy is bypassed exactly where a second implementation of the list says; no value makes a covered host use a proxy |
 | `http_date` | `fsfast_text::date` | Bytes 0-3 = current time, rest = date | Whatever parses lies in the years 1 to 9999, formats and parses again to the same second; an IMF-fixdate without a leap second formats to itself; the clock is asked for two-digit years only, and their date is at most 50 calendar years ahead of it and less than 50 behind |
 
 Differential oracles against Python references (smbprotocol for SMB
@@ -168,9 +173,11 @@ than aborting for anything under 256 MiB.
 
 * **Every pull request**: `cargo test --workspace` includes
   `fsfast-fuzz-targets`'s replay test (milliseconds per target).
-* **Nightly** (`.github/workflows/fuzz.yml`): seven groups (SMB; SFTP and
-  SSH configuration; object stores and HTTP; configuration and CLI;
-  DEFLATE; SSH keys and key exchange; the SSH protocol state machines) run
+* **Nightly** (`.github/workflows/fuzz.yml`): ten groups (SMB; SFTP and
+  SSH configuration; object stores and HTTP; the HTTP/1.1 parser; the
+  HTTP/2 and HPACK codecs and the HTTP/2 connection; HTTP field values;
+  configuration and CLI; DEFLATE; SSH keys and key exchange; the SSH
+  protocol state machines) run
   in parallel, `fuzz/run.sh -t 180 -p 2` each, 15 to 20 minutes of fuzzing
   per group after the build. A new target goes into a group in the
   workflow's matrix, or the nightly job does not run it. The grown corpus

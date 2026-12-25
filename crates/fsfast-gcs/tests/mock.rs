@@ -1747,17 +1747,14 @@ async fn live_hints_equal_the_copied_values() {
     }
 }
 
-/// Arrival times of requests at a mock whose replies all take `delay`;
-/// `reads` small objects are fetched at once through a fresh instance.
-/// Returns how many requests reached the server before the first reply
-/// could have come back, i.e. what the client let into flight at once.
-async fn first_wave(extra: &[(&str, Value)], reads: usize) -> usize {
-    let delay = std::time::Duration::from_millis(400);
-    let arrivals: Arc<Mutex<Vec<std::time::Instant>>> = Arc::default();
-    let a2 = arrivals.clone();
+/// How many requests the client lets into flight at once: a fresh instance
+/// fetches `reads` small blobs from a mock that holds every reply back, and the
+/// requests that arrive are counted. Waits (generously: a loaded machine may
+/// stall) for `expected` of them, then a moment for any beyond.
+async fn first_wave(extra: &[(&str, Value)], reads: usize, expected: usize) -> usize {
+    let held = std::time::Duration::from_secs(600);
     let body = b"0123456789abcdef".to_vec();
     let mock = Mock::start(move |_s| {
-        a2.lock().push(std::time::Instant::now());
         Reply::new(206)
             .header("content-range", "bytes 0-15/16")
             .header(
@@ -1766,7 +1763,7 @@ async fn first_wave(extra: &[(&str, Value)], reads: usize) -> usize {
             )
             .header("x-goog-generation", "1")
             .body(body.clone())
-            .delay(delay)
+            .delay(held)
     })
     .await;
     let mut pairs = vec![("token", Value::from("anon"))];
@@ -1778,14 +1775,19 @@ async fn first_wave(extra: &[(&str, Value)], reads: usize) -> usize {
             async move { fs.cat_file(&format!("bkt/f{i}"), ByteRange::Full).await }
         })
         .collect();
-    for r in futures::future::join_all(futs).await {
-        assert_eq!(r.unwrap().len(), 16);
+    let mut reading = std::pin::pin!(futures::future::join_all(futs));
+    let counted = async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while mock.seen().len() < expected && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        mock.seen().len()
+    };
+    tokio::select! {
+        _ = &mut reading => panic!("a read ended without a reply"),
+        n = counted => n,
     }
-    let a = arrivals.lock();
-    let t0 = *a.iter().min().unwrap();
-    a.iter()
-        .filter(|t| t.duration_since(t0) < delay / 2)
-        .count()
 }
 
 /// W4r (many small `cat` calls on a fresh instance): the per-host limit
@@ -1795,9 +1797,9 @@ async fn first_wave(extra: &[(&str, Value)], reads: usize) -> usize {
 /// `limit_per_host` stays a ceiling for the first wave too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fresh_instance_starts_with_64_requests_per_host() {
-    assert_eq!(first_wave(&[], 64).await, 64);
+    assert_eq!(first_wave(&[], 64, 64).await, 64);
     assert_eq!(
-        first_wave(&[("limit_per_host", Value::Int(8))], 32).await,
+        first_wave(&[("limit_per_host", Value::Int(8))], 32, 8).await,
         8
     );
 }

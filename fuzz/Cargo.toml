@@ -140,6 +140,34 @@ doc = false
 bench = false
 
 [[bin]]
+name = "h2_frames"
+path = "fuzz_targets/h2_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h2_conn"
+path = "fuzz_targets/h2_conn.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hpack_decode"
+path = "fuzz_targets/hpack_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hpack_roundtrip"
+path = "fuzz_targets/hpack_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ssh_config"
 path = "fuzz_targets/ssh_config.rs"
 test = false
@@ -317,6 +345,13 @@ bench = false
 [[bin]]
 name = "http_date"
 path = "fuzz_targets/http_date.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "no_proxy"
+path = "fuzz_targets/no_proxy.rs"
 test = false
 doc = false
 bench = false
