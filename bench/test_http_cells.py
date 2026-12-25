@@ -1016,6 +1016,36 @@ def test_competitor_batch_size(impl: str, libs: tuple[list, Flight]) -> None:
     assert flight.peak == 7
 
 
+# spec: none; OpenDAL keeps its connections for the whole process, so only a
+# new process starts cold.
+def test_every_cold_start_of_opendal_has_its_own_process(
+    libs: tuple[list, Flight], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, flight = libs
+    ran: list[list[str]] = []
+
+    def child(cmd: list[str], **k: Any) -> Any:
+        ran.append(cmd)
+        if "--cold-once" not in cmd:
+            return types.SimpleNamespace(stdout="")
+        value = {str(i): TINY.many_size for i in range(TINY.cold_count)}
+        doc = {"seconds": 0.25, "cpu": 0.125, "value": value}
+        return types.SimpleNamespace(stdout=f"noise\n{json.dumps(doc)}\n")
+
+    monkeypatch.setattr(pyworker.subprocess, "run", child)
+    w = pyworker.Worker("s3", "opendal", "b/r", TINY, None)
+    w.c1()
+    [r] = w.results
+    assert not r.get("error"), r
+    # The child's own time, without the start of its interpreter.
+    assert r["times_s"] == [0.25] * TINY.repeat
+    assert r["cpu_s"]["median"] == 0.125
+    cold = [c for c in ran if "--cold-once" in c]
+    assert len(cold) == TINY.warmup + TINY.repeat
+    assert r["method"].startswith("a new process, a new operator")
+    assert flight.peak == 0, "nothing may be read in this process"
+
+
 # spec: none; peak memory must be that of the client being measured.
 @pytest.mark.parametrize("impl", ["obstore", "opendal"])
 def test_competitor_leaves_the_reference_to_another_process(

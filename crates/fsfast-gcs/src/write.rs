@@ -863,9 +863,16 @@ impl GCSFileSystem {
             use tokio::io::AsyncReadExt;
             let mut f = tokio::fs::File::open(local).await?;
             let chunk = w.chunk;
+            // The first byte of a chunk, read ahead to learn whether the
+            // chunk before it was the file's last.
+            let mut ahead = None;
             loop {
                 let mut buf = vec![0u8; chunk];
                 let mut filled = 0;
+                if let (Some(first), Some(slot)) = (ahead.take(), buf.first_mut()) {
+                    *slot = first;
+                    filled = 1;
+                }
                 while filled < chunk {
                     let n = f.read(&mut buf[filled..]).await?;
                     if n == 0 {
@@ -877,10 +884,20 @@ impl GCSFileSystem {
                     break;
                 }
                 buf.truncate(filled);
-                w.write(Bytes::from(buf)).await?;
                 if filled < chunk {
+                    w.write(Bytes::from(buf)).await?;
                     break;
                 }
+                let mut next = [0u8; 1];
+                if f.read(&mut next).await? == 0 {
+                    // A file that is a whole number of chunks: sent with the
+                    // total, its last chunk also finalizes, where an
+                    // unsized one would need one more request to do it.
+                    w.write_last(Bytes::from(buf)).await?;
+                    break;
+                }
+                ahead = next.first().copied();
+                w.write(Bytes::from(buf)).await?;
             }
             w.close().await
         }
@@ -1008,9 +1025,32 @@ impl GcsWriteHandle {
         Ok(())
     }
 
+    /// Buffer a full chunk that is known to end the object, instead of
+    /// dispatching it: `close` sends it with the object's size. Every byte
+    /// written before must have been dispatched.
+    async fn write_last(&mut self, data: Bytes) -> Result<()> {
+        self.check_open()?;
+        debug_assert_eq!(self.pending_len, 0);
+        if let Err(e) = self.ensure_session().await {
+            self.state = State::Failed;
+            return Err(e);
+        }
+        self.hasher.update(&data);
+        self.written += data.len() as u64;
+        self.pending_len += data.len();
+        self.pending.push_back(data);
+        Ok(())
+    }
+
     async fn finish(&mut self) -> Result<()> {
         self.wait_inflight().await?;
         let n = self.pending_len;
+        // A chunk held back by `write_last` counts against the memory budget
+        // while it uploads, as a dispatched one does.
+        let _guard = match n >= self.chunk {
+            true => Some(self.fs.inner.budget.acquire(n).await),
+            false => None,
+        };
         let rest = take_front(&mut self.pending, &mut self.pending_len, n);
         let obj = match self.session.clone() {
             None => {

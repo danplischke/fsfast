@@ -12,11 +12,6 @@
 # through proxies, and follows redirects: what is left records something of
 # reqwest that the plan or a specification changes, and says which.
 
-# Plan J1, decision O3: the first request of a cold burst connects and the
-# others wait for the protocol, so one HTTP/2 connection (and one tunnel) is
-# opened, not one per request. Twins in src/wire/native/tests_h2.rs.
-fsfast-http-transport baseline connections::a_cold_burst_over_tls_opens_a_connection_per_request_of_the_first_window
-fsfast-http-transport baseline tunnel::a_cold_burst_opens_one_tunnel_per_request_of_the_first_window
 # A request that waits for a stream slot sends nothing; today's client opens
 # its stream and resets it. Twin in tests_h2.rs.
 fsfast-http-transport baseline connections::a_wait_for_a_stream_slot_ends_with_the_read_timeout

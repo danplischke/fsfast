@@ -701,6 +701,75 @@ async fn resumable_upload_resends_what_was_not_persisted() {
     }
 }
 
+/// `put_file` knows where its file ends, so the last chunk carries the
+/// object's size and finalizes the upload, also when the size is a multiple
+/// of the chunk (gcsfs `_put_file` sends the size with every chunk): no
+/// request without data follows it.
+// spec: none
+// gcsfs `_put_file` behaviour; GCS's resumable uploads finalize on the
+// request whose Content-Range carries the total size.
+#[tokio::test]
+async fn put_file_of_whole_chunks_finalizes_with_its_last_chunk() {
+    const CHUNK: usize = 256 << 10;
+    for chunks in [1usize, 2, 3] {
+        let data = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let st = data.clone();
+        let base = Arc::new(Mutex::new(String::new()));
+        let b2 = base.clone();
+        let mock = Mock::start(move |s| {
+            if s.method == "POST" {
+                return Reply::new(200)
+                    .header("location", &format!("{}/session?upload_id=1", b2.lock()));
+            }
+            let mut d = st.lock();
+            d.extend_from_slice(&s.body);
+            let total = s.header("content-range").and_then(|c| c.split_once('/'));
+            if total.and_then(|(_, t)| t.parse::<usize>().ok()) == Some(d.len()) {
+                let crc = crc32c_b64(crc32c::crc32c(&d));
+                return Reply::json(
+                    200,
+                    json!({"name": "big.bin", "size": d.len().to_string(), "crc32c": crc}),
+                );
+            }
+            Reply::new(308).header("range", &format!("bytes=0-{}", d.len() - 1))
+        })
+        .await;
+        *base.lock() = mock.url();
+        let fs = fs_with(
+            &mock.url(),
+            &[
+                ("token", Value::from("anon")),
+                ("simple_upload_threshold", Value::Int(0)),
+                ("consistency", Value::from("crc32c")),
+            ],
+            no_gce(),
+        );
+        let payload: Vec<u8> = (0..chunks * CHUNK).map(|i| (i % 251) as u8).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("big.bin");
+        std::fs::write(&local, &payload).unwrap();
+        let opts = WriteOptions {
+            block_size: Some(CHUNK),
+            ..WriteOptions::default()
+        };
+        fs.put_file(&local, "bkt/big.bin", &opts).await.unwrap();
+
+        assert_eq!(*data.lock(), payload);
+        let seen = mock.seen();
+        assert_eq!(
+            seen.len(),
+            1 + chunks,
+            "one session start and one request per chunk"
+        );
+        let size = payload.len();
+        let last = format!("bytes {}-{}/{size}", size - CHUNK, size - 1);
+        assert_eq!(seen.last().unwrap().header("content-range"), Some(&*last));
+        if chunks == 2 {
+            ledger::gate("gcs.put_file.two_whole_chunks.requests", seen.len() as u64);
+        }
+    }
+}
+
 /// A strict resumable-upload session: data must start exactly at the
 /// persisted offset (no overlap, no gap), and a transient failure may
 /// still have persisted part of the chunk, as GCS documents. The client

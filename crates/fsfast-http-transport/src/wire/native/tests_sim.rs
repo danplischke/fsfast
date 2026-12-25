@@ -114,7 +114,7 @@ pub(super) fn over(cfg: HttpConfig, world: &Arc<World>) -> HttpClient {
 
 /// Poll `future` at most `polls` times, a millisecond apart, then drop it.
 /// Whether it finished.
-async fn poll_times<F: Future>(future: F, polls: usize) -> Option<F::Output> {
+pub(super) async fn poll_times<F: Future>(future: F, polls: usize) -> Option<F::Output> {
     let mut future = std::pin::pin!(future);
     for _ in 0..polls {
         if let Poll::Ready(out) = futures::poll!(future.as_mut()) {

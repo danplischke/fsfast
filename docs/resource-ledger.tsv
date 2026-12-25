@@ -47,6 +47,7 @@ http.resend.unstarted.requests	1	requests	one POST that meets a kept connection 
 http1.upload.8mib.body_copies	0	copies	whether any octet of an 8 MiB Bytes body was written from a buffer other than the caller's (fsfast-http-transport src/wire/native/tests_h1.rs)
 http1.read_range.8mib.wire_bytes_per_1000	1000	bytes per 1000 delivered	octets read from the socket for an 8 MiB response over HTTP/1.1 (fsfast-http-transport src/wire/native/tests_h1.rs)
 http2.concurrent_100.connects	1	connections	100 concurrent GETs on a cold HTTP/2 pool, server allows 100 streams (fsfast-http-transport src/wire/native/tests_h2.rs)
+http2.tls.cold_burst_64.connects	64	connections	64 concurrent GETs on a cold pool over TLS to a server that selects h2, handshakes of equal length, limiter pinned at 64: connections dialed, of which one is kept (fsfast-http-transport src/wire/native/tests_h2.rs)
 http2.concurrent_100.limit_10.connects	1	connections	the same with MAX_CONCURRENT_STREAMS 10 and one connection per origin
 http2.download.64mib.window_updates	8	frames	WINDOW_UPDATE frames sent for one 64 MiB response read without pause, 16 MiB stream and 64 MiB connection window, counted by the scripted server (fsfast-http-transport src/wire/native/tests_h2.rs)
 http2.request.small.allocs	26	allocations	one GET of 2 octets on an established HTTP/2 connection by the native client, request built and body collected, current-thread runtime, lowest of 15, debug and release (fsfast-http-transport tests/ledger_http2.rs)
@@ -56,3 +57,4 @@ text.json.gcs_list_page.allocs	3013	allocations	parsing a listing page of 1,000 
 core.log.disabled.allocs	0	allocations	1,000 disabled events whose fields and message would allocate if evaluated; 0 with tracing 0.1.44 as well (fsfast-core tests/log_ledger.rs)
 core.buffered.16.allocs	7	allocations	16 ready futures through buffered(16): 2 blocks of 8 futures and their table, the shared queue, the slots, the queue of futures to poll, one waker for all; the futures crate 0.3.34 took 18 (fsfast-core tests/stream_ledger.rs)
 core.buffered.960x16.waiting.allocs	24	allocations	960 futures that each wait once through buffered(16), plus 1 for block_on: as above with a waker for each of the 16 places and the queue of woken futures; the same for any number of futures, where the futures crate 0.3.34 took one each, 963 (fsfast-core tests/stream_ledger.rs)
+gcs.put_file.two_whole_chunks.requests	3	requests	put_file of a file of exactly two upload chunks: the session start and one request per chunk (fsfast-gcs tests/mock.rs)

@@ -1417,3 +1417,79 @@ async fn live_hints_equal_the_copied_values() {
         }
     }
 }
+
+/// A server that answers no request before `want` have arrived (or nothing
+/// more comes): the number in flight at once, whatever the machine's speed.
+async fn first_burst(fs: &HttpFileSystem, reads: usize, want: usize) -> usize {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen, _) = tokio::sync::watch::channel(0usize);
+    let (go, _) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn({
+        let (seen, go) = (seen.clone(), go.clone());
+        async move {
+            loop {
+                let (mut io, _) = listener.accept().await.unwrap();
+                let (seen, mut go) = (seen.clone(), go.subscribe());
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if io.read_buf(&mut head).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    seen.send_modify(|n| *n += 1);
+                    let _ = go.wait_for(|go| *go).await;
+                    let _ = io
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+                        )
+                        .await;
+                });
+            }
+        }
+    });
+    let burst = futures::future::join_all((0..reads).map(|i| {
+        let (fs, url) = (fs.clone(), format!("http://{addr}/{i}"));
+        async move { fs.cat_file(&url, ByteRange::Full).await }
+    }));
+    let count = async {
+        let mut n = seen.subscribe();
+        // Reached at once when it is right; the limit is for a failure.
+        let _ = tokio::time::timeout(Duration::from_secs(10), n.wait_for(|n| *n >= want)).await;
+        // Time for one too many to show up.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let n = *seen.borrow();
+        go.send_replace(true);
+        n
+    };
+    let (n, answers) = tokio::join!(count, burst);
+    for a in answers {
+        assert_eq!(&a.unwrap()[..], b"x");
+    }
+    server.abort();
+    n
+}
+
+// spec: none
+// fsspec's client, aiohttp, sends up to 100 requests at once from the start;
+// a ramp from fewer costs a new filesystem round trips.
+#[tokio::test]
+async fn a_new_filesystem_sends_64_requests_at_once() {
+    assert_eq!(
+        first_burst(&HttpFileSystem::new().unwrap(), 80, 64).await,
+        64
+    );
+}
+
+// spec: none
+// An explicit limit is a ceiling from the start, and a higher one does not
+// raise the first burst.
+#[tokio::test]
+async fn limit_per_host_bounds_the_first_burst() {
+    for (limit, want) in [(8, 8), (200, 64)] {
+        let fs = fs_with(&[("limit_per_host", Value::Int(limit))]);
+        assert_eq!(first_burst(&fs, 80, want).await, want, "limit {limit}");
+    }
+}

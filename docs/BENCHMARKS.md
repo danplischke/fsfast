@@ -1139,6 +1139,54 @@ those needs `unsafe`, which this crate forbids. **Slower than zlib-rs** by
 times at levels 6 and 9. What would close each gap is in `docs/PLAN.md`
 (status note of 2026-12-22).
 
+## GCS cold start and stream upload (2026-12-25)
+
+Why the HTTP client's C1 and C4 cells on `gcs-h1` / `gcs-h2` (GitHub
+runner) trail gcsfs and OpenDAL. Measured here on a shared 4-core VM
+(release build without LTO, wall clock noisy), fake-gcs-server behind the
+`front` nginx (OpenSSL 3.5), with a local forwarder that delays every byte
+by 40 ms each way (dialling is free), median of 6 runs, default `reqwest`
+client. A new filesystem object, then `cat`:
+
+| 1 KiB objects | HTTP | fsfast | fsfast, front offering only X25519 | gcsfs |
+|---|---|---|---|---|
+| 1 read | 2 | 248 ms (3.1 RTT) | 166 ms (2.1) | 169 ms (2.1) |
+| 64 reads | 1.1 | 283 ms (3.5) | 196 ms (2.5) | 258-264 ms (3.2) |
+| 64 reads | 2 | 358 ms (4.5) | 266 ms (3.3) | (HTTP/1.1 only) |
+
+* **Requests are not the cause**: one media GET per object, nothing else.
+* **One round trip per new connection is a TLS HelloRetryRequest.** The
+  client offers an X25519 key share only; a server that prefers
+  X25519MLKEM768 (OpenSSL 3.5 by default) asks for a second ClientHello.
+  The cure is in `fsfast-http-transport` (rustls `prefer-post-quantum`), not
+  in this backend. Whether Google's front end does the same was not checked.
+* **HTTP/2 with `reqwest` takes one more**: 64 reads of 1 KiB are 65,536
+  bytes of DATA on one connection whose window starts at 65,535
+  (`http2_adaptive_window`). With 64 reads of 16 KiB it is 9.4 RTT; the
+  native client needs 3.2.
+
+**Stream upload (C4, 256 MiB `put_file`)** is not like for like against this
+emulator: fsfast and gcsfs send a session start and six 50 MiB chunks, each
+waiting for the previous one's answer, while OpenDAL sends the object in
+one request (the method column says so). fake-gcs-server also takes longer
+over every further chunk of a session, apparently redoing work on all it
+holds. Directly on loopback, without a client library, 3 runs:
+
+| 256 MiB | total | waiting for answers, sum |
+|---|---|---|
+| one request | 0.8-1.2 s | 0.2-0.3 s |
+| resumable, 50 MiB chunks | 4.1-4.3 s | 3.9-4.2 s (0.1 s for the first chunk, 2 s for the last) |
+| resumable, 16 MiB chunks | 6.1-6.5 s | 5.9-6.4 s |
+| resumable, 8 MiB chunks | 9.6-10.4 s | 9.5-10.3 s |
+
+fsfast's `put_file` took 3.5-4.2 s on the same loopback. The difference of
+about 3 s between the first two rows is close to what separates it from
+OpenDAL in the runner's 20 ms, 1 Gbit/s cell (about 6 s against 3 s), an
+inference across two machines. So the C4 cell says little about real
+GCS, and it must not be used to choose a chunk size. There, the chunks cost
+at least the five extra round trips (0.4 s at 80 ms); what a chunk's commit
+costs on the real service was not measured.
+
 ## Method
 
 `bench/run.py` (see [bench/README.md](../bench/README.md)) runs each

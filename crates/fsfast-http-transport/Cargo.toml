@@ -34,7 +34,11 @@ url = "2"
 tokio-util = { version = "0.7", default-features = false, features = ["io"] }
 # TLS of our own connector (and to recognise TLS failures in error chains).
 # The versions reqwest uses, so no second copy is built.
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# prefer-post-quantum: the first ClientHello carries an X25519MLKEM768 share
+# beside the X25519 one. Servers on OpenSSL 3.5 and later prefer it, and
+# without the share they ask for it at the cost of a round trip. The default
+# of later 0.23 releases, where the feature does nothing.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 rustls-platform-verifier = "0.7"
 # Socket options of a dialed connection; "all" for keepalive probes and

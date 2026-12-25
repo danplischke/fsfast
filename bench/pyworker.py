@@ -39,7 +39,7 @@ import time
 import traceback
 import urllib.request
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -73,6 +73,15 @@ HIERARCHICAL = {"local", "memory", "smb", "smb-enc", "sftp"}
 BUCKETS = {"s3", "gcs", "azure"}
 
 DESCRIPTIONS = {(w, n): d for w, n, d in WORKLOADS + CLIENT_CELLS}
+
+
+@dataclass
+class FromChild:
+    """An iteration that a child process ran and timed."""
+
+    seconds: float
+    cpu: float
+    value: Any
 
 
 class Unsupported(Exception):
@@ -479,6 +488,8 @@ class Worker:
                 c0, t0 = cpu_now(), time.perf_counter()
                 out = body(ctx)
                 t, c = time.perf_counter() - t0, cpu_now() - c0
+                if isinstance(out, FromChild):
+                    t, c, out = out.seconds, out.cpu, out.value
                 # C1's body has put a new object here.
                 if hasattr(self.fs, "reset_stats"):
                     stats = self.fs.stats()
@@ -922,27 +933,53 @@ class Worker:
         how = getattr(self.fs, "many_read_method", "cat(paths, batch_size)")
         return f"{how}, {limit} at a time"
 
+    def cold_in_child(self) -> FromChild:
+        """One C1 iteration of ``opendal`` in a process of its own."""
+        cmd = [sys.executable, __file__, "--target", self.full_target]
+        cmd += ["--impl", self.impl, "--root", self.root, "--cold-once"]
+        cmd += ["--params", json.dumps(self.p.to_json())]
+        r = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True)
+        return FromChild(**json.loads(r.stdout.splitlines()[-1]))
+
+    def cold_once(self) -> dict[str, Any]:
+        """What ``cold_in_child`` asks for; the parent wrote the objects."""
+        n = self.p.cold_count
+        paths = [self.path(f"cold/f{i:06d}") for i in range(n)]
+        c0, t0 = cpu_now(), time.perf_counter()
+        self.fs = self.new_fs()
+        out = self.fs.cat(paths, batch_size=n)
+        t, c = time.perf_counter() - t0, cpu_now() - c0
+        value = {p: len(v) for p, v in out.items()}
+        return {"seconds": t, "cpu": c, "value": value}
+
     def c1(self) -> None:
         n, sz = self.p.cold_count, self.p.many_size
         paths = self.objects("cold", n, sz)
+        # OpenDAL keeps one connection pool per process: from the second
+        # operator on, nothing would be cold.
+        in_child = self.impl == "opendal"
 
         def close(old: Any) -> None:
             if hasattr(old, "close"):
                 old.close()
 
-        def body(_: Any) -> dict[str, Any]:
+        def body(_: Any) -> Any:
+            if in_child:
+                return self.cold_in_child()
             self.fs = self.new_fs()
             return self.fs.cat(paths, batch_size=n)
 
         def verify(_ctx: Any, out: dict[str, Any]) -> None:
             expect(len(out), n, "objects")
-            expect(sum(len(v) for v in out.values()), n * sz, "bytes")
+            got = sum(v if in_child else len(v) for v in out.values())
+            expect(got, n * sz, "bytes")
 
         self.cell(
             "C1",
             "cold-start",
             body,
-            method=f"a new {self.object_name()}, then {self.many_read(n)}",
+            method=("a new process, " if in_child else "")
+            + f"a new {self.object_name()}, then {self.many_read(n)}",
             nbytes=n * sz,
             ops=n,
             # The context keeps the old object, so that it is not torn down
@@ -1204,6 +1241,11 @@ def main(argv: list[str] | None = None) -> int:
         help="write the objects of a cell below --root and leave them there",
     )
     ap.add_argument(
+        "--cold-once",
+        action="store_true",
+        help="one timed C1 iteration over the objects below --root",
+    )
+    ap.add_argument(
         "--bucket", choices=["make", "remove"], help="only do that with --root"
     )
     a = ap.parse_args(argv)
@@ -1236,6 +1278,13 @@ def main(argv: list[str] | None = None) -> int:
         child = Worker(a.target, a.impl, a.root, p, a.disk_root)
         try:
             child.setup(a.setup_only)
+        finally:
+            child.tmpdir.rmdir()
+        return 0
+    if a.cold_once:
+        child = Worker(a.target, a.impl, a.root, p, a.disk_root)
+        try:
+            print(json.dumps(child.cold_once()))
         finally:
             child.tmpdir.rmdir()
         return 0
