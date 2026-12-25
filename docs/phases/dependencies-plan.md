@@ -1283,11 +1283,10 @@ nonce or challenge.
   man-pages) 8 bytes come complete and uninterrupted, and the call waits only
   until the kernel's pool is initialised, early in the boot; the old seed
   never waited. `fill_secure` still reports the error.
-- *Fork:* unchanged. The thread that called `fork` goes on with its parent's
-  sequence in the child, if it had drawn before; new threads seed themselves.
-  So two children of one parent can draw the same jitter, and the same
-  temporary name in `fsfast-ftp`, from that thread. A reseed in
-  `after_fork_child` would end it. Open.
+- *Fork:* fixed after this step. The thread that called `fork` went on with
+  its parent's numbers, with `fastrand` too, so temporary names could be the
+  same in both. The child now forgets the state in the `pthread_atfork`
+  handler and seeds itself on its next draw.
 - `fsf`'s unique names now go through the entropy seam.
 
 Measured against `fastrand` 2.5.0: Xeon 2.10 GHz, 4 cores, load average 5 to
