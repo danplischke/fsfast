@@ -1,0 +1,25 @@
+# Where our connection and h2 0.4.20 end a script differently (plan, H17).
+# case<TAB>row or decision<TAB>what differs
+upper	RFC9113:8.1.1:6	an upper-case name is a stream error for us; h2 ends the connection
+unknown pseudo	RFC9113:8.1.1:6	stream error for us; h2 ends the connection
+status 20	RFC9113:8.1.1:6	stream error for us; h2 ends the connection
+status 0200	RFC9113:8.1.1:6	stream error for us; h2 ends the connection
+nul	RFC9113:8.1.1:6	stream error for us; h2 ends the connection
+cr	RFC9113:8.1.1:6	stream error for us; h2 ends the connection
+ctl	RFC9113:8.1.1:6	stream error for us; h2 ends the connection
+space name	RFC9113:8.1.1:6	stream error for us; h2 ends the connection
+paren name	RFC9113:8.1.1:6	stream error for us; h2 ends the connection
+colon name	RFC9113:8.1.1:6	stream error for us; h2 ends the connection
+empty name	RFC9113:8.1.1:6	stream error for us; h2 ends the connection
+data first	RFC9113:8.1.1:6	DATA before the response head is a stream error for us; h2 ends the connection
+no status	RFC9113:8.1.1:6	the same fate; we send RST_STREAM, h2 sends none once the server ended the stream
+cl on end	RFC9113:8.1.1:6	the same fate; we send RST_STREAM, h2 sends none
+1xx end	RFC9113:8.1.1:6	the same fate; we send RST_STREAM, h2 sends none
+zero window stream	RFC9113:6.9:12	an increment of 0 on a stream is a stream error (RFC 9113, 6.9); h2 ends the connection
+window overflow stream	RFC9113:6.9.1:11	we reset the stream; h2 0.4.20 says nothing and the request hangs
+priority short	RFC9113:6.3:11	a PRIORITY of the wrong length is a stream error; h2 ends the connection
+goaway	RFC9113:6.8:17	h2 answers the response that the server sends above its own GOAWAY with RST_STREAM; we drop it
+bad hpack	RFC9113:4.3:14	a decoding error is COMPRESSION_ERROR; h2 sends PROTOCOL_ERROR
+first not settings	RFC9113:3.4:12	we refuse a server that does not begin with SETTINGS (plan H4); h2 takes it
+http1	RFC9113:3.4:13	no GOAWAY to a peer that does not speak HTTP/2; h2 sends FRAME_SIZE_ERROR
+seed-6dee7f7edebd744a	RFC9113:4.3:14	as "bad hpack"

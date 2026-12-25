@@ -164,6 +164,7 @@ fn g5_updates_come_first_and_at_most_twice() {
 }
 
 // plan: G5
+// spec: RFC9113:4.3.1:8
 // spec: RFC7541:6.3:4 RFC7541:6.3:5 RFC7541:4.2:5
 // RFC 7541, 6.3: no update above our setting; after we lower it the next
 // block begins with one. The new value counts from the acknowledgement on.

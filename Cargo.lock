@@ -1228,8 +1228,10 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "fsfast-testkit",
+ "h2",
  "http",
  "httparse",
+ "tokio",
 ]
 
 [[package]]

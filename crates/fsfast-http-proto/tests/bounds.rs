@@ -283,3 +283,6 @@ fn d1_memory_stays_within_the_limits() {
 
 #[path = "bounds/hpack.rs"]
 mod hpack;
+
+#[path = "bounds/h2.rs"]
+mod h2;

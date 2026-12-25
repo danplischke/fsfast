@@ -122,6 +122,7 @@ replay_tests!(
     h1_response,
     h1_body,
     h2_frames,
+    h2_conn,
     hpack_decode,
     hpack_roundtrip,
     ssh_config,
