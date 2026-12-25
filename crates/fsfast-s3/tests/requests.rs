@@ -173,7 +173,7 @@ fn xml_tag_values(body: &str, tag: &str) -> Vec<String> {
 
 fn etag_of(data: &[u8]) -> String {
     use md5::{Digest, Md5};
-    format!("\"{}\"", hex::encode(Md5::digest(data)))
+    format!("\"{}\"", fsfast_text::hex::encode(Md5::digest(data)))
 }
 
 fn handle(store: &Mutex<Store>, s: &Seen) -> (u16, Vec<(String, String)>, Vec<u8>) {
@@ -388,7 +388,11 @@ fn handle(store: &Mutex<Store>, s: &Seen) -> (u16, Vec<(String, String)>, Vec<u8
                 data.extend_from_slice(part);
                 md5s.extend_from_slice(&Md5::digest(part));
             }
-            let etag = format!("\"{}-{}\"", hex::encode(Md5::digest(&md5s)), numbers.len());
+            let etag = format!(
+                "\"{}-{}\"",
+                fsfast_text::hex::encode(Md5::digest(&md5s)),
+                numbers.len()
+            );
             st.multipart_etags
                 .insert(key.clone(), (etag.clone(), etag_of(&data)));
             st.objects.insert(key, (data, HeaderMap::new()));
@@ -1386,9 +1390,8 @@ async fn multipart_copies_are_pinned_to_the_source_etag() {
 /// = "when_required"` turns it off, as in botocore.
 #[tokio::test]
 async fn object_data_carries_content_md5() {
-    use base64::Engine as _;
     use md5::{Digest, Md5};
-    let md5 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(Md5::digest(d));
+    let md5 = |d: &[u8]| fsfast_text::base64::STANDARD.encode(Md5::digest(d));
     let f = fake().await;
     let fs = s3(&f, &[("part_size", Value::Int(5 << 20))]);
     let w = WriteOptions::default();

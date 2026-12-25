@@ -268,9 +268,9 @@ core's traits, so tier 2 migrates them in the same steps.
 
 | Step | Dependency | Replacement | Risk |
 |---|---|---|---|
-| 1.1 | `hex`, `base64` | `fsfast-text`, RFC 4648 | Low |
-| 1.2 | `httpdate` | `fsfast-text`, RFC 9110 5.6.7 (all three date forms) | Low |
-| 1.3 | `percent-encoding` | `fsfast-text`, RFC 3986 2; S3 already has its own, which moves here | Low; signing depends on exact output |
+| 1.1 | `hex`, `base64` | **Done 2026-12-22 (section 21).** `fsfast-text`, RFC 4648 | Low |
+| 1.2 | `httpdate` | **Done 2026-12-22 (section 21).** `fsfast-text`, RFC 9110 5.6.7 (all three date forms) | Low |
+| 1.3 | `percent-encoding` | **Done 2026-12-22 (section 21).** `fsfast-text`, RFC 3986 2; S3 already has its own, which moves here | Low; signing depends on exact output |
 | 1.4 | `bitflags` | plain constants with hand-written impls | Low |
 | 1.5 | `fastrand` | a small seeded generator in `fsfast-core/src/entropy.rs`, seeded from `getrandom` | Low: its uses are retry jitter, tuning seeds and test names; secrets use `fill_secure` (checked by the review) |
 | 1.6 | `tokio-util` | one call (`ReaderStream`); a file-chunk stream of our own | Leaves with reqwest (step 3.5): its stream feeds `reqwest::Body` |
@@ -1170,3 +1170,46 @@ wrong implementation and failed there:
   not ours to test).
 - The live OpenSSH tests skip loudly and fail on Linux CI when `sshd` is
   missing; they take the user name from the system.
+
+## 21. Steps 1.1 to 1.3 done: `fsfast-text` (2026-12-22)
+
+`hex`, `base64`, `httpdate` and `percent-encoding` are no longer direct
+dependencies of any crate but `fsfast-text`, which keeps them as
+dev-dependencies for its differential tests (D4). `hex` and `httpdate` are
+gone from the wheel's dependency graph. In the lockfile all four stay:
+`base64` through `reqwest` and `hyper-util`, `percent-encoding` through
+`reqwest`, `hyper-util` and `url` (all in the wheel), `hex` through
+`shuttle` and `ssh-key`, `httpdate` through `hyper` and `tower-http`.
+
+Behaviour that differs from the old crates, all in HTTP dates and all
+planned in the rows of RFC 9110, 5.6.7:
+
+- Second 60 (a leap second) is read as the following instant; it was
+  refused.
+- Years before 1970 are read and written; reading refused them and writing
+  panicked. Writing a year after 9999 also panicked: an S3 parameter with
+  such a date is now an error.
+- Reading gives years 1 to 9999 only, as httpdate did at the upper end:
+  year 0 and the leap second that ends 9999 are refused, because the times
+  go to Python.
+- A two-digit year (the obsolete RFC 850 form) follows the 50-year rule of
+  the RFC instead of a fixed pivot at 70. In 2026 that changes the years 70
+  to 76. `Thursday, 01-Jan-70`, which a server might send for a file
+  without a time, is now 2070, whose first day is a Wednesday, so the date
+  is refused.
+- An RFC 850 date needs a space between date and time; httpdate 1.0.3 took
+  any character.
+
+The text of a base64 error in a `known_hosts` warning is another one, and
+no longer quotes the character. Encoded output is the same octet for octet
+(differential tests over all short inputs and random ones; the S3 and GCS
+signing vectors are unedited).
+
+Kept apart: the constant-time decoder of `fsfast-ssh` for key files, which
+wipes its output, and Azure's own `quote`/`unquote`, which never used the
+crate.
+
+Measured against the old crates: `docs/BENCHMARKS.md`, "Text codecs". Base64
+of 16 and 32 bytes is slower, by 6 to 23 ns a call, and decoding 1 MiB
+takes 1.9 times as long as the `base64` crate's SIMD engine, which we did
+not use and never pass inputs of that size.

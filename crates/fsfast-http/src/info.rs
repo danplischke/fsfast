@@ -283,9 +283,9 @@ pub fn build_info(name: &str, probe: &Probe) -> FileInfo {
         name: name.to_owned(),
         size: probe.size.unwrap_or(0),
         file_type: FileType::File,
-        modified: probe
-            .field("Last-Modified")
-            .and_then(|v| httpdate::parse_http_date(v).ok()),
+        modified: probe.field("Last-Modified").and_then(|v| {
+            fsfast_text::date::parse_http_date(v.trim(), fsfast_core::clock::wall_now)
+        }),
         created: None,
         version: probe.etag().map(str::to_owned),
         extra: Default::default(),
@@ -514,6 +514,25 @@ mod tests {
         assert!(!is_strong_etag("abc"));
         assert!(!is_strong_etag("\""));
         assert!(!is_strong_etag("\"a\"b\""));
+    }
+
+    // spec: RFC9110:8.8.2:1
+    // RFC 9110, 8.8.2: Last-Modified is an HTTP-date, of any of the three
+    // forms. A value that is none leaves the time unknown.
+    #[test]
+    fn last_modified_in_every_date_form() {
+        let modified = |v: &str| {
+            let probe = Probe {
+                fields: vec![("Last-Modified", v.into())],
+                ..Probe::default()
+            };
+            build_info("http://h/x", &probe).modified
+        };
+        let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(784_111_777);
+        assert_eq!(modified("Sun, 06 Nov 1994 08:49:37 GMT"), Some(t));
+        assert_eq!(modified("Sunday, 06-Nov-94 08:49:37 GMT"), Some(t));
+        assert_eq!(modified("Sun Nov  6 08:49:37 1994"), Some(t));
+        assert_eq!(modified("yesterday"), None);
     }
 
     #[test]

@@ -21,7 +21,6 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use base64::Engine as _;
 use fsfast_core::{Error, Result};
 use fsfast_http_transport::Url;
 use fsfast_http_transport::header::HeaderMap;
@@ -52,9 +51,9 @@ impl fmt::Debug for SharedKey {
 /// padded and unpadded keys).
 pub(crate) fn decode_b64(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
-    let e = base64::engine::general_purpose::STANDARD;
+    let e = fsfast_text::base64::STANDARD;
     e.decode(s).ok().or_else(|| {
-        base64::engine::general_purpose::STANDARD_NO_PAD
+        fsfast_text::base64::STANDARD_NO_PAD
             .decode(s.trim_end_matches('='))
             .ok()
     })
@@ -87,7 +86,7 @@ impl SharedKey {
         let mut mac = <hmac::Hmac<Sha256> as KeyInit>::new_from_slice(&self.key)
             .expect("HMAC accepts keys of any length");
         mac.update(data.as_bytes());
-        base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+        fsfast_text::base64::STANDARD.encode(mac.finalize().into_bytes())
     }
 
     /// The Shared Key string-to-sign for a request.

@@ -177,6 +177,7 @@ crates/
   fsfast-smb/             SMB client: transport, session, tree, credits, crypto, DFS, handles
   fsfast-ssh/             SSH client: transport, key exchange, authentication, channels, key files, agent
   fsfast-deflate/         deflate, zlib and gzip (SSH compression today)
+  fsfast-text/            base64, hex, HTTP dates, percent-encoding
   fsfast-sftp/            SFTP v3 codec + client on fsfast-ssh
   fsfast-ftp/  fsfast-archive/ (zip, tar)  fsfast-reference/  fsfast-hdfs/ (wraps hdfs-native)
   fsfast-testkit/         backend conformance suite, fault injection, golden FileInfo schemas
@@ -1807,3 +1808,16 @@ What would close each gap:
 - **Loading an unencrypted RSA or ECDSA key, behind `ssh-key`.** aws-lc-rs
   validates at load. Deferring the parse to the first signature would
   close it and move a bad-key error from load to first use; not done.
+
+## Status note (2026-12-23): where the text codecs are slower
+
+Measured in `docs/BENCHMARKS.md`, "Text codecs". What would close each gap:
+
+- **base64 decode of large inputs, 1.9 times the time of the `base64`
+  crate's SIMD engine (1 MiB, Apple M1 Max, a busy machine).** A NEON and
+  AVX2 decoder would close it, which needs an `unsafe` module like the
+  checksums of D14. No work planned: what we decode is digests, keys, tokens
+  and `known_hosts` fields, none near the size where it would show.
+- **base64 of a 16 or 32 byte digest, 6 to 23 ns behind the crate's table
+  lookups.** We compute the characters without a table because keys pass
+  through the same code. Not planned.

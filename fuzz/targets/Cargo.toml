@@ -21,6 +21,7 @@ fsfast-azure.workspace = true
 fsfast-gcs.workspace = true
 fsfast-http.workspace = true
 fsfast-http-transport.workspace = true
+fsfast-text.workspace = true
 fsfast-http-proto.workspace = true
 fsfast-cli = { path = "../../crates/fsfast-cli" }
 fsfast-deflate = { path = "../../crates/fsfast-deflate" }
@@ -37,6 +38,8 @@ serde_json = "1"
 flate2 = "1"
 # The oracle of the HTTP value types: the crate they replace.
 http = "1"
+# The oracle of the HTTP/1.1 response head: the parser inside today's client.
+httparse = "1"
 
 # Not on the workspace lints yet (root Cargo.toml, [workspace.lints]): moving a
 # crate over is a change of its own that fixes what they report.

@@ -14,7 +14,6 @@
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
-use base64::Engine as _;
 use fsfast_core::{Error, FileInfo, FileType, Result, Value};
 use fsfast_http_transport::header::HeaderMap;
 
@@ -190,8 +189,7 @@ impl BlobProps {
                 content_type: s("content-type"),
                 content_encoding: s("content-encoding"),
                 content_language: s("content-language"),
-                content_md5: md5
-                    .and_then(|m| base64::engine::general_purpose::STANDARD.decode(m).ok()),
+                content_md5: md5.and_then(|m| fsfast_text::base64::STANDARD.decode(m).ok()),
                 content_disposition: s("content-disposition"),
                 cache_control: s("cache-control"),
             },
@@ -244,7 +242,7 @@ impl BlobProps {
                 content_encoding: p("Content-Encoding"),
                 content_language: p("Content-Language"),
                 content_md5: p("Content-MD5")
-                    .and_then(|m| base64::engine::general_purpose::STANDARD.decode(m).ok()),
+                    .and_then(|m| fsfast_text::base64::STANDARD.decode(m).ok()),
                 content_disposition: p("Content-Disposition"),
                 cache_control: p("Cache-Control"),
             },
@@ -501,7 +499,7 @@ mod tests {
         assert_eq!(
             cs["content_md5"],
             Value::Bytes(
-                base64::engine::general_purpose::STANDARD
+                fsfast_text::base64::STANDARD
                     .decode("PkQQcXClIFgq3lIvpzwdFQ==")
                     .unwrap()
             )
@@ -536,6 +534,20 @@ mod tests {
         assert_eq!(i.extra["etag"], Value::Str("\"0x1CEEED997B2A9C0\"".into()));
         assert_eq!(i.extra["is_current_version"], Value::Bool(true));
         assert_eq!(i.version.as_deref(), Some("2026-01-01T00:00:00.0000000Z"));
+    }
+
+    // spec: none
+    // Ours: a listed date that Python's datetime cannot hold (years 1 to
+    // 9999) means no time, and the entry still lists.
+    #[test]
+    fn a_date_outside_python_years_is_no_time() {
+        let doc = br#"<Blob><Name>top</Name><Properties><Creation-Time>Sat, 01 Jan 0000 00:00:00 GMT</Creation-Time><Last-Modified>Fri, 31 Dec 9999 23:59:60 GMT</Last-Modified><Content-Length>1</Content-Length></Properties></Blob>"#;
+        let el = Element::parse(doc).unwrap();
+        let i = BlobProps::from_xml(&el).unwrap().to_info("c", false);
+        assert_eq!(i.name, "c/top");
+        assert_eq!(i.modified, None);
+        assert_eq!(i.extra["last_modified"], Value::Null);
+        assert_eq!(i.extra["creation_time"], Value::Null);
     }
 
     #[test]

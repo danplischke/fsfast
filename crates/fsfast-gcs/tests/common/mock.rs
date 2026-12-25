@@ -34,11 +34,7 @@ impl Seen {
     pub fn param(&self, name: &str) -> Option<String> {
         self.query.split('&').find_map(|kv| {
             let (k, v) = kv.split_once('=')?;
-            (k == name).then(|| {
-                percent_encoding::percent_decode_str(&v.replace('+', " "))
-                    .decode_utf8_lossy()
-                    .into_owned()
-            })
+            (k == name).then(|| fsfast_text::percent::decode_form_lossy(v).into_owned())
         })
     }
 }

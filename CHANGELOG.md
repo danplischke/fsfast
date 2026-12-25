@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- **HTTP: the variable `FSFAST_HTTP_CLIENT`** chooses the HTTP client while
+  fsfast's own is being built: `reqwest` (the default) is the only one that
+  works. `native` fails with "not built yet", and any other value is an
+  error when a client is created.
+
 ### Fixed
 
 - **HTTP: an upload of unknown length could lose its data and be reported
@@ -50,6 +57,13 @@
     ("Terrapin") is negotiated with a server without strict key exchange.
   - Memory: a reader that stops reading can have its queue plus one 64 MiB
     channel window buffered per connection.
+- **HTTP dates follow RFC 9110 more closely** (`Last-Modified`,
+  `Retry-After`, dates in S3 parameters): dates before 1970 and leap seconds
+  are read, a two-digit year is at most 50 years ahead (so an RFC 850 date
+  whose weekday does not fit the century this gives is refused), a date
+  outside the years 1 to 9999 is no date, and an S3 timestamp parameter that
+  is after the year 9999, or a number that is negative or not finite, is an
+  error instead of a panic, a five-digit year or 1970.
 - **Breaking (Rust API only): `fsfast-http-transport` has its own HTTP
   types.** `Method`, `StatusCode`, `Version` and everything in `header` are
   re-exports of the new crate `fsfast-http-proto` instead of the `http`

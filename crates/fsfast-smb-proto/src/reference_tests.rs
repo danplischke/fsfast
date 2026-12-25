@@ -6,6 +6,7 @@
 //! side only encodes, identical decoded fields).
 
 use bytes::Bytes;
+use fsfast_text::hex;
 
 use crate::auth::ntlm::{FixedInputs, NtlmVersion};
 use crate::auth::spnego::{NegState, NegotiationToken};

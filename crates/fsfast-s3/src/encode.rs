@@ -4,16 +4,8 @@
 use std::borrow::Cow;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
-
-const HEX: &[u8; 16] = b"0123456789ABCDEF";
-
-/// Whether `b` is an RFC 3986 unreserved character (`A-Za-z0-9-_.~`), the
-/// only bytes SigV4 leaves unencoded.
-#[inline]
-fn unreserved(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
-}
+use fsfast_core::clock::wall_now;
+use fsfast_text::{base64, date, hex, percent};
 
 /// Percent-encode `s` the way botocore does (`quote(s, safe=...)` with the
 /// unreserved set plus optionally `/`): every other byte of the UTF-8
@@ -23,25 +15,11 @@ fn unreserved(b: u8) -> bool {
 /// (`percent_encode(key, safe="/~")`); without it, the encoding of query
 /// parameter names and values (`safe="-_.~"`).
 pub fn uri_encode(s: &str, keep_slash: bool) -> String {
-    let bytes = s.as_bytes();
-    // Fast path: nothing to encode (the common case for keys).
-    if bytes
-        .iter()
-        .all(|&b| unreserved(b) || (keep_slash && b == b'/'))
-    {
-        return s.to_owned();
+    if keep_slash {
+        percent::encode_path(s).into_owned()
+    } else {
+        percent::encode(s).into_owned()
     }
-    let mut out = String::with_capacity(bytes.len() + bytes.len() / 2);
-    for &b in bytes {
-        if unreserved(b) || (keep_slash && b == b'/') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 15) as usize] as char);
-        }
-    }
-    out
 }
 
 /// Decode `application/x-www-form-urlencoded` text (`+` is a space, `%XX`
@@ -49,52 +27,12 @@ pub fn uri_encode(s: &str, keep_slash: bool) -> String {
 /// `encoding-type=url` (botocore decodes them with `unquote_plus`).
 /// Invalid escapes are kept literally; invalid UTF-8 is replaced.
 pub fn url_decode_plus(s: &str) -> Cow<'_, str> {
-    if !s.bytes().any(|b| b == b'%' || b == b'+') {
-        return Cow::Borrowed(s);
-    }
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < b.len() => match (hex_val(b[i + 1]), hex_val(b[i + 2])) {
-                (Some(h), Some(l)) => {
-                    out.push(h << 4 | l);
-                    i += 3;
-                }
-                _ => {
-                    out.push(b'%');
-                    i += 1;
-                }
-            },
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    match String::from_utf8(out) {
-        Ok(s) => Cow::Owned(s),
-        Err(e) => Cow::Owned(String::from_utf8_lossy(e.as_bytes()).into_owned()),
-    }
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    percent::decode_form_lossy(s)
 }
 
 /// Standard base64 with padding.
 pub fn b64(data: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(data)
+    base64::STANDARD.encode(data)
 }
 
 /// Lower-case hex.
@@ -235,15 +173,10 @@ pub fn parse_iso8601(s: &str) -> Option<SystemTime> {
     }
 }
 
-/// Parse an HTTP date (`Last-Modified`, `Expires`); RFC 1123 and the
-/// obsolete formats via `httpdate`.
+/// Parse an HTTP date (`Last-Modified`) in any of the three forms
+/// of RFC 9110.
 pub fn parse_http_date(s: &str) -> Option<SystemTime> {
-    httpdate::parse_http_date(s.trim()).ok()
-}
-
-/// Format an HTTP date (RFC 1123, GMT).
-pub fn http_date(t: SystemTime) -> String {
-    httpdate::fmt_http_date(t)
+    date::parse_http_date(s.trim(), wall_now)
 }
 
 #[cfg(test)]
@@ -288,7 +221,6 @@ mod tests {
         assert!(parse_iso8601("2026-11-24T12:34:56.Z").is_none());
         let h = parse_http_date("Tue, 24 Nov 2026 17:27:28 GMT").unwrap();
         assert_eq!(iso8601(h), "2026-11-24T17:27:28Z");
-        assert_eq!(http_date(h), "Tue, 24 Nov 2026 17:27:28 GMT");
     }
 
     /// F-fuzz-001: a UTC offset whose byte length matches a valid form but

@@ -1,6 +1,6 @@
 [package]
 name = "fsfast-http-proto"
-description = "HTTP value types (methods, status codes, header fields) for fsfast's HTTP client, without I/O"
+description = "HTTP value types and the HTTP/1.1 codec of fsfast's HTTP client, without I/O"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,10 @@ bytes.workspace = true
 [dev-dependencies]
 # The oracle of the differential tests: the types reqwest and hyper use.
 http = "1"
+# The parser inside today's client, for the differential tests of the head.
+httparse = "1"
+# The measuring allocator behind the memory bounds (tests/bounds.rs).
+fsfast-testkit.workspace = true
 
 [lints]
 workspace = true

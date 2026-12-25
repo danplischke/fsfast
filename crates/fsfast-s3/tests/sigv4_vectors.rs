@@ -54,7 +54,7 @@ fn header_signing_matches_botocore() {
                 HeaderValue::from_str(h[1].as_str().unwrap()).unwrap(),
             );
         }
-        let body = hex::decode(s(v, "body_hex")).unwrap();
+        let body = fsfast_text::hex::decode(s(v, "body_hex")).unwrap();
         let payload = match s(v, "payload") {
             "unsigned" => UNSIGNED_PAYLOAD.to_owned(),
             _ => sha256_hex(&body),

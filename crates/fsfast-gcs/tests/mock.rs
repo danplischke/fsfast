@@ -66,9 +66,7 @@ fn form(s: &Seen) -> BTreeMap<String, String> {
         .map(|(k, v)| {
             (
                 k.to_owned(),
-                percent_encoding::percent_decode_str(&v.replace('+', " "))
-                    .decode_utf8_lossy()
-                    .into_owned(),
+                fsfast_text::percent::decode_form_lossy(v).into_owned(),
             )
         })
         .collect()
@@ -138,9 +136,8 @@ async fn service_account_token_is_fetched_once_and_shared() {
     );
     // The JWT carries google-auth's claims.
     let payload = f["assertion"].split('.').nth(1).unwrap();
-    use base64::Engine as _;
     let claims: Json = serde_json::from_slice(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+        &fsfast_text::base64::URL_SAFE_NO_PAD
             .decode(payload)
             .unwrap(),
     )

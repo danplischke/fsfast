@@ -29,7 +29,7 @@ zeroize = "1.8"
 getrandom = "0.4"
 
 [dev-dependencies]
-hex = "0.4"
+fsfast-text.workspace = true
 proptest = "1.5"
 tokio = { workspace = true }
 

@@ -8,19 +8,23 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use fsfast_core::{ByteRange, Error, ErrorKind, Result};
-use fsfast_engine::stats::{OpKind, PriceClass, Stats};
+use fsfast_engine::stats::{OpKind, PriceClass};
+// The stack's side of the body is in `wire::legacy`; the tests call it.
+#[cfg(test)]
+use fsfast_engine::stats::Stats;
 use fsfast_http_proto::Method;
 use fsfast_http_proto::header::{HeaderMap, HeaderName, HeaderValue, RANGE};
+use futures::StreamExt;
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use url::Url;
 
 use crate::error::ErrorParser;
-use crate::idle::{self, Activity, Tracked};
+#[cfg(test)]
+use crate::idle::Activity;
 
 /// Read size used when streaming a local file as a request body.
-const FILE_CHUNK: usize = 1 << 20;
+pub(crate) const FILE_CHUNK: usize = 1 << 20;
 
 /// In-memory bodies up to this size go to reqwest as one reusable buffer
 /// *when the client follows redirects*, so that its redirect logic can
@@ -31,7 +35,7 @@ const FILE_CHUNK: usize = 1 << 20;
 ///
 /// hyper takes a reusable buffer in one piece, so its upload progress is
 /// invisible: see [`UNTRACKED_MIN_RATE`] for how the read timeout treats it.
-const REUSABLE_BYTES_MAX: usize = 16 << 20;
+pub(crate) const REUSABLE_BYTES_MAX: usize = 16 << 20;
 
 /// The slowest upload rate a reusable (untracked) body must survive: the
 /// read timeout's idle clock starts `len / UNTRACKED_MIN_RATE` late for it.
@@ -44,7 +48,7 @@ const REUSABLE_BYTES_MAX: usize = 16 << 20;
 /// 16 s; a server that stops reading such a body is detected that much
 /// later. Tracked (sliced) bodies get no such allowance (see `crate::idle`
 /// for their own limits).
-const UNTRACKED_MIN_RATE: u64 = 64 << 10;
+pub(crate) const UNTRACKED_MIN_RATE: u64 = 64 << 10;
 
 type OneShot = Arc<Mutex<Option<BoxStream<'static, io::Result<Bytes>>>>>;
 
@@ -158,99 +162,6 @@ impl RequestBody {
     pub fn is_replayable(&self) -> bool {
         !matches!(self, RequestBody::Stream(..))
     }
-
-    /// The reqwest body for one attempt, plus a `Content-Length` to set
-    /// explicitly (for stream-backed bodies hyper cannot size on its own; it
-    /// honours an explicit header instead of using chunked encoding).
-    ///
-    /// Sent bytes are counted into `stats`. Every chunk hyper takes from a
-    /// stream body marks `activity` (the read timeout measures idleness, see
-    /// [`crate::idle`]); chunks above [`idle::SLICE`] are handed over in
-    /// zero-copy slices so progress stays visible.
-    ///
-    /// `follows_redirects` says whether the client may resend the body on a
-    /// 307/308; only then is a small in-memory body sent as one reusable
-    /// buffer (see [`REUSABLE_BYTES_MAX`]).
-    pub(crate) fn to_reqwest(
-        &self,
-        stats: &Arc<Stats>,
-        activity: &Activity,
-        follows_redirects: bool,
-    ) -> Result<(Option<reqwest::Body>, Option<u64>)> {
-        fn tracked<S>(
-            s: S,
-            stats: &Arc<Stats>,
-            activity: &Activity,
-            len: Option<u64>,
-        ) -> reqwest::Body
-        where
-            S: futures::Stream<Item = io::Result<Bytes>> + Send + 'static,
-        {
-            let stats = stats.clone();
-            let sliced = s
-                .map_ok(|b| futures::stream::iter(idle::slices(b).map(Ok::<_, io::Error>)))
-                .try_flatten()
-                .inspect_ok(move |b| stats.add_bytes_written(b.len() as u64))
-                .boxed();
-            reqwest::Body::wrap_stream(Tracked::new(sliced, activity.clone(), len))
-        }
-        Ok(match self {
-            RequestBody::Empty => (None, None),
-            RequestBody::Bytes(b) if follows_redirects && b.len() <= REUSABLE_BYTES_MAX => {
-                // One reusable buffer: the redirect logic can resend it. Its
-                // progress is invisible, so the idle clock starts late.
-                stats.add_bytes_written(b.len() as u64);
-                activity.defer(Duration::from_secs_f64(
-                    b.len() as f64 / UNTRACKED_MIN_RATE as f64,
-                ));
-                (Some(reqwest::Body::from(b.clone())), None)
-            }
-            RequestBody::Bytes(b) => {
-                let s = futures::stream::iter(std::iter::once(Ok::<_, io::Error>(b.clone())));
-                let len = Some(b.len() as u64);
-                (Some(tracked(s, stats, activity, len)), len)
-            }
-            RequestBody::Chunks(c) => {
-                let len = self.len();
-                let chunks = c.clone();
-                let s = futures::stream::iter(
-                    (0..chunks.len()).map(move |i| Ok::<_, io::Error>(chunks[i].clone())),
-                );
-                (Some(tracked(s, stats, activity, len)), len)
-            }
-            RequestBody::File { path, len } => {
-                let path = path.clone();
-                let s = futures::stream::once(async move { tokio::fs::File::open(path).await })
-                    .map_ok(|f| tokio_util::io::ReaderStream::with_capacity(f, FILE_CHUNK))
-                    .try_flatten();
-                (
-                    Some(tracked(
-                        length_checked(s, *len),
-                        stats,
-                        activity,
-                        Some(*len),
-                    )),
-                    Some(*len),
-                )
-            }
-            RequestBody::Stream(slot, len) => {
-                let s = slot.lock().take().ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::InvalidInput,
-                        "a streaming request body can only be sent once",
-                    )
-                    .with_retryable(false)
-                })?;
-                match *len {
-                    Some(n) => (
-                        Some(tracked(length_checked(s, n), stats, activity, Some(n))),
-                        Some(n),
-                    ),
-                    None => (Some(tracked(s, stats, activity, None)), None),
-                }
-            }
-        })
-    }
 }
 
 /// A body stream yielded a different number of bytes than the
@@ -287,7 +198,10 @@ impl std::error::Error for BodyLengthMismatch {}
 /// hyper stops polling a body once it has written the declared length, so
 /// the chunk that completes the length is only handed over after the inner
 /// stream has been seen to end.
-fn length_checked<S>(s: S, expected: u64) -> impl futures::Stream<Item = io::Result<Bytes>> + Send
+pub(crate) fn length_checked<S>(
+    s: S,
+    expected: u64,
+) -> impl futures::Stream<Item = io::Result<Bytes>> + Send
 where
     S: futures::Stream<Item = io::Result<Bytes>> + Send + 'static,
 {

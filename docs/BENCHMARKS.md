@@ -1235,6 +1235,53 @@ Measured on 2026-11-25 between 22:12 and 23:34 UTC. The documents are `bench/res
 * **Local target.** `/dev/shm` (tmpfs). The VM's ext4 disk creates new files at only 2–3k/s, and that rate swung by 20× between runs.
 * **Native tools.** smbclient 4.19.5, OpenSSH 9.6p1 `sftp` (through `sshpass`), curl 8.5.0, GNU coreutils.
 
+## Text codecs (2026-12-23)
+
+`fsfast-text` against the crates it replaced (`base64` 0.23.1, `hex` 0.4.3,
+`percent-encoding` 2.3.2, `httpdate` 1.0.3). For base64 there are two
+columns: the crate's `general_purpose::STANDARD` engine, which we used and
+which is scalar, and its SIMD engine (`engine::Simd`, NEON here), the
+strongest competitor. Apple M1 Max, release build, load average 28 to 30
+from other builds; one process, 15 alternating runs of each, median time per
+call. The machine was busy: the numbers are noisy (in an earlier run of the
+same build the scalar 16 B encode took 80 ns instead of 42). x86-64 was not
+measured.
+
+| Operation | Ours | Replaced (scalar) | `base64` SIMD |
+|---|---|---|---|
+| base64 encode, 16 B (Content-MD5) | 56.5 ns | 41.8 ns | 42.4 ns |
+| base64 decode, 16 B | 60.1 ns | 37.4 ns | 38.5 ns |
+| base64 encode, 32 B (HMAC-SHA256) | 49.9 ns | 44.1 ns | 41.4 ns |
+| base64 decode, 32 B | 62.2 ns | 41.1 ns | 40.6 ns |
+| base64 encode, 1 MiB | 187 us (5.6 GB/s) | 420 us | 197 us |
+| base64 decode, 1 MiB | 325 us (3.2 GB/s) | 385 us | 170 us (6.2 GB/s) |
+
+| Operation | Ours | Replaced crate |
+|---|---|---|
+| hex encode, 32 B | 28.4 ns | 108 ns |
+| hex decode, 32 B | 29.5 ns | 197 ns |
+| percent-encode a key without escapes, 61 B | 59.8 ns | 65.8 ns |
+| percent-encode a key with `=` twice, 61 B | 160 ns | 160 ns |
+| percent-encode a UTF-8 key | 202 ns | 320 ns |
+| percent-decode the same three, with `+` | 91 to 165 ns | 237 to 251 ns |
+| format a date | 46.5 ns | 53.7 ns |
+| parse an IMF-fixdate | 22.8 ns | 39.4 ns |
+
+Slower, in base64 only:
+
+- A digest (16 or 32 B), by 6 to 23 ns against either engine of the crate
+  (below its input minimum the SIMD engine runs scalar code). It happens
+  once or twice per request (Content-MD5, the Azure signature,
+  `x-goog-hash`) and once per blob of an Azure listing. The crate looks
+  characters up in a table; ours are computed, because account and private
+  keys pass through the same code.
+- Decoding 1 MiB, 1.9 times the time of the SIMD engine. We decode nothing
+  that large: digests, keys, tokens and `known_hosts` fields (`docs/PLAN.md`,
+  status note on the text codecs). Encoding 1 MiB is level with it.
+
+Reproduce: `cargo test -p fsfast-text --release --test throughput --
+--ignored --nocapture`.
+
 ## Results per backend
 
 Each cell shows **median (best)** of 3 timed iterations. The ratio

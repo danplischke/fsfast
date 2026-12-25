@@ -9,7 +9,7 @@
 //!   if needed, a different kind or retry classification.
 //! * `Retry-After` on 429/503 is attached as an
 //!   [`fsfast_engine::retry::RetryAfter`] source so the retry loop honours it.
-//! * Transport failures (`reqwest::Error`) become `Timeout`,
+//! * Transport failures (mapped by the stack, see `wire`) become `Timeout`,
 //!   `ConnectionFailed` (also for a body cut off mid-transfer, which is
 //!   retried; TLS failures are not), `Protocol` (redirect errors) or
 //!   `InvalidInput`.
@@ -94,7 +94,7 @@ pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
         return Some(Duration::from_secs(v.parse().unwrap_or(u64::MAX)));
     }
-    let when = httpdate::parse_http_date(v).ok()?;
+    let when = fsfast_text::date::parse_http_date(v, || now)?;
     Some(when.duration_since(now).unwrap_or(Duration::ZERO))
 }
 
@@ -216,55 +216,9 @@ fn body_snippet(headers: &HeaderMap, body: &[u8]) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Map a transport failure.
-pub(crate) fn from_reqwest(e: reqwest::Error, path: &str) -> Error {
-    let e = e.without_url();
-    if let Some(m) = find_in_chain::<crate::request::BodyLengthMismatch>(&e) {
-        return Error::new(ErrorKind::Io, m.to_string())
-            .with_path(path)
-            .with_retryable(false)
-            .with_source(e);
-    }
-    let (kind, retryable, what) = if e.is_timeout() {
-        (ErrorKind::Timeout, None, "request timed out")
-    } else if is_tls_error(&e) {
-        (
-            ErrorKind::ConnectionFailed,
-            Some(false),
-            "TLS handshake failed",
-        )
-    } else if e.is_connect() {
-        (ErrorKind::ConnectionFailed, None, "connection failed")
-    } else if e.is_builder() {
-        (ErrorKind::InvalidInput, None, "invalid request")
-    } else if e.is_redirect() {
-        (ErrorKind::Protocol, Some(false), "redirect error")
-    } else if e.is_decode() {
-        // reqwest reports every failure while reading a response body as
-        // "decode" (fsfast enables no decoders): a connection reset or a
-        // server dying mid-transfer (hyper's IncompleteBody), an HTTP/2
-        // stream reset, a broken chunked encoding. These are transport
-        // failures, worth retrying like a failure before the response head.
-        (
-            ErrorKind::ConnectionFailed,
-            None,
-            "connection lost while reading the response body",
-        )
-    } else if e.is_body() || e.is_request() {
-        (ErrorKind::ConnectionFailed, None, "connection error")
-    } else {
-        (ErrorKind::Io, None, "HTTP error")
-    };
-    let mut err = Error::new(kind, what).with_path(path).with_source(e);
-    if let Some(r) = retryable {
-        err = err.with_retryable(r);
-    }
-    err
-}
-
 /// Whether a rustls error (certificate, handshake) is in the source chain.
 /// Those do not go away on retry.
-fn is_tls_error(e: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn is_tls_error(e: &(dyn std::error::Error + 'static)) -> bool {
     find_in_chain::<rustls::Error>(e).is_some()
 }
 
@@ -272,7 +226,7 @@ fn is_tls_error(e: &(dyn std::error::Error + 'static)) -> bool {
 /// the error it wraps (and hyper/rustls nest them: `io::Error(Other,
 /// io::Error(InvalidData, rustls::Error))`), so the walk descends into the
 /// wrapped error instead.
-fn find_in_chain<'a, T: std::error::Error + 'static>(
+pub(crate) fn find_in_chain<'a, T: std::error::Error + 'static>(
     e: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a T> {
     let mut cur: Option<&'a (dyn std::error::Error + 'static)> = Some(e);
@@ -317,6 +271,9 @@ mod tests {
         }
     }
 
+    // spec: RFC9110:10.2.3:4
+    // RFC 9110, 10.2.3 "Retry-After": digits are seconds, anything else has
+    // to be an HTTP-date, in any of the three forms of 5.6.7.
     #[test]
     fn retry_after_forms() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(784_111_777);
@@ -329,6 +286,24 @@ mod tests {
         assert_eq!(
             parse_retry_after("Sun, 06 Nov 1994 08:49:47 GMT", now),
             Some(Duration::from_secs(10))
+        );
+        // The obsolete forms of the same instant.
+        for date in ["Sunday, 06-Nov-94 08:49:47 GMT", "Sun Nov  6 08:49:47 1994"] {
+            assert_eq!(
+                parse_retry_after(date, now),
+                Some(Duration::from_secs(10)),
+                "{date}"
+            );
+        }
+        // A two-digit year is read against `now`, not the wall clock: from
+        // 1994, "70" is 1970 (a Thursday), which is past, and "99" is 1999.
+        assert_eq!(
+            parse_retry_after("Thursday, 01-Jan-70 00:00:00 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse_retry_after("Saturday, 06-Nov-99 08:49:37 GMT", now),
+            Some(Duration::from_secs(1_826 * 86_400))
         );
         // A date in the past means "now".
         assert_eq!(

@@ -118,6 +118,8 @@ replay_tests!(
     http_links,
     http_headers,
     http_fields,
+    h1_response,
+    h1_body,
     ssh_config,
     known_hosts,
     sftp_url,
@@ -142,6 +144,8 @@ replay_tests!(
     ssh_channel,
     ssh_agent,
     ssh_verify,
+    text_codecs,
+    http_date,
 );
 
 /// Every target has a corpus directory with at least one seed, and every
