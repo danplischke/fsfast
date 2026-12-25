@@ -462,7 +462,7 @@ mod tests {
         format!(
             "memory://fsf-cmd-test-{tag}-{}-{}",
             std::process::id(),
-            fastrand::u64(..)
+            fsfast_core::entropy::u64()
         )
     }
 

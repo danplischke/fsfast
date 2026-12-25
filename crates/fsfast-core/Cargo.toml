@@ -21,10 +21,9 @@ sim = []
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
-# Production defaults of the entropy seam (`entropy`): fastrand for
-# non-cryptographic draws, getrandom for `fill_secure`.
-fastrand = "2"
 futures.workspace = true
+# The entropy seam (`entropy`): `fill_secure`, and the seeds of the
+# non-cryptographic generator.
 getrandom = "0.4"
 pin-project-lite = "0.2"
 tokio.workspace = true
@@ -34,6 +33,9 @@ tokio.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+# The oracle of `entropy::Rng`, which replaced it (step 1.5 of
+# docs/phases/dependencies-plan.md). Never a normal dependency (D4).
+fastrand = "2"
 proptest = "1.5"
 tokio = { workspace = true, features = ["test-util"] }
 

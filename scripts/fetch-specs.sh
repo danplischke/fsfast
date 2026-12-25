@@ -11,7 +11,10 @@
 #
 # The rows were written against the text PDFKit extracts (macOS, `swift`).
 # On other systems `pdftotext` (poppler) is used; quotes are compared with
-# whitespace collapsed, but its output has not been checked against the rows.
+# whitespace collapsed, and the rows of all three documents pass with it
+# (poppler 24.02). The rows added on 2026-12-25 have not been checked with
+# PDFKit's text. Each document is the current one: compare the version in
+# documents.tsv when a quote is no longer found.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p specs/pdf specs/text
@@ -24,6 +27,20 @@ fetch() { # name url
     swift scripts/pdf2text.swift "$pdf" "$raw" >/dev/null
   else
     pdftotext "$pdf" "$raw"
+    # The check takes a line "number title" at the first column for a
+    # heading. poppler puts the title of a deep section on a line of its own:
+    # join them. A line of prose or of the change history can begin with a
+    # section number: indent it (a heading follows an empty line or a page
+    # break).
+    awk '
+      sub(/^\f/, "") { blank = 1 }
+      held != "" && $0 == "" { next }
+      held != "" { print held ($0 ~ /^[A-Z]/ ? " " : "\n") $0; held = ""; next }
+      blank && !history && /^[0-9]+(\.[0-9]+){3,}$/ { held = $0; next }
+      blank && /^([0-9]+ )?Change Tracking$/ { history = 1 }
+      (!blank || history) && /^[0-9]+(\.[0-9]+)*\.? / { $0 = " " $0 }
+      { print; blank = ($0 == "") }' "$raw" > "$raw.joined"
+    mv "$raw.joined" "$raw"
   fi
   # Drop the running page header and form feeds: a quote or a section must
   # not be cut by a page break.
@@ -37,7 +54,9 @@ fetch() { # name url
   echo "specs/text/$1.txt: $(wc -l < "specs/text/$1.txt") lines"
 }
 
-fetch MS-SMB2 'https://winprotocoldoc.z19.web.core.windows.net/MS-SMB2/%5bMS-SMB2%5d.pdf'
+for doc in MS-SMB2 MS-NLMP MS-FSCC; do
+  fetch "$doc" "https://winprotocoldoc.z19.web.core.windows.net/$doc/%5b$doc%5d.pdf"
+done
 
 # Paginated RFCs: scripts/normalise-rfc.py removes the page headers and
 # footers (a quote may cross a page break) and, for the RFCs whose

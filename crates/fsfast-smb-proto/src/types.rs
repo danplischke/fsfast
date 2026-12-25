@@ -3,10 +3,10 @@
 
 use std::fmt;
 
-use bitflags::bitflags;
 use bytes::{BufMut, BytesMut};
 
 use crate::error::Result;
+use crate::flags::flag_set;
 use crate::wire::Reader;
 
 /// SMB2 dialect revision.
@@ -146,9 +146,8 @@ impl fmt::Debug for FileId {
     }
 }
 
-bitflags! {
+flag_set! {
     /// `SecurityMode` of NEGOTIATE (16-bit) and SESSION_SETUP (8-bit).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct SecurityMode: u16 {
         /// Signing is enabled.
         const SIGNING_ENABLED = 0x0001;
@@ -157,9 +156,8 @@ bitflags! {
     }
 }
 
-bitflags! {
+flag_set! {
     /// Global `Capabilities` of NEGOTIATE / SESSION_SETUP ([MS-SMB2] §2.2.3).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct Capabilities: u32 {
         /// DFS.
         const DFS = 0x0000_0001;

@@ -1061,7 +1061,6 @@ name = "fsfast-cli"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "fastrand",
  "fsfast-azure",
  "fsfast-core",
  "fsfast-engine",

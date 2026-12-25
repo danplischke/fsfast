@@ -1,20 +1,19 @@
 //! CLOSE, FLUSH, LOCK, ECHO, CANCEL and the oplock/lease break messages
 //! ([MS-SMB2] §2.2.15–§2.2.18, §2.2.23–§2.2.30).
 
-use bitflags::bitflags;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use super::session::empty_message;
 use super::{Message, RawMessage, body_reader};
 use crate::error::{ProtoError, Result};
+use crate::flags::flag_set;
 use crate::fscc::{FileAttributes, FileTime, OplockLevel};
 use crate::header::Command;
 use crate::types::FileId;
 use crate::wire::len_u16;
 
-bitflags! {
+flag_set! {
     /// CLOSE `Flags`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct CloseFlags: u16 {
         /// Return the file's attributes in the response.
         const POSTQUERY_ATTRIB = 0x0001;
@@ -179,9 +178,8 @@ empty_message!(
     "LOCK response"
 );
 
-bitflags! {
+flag_set! {
     /// SMB2_LOCK_ELEMENT `Flags`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct LockFlags: u32 {
         /// Shared lock.
         const SHARED = 0x0000_0001;
@@ -318,9 +316,8 @@ oplock_break!(
     "oplock break response"
 );
 
-bitflags! {
+flag_set! {
     /// Lease state (`SMB2_LEASE_*_CACHING`).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct LeaseState: u32 {
         /// Read caching.
         const READ_CACHING = 0x0000_0001;

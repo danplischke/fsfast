@@ -5,18 +5,17 @@
 //! and an encoded [`WriteRequest`] carries its data as a separate payload
 //! segment (see [`super::EncodedMessage`]).
 
-use bitflags::bitflags;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use super::{Message, body_reader};
 use crate::error::{ProtoError, Result};
+use crate::flags::flag_set;
 use crate::header::{Command, HEADER_LEN, credit_charge_for};
 use crate::types::FileId;
 use crate::wire::{len_u16, len_u32, slice_bytes};
 
-bitflags! {
+flag_set! {
     /// READ request `Flags`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct ReadFlags: u8 {
         /// Bypass the server cache (3.0.2+).
         const UNBUFFERED = 0x01;
@@ -25,9 +24,8 @@ bitflags! {
     }
 }
 
-bitflags! {
+flag_set! {
     /// WRITE request `Flags`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct WriteFlags: u32 {
         /// Write through to stable storage.
         const WRITE_THROUGH = 0x0000_0001;

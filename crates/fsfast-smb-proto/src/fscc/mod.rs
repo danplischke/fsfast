@@ -4,7 +4,7 @@
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bitflags::bitflags;
+use crate::flags::flag_set;
 
 pub mod dir;
 pub mod info;
@@ -115,9 +115,8 @@ impl From<SystemTime> for FileTime {
     }
 }
 
-bitflags! {
+flag_set! {
     /// `FILE_ATTRIBUTE_*` ([MS-FSCC] §2.6).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct FileAttributes: u32 {
         /// Read-only.
         const READONLY = 0x0000_0001;
@@ -160,9 +159,8 @@ bitflags! {
     }
 }
 
-bitflags! {
+flag_set! {
     /// File/directory access mask ([MS-SMB2] §2.2.13.1).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct AccessMask: u32 {
         /// Read data (files) / list directory (directories).
         const FILE_READ_DATA = 0x0000_0001;
@@ -215,9 +213,8 @@ bitflags! {
     }
 }
 
-bitflags! {
+flag_set! {
     /// `ShareAccess` of CREATE.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct ShareAccess: u32 {
         /// Allow concurrent readers.
         const READ = 0x0000_0001;
@@ -228,9 +225,8 @@ bitflags! {
     }
 }
 
-bitflags! {
+flag_set! {
     /// `CreateOptions` of CREATE.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct CreateOptions: u32 {
         /// The target must be a directory.
         const DIRECTORY_FILE = 0x0000_0001;

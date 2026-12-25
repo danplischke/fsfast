@@ -1,26 +1,24 @@
 //! SESSION_SETUP and LOGOFF ([MS-SMB2] §2.2.5–§2.2.8).
 
-use bitflags::bitflags;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use super::{Message, body_reader};
 use crate::error::Result;
+use crate::flags::flag_set;
 use crate::header::{Command, HEADER_LEN};
 use crate::types::{Capabilities, SecurityMode};
 use crate::wire::{len_u16, slice_bytes};
 
-bitflags! {
+flag_set! {
     /// SESSION_SETUP request `Flags`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct SessionSetupRequestFlags: u8 {
         /// Bind an existing session to a new channel (multichannel).
         const BINDING = 0x01;
     }
 }
 
-bitflags! {
+flag_set! {
     /// SESSION_SETUP response `SessionFlags`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct SessionFlags: u16 {
         /// Authenticated as guest.
         const IS_GUEST = 0x0001;

@@ -1,11 +1,11 @@
 //! File and file system information classes ([MS-FSCC] §2.4, §2.5) used
 //! with QUERY_INFO and SET_INFO.
 
-use bitflags::bitflags;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use super::{AccessMask, FileAttributes, FileInfoClass, FileTime, FsInfoClass, InfoType};
 use crate::error::{ProtoError, Result};
+use crate::flags::flag_set;
 use crate::wire::{Reader, decode_utf16le, len_u32, next_entry_pos, put_utf16le, utf16le_len};
 
 /// An information class that can be queried or set.
@@ -499,16 +499,15 @@ impl InfoClass for FileLinkInformation {
     }
 }
 
-bitflags! {
+flag_set! {
     /// Flags of [`FileRenameInformationEx`].
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct RenameFlags: u32 {
         /// Replace an existing target.
         const REPLACE_IF_EXISTS = 0x0000_0001;
         /// POSIX semantics: replace even if the target is open.
         const POSIX_SEMANTICS = 0x0000_0002;
-        /// Suppress PIDL update.
-        const SUPPRESS_PIDL_UPDATE = 0x0000_0004;
+        /// Do not inherit the pinned or unpinned state of the new directory.
+        const SUPPRESS_PIN_STATE_INHERITANCE = 0x0000_0004;
         /// Suppress storage reserve inheritance.
         const SUPPRESS_STORAGE_RESERVE_INHERITANCE = 0x0000_0008;
         /// No increase of available space.
@@ -524,7 +523,7 @@ bitflags! {
     }
 }
 
-/// FileRenameInformationEx ([MS-FSCC] §2.4.38).
+/// FileRenameInformationEx ([MS-FSCC] §2.4.43).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileRenameInformationEx {
     /// Rename flags.
@@ -575,9 +574,8 @@ impl InfoClass for FileDispositionInformation {
     }
 }
 
-bitflags! {
+flag_set! {
     /// Flags of [`FileDispositionInformationEx`].
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct DispositionFlags: u32 {
         /// Delete.
         const DELETE = 0x0000_0001;
@@ -805,9 +803,8 @@ impl InfoClass for FileFsFullSizeInformation {
     }
 }
 
-bitflags! {
+flag_set! {
     /// `FileSystemAttributes` of [`FileFsAttributeInformation`].
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct FsAttributes: u32 {
         /// Case-sensitive search.
         const CASE_SENSITIVE_SEARCH = 0x0000_0001;
