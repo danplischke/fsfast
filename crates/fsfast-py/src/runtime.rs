@@ -104,6 +104,7 @@ pub(crate) fn fork_generation() -> u64 {
 }
 
 fn note_fork() {
+    fsfast_core::entropy::forget_after_fork();
     FORK_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -1410,6 +1411,47 @@ mod tests {
             "the fork was not counted in the child (status {status})"
         );
         assert_eq!(fork_generation(), before, "the parent's generation changed");
+    }
+
+    // spec: none
+    // Retry delays and temporary names come from this generator: a child that
+    // went on with its parent's numbers would use the names its parent and
+    // the parent's other children use.
+    #[cfg(unix)]
+    #[test]
+    fn a_forked_child_draws_other_numbers_than_its_parent() {
+        use fsfast_core::entropy;
+        watch_forks();
+        // Seeds the generator, and lets the operating system's source be
+        // looked up before the fork.
+        entropy::u64();
+        let mut ends = [0; 2];
+        // SAFETY: `ends` has room for the two descriptors.
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        // SAFETY: the child only makes system calls (`getrandom` for the new
+        // seed, `write`, `_exit`), as required after forking a
+        // multi-threaded process.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        let own = entropy::u64();
+        if pid == 0 {
+            // SAFETY: `own` is eight readable bytes; `_exit` ends the child.
+            unsafe {
+                let n = libc::write(ends[1], (&raw const own).cast(), 8);
+                libc::_exit(if n == 8 { 0 } else { 1 });
+            }
+        }
+        let (mut childs, mut status) = (0_u64, 0);
+        // SAFETY: waits for the child created above and reads what it wrote,
+        // eight bytes, into `childs`; the descriptors are ours to close.
+        unsafe {
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+            assert_eq!(libc::read(ends[0], (&raw mut childs).cast(), 8), 8);
+            libc::close(ends[0]);
+            libc::close(ends[1]);
+        }
+        assert_ne!(childs, own);
     }
 
     /// The sync executor's own parker (not `std::thread::park`, see

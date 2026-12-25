@@ -18,9 +18,10 @@
 //! cryptographic, by design (docs/DST_PLAN.md section 4.3).
 //!
 //! A forked child inherits the generator of the thread that called `fork`, so
-//! that thread goes on with the numbers its parent draws too. Threads the
-//! child starts seed themselves afresh. The OS source of [`fill_secure`] is
-//! not affected.
+//! that thread would go on with the numbers its parent and the parent's other
+//! children draw too: whoever forks calls [`forget_after_fork`] in the child
+//! (the Python extension does). Threads the child starts seed themselves
+//! afresh. The OS source of [`fill_secure`] is not affected.
 //!
 //! Cost: without the `sim` feature each function inlines to the generator's
 //! step (a multiplication, on a thread-local word) or the getrandom call.
@@ -133,18 +134,27 @@ fn empty_range(start: Bound<&u64>, end: Bound<&u64>) -> ! {
 
 thread_local! {
     /// The state of this thread's [`Rng`].
-    static STATE: Cell<u64> = Cell::new(thread_seed(getrandom_seed()));
+    // `None` until the first draw, and again in a forked child.
+    static STATE: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// Run `f` on this thread's generator.
 #[inline]
 fn with_thread_rng<R>(f: impl FnOnce(&mut Rng) -> R) -> R {
     STATE.with(|state| {
-        let mut rng = Rng(state.get());
+        let mut rng = Rng(state.get().unwrap_or_else(|| thread_seed(getrandom_seed())));
         let out = f(&mut rng);
-        state.set(rng.0);
+        state.set(Some(rng.0));
         out
     })
+}
+
+/// In a forked child, on the thread that called `fork`: seed this thread's
+/// generator again before its next number, which would otherwise be one its
+/// parent draws too. One store, so it may be called from a `pthread_atfork`
+/// handler; the seed is drawn later.
+pub fn forget_after_fork() {
+    STATE.set(None);
 }
 
 fn getrandom_seed() -> Option<u64> {
@@ -339,6 +349,24 @@ mod tests {
         assert_ne!(a, [0u8; 64]);
         assert_ne!(b, [0u8; 64]);
         assert_ne!(u64(), u64());
+    }
+
+    // spec: none
+    // Two processes that go on from the same state must not draw the same
+    // names: once told of the fork, one of them starts from a new seed.
+    #[test]
+    fn a_forked_child_does_not_repeat_its_parents_numbers() {
+        STATE.set(Some(42));
+        let parent = [(); 4].map(|()| u64());
+        STATE.set(Some(42));
+        assert_eq!([(); 4].map(|()| u64()), parent, "the state decides");
+        STATE.set(Some(42));
+        forget_after_fork();
+        let child = [(); 4].map(|()| u64());
+        STATE.set(Some(42));
+        forget_after_fork();
+        let sibling = [(); 4].map(|()| u64());
+        assert!(child != parent && sibling != parent && child != sibling);
     }
 
     const SEEDS: [u64; 6] = [0, 1, 42, u64::MAX, 1 << 63, 0x2d35_8dcc_aa6c_78a5];
