@@ -1343,6 +1343,32 @@ aarch64 was not measured, nor a listing from the real service.
 Reproduce ours against `serde_json`: `cargo test -p fsfast-text --release
 --test throughput -- --ignored --nocapture json`. The table comes from a
 throwaway program that is not in the tree.
+## Link and ARN matchers (2026-12-25)
+
+The matchers for fsspec's link patterns and s3fs's ARN patterns against the
+`regex` crate (1.13.2) they replaced, with the same patterns. Intel Xeon
+2.10 GHz (4-core VM), Linux, release build, load average about 6 from other
+builds; one process, 15 alternating runs of each, median (fastest to
+slowest). An S3 run is 20,000 calls; the time is per call of `split_path`.
+
+| Input | Ours | `regex` |
+|---|---|---|
+| nginx-like listing, 10,000 links, 910 KB | 0.94 ms (0.82 to 1.04) | 8.7 ms (7.9 to 9.8) |
+| HTML table listing, 10,000 links, 2.2 MB | 2.1 ms (1.9 to 2.3) | 7.9 ms (7.4 to 8.4) |
+| 10,000 absolute links, 840 KB | 2.1 ms (2.0 to 2.4) | 18.2 ms (17.4 to 18.8) |
+| `bucket/key` | 88 ns (85 to 90) | 96 ns (90 to 102) |
+| `s3://bucket/key` | 89 ns (84 to 93) | 96 ns (91 to 102) |
+| access point ARN | 145 ns (133 to 154) | 1,423 ns (1,329 to 1,466) |
+| access point ARN, 0.9 KB key | 529 ns (500 to 608) | 20.5 us (19.9 to 21.3) |
+| Outposts ARN | 158 ns (152 to 183) | 1,898 ns (1,833 to 1,950) |
+| Object Lambda ARN | 140 ns (132 to 149) | 2,191 ns (2,051 to 2,248) |
+| ARN that no pattern matches | 118 ns (116 to 126) | 164 ns (161 to 169) |
+
+Ordinary paths never reached the patterns, before or now; the difference
+there is within what two versions of the surrounding code show.
+
+Reproduce: `cargo test --release -p fsfast-http --test link_patterns --
+--ignored --nocapture`, and `-p fsfast-s3 --test arn_patterns`.
 
 ## Results per backend
 

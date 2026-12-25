@@ -1,10 +1,6 @@
 //! s3fs path handling: `_strip_protocol`, `_parent`, `split_path` (with
 //! access-point ARNs and `?versionId=` suffixes) and bucket-name rules.
 
-use std::sync::OnceLock;
-
-use regex::Regex;
-
 /// The fsspec protocol names of S3 (`S3FileSystem.protocol`).
 pub const PROTOCOLS: &[&str] = &["s3", "s3a"];
 
@@ -62,37 +58,9 @@ impl S3Path {
     }
 }
 
-fn arn_patterns() -> &'static [Regex; 4] {
-    static RE: OnceLock<[Regex; 4]> = OnceLock::new();
-    RE.get_or_init(|| {
-        [
-            Regex::new(
-                r"^(?P<bucket>arn:(aws).*:s3:[a-z\-0-9]*:[0-9]{12}:accesspoint[:/][^/]+)/?(?P<key>.*)$",
-            ),
-            Regex::new(
-                r"^(?P<bucket>arn:(aws).*:s3-outposts:[a-z\-0-9]+:[0-9]{12}:outpost[/:][a-zA-Z0-9\-]{1,63}[/:](bucket|accesspoint)[/:][a-zA-Z0-9\-]{1,63})[/:]?(?P<key>.*)$",
-            ),
-            Regex::new(
-                r"^(?P<bucket>arn:(aws).*:s3-outposts:[a-z\-0-9]+:[0-9]{12}:outpost[/:][a-zA-Z0-9\-]{1,63}[/:]bucket[/:][a-zA-Z0-9\-]{1,63})[/:]?(?P<key>.*)$",
-            ),
-            Regex::new(
-                r"^(?P<bucket>arn:(aws).*:s3-object-lambda:[a-z\-0-9]+:[0-9]{12}:accesspoint[/:][a-zA-Z0-9\-]{1,63})[/:]?(?P<key>.*)$",
-            ),
-        ]
-        .map(|r| r.expect("static regex"))
-    })
-}
-
 /// s3fs `_find_bucket_key`.
 fn find_bucket_key(path: &str) -> (String, String) {
-    if path.starts_with("arn:") {
-        for re in arn_patterns() {
-            if let Some(c) = re.captures(path) {
-                return (c["bucket"].to_owned(), c["key"].to_owned());
-            }
-        }
-    }
-    match path.split_once('/') {
+    match crate::arn::split(path).or_else(|| path.split_once('/')) {
         Some((b, k)) => (b.to_owned(), k.to_owned()),
         None => (path.to_owned(), String::new()),
     }

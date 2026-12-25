@@ -94,6 +94,7 @@
 
 #![warn(missing_docs)]
 
+mod arn;
 mod client;
 pub mod credentials;
 pub mod encode;

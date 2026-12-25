@@ -86,6 +86,7 @@ direct fsfast-gcs normal zeroize@1.9.2 registry+https://github.com/rust-lang/cra
 direct fsfast-http dev axum@0.8.9 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http dev parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http dev regex@1.13.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http dev tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http dev tower-http@0.6.11 registry+https://github.com/rust-lang/crates.io-index
@@ -94,7 +95,6 @@ direct fsfast-http normal async-trait@0.1.92 registry+https://github.com/rust-la
 direct fsfast-http normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http normal encoding_rs@0.8.44 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
-direct fsfast-http normal regex@1.13.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-proto dev h2@0.4.20 registry+https://github.com/rust-lang/crates.io-index
@@ -159,6 +159,7 @@ direct fsfast-s3 dev axum@0.8.9 registry+https://github.com/rust-lang/crates.io-
 direct fsfast-s3 dev md-5@0.11.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-s3 dev parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-s3 dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-s3 dev regex@1.13.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-s3 dev tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-s3 dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-s3 normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
@@ -167,7 +168,6 @@ direct fsfast-s3 normal futures@0.3.34 registry+https://github.com/rust-lang/cra
 direct fsfast-s3 normal hmac@0.13.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-s3 normal md-5@0.11.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-s3 normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
-direct fsfast-s3 normal regex@1.13.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-s3 normal serde_json@1.0.157 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-s3 normal sha2@0.11.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-s3 normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index

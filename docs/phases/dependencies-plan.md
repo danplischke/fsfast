@@ -277,7 +277,7 @@ core's traits, so tier 2 migrates them in the same steps.
 | 1.7 | `rustix` | **Done 2026-12-25 (section 24).** `libc` calls (D9) | New `unsafe` at two sites |
 | 1.8 | `memchr` | a word-at-a-time byte search and a substring search (`memmem`) in `fsfast-py/src/file.rs` | Medium: `readline` speed; benchmark decides |
 | 1.9 | `arc-swap` | see below | Medium: fork safety, and it is on every call from Python |
-| 1.10 | `regex` | hand-written matchers: fsspec's two link patterns, four S3 ARN patterns | Medium: Unicode whitespace must match what fsspec's patterns accept |
+| 1.10 | `regex` | **Done 2026-12-25 (section 23).** Hand-written matchers: fsspec's two link patterns, four S3 ARN patterns | Medium: Unicode whitespace must match what fsspec's patterns accept |
 | 1.11 | `clap` | an argument parser in `fsfast-cli` | Low; help and error texts change. **Done on 2026-12-22: section 19** |
 | 1.12 | `crc32c` | **Done 2026-12-25 (section 24).** `fsfast-text`: hardware CRC through `std::arch` with runtime detection, a table fallback, and `combine` | Medium: GCS checksums every byte; one audited `unsafe` module (D9) |
 | 1.13 | `encoding_rs` | **Deferred** (D6, 2026-12-22): kept for now, staged for a later reimplementation | None while it is kept |
@@ -1377,3 +1377,68 @@ toolchain). `gen-seeds` also writes a new `smb_transform` seed at every run,
 which was there before and is not part of this step.
 
 Not run: macOS, Windows, aarch64, the real service.
+## 23. Step 1.10 done: `regex` (2026-12-25)
+
+`regex` is a dev-dependency of `fsfast-http` and `fsfast-s3` only, as the
+oracle of their differential tests (D4). With it `regex-automata`,
+`regex-syntax` and `aho-corasick` left the wheel's dependency graph. No
+non-test crate has it on a normal or build edge. All four stay in the
+lockfile, which did not change: `regex` also comes through `criterion` and
+`shuttle`.
+
+- `fsfast-http/src/link_scan.rs`: fsspec's `ex` and `ex2`. A tag without an
+  `href` is skipped as a whole, because an `<a` inside it would search the
+  same text again and fail too; that makes hostile pages linear.
+- `fsfast-s3/src/arn.rs`: s3fs's four patterns in one pass over the `:` of
+  the path. The third pattern is a subset of the second and is not tried.
+- Linear time is tested by counting the bytes looked at on 28 hostile pages
+  and 13 hostile paths of 200 KB, at most 12 and 60 times the length.
+
+Tests: 73 pages and 52 paths whose results were printed by Python with the
+patterns read out of the installed fsspec and s3fs; 10,000 generated pages
+(about 55% with an `href` match) and 10,000 paths (about a third match an
+ARN pattern) against `regex`. Broken variants of the matchers (6 and 10)
+each failed at least one test. Run once and not kept: 200,000 random pages
+against fsspec's patterns in Python, no difference; 200,000 ARN paths
+against `S3FileSystem.split_path`, one kind of difference.
+
+That difference was there before and is kept, pinned by
+`a_final_line_feed_hides_the_arn`: Python's `$` also matches before a final
+line feed. For `arn:aws:s3:r:123456789012:accesspoint/ap/k\n` s3fs gives the
+access point `.../ap` and the key `k`, without the line feed; we split at
+the first `/`, so the request goes to a bucket that does not exist. s3fs
+reads a wrong key there, we fail; neither reaches the object.
+
+**Checked against the specifications.** No specification defines link
+scraping or `bucket/key` strings; the patterns of fsspec 2026.9.0
+(`implementations/http.py:27-28`) and s3fs 2026.9.0 (`core.py:516-534`)
+do. No row changed. Where they contradict the governing documents (all
+kept):
+
+- RFC 3986, 2.2 and 2.3 (read in `specs/text/`): `ex2` ends a bare URL at
+  ten characters that a URL may hold, `!$'()*,;[]`, so `http://h/a(1).txt`
+  is listed as `http://h/a`, and an IPv6 host is never found. The `href`
+  pattern is not affected. Pinned by
+  `bare_urls_end_at_ten_characters_of_rfc_3986`.
+- RFC 3986, 3.1: "An implementation should accept uppercase letters as
+  equivalent to lowercase in scheme names". `ex2` misses `HTTP://h/`.
+- RFC 3986, 2.1: `pct-encoded = "%" HEXDIG HEXDIG`. `ex2` takes any `%`.
+- Whitespace: Python's `re` documentation says that `\s` matches "the whole
+  range of Unicode whitespace characters". Over all code points Python
+  3.13 (Unicode 15.1) also matches U+001C to U+001F, which do not have the
+  property `White_Space` in Perl's Unicode 15.0 tables; the other 25 are
+  the same. We match Python. The Unicode file itself (`PropList.txt`) was
+  not read: unicode.org is not reachable here.
+- ARNs are governed by the Amazon S3 User Guide ("Referencing access
+  points"). **Not checked**: docs.aws.amazon.com is not reachable. Read
+  instead: botocore 1.43.117, which is AWS's own (`handlers.py:92-99`, and
+  the S3 API model). It allows `.` in the name of an Object Lambda access
+  point; s3fs's pattern 4 does not, so `accesspoint/my.ol/k` gives the
+  bucket `.../my` and the key `.ol/k`. It limits names to 63 characters,
+  which pattern 1 does not. The API model gives the ARN of an object as
+  `accesspoint/<name>/object/<key>`; s3fs reads `object/<key>` as the key.
+
+Measured: `docs/BENCHMARKS.md`, "Link and ARN matchers". Faster than `regex`
+in every case. No fuzz target was added: the `http_links` target covers the
+matcher, and the oracle would be one more dependency of the fuzz crate.
+Not run: macOS and Windows (the code has nothing specific to a system).
