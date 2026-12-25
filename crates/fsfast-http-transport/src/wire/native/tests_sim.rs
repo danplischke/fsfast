@@ -216,6 +216,10 @@ pub(super) async fn dropped_everywhere(
         // A forward proxy's echo is the whole URL: nothing of another one.
         assert!(!got.windows(9).any(|w| w == b"cancelled"), "{}", shape.name);
         drop(c);
+        // An HTTP/2 connection is closed by its task, which has to run.
+        if shape.name == "h2" {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         assert_eq!(
             world.live.load(Ordering::SeqCst),
             0,

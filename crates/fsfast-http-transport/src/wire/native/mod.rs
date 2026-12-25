@@ -1,15 +1,15 @@
 //! Our own HTTP stack (docs/phases/http-client-plan.md, 7.1): the connector
-//! ([`connect`], [`tls`]), the pool ([`pool`]) and the HTTP/1.1 driver
-//! ([`h1`]), put together into one client.
+//! ([`connect`], [`tls`]), the pool ([`pool`]) and the drivers of HTTP/1.1
+//! ([`h1`]) and HTTP/2 ([`h2`]), put together into one client.
 //!
-//! It serves HTTP/1.1, directly or through a proxy ([`proxy`]), and follows
-//! redirects ([`redirect`]), deciding the route anew for each. HTTP/2 by
-//! prior knowledge is not built yet (3.4d) and is refused with
-//! `Unsupported`, never done another way. Until 3.4d a TLS connection offers
-//! `http/1.1` alone to an origin and to a proxy.
+//! It serves requests directly or through a proxy ([`proxy`]) and follows
+//! redirects ([`redirect`]), deciding the route anew for each. HTTP/2 is
+//! spoken where ALPN selects it, and by prior knowledge, which never falls
+//! back to HTTP/1.1.
 
 pub(crate) mod connect;
 mod h1;
+pub(crate) mod h2;
 mod pool;
 pub(crate) mod proxy;
 mod redirect;
@@ -20,6 +20,8 @@ mod tests;
 #[cfg(test)]
 mod tests_h1;
 #[cfg(test)]
+mod tests_h2;
+#[cfg(test)]
 mod tests_proxy;
 #[cfg(test)]
 mod tests_redirect;
@@ -29,29 +31,33 @@ mod tests_sim;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
 use fsfast_core::{Error, ErrorKind, Result};
 use fsfast_engine::stats::Stats;
-use fsfast_http_proto::Method;
 use fsfast_http_proto::h1::{
     BodyDecoder, DecodeError, Decoded, RequestBody as Framing, RequestHead, Target,
     encode_request_head, has_option,
 };
+use fsfast_http_proto::h2::conn::{ConnectionError, FailureKind, Request as H2Request, SendError};
 use fsfast_http_proto::header::{
     AUTHORIZATION, CONNECTION, CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue,
 };
+use fsfast_http_proto::{Method, Version};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use tokio::io::AsyncReadExt;
 use tokio::time::Instant;
 use url::Url;
 
-use self::connect::Connector;
+use self::connect::{Connected, Connector, Protocol};
 use self::h1::{Conn, Failure, Source, Upload, exchange};
-use self::pool::Pool;
+use self::h2::{Content, Ended, H2Conn, StreamFailed, StreamHandle, Unopened};
+use self::pool::{Origin, Pool};
 use self::proxy::{Proxy, ProxyRules, ProxyVariables};
 use self::redirect::{PROXY_AUTHORIZATION, Refused};
 use super::{Head, WireRequest, WireResponse};
@@ -64,6 +70,9 @@ use crate::request::{
 
 const ACCEPT: HeaderName = HeaderName::from_static("accept");
 const USER_AGENT: HeaderName = HeaderName::from_static("user-agent");
+
+/// How often a request the server refused is sent again (plan 7.9, J4).
+const MAX_REFUSALS: u32 = 2;
 
 /// The stack of one client.
 pub(crate) struct Client {
@@ -78,7 +87,11 @@ struct Shared {
     proxy: ProxyRules,
     max_redirects: Option<usize>,
     total_timeout: Option<Duration>,
+    /// HTTP/2 may be offered, and is spoken without being offered.
+    http2: bool,
     prior_knowledge: bool,
+    h2: h2::Options,
+    idle_timeout: Option<Duration>,
     /// No connection is kept: every request says so (RFC 9112, 9.3).
     no_pool: bool,
 }
@@ -107,7 +120,20 @@ struct Prepared {
     /// The pool's: the origin and the route to it.
     key: Arc<str>,
     proxy: Option<Arc<Proxy>>,
+    /// The head as HTTP/1.1 writes it.
     head: Vec<u8>,
+    /// What HTTP/2 needs, where it may be spoken.
+    h2: Option<H2Head>,
+}
+
+/// The parts of a request head that HTTP/2 writes itself.
+struct H2Head {
+    authority: String,
+    /// As HTTP/1.1 writes it; the path and query begin at `path`.
+    target: String,
+    path: usize,
+    /// The fields, where they differ from the request's.
+    headers: Option<HeaderMap>,
 }
 
 impl Shared {
@@ -157,6 +183,7 @@ impl Shared {
         if forwarded.is_some() {
             target = format!("http://{authority}");
         }
+        let path = target.len();
         target.push_str(url.path());
         if let Some(q) = url.query() {
             target.push('?');
@@ -177,14 +204,235 @@ impl Shared {
             &mut head,
         )
         .map_err(|e| e.to_string())?;
-        Ok(Prepared { key, proxy, head })
+        // Where HTTP/2 may come out of the handshake, or is spoken without
+        // one.
+        let may_h2 = self.prior_knowledge
+            || (self.http2
+                && (url.scheme() == "https"
+                    || forwarded
+                        .is_some_and(|p| p.address.as_ref().is_ok_and(|a| a.scheme() == "https"))));
+        let h2 = may_h2.then(|| {
+            // HTTP/2 has no framing field to say the length: the field does,
+            // as for HTTP/1.1.
+            let length = match framing {
+                Framing::Length(n) => Some(n),
+                Framing::Empty if matches!(*method, Method::PUT | Method::POST | Method::PATCH) => {
+                    Some(0)
+                }
+                Framing::Empty | Framing::Chunked => None,
+            };
+            if let Some(n) = length
+                && !headers.contains_key(CONTENT_LENGTH)
+            {
+                let with = adjusted.get_or_insert_with(|| headers.clone());
+                with.insert(CONTENT_LENGTH, HeaderValue::from(n));
+            }
+            H2Head {
+                authority,
+                target,
+                path,
+                headers: adjusted,
+            }
+        });
+        Ok(Prepared {
+            key,
+            proxy,
+            head,
+            h2,
+        })
     }
+
+    /// A connection for the request, as HTTP/1.1 or with a stream on it.
+    async fn acquire(
+        &self,
+        url: &Url,
+        prepared: &Prepared,
+        request: Option<&H2Request<'_>>,
+        activity: &Activity,
+        path: &str,
+    ) -> Result<Lease> {
+        let key = &prepared.key;
+        if let Some(conn) = self.pool.checkout(key).await {
+            return Ok(Lease::H1 { conn, reused: true });
+        }
+        let Some(request) = request else {
+            let connected = self.connect(url, prepared.proxy.as_deref(), path).await?;
+            return Ok(Lease::H1 {
+                conn: Conn::new(connected.stream),
+                reused: false,
+            });
+        };
+        let origin = self.pool.origin(key);
+        let failures = origin.failures.load(Ordering::SeqCst);
+        // With no one ahead, a free stream is taken at once.
+        if origin.unqueued()
+            && let Ok(stream) = self.open_on(&origin, request, activity, path)?
+        {
+            return Ok(Lease::H2 {
+                stream,
+                reused: true,
+            });
+        }
+        // One at a time, in the order of arrival, until the protocol is
+        // known and while streams are short.
+        let _queued = origin.queue();
+        let mut turn = Some(origin.turn.lock().await);
+        loop {
+            let mut changed = pin!(origin.changed.notified());
+            changed.as_mut().enable();
+            let (connections, http1) = match self.open_on(&origin, request, activity, path)? {
+                Ok(stream) => {
+                    return Ok(Lease::H2 {
+                        stream,
+                        reused: true,
+                    });
+                }
+                Err(state) => state,
+            };
+            if connections >= self.h2.connections {
+                changed.await;
+                continue;
+            }
+            // Nothing to wait for on a connection: connect. Not in the turn
+            // if the others are not to wait for this handshake, because the
+            // origin spoke HTTP/1.1 or an attempt they waited for failed.
+            if connections == 0 && (http1 || origin.failures.load(Ordering::SeqCst) != failures) {
+                drop(turn.take());
+                if let Some(conn) = self.pool.checkout(key).await {
+                    return Ok(Lease::H1 { conn, reused: true });
+                }
+            }
+            let connected = self
+                .connect(url, prepared.proxy.as_deref(), path)
+                .await
+                .inspect_err(|_| {
+                    origin.failures.fetch_add(1, Ordering::SeqCst);
+                })?;
+            origin.known.lock().http1 = connected.protocol == Protocol::Http1;
+            return match connected.protocol {
+                Protocol::Http1 => Ok(Lease::H1 {
+                    conn: Conn::new(connected.stream),
+                    reused: false,
+                }),
+                Protocol::Http2 => self.start_h2(connected, &origin, request, activity, path),
+            };
+        }
+    }
+
+    /// A stream on one of the origin's connections, the least busy first; else
+    /// how many connections there are and the hint of the last handshake.
+    fn open_on(
+        &self,
+        origin: &Origin,
+        request: &H2Request<'_>,
+        activity: &Activity,
+        path: &str,
+    ) -> Result<std::result::Result<StreamHandle, (usize, bool)>> {
+        let mut known = origin.known.lock();
+        if known.h2.len() > 1 {
+            known.h2.sort_by_cached_key(|c| c.active_streams());
+        }
+        let mut i = 0;
+        while let Some(conn) = known.h2.get(i) {
+            match conn.open(request, activity) {
+                Ok(stream) => return Ok(Ok(stream)),
+                Err(Unopened::Full) => i += 1,
+                // Its task closes it when its streams have ended.
+                Err(Unopened::Gone) => {
+                    known.h2.remove(i);
+                }
+                Err(Unopened::Invalid(e)) => return Err(invalid_h2(e, path)),
+            }
+        }
+        Ok(Err((known.h2.len(), known.http1)))
+    }
+
+    /// Start the driver of a new HTTP/2 connection and open the first stream.
+    fn start_h2(
+        &self,
+        connected: Connected,
+        origin: &Arc<Origin>,
+        request: &H2Request<'_>,
+        activity: &Activity,
+        path: &str,
+    ) -> Result<Lease> {
+        let (conn, task) = H2Conn::start(
+            connected.stream,
+            &self.h2,
+            self.idle_timeout,
+            Arc::downgrade(origin),
+        );
+        let stream = match conn.open(request, activity) {
+            Ok(stream) => stream,
+            Err(Unopened::Invalid(e)) => return Err(invalid_h2(e, path)),
+            // A new connection takes a stream.
+            Err(Unopened::Full | Unopened::Gone) => {
+                return Err(connection_error(
+                    io::Error::other("the new connection takes no stream"),
+                    path,
+                ));
+            }
+        };
+        let keep = !self.no_pool && self.idle_timeout != Some(Duration::ZERO) && {
+            let mut known = origin.known.lock();
+            let room = known.h2.len() < self.h2.connections;
+            if room {
+                known.h2.push(conn.clone());
+            }
+            room
+        };
+        if !keep {
+            conn.retire();
+        }
+        drop(fsfast_core::task::spawn(task));
+        Ok(Lease::H2 {
+            stream,
+            reused: false,
+        })
+    }
+
+    /// A new connection for `url`, by `proxy` if one applies.
+    async fn connect(&self, url: &Url, proxy: Option<&Proxy>, path: &str) -> Result<Connected> {
+        match proxy {
+            None => self.connector.connect(url, false, path).await,
+            Some(proxy) => {
+                let agent = self.defaults.get(USER_AGENT);
+                self.connector.connect_via(url, proxy, agent, path).await
+            }
+        }
+    }
+}
+
+/// What a request goes out on. `reused`: the connection was there already.
+enum Lease {
+    H1 { conn: Conn, reused: bool },
+    H2 { stream: StreamHandle, reused: bool },
 }
 
 /// A response body.
 pub(crate) struct Body {
-    shared: Arc<Shared>,
+    /// The URL that answered.
     url: Url,
+    source: BodySource,
+}
+
+/// Where the content of a response comes from.
+enum BodySource {
+    H1(H1Body),
+    H2(H2Body),
+}
+
+/// The body of an HTTP/2 response. Dropping it resets what is left.
+struct H2Body {
+    stream: Option<StreamHandle>,
+    complete: bool,
+    /// The end of the total timeout.
+    deadline: Option<Instant>,
+}
+
+/// The body of an HTTP/1.1 response.
+struct H1Body {
+    shared: Arc<Shared>,
     key: Arc<str>,
     /// Gone once the body is complete or has failed.
     conn: Option<Conn>,
@@ -194,14 +442,6 @@ pub(crate) struct Body {
     complete: bool,
     /// The end of the total timeout.
     deadline: Option<Instant>,
-}
-
-fn unsupported(what: &str) -> Error {
-    Error::new(
-        ErrorKind::Unsupported,
-        format!("FSFAST_HTTP_CLIENT=native: {what}"),
-    )
-    .with_retryable(false)
 }
 
 fn connection_error(source: impl std::error::Error + Send + Sync + 'static, path: &str) -> Error {
@@ -231,6 +471,32 @@ fn classify(
         .with_path(path)
         .with_retryable(retryable)
         .with_source(source)
+}
+
+fn invalid_h2(e: SendError, path: &str) -> Error {
+    Error::new(ErrorKind::InvalidInput, "invalid request")
+        .with_path(path)
+        .with_source(e)
+}
+
+/// Whether a stream failed because its connection was closed or reset, and
+/// not for anything the server said or did wrong.
+fn closed_under(failed: &StreamFailed) -> bool {
+    matches!(
+        failed.failure.kind,
+        FailureKind::Connection(ConnectionError::Closed | ConnectionError::GoAway(_))
+    ) && failed.io.as_ref().is_none_or(|e| {
+        use io::ErrorKind as K;
+        matches!(
+            e.kind(),
+            K::BrokenPipe
+                | K::ConnectionReset
+                | K::ConnectionAborted
+                | K::NotConnected
+                | K::UnexpectedEof
+                | K::WriteZero
+        )
+    })
 }
 
 fn timed_out(path: &str) -> Error {
@@ -308,7 +574,10 @@ impl Client {
                 proxy: ProxyRules::new(&cfg.proxy, env)?,
                 max_redirects: cfg.max_redirects,
                 total_timeout: cfg.total_timeout,
+                http2: cfg.http2,
                 prior_knowledge: cfg.http2 && cfg.http2_prior_knowledge,
+                h2: h2::Options::default(),
+                idle_timeout: cfg.pool_idle_timeout,
                 no_pool: cfg.pool_max_idle_per_host == 0,
             }),
         })
@@ -327,12 +596,18 @@ impl Client {
         self
     }
 
+    /// Make HTTP/2 connections as `options` say.
+    #[cfg(test)]
+    pub(crate) fn with_h2(mut self, options: h2::Options) -> Self {
+        if let Some(shared) = Arc::get_mut(&mut self.shared) {
+            shared.h2 = options;
+        }
+        self
+    }
+
     /// Build `req`. Nothing is sent and no one-shot body is taken.
     pub(crate) fn request(&self, req: WireRequest<'_>) -> Result<Pending> {
         let shared = &self.shared;
-        if shared.prior_knowledge {
-            return Err(unsupported("HTTP/2 (prior knowledge) is not built yet"));
-        }
         if let RequestBody::Stream(slot, _) = req.body
             && slot.lock().is_none()
         {
@@ -487,50 +762,142 @@ impl Pending {
             ..
         } = self;
         let mut hops = 0;
+        // Refusals the request has been sent again for (at most two, J4).
+        let mut refused = 0;
         loop {
             let chunked = framing == Framing::Chunked;
-            let mut upload = Upload::new(
-                std::mem::take(&mut prepared.head),
-                source(&body, framing, &stats, &activity),
-                chunked,
-            );
-            let key = &prepared.key;
-            let (answer, mut conn) = loop {
-                let (mut conn, reused) = match shared.pool.checkout(key).await {
-                    Some(conn) => (conn, true),
-                    None => {
-                        let connected = match &prepared.proxy {
-                            None => shared.connector.connect(&url, true, path).await?,
-                            Some(proxy) => {
-                                let agent = shared.defaults.get(USER_AGENT);
-                                shared
-                                    .connector
-                                    .connect_via(&url, proxy, agent, path)
-                                    .await?
+            let declared = match framing {
+                Framing::Length(n) => Some(n),
+                Framing::Empty => Some(0),
+                Framing::Chunked => None,
+            };
+            let request = prepared.h2.as_ref().map(|h| H2Request {
+                method: &method,
+                scheme: url.scheme(),
+                authority: &h.authority,
+                path: h.target.get(h.path..).unwrap_or("/"),
+                headers: h.headers.as_ref().unwrap_or(&headers),
+                end_stream: framing == Framing::Empty,
+            });
+            // The content as each protocol sends it, made when it is wanted.
+            let mut upload: Option<Upload> = None;
+            let mut content: Option<Content> = None;
+            let new_content = || source(&body, framing, &stats, &activity);
+            // A response head, its body, and whether the request was sent
+            // whole and its connection may serve another.
+            let (head, response) = loop {
+                match shared
+                    .acquire(&url, &prepared, request.as_ref(), &activity, path)
+                    .await?
+                {
+                    Lease::H1 { mut conn, reused } => {
+                        let upload = match &mut upload {
+                            Some(upload) => upload,
+                            none => {
+                                // A one-shot body taken for HTTP/2 is not
+                                // to be had again.
+                                if content.as_ref().is_some_and(Content::taken)
+                                    && matches!(body, RequestBody::Stream(..))
+                                {
+                                    return Err(connection_error(
+                                        io::Error::other("the request body was already taken"),
+                                        path,
+                                    ));
+                                }
+                                none.insert(Upload::new(
+                                    std::mem::take(&mut prepared.head),
+                                    new_content(),
+                                    chunked,
+                                ))
                             }
                         };
-                        (Conn::new(connected.stream), false)
+                        // HTTP/1.0 has no chunked coding (RFC 9112, 6.1).
+                        if chunked && conn.http10 {
+                            shared.pool.put(&prepared.key, conn);
+                            return Err(crate::client::body_would_be_lost("nothing was sent")
+                                .with_path(path));
+                        }
+                        match exchange(&mut conn, upload, &method, &activity).await {
+                            Ok(answer) => {
+                                let head = answer.head;
+                                conn.http10 = head.version == Version::HTTP_10;
+                                let reusable =
+                                    head.persistent && answer.sent && !close && !conn.read_failed;
+                                let mut response = H1Body {
+                                    shared: shared.clone(),
+                                    key: prepared.key.clone(),
+                                    reusable,
+                                    conn: Some(conn),
+                                    decoder: BodyDecoder::new(head.body),
+                                    complete: false,
+                                    deadline,
+                                };
+                                if response.decoder.is_end() {
+                                    response.finish();
+                                }
+                                break (
+                                    Head {
+                                        status: head.status,
+                                        version: head.version,
+                                        headers: head.headers,
+                                    },
+                                    BodySource::H1(response),
+                                );
+                            }
+                            // A kept connection that was closed before it
+                            // took an octet: the server has seen nothing of
+                            // this request (plan 7.4).
+                            Err(f) if reused && upload.accepted == 0 && f.is_closed() => {
+                                tracing::debug!("kept connection was closed; sending on another");
+                            }
+                            Err(f) => return Err(f.into_error(path)),
+                        }
                     }
-                };
-                // HTTP/1.0 has no chunked coding (RFC 9112, 6.1).
-                if chunked && conn.http10 {
-                    shared.pool.put(key, conn);
-                    return Err(
-                        crate::client::body_would_be_lost("nothing was sent").with_path(path)
-                    );
-                }
-                match exchange(&mut conn, &mut upload, &method, &activity).await {
-                    Ok(answer) => break (answer, conn),
-                    // A kept connection that was closed before it took an
-                    // octet: the server has seen nothing of this request
-                    // (plan 7.4).
-                    Err(f) if reused && upload.accepted == 0 && f.is_closed() => {
-                        tracing::debug!("kept connection was closed; sending on another");
+                    Lease::H2 { stream, reused } => {
+                        let content =
+                            content.get_or_insert_with(|| Content::new(new_content(), declared));
+                        let (failed, unstarted) = match stream.exchange(content).await {
+                            Ok((status, headers)) => {
+                                break (
+                                    Head {
+                                        status,
+                                        version: Version::HTTP_2,
+                                        headers,
+                                    },
+                                    BodySource::H2(H2Body {
+                                        stream: Some(stream),
+                                        complete: false,
+                                        deadline,
+                                    }),
+                                );
+                            }
+                            Err(Ended::Content(e)) => {
+                                return Err(Failure::Content(e).into_error(path));
+                            }
+                            Err(Ended::Stream { failed, unstarted }) => (failed, unstarted),
+                        };
+                        let replayable = !matches!(body, RequestBody::Stream(..));
+                        // The server has seen nothing of it (7.4), or says it
+                        // has not acted on it (7.9, J4).
+                        if unstarted && reused && closed_under(&failed) {
+                            if !replayable && !content.rewind() {
+                                return Err(connection_error(failed, path));
+                            }
+                        } else if failed.failure.may_resend()
+                            && refused < MAX_REFUSALS
+                            && (replayable || !content.taken())
+                        {
+                            refused += 1;
+                        } else {
+                            return Err(connection_error(failed, path));
+                        }
+                        tracing::debug!(%failed, "sending the request again");
+                        if replayable {
+                            *content = Content::new(new_content(), declared);
+                        }
                     }
-                    Err(f) => return Err(f.into_error(path)),
                 }
             };
-            let head = answer.head;
             // A body is sent again only if the client holds it as one buffer.
             let resendable = match &body {
                 RequestBody::Empty => true,
@@ -558,31 +925,15 @@ impl Pending {
                     .with_path(path)
                 })?,
             };
-            conn.http10 = head.version == fsfast_http_proto::Version::HTTP_10;
-            let mut response = Body {
-                shared: shared.clone(),
-                url,
-                key: prepared.key,
-                reusable: head.persistent && answer.sent && !close && !conn.read_failed,
-                conn: Some(conn),
-                decoder: BodyDecoder::new(head.body),
-                complete: false,
-                deadline,
-            };
-            if response.decoder.is_end() {
-                response.finish();
-            }
             let Some(hop) = next else {
                 return Ok(WireResponse {
-                    head: Head {
-                        status: head.status,
-                        version: head.version,
-                        headers: head.headers,
-                    },
-                    body: super::Body::Native(response),
+                    head,
+                    body: super::Body::Native(Body {
+                        url,
+                        source: response,
+                    }),
                 });
             };
-            url = response.url.clone();
             // The content of the redirect is not read; what has arrived of it
             // is taken, so that its connection may be kept.
             drop(response);
@@ -610,6 +961,66 @@ impl Body {
         &self.url
     }
 
+    pub(crate) async fn chunk(&mut self, path: &str) -> Result<Option<Bytes>> {
+        match &mut self.source {
+            BodySource::H1(b) => b.chunk(path).await,
+            BodySource::H2(b) => b.chunk(path).await,
+        }
+    }
+
+    pub(crate) fn into_stream(self, path: Arc<str>) -> BoxStream<'static, Result<Bytes>> {
+        futures::stream::try_unfold((self, path), |(mut body, path)| async move {
+            Ok(body.chunk(&path).await?.map(|piece| (piece, (body, path))))
+        })
+        .boxed()
+    }
+}
+
+impl H2Body {
+    async fn chunk(&mut self, path: &str) -> Result<Option<Bytes>> {
+        if self.complete {
+            return Ok(None);
+        }
+        if self.deadline.is_some_and(|at| Instant::now() >= at) {
+            self.stream = None;
+            return Err(timed_out(path));
+        }
+        let Some(stream) = &self.stream else {
+            return Err(body_lost(DecodeError::Incomplete, path));
+        };
+        let next = poll_fn(|cx| stream.poll_chunk(cx));
+        let next = match self.deadline {
+            Some(at) => match tokio::time::timeout_at(at, next).await {
+                Ok(next) => next,
+                Err(_) => {
+                    self.stream = None;
+                    return Err(timed_out(path));
+                }
+            },
+            None => next.await,
+        };
+        match next {
+            Ok(Some((piece, last))) => {
+                if last {
+                    self.complete = true;
+                    self.stream = None;
+                }
+                Ok(Some(piece))
+            }
+            Ok(None) => {
+                self.complete = true;
+                self.stream = None;
+                Ok(None)
+            }
+            Err(failed) => {
+                self.stream = None;
+                Err(body_lost(failed, path))
+            }
+        }
+    }
+}
+
+impl H1Body {
     /// The body is complete: the connection goes back if it may, and if the
     /// server sent nothing beyond the response (RFC 9112, 9.2).
     fn finish(&mut self) {
@@ -622,7 +1033,7 @@ impl Body {
         }
     }
 
-    pub(crate) async fn chunk(&mut self, path: &str) -> Result<Option<Bytes>> {
+    async fn chunk(&mut self, path: &str) -> Result<Option<Bytes>> {
         if self.complete {
             return Ok(None);
         }
@@ -677,16 +1088,9 @@ impl Body {
             }
         }
     }
-
-    pub(crate) fn into_stream(self, path: Arc<str>) -> BoxStream<'static, Result<Bytes>> {
-        futures::stream::try_unfold((self, path), |(mut body, path)| async move {
-            Ok(body.chunk(&path).await?.map(|piece| (piece, (body, path))))
-        })
-        .boxed()
-    }
 }
 
-impl Drop for Body {
+impl Drop for H1Body {
     fn drop(&mut self) {
         // A body dropped half-read closes its connection, unless all that was
         // left of it has arrived already (plan 7.5).

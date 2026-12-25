@@ -10,6 +10,7 @@ use super::{data, frame, headers, hex, id, one, raw};
 
 // plan: H1
 // spec: RFC9113:4.1:1 RFC9113:4.1:2 RFC9113:4.1:3 RFC9113:4.1:5 RFC9113:4.1:6 RFC9113:4.1:8 RFC9113:4.1:14 RFC9113:6.1:1 RFC9113:6.1:10 RFC9113:6.1:12
+// spec: RFC9113:2.2:2 RFC9113:2.2:3
 // RFC 9113, 4.1 "Frame Format": Length (24), Type (8), Flags (8), Reserved
 // (1), Stream Identifier (31); the length counts the payload alone.
 #[test]
@@ -65,6 +66,7 @@ fn h1_flags_a_type_does_not_define_are_ignored() {
 
 // plan: H1
 // spec: RFC9113:4.1:11 RFC9113:4.1:13 RFC9113:6.8:9 RFC9113:6.9:8
+// spec: RFC9113:2.2:4
 // RFC 9113, 4.1: the reserved bit "MUST be ignored when receiving".
 #[test]
 fn h1_reserved_bits_are_ignored_on_receipt() {

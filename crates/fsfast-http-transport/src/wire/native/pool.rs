@@ -1,28 +1,93 @@
-//! Idle HTTP/1.1 connections (plan 7.4).
+//! The pool (plan 7.4): idle HTTP/1.1 connections, and the HTTP/2
+//! connections of each origin.
 //!
-//! A connection is here only between two requests: it is put back by the code
-//! that read its response to the end, and by nothing else. Whoever drops a
-//! connection instead closes it, so a cancelled request cannot leave one here
-//! in an unknown state.
+//! An HTTP/1.1 connection is here only between two requests: it is put back
+//! by the code that read its response to the end, and by nothing else.
+//! Whoever drops a connection instead closes it, so a cancelled request
+//! cannot leave one here in an unknown state.
+//!
+//! An HTTP/2 connection is here for as long as it takes new streams; its own
+//! task closes it. [`Origin`] is what requests to one key agree on: who
+//! connects while the protocol is not known, and who gets the next free
+//! stream.
 
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, ReadBuf};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::h1::Conn;
+use super::h2::H2Conn;
+
+/// The origins without a connection that are remembered beyond this many are
+/// dropped with what is known about them.
+const MAX_ORIGINS: usize = 1024;
+
+/// What requests to one pool key share where HTTP/2 may be spoken.
+#[derive(Default)]
+pub(crate) struct Origin {
+    /// Held by one request at a time while it looks for a stream, connects or
+    /// waits: the lock is fair, so the longest waiter gets what frees.
+    pub(super) turn: tokio::sync::Mutex<()>,
+    /// Something changed that the holder of `turn` may be waiting for.
+    pub(super) changed: Notify,
+    /// Requests that hold `turn` or wait for it: while there are any, a
+    /// free stream is theirs.
+    queued: AtomicUsize,
+    /// Connection attempts that failed.
+    pub(super) failures: AtomicU64,
+    pub(super) known: Mutex<Known>,
+}
+
+/// One request in [`Origin`]'s queue.
+pub(super) struct Queued<'a>(&'a AtomicUsize);
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Known {
+    pub(super) h2: Vec<Arc<H2Conn>>,
+    /// The last handshake chose HTTP/1.1: a hint for how many connections to
+    /// open, never for which protocol to speak (RFC 9113, 3.3).
+    pub(super) http1: bool,
+}
+
+impl Origin {
+    /// Whether no request is ahead of a newcomer.
+    pub(super) fn unqueued(&self) -> bool {
+        self.queued.load(Ordering::SeqCst) == 0
+    }
+
+    /// Count the caller among those waiting until the guard is dropped.
+    pub(super) fn queue(&self) -> Queued<'_> {
+        self.queued.fetch_add(1, Ordering::SeqCst);
+        Queued(&self.queued)
+    }
+
+    /// Forget a connection.
+    pub(super) fn remove(&self, conn: &Arc<H2Conn>) {
+        self.known.lock().h2.retain(|c| !Arc::ptr_eq(c, conn));
+        self.changed.notify_waiters();
+    }
+}
 
 /// The most idle connections are kept per origin, and for how long.
-#[derive(Debug)]
 pub(crate) struct Pool {
     state: Arc<Mutex<State>>,
+    origins: Mutex<HashMap<Arc<str>, Arc<Origin>>>,
     per_host: usize,
     idle_timeout: Option<Duration>,
 }
@@ -48,6 +113,14 @@ impl Drop for Pool {
             r.abort();
         }
         state.idle.clear();
+        drop(state);
+        // The HTTP/2 connections close once they have no stream.
+        for origin in self.origins.lock().values() {
+            let conns = origin.known.lock().h2.clone();
+            for conn in conns {
+                conn.retire();
+            }
+        }
     }
 }
 
@@ -55,9 +128,22 @@ impl Pool {
     pub(crate) fn new(per_host: usize, idle_timeout: Option<Duration>) -> Self {
         Pool {
             state: Arc::default(),
+            origins: Mutex::default(),
             per_host,
             idle_timeout,
         }
+    }
+
+    /// What is shared by the requests to `key`.
+    pub(crate) fn origin(&self, key: &Arc<str>) -> Arc<Origin> {
+        let mut origins = self.origins.lock();
+        if let Some(origin) = origins.get(key) {
+            return origin.clone();
+        }
+        if origins.len() >= MAX_ORIGINS {
+            origins.retain(|_, o| Arc::strong_count(o) > 1 || !o.known.lock().h2.is_empty());
+        }
+        origins.entry(key.clone()).or_default().clone()
     }
 
     /// The most recently used connection to `key` that is still usable.
