@@ -367,7 +367,8 @@ pub struct Config {
 }
 
 impl Default for Config {
-    /// What `fsfast-sftp` offered on russh: [`Method::DEFAULT_ORDER`],
+    /// What `fsfast-sftp` offered on russh, and the `ecdh-sha2-nistp*`
+    /// methods behind it: [`Method::DEFAULT_ORDER`],
     /// [`DEFAULT_HOST_KEY_ALGORITHMS`], [`Cipher::ALL`], [`Mac::ALL`], no
     /// compression; a key exchange after 1 GiB or one hour.
     fn default() -> Self {

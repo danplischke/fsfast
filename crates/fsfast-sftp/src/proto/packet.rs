@@ -1145,6 +1145,8 @@ mod tests {
         }
     }
 
+    // spec: OPENSSH-PROTOCOL:4.1:1 OPENSSH-PROTOCOL:4.1:2
+    // OpenSSH PROTOCOL, 4.1: SSH_FXP_SYMLINK with targetpath before linkpath.
     #[test]
     fn symlink_uses_openssh_argument_order() {
         let e = Request::Symlink {

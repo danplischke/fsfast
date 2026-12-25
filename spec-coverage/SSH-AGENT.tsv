@@ -1,7 +1,7 @@
 # id	quote	status	note
 SSH-AGENT:1.1:1	are to be interpreted as described in BCP 14	not-applicable	Definition of the requirement words; states no behaviour of a program.
 SSH-AGENT:2:1	a packetised request-response protocol, solely driven by the client	tested	fsfast-ssh: the codec is one request and one reply at a time: the test writes a request and reads exactly one reply (reply_len, then that many bytes) before the next, against a real ssh-agent. Tests: tests/agent_openssh.rs, a_real_agent_lists_the_keys_and_signs_with_each.
-SSH-AGENT:2:2	At no time does the server send messages except in response to a client request	planned	step 4.2: we read from the agent only while a request is outstanding; bytes that arrive otherwise are never interpreted.
+SSH-AGENT:2:2	At no time does the server send messages except in response to a client request	not-applicable	Binds the agent (server).
 SSH-AGENT:2:3	Replies are sent in order.	tested	fsfast-ssh: against a real ssh-agent (OpenSSH) started by the test with five keys added by ssh-add: the listing holds the blobs of the .pub files, two requests on one connection are answered in order, and the agent signs the data of a publickey request for Ed25519, ECDSA P-256/384/521 and RSA with flag 2 and flag 4; each signature carries the algorithm asked for, verifies with aws-lc-rs and is accepted into the request. Skipped when ssh-agent or ssh-add is missing; Unix only. Tests: tests/agent_openssh.rs, a_real_agent_lists_the_keys_and_signs_with_each.
 SSH-AGENT:2:4	Agents MAY implement support for only a subset of operations or available key types	not-applicable	agent requirement; we are a client of the agent.
 SSH-AGENT:2:5	MAY additionally refuse arbitrary operations in particular contexts	not-applicable	agent requirement; we are a client of the agent.
@@ -84,12 +84,12 @@ SSH-AGENT:3.8:4	Extension failure SHOULD be signaled using a SSH_AGENT_EXTENSION
 SSH-AGENT:3.8:5	Extensions SHOULD NOT use the standard SSH_AGENT_FAILURE message	not-applicable	agent requirement; we are a client of the agent.
 SSH-AGENT:3.8.1:1	If an agent supports the query extension it SHOULD reply with a list of supported extension names	not-applicable	agent requirement; we are a client of the agent.
 SSH-AGENT:4:1	Agents are exposed to the local system using a connection-oriented endpoint	not-applicable	Description of the agent side; the client rows follow.
-SSH-AGENT:4:2	it is typical to arrange for the agent to listen on a filesystem-based Unix domain socket	planned	step 4.2: on Unix-like systems (`cfg(unix)`) the agent is reached with `tokio::net::UnixStream::connect` on the configured path.
-SSH-AGENT:4:3	On Microsoft Windows, it is usual to use a Windows Named Pipe	planned	step 4.2: on Windows (`cfg(windows)`) the path is opened as a named pipe client (`tokio::net::windows::named_pipe`); a busy pipe (ERROR_PIPE_BUSY) is retried within the authentication timeout. The test is `#[cfg(windows)]` with a pipe server in the test.
+SSH-AGENT:4:2	it is typical to arrange for the agent to listen on a filesystem-based Unix domain socket	tested	
+SSH-AGENT:4:3	On Microsoft Windows, it is usual to use a Windows Named Pipe	planned	Named pipes are implemented (client/agent.rs, cfg(windows)); no test exercises them.
 SSH-AGENT:4:4	Access to these endpoints should be controlled as discussed in Section 8	not-applicable	agent requirement; we are a client of the agent.
-SSH-AGENT:4:5	expose the name or address of the listening endpoint via an environment variable named "SSH_AUTH_SOCK"	planned	step 4.2: the path comes from `SSH_AUTH_SOCK`, or from ssh_config `IdentityAgent` (a path, `$VAR`, `SSH_AUTH_SOCK` or `none`), as connect.rs `identity_agent_socket` resolves it today; an empty value means no agent.
-SSH-AGENT:4:6	Clients of an agent will use this variable to locate and connect to the listening agent	planned	step 4.2: a connect failure is a note in the attempt list and authentication continues with the next source; `allow_agent=False` skips the agent entirely.
-SSH-AGENT:4:7	Agents alternately MAY use an implicit mechanism for clients to locate their endpoint, such as a default per-user location	planned	step 4.2: agent permission with a client side: today no default location is tried when `SSH_AUTH_SOCK` is unset, also on Windows, where OpenSSH's agent listens on \\.\pipe\openssh-ssh-agent without setting the variable; kept as is (to decide: trying that pipe on Windows would match what ssh.exe does).
+SSH-AGENT:4:5	expose the name or address of the listening endpoint via an environment variable named "SSH_AUTH_SOCK"	tested	
+SSH-AGENT:4:6	Clients of an agent will use this variable to locate and connect to the listening agent	tested	
+SSH-AGENT:4:7	Agents alternately MAY use an implicit mechanism for clients to locate their endpoint, such as a default per-user location	planned	Lacking: on Windows without SSH_AUTH_SOCK or IdentityAgent the default pipe of the OpenSSH agent is not tried.
 SSH-AGENT:5:1	This feature is OPTIONAL for SSH protocol and agent implementations	not-applicable	not used: we only list identities and request signatures; agent forwarding is never requested.
 SSH-AGENT:5.1:1	Clients MAY opportunistically attempt to request agent forwarding	not-applicable	not used: we only list identities and request signatures; the MAY is not taken and an "agent-forward" entry in the server's EXT_INFO is ignored.
 SSH-AGENT:5.1:2	servers MAY implement the vendor-specific names	not-applicable	server requirement.
@@ -128,7 +128,7 @@ SSH-AGENT:6.3:4	The flag value 1 is reserved for historical implementations	test
 SSH-AGENT:7:1	This protocol requires three registries be established	not-applicable	IANA.
 SSH-AGENT:8:1	agents SHOULD use cryptographic implementations that are resistant to side-channel attacks	not-applicable	agent requirement; we are a client of the agent.
 SSH-AGENT:8:2	MAY take additional measures to hide the actual time spent processing private key operations	not-applicable	agent requirement; we are a client of the agent.
-SSH-AGENT:8:3	SSH implementations SHOULD NOT forward use of an agent by default	planned	step 4.2: we never forward the agent, by default or by option (ssh_config `ForwardAgent` is ignored).
+SSH-AGENT:8:3	SSH implementations SHOULD NOT forward use of an agent by default	tested	
 SSH-AGENT:8:4	MAY implement additional controls over key visibility and use for forwarded agent connections	not-applicable	not used: we only list identities and request signatures; nothing is forwarded.
 SSH-AGENT:8:5	SHOULD ensure that only trusted smartcard provider libraries are loadable	not-applicable	agent requirement; we are a client of the agent.
 SSH-AGENT:8:6	SHOULD ensure that loaded smartcard library code cannot gain access to other keys loaded in the agent	not-applicable	agent requirement; we are a client of the agent.

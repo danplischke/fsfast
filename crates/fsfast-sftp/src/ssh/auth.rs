@@ -576,7 +576,18 @@ mod tests {
         assert_eq!(kbdint_answers(&[], PW), Ok(vec![]));
     }
 
-    // spec: RFC4256:3.3:14
+    // spec: RFC4256:3.3:9
+    // RFC 4256, 3.3: a client should "be able to display at least 30
+    // characters for the name and prompts". A prompt (and, by the same
+    // bound, a name) of far more is quoted whole.
+    #[test]
+    fn a_long_prompt_is_quoted_whole() {
+        let text = "p".repeat(200);
+        assert_eq!(quoted_prompt(&prompt(&text, false)), format!("\"{text}\""));
+        assert!(server_text(&text, MAX_SERVER_TEXT).contains(&text));
+    }
+
+    // spec: RFC4256:3.3:14 RFC4256:3.3:16
     // RFC 4256, 3.3: "the corresponding echo field indicates whether the
     // user input should be echoed as characters are typed"; "the client MUST
     // err on the side of masking input". A prompt with echo TRUE declares

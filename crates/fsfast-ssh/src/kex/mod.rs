@@ -285,13 +285,15 @@ impl Method {
 
     /// The methods offered when the user chose none, most preferred first.
     ///
-    /// This is russh 0.65.4's default (`Preferred::DEFAULT.kex`, which is
+    /// First russh 0.65.4's default (`Preferred::DEFAULT.kex`, which is
     /// `SAFE_KEX_ORDER` in its `negotiation.rs`) without the marker names
     /// `ext-info-c` and `kex-strict-c-v00@openssh.com`, which are not
     /// methods: replacing russh must not change what a connection
-    /// negotiates. Like russh's default it has no `ecdh-sha2-nistp*` and no
-    /// SHA-1 method; those are for a caller that asks for them.
-    pub const DEFAULT_ORDER: [Self; 9] = [
+    /// negotiates. Then `ecdh-sha2-nistp*`, which russh does not offer and
+    /// RFC 9142, 3.1.3, wants enabled: behind all others, they are used only
+    /// with a server that has none of those. No SHA-1 method is offered to a
+    /// caller that does not ask for it.
+    pub const DEFAULT_ORDER: [Self; 12] = [
         Self::MlKem768X25519Sha256,
         Self::Curve25519Sha256,
         Self::Curve25519Sha256Libssh,
@@ -301,6 +303,9 @@ impl Method {
         Self::DhGroup16Sha512,
         Self::DhGroup15Sha512,
         Self::DhGroup14Sha256,
+        Self::EcdhSha2Nistp256,
+        Self::EcdhSha2Nistp384,
+        Self::EcdhSha2Nistp521,
     ];
 
     /// The name in `kex_algorithms` of `SSH_MSG_KEXINIT`.

@@ -1004,3 +1004,43 @@ async fn non_utf8_names_are_not_aliased() {
     assert_eq!(fs.ls(&s.dir).await.unwrap().len(), 1);
     s.cleanup().await;
 }
+
+// spec: RFC4251:9.3.5:2
+// RFC 4251, 9.3.5: "If transmission errors or message manipulation occur,
+// the connection is closed. The connection SHOULD be re-established if
+// this occurs." The filesystem reaches the server through a forwarder that
+// cuts the connection under it; the next operation makes a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_connection_is_made_again() {
+    let Some(env) = common::env() else { return };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = (env.host.clone(), env.port);
+    let links: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
+    let accepted = links.clone();
+    let forwarder = tokio::spawn(async move {
+        loop {
+            let (mut near, _) = listener.accept().await.unwrap();
+            let target = target.clone();
+            accepted.lock().unwrap().push(tokio::spawn(async move {
+                let mut far = tokio::net::TcpStream::connect(target).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+            }));
+        }
+    });
+    let fs = env.fs(&[
+        ("host", "127.0.0.1".into()),
+        ("port", Value::Int(i64::from(port))),
+    ]);
+    assert!(fs.info(&env.home).await.unwrap().is_dir());
+    let before = links.lock().unwrap().len();
+    assert!(before >= 1);
+    for link in links.lock().unwrap().iter() {
+        link.abort();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(fs.info(&env.home).await.unwrap().is_dir());
+    assert!(links.lock().unwrap().len() > before, "no new connection");
+    fs.close().await.unwrap();
+    forwarder.abort();
+}

@@ -157,7 +157,7 @@ fn socket_usable(path: &Path) -> bool {
     path.as_os_str().len() < 100
 }
 
-// spec: SSH-AGENT:2:1 SSH-AGENT:2:3 SSH-AGENT:3.5:1 SSH-AGENT:3.5:3 SSH-AGENT:3.5:8 SSH-AGENT:3.6:1 SSH-AGENT:3.6:9 SSH-AGENT:3.6.1:3 RFC4252:7:20
+// spec: SSH-AGENT:2:1 SSH-AGENT:2:3 SSH-AGENT:3.5:1 SSH-AGENT:3.5:3 SSH-AGENT:3.5:8 SSH-AGENT:3.6:1 SSH-AGENT:3.6:9 SSH-AGENT:3.6.1:3 RFC4252:7:20 SSH-AGENT:4:2
 // Draft, 3.5: "A client may request a list of keys from an agent"; 3.6: "A
 // client may request the agent perform a private key signature operation";
 // 3.6.1: the flags "request that the agent return a signature using the

@@ -134,6 +134,7 @@ pub const fn string_len(n: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::Request;
 
     #[test]
     fn primitives_roundtrip_and_bounds() {
@@ -185,5 +186,26 @@ mod tests {
                 .to_string()
                 .contains("trailing")
         );
+    }
+
+    // spec: RFC4251:5:10 RFC4251:5:11
+    // RFC 4251, 5: a uint64 is "Stored as eight bytes in the order of
+    // decreasing significance". No message of the SSH layer has one; the
+    // SFTP messages above it do.
+    #[test]
+    fn uint64_is_big_endian() {
+        for value in [0u64, 1 << 32, u64::MAX, 0x0102_0304_0506_0708] {
+            let request = Request::Read {
+                handle: Bytes::from_static(b"h"),
+                offset: value,
+                len: 9,
+            };
+            let head = request.encode(1).head;
+            // len(4) type(1) id(4) handle(4 + 1) offset(8) len(4).
+            assert_eq!(&head[14..22], value.to_be_bytes());
+            let back = Cursor::new(Bytes::copy_from_slice(&head[14..22])).u64();
+            assert_eq!(back.unwrap(), value);
+        }
+        assert!(Cursor::new(Bytes::from_static(&[0; 7])).u64().is_err());
     }
 }
