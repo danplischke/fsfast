@@ -764,7 +764,7 @@ fn e3_a_common_name_is_no_identity_whatever_the_system_accepts() {
         let cert = CertificateDer::from_pem_slice(cert.as_bytes()).unwrap();
         let name = ServerName::try_from(host).unwrap();
         let got = verifier.verify_server_cert(&cert, &[], &name, &[], UnixTime::now());
-        assert_eq!(got.is_ok(), accepted, "{host}: {got:?}");
+        assert_eq!(got.is_ok(), accepted, "{host}");
     }
 }
 
