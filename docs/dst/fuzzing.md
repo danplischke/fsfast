@@ -18,7 +18,7 @@ regressions, so a crasher found once is checked on every pull request.
 | `fuzz/regressions/<target>/` | Minimised crashers. `F-fuzz-NNN-*` files are findings in `docs/dst/findings.md`. `oracle-*` files are past oracle false positives and must pass. |
 | `fuzz/regressions/known-failures.txt` | Open findings: `<target>/<file> <finding id>`. The replay test requires these inputs to still fail (so a fix is noticed) and every other input to pass. |
 | `fuzz/run.sh` | Build and run targets for a bounded time each (local and CI). |
-| `.github/workflows/fuzz.yml` | Nightly job: nine groups in parallel, a fixed time per target, corpus kept in the Actions cache, crashers uploaded as artifacts. |
+| `.github/workflows/fuzz.yml` | Nightly job: ten groups in parallel, a fixed time per target, corpus kept in the Actions cache, crashers uploaded as artifacts. |
 
 ## Targets
 
@@ -41,6 +41,7 @@ regressions, so a crasher found once is checked on every pull request.
 | `http_fields` | `fsfast-http-proto`: `HeaderName`, `HeaderValue`, `Method`, `StatusCode`, `HeaderMap`; `has_option`; the `Transfer-Encoding` and `Content-Length` lists through `ResponseParser`; the request head encoder | Bytes 0-1 = status code, rest = one name, value or method, and field lines (`=` replaces, `!` removes, else added) | **Differential** against the `http` crate: same acceptance and text of names, values and methods, same fields in the same order after every input; no accepted value holds CR, LF or NUL; the combined value is the values joined with `, `; the list parsers agree with a second reading; what the encoder writes holds CR LF only as line ends and reads back as the fields given |
 | `h1_response` | `h1::ResponseParser`, then `BodyDecoder` on what follows | Bytes 0-1 = method and piece sizes, rest = server byte stream | Same result for every split; no more than the head limit buffered; a head written out again reads the same; errors are final; **differential** against `httparse` with the differences listed in `fuzz/targets/src/h1.rs` |
 | `h1_body` | `h1::BodyDecoder`: chunked, by length, until close | Byte 0 = framing, 1-2 = piece sizes, 3-4 = length | Same result for every split; never more content than input; errors are final; chunked: **differential** against a second decoder (`crates/fsfast-http-proto/tests/h1/reference.rs`) |
+| `h2_frames` | `h2::frame::FrameDecoder` and the writers | Bytes 0-1 = piece sizes, rest = server byte stream | Same frames and errors for every split; never more than one frame of the advertised size buffered; connection errors are final; what decodes is written again as the same octets apart from padding, priority fields, reserved bits and undefined flags (SETTINGS: the same values); the input as a field block written by us reads back whole |
 | `ssh_config` | `resolve_str` (with `Include` lines removed, so the target never reads files), token expansion, `host_matches` | Line 1 = host alias, rest = config | **Differential**: `wildcard_match` against a reference dynamic-programming glob matcher |
 | `known_hosts` | `KnownHosts::parse` (plain, hashed, negated, markers, key blobs through `fsfast_ssh::keys::PublicKey`), `check` with three fixed keys, `algorithms_for` | Line 1 = `host[:port]`, rest = file | |
 | `sftp_url` | `strip_protocol`, `get_kwargs_from_urls`, `parent` for `sftp://` and `ssh://` | URL | |
