@@ -66,6 +66,7 @@ pub const TARGETS: &[Target] = &[
     ("gcs_json", objstore::gcs_json),
     ("http_links", http::http_links),
     ("http_headers", http::http_headers),
+    ("no_proxy", http::no_proxy),
     ("http_fields", http_fields::http_fields),
     ("h1_response", h1::h1_response),
     ("h1_body", h1::h1_body),

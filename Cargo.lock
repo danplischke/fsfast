@@ -1244,6 +1244,7 @@ dependencies = [
  "fsfast-testkit",
  "fsfast-text",
  "futures",
+ "hyper-util",
  "parking_lot",
  "proptest",
  "reqwest",

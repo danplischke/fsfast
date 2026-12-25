@@ -29,7 +29,7 @@ use futures::future::Either;
 use futures::stream::BoxStream;
 use url::Url;
 
-pub(crate) use self::native::proxy::ProxyVariables;
+pub(crate) use self::native::proxy::{ProxyVariables, fuzz_route};
 
 use crate::config::HttpConfig;
 use crate::idle::Activity;

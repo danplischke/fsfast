@@ -2,21 +2,29 @@
 //! ([`connect`], [`tls`]), the pool ([`pool`]) and the HTTP/1.1 driver
 //! ([`h1`]), put together into one client.
 //!
-//! It serves direct HTTP/1.1 requests. What is not built yet is refused with
-//! `Unsupported`, never done another way: following a redirect (step 3.3e),
-//! a proxy (3.3f), HTTP/2 by prior knowledge (3.4d). Until 3.4d a TLS
-//! connection offers `http/1.1` alone.
+//! It serves HTTP/1.1, directly or through a proxy ([`proxy`]), and follows
+//! redirects ([`redirect`]), deciding the route anew for each. HTTP/2 by
+//! prior knowledge is not built yet (3.4d) and is refused with
+//! `Unsupported`, never done another way. Until 3.4d a TLS connection offers
+//! `http/1.1` alone to an origin and to a proxy.
 
 pub(crate) mod connect;
 mod h1;
 mod pool;
 pub(crate) mod proxy;
+mod redirect;
 pub(crate) mod tls;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_h1;
+#[cfg(test)]
+mod tests_proxy;
+#[cfg(test)]
+mod tests_redirect;
+#[cfg(test)]
+mod tests_sim;
 
 use std::future::{Future, poll_fn};
 use std::io;
@@ -27,14 +35,14 @@ use std::time::Duration;
 use bytes::Bytes;
 use fsfast_core::{Error, ErrorKind, Result};
 use fsfast_engine::stats::Stats;
+use fsfast_http_proto::Method;
 use fsfast_http_proto::h1::{
     BodyDecoder, DecodeError, Decoded, RequestBody as Framing, RequestHead, Target,
     encode_request_head, has_option,
 };
 use fsfast_http_proto::header::{
-    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue, LOCATION,
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue,
 };
-use fsfast_http_proto::{Method, StatusCode};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use tokio::io::AsyncReadExt;
@@ -44,9 +52,10 @@ use url::Url;
 use self::connect::Connector;
 use self::h1::{Conn, Failure, Source, Upload, exchange};
 use self::pool::Pool;
-use self::proxy::{ProxyRules, ProxyVariables};
+use self::proxy::{Proxy, ProxyRules, ProxyVariables};
+use self::redirect::{PROXY_AUTHORIZATION, Refused};
 use super::{Head, WireRequest, WireResponse};
-use crate::config::{HttpConfig, ProxyConfig};
+use crate::config::HttpConfig;
 use crate::error::{find_in_chain, is_tls_error};
 use crate::idle::{self, Activity, Tracked};
 use crate::request::{
@@ -80,8 +89,10 @@ pub(crate) struct Pending {
     method: Method,
     /// Without user information.
     url: Url,
-    key: Arc<str>,
-    head: Vec<u8>,
+    /// The fields of the request, the defaults among them.
+    headers: HeaderMap,
+    /// The first hop's.
+    prepared: Prepared,
     framing: Framing,
     body: RequestBody,
     stats: Arc<Stats>,
@@ -89,6 +100,85 @@ pub(crate) struct Pending {
     timeout: Option<Duration>,
     /// The request says `Connection: close`.
     close: bool,
+}
+
+/// What one request of a redirect chain goes out as, and over what.
+struct Prepared {
+    /// The pool's: the origin and the route to it.
+    key: Arc<str>,
+    proxy: Option<Arc<Proxy>>,
+    head: Vec<u8>,
+}
+
+impl Shared {
+    /// The route and the head of a request. The proxy is chosen here, for
+    /// every request of a chain anew.
+    fn prepare(
+        &self,
+        method: &Method,
+        url: &Url,
+        headers: &HeaderMap,
+        framing: Framing,
+    ) -> std::result::Result<Prepared, String> {
+        let host = url.host_str().ok_or("no host")?;
+        let authority = match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
+        let port = url.port_or_known_default().unwrap_or(0);
+        let proxy = self.proxy.route(url).cloned();
+        let key: Arc<str> = match &proxy {
+            None => format!("{}://{host}:{port}", url.scheme()),
+            Some(p) => format!("{}://{host}:{port} via {}", url.scheme(), p.id),
+        }
+        .into();
+        // To a proxy that forwards, the request names the whole URL and
+        // carries the proxy's credentials; no other request carries any.
+        let forwarded = proxy.as_ref().filter(|_| url.scheme() == "http");
+        let mut adjusted = None;
+        match forwarded {
+            Some(p) => {
+                if let Some(auth) = &p.auth
+                    && !headers.contains_key(PROXY_AUTHORIZATION)
+                {
+                    let mut with = headers.clone();
+                    with.insert(PROXY_AUTHORIZATION, auth.clone());
+                    adjusted = Some(with);
+                }
+            }
+            None if headers.contains_key(PROXY_AUTHORIZATION) => {
+                let mut without = headers.clone();
+                without.remove(PROXY_AUTHORIZATION);
+                adjusted = Some(without);
+            }
+            None => {}
+        }
+        let mut target = String::new();
+        if forwarded.is_some() {
+            target = format!("http://{authority}");
+        }
+        target.push_str(url.path());
+        if let Some(q) = url.query() {
+            target.push('?');
+            target.push_str(q);
+        }
+        let mut head = Vec::new();
+        encode_request_head(
+            &RequestHead {
+                method,
+                target: match forwarded {
+                    Some(_) => Target::Absolute(&target),
+                    None => Target::Origin(&target),
+                },
+                host: &authority,
+                headers: adjusted.as_ref().unwrap_or(headers),
+                body: framing,
+            },
+            &mut head,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Prepared { key, proxy, head })
+    }
 }
 
 /// A response body.
@@ -210,19 +300,12 @@ fn take_credentials(url: &mut Url) -> Option<HeaderValue> {
 impl Client {
     /// Set up for `cfg`. Reads the `ca_bundle` file, if configured.
     pub(crate) fn new(cfg: &HttpConfig, env: &ProxyVariables) -> Result<Self> {
-        if let ProxyConfig::Url { url, .. } = &cfg.proxy {
-            let parsed = Url::parse(url)
-                .ok()
-                .filter(Url::has_host)
-                .map_or_else(|| Url::parse(&format!("http://{url}")), Ok);
-            parsed.map_err(|e| Error::invalid_input(format!("invalid proxy URL: {e}")))?;
-        }
         Ok(Client {
             shared: Arc::new(Shared {
                 connector: Connector::new(cfg)?,
                 pool: Pool::new(cfg.pool_max_idle_per_host, cfg.pool_idle_timeout),
                 defaults: defaults(cfg)?,
-                proxy: ProxyRules::new(&cfg.proxy, env),
+                proxy: ProxyRules::new(&cfg.proxy, env)?,
                 max_redirects: cfg.max_redirects,
                 total_timeout: cfg.total_timeout,
                 prior_knowledge: cfg.http2 && cfg.http2_prior_knowledge,
@@ -247,11 +330,6 @@ impl Client {
     /// Build `req`. Nothing is sent and no one-shot body is taken.
     pub(crate) fn request(&self, req: WireRequest<'_>) -> Result<Pending> {
         let shared = &self.shared;
-        if shared.proxy.applies(&req.url) {
-            return Err(unsupported(
-                "proxies are not built yet, and this request would go through one",
-            ));
-        }
         if shared.prior_knowledge {
             return Err(unsupported("HTTP/2 (prior knowledge) is not built yet"));
         }
@@ -271,14 +349,6 @@ impl Client {
         };
         let mut url = req.url.clone();
         let credentials = take_credentials(&mut url);
-        let host = url.host_str().ok_or_else(|| invalid(&"no host"))?;
-        let authority = match url.port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_owned(),
-        };
-        let port = url.port_or_known_default().unwrap_or(0);
-        let key: Arc<str> = format!("{}://{host}:{port}", url.scheme()).into();
-
         let mut headers = req.headers.clone();
         if let Some(credentials) = credentials
             && !headers.contains_key(AUTHORIZATION)
@@ -311,29 +381,16 @@ impl Client {
             Some(n) => Framing::Length(n),
             None => Framing::Chunked,
         };
-        let target = match url.query() {
-            Some(q) => format!("{}?{q}", url.path()),
-            None => url.path().to_owned(),
-        };
-        let mut head = Vec::new();
-        encode_request_head(
-            &RequestHead {
-                method: req.method,
-                target: Target::Origin(&target),
-                host: &authority,
-                headers: &headers,
-                body: framing,
-            },
-            &mut head,
-        )
-        .map_err(|e| invalid(&e))?;
+        let prepared = shared
+            .prepare(req.method, &url, &headers, framing)
+            .map_err(|e| invalid(&e))?;
         Ok(Pending {
             close: has_option(&headers, "close"),
             shared: shared.clone(),
             method: req.method.clone(),
             url,
-            key,
-            head,
+            headers,
+            prepared,
             framing,
             body: req.body.clone(),
             stats: req.stats.clone(),
@@ -398,34 +455,6 @@ fn file(path: PathBuf) -> impl futures::Stream<Item = io::Result<Bytes>> + Send 
         .try_flatten()
 }
 
-/// Whether today's client would follow this response with another request
-/// (tower-http's rules, plan 2.3 and 7.11), and if so where to.
-fn redirect_target(
-    method: &Method,
-    url: &Url,
-    body: &RequestBody,
-    status: StatusCode,
-    headers: &HeaderMap,
-) -> Option<Url> {
-    // A body is sent again only if the client holds it as one buffer.
-    let resendable = match body {
-        RequestBody::Empty => true,
-        RequestBody::Bytes(b) => b.len() <= REUSABLE_BYTES_MAX,
-        _ => false,
-    };
-    let follows = match status.as_u16() {
-        301 | 302 => *method == Method::POST || resendable,
-        303 => true,
-        307 | 308 => resendable,
-        _ => false,
-    };
-    if !follows {
-        return None;
-    }
-    let location = headers.get(LOCATION)?.to_str().ok()?;
-    url.join(location).ok()
-}
-
 impl Pending {
     /// Send the request and wait for the response head. `path` is what a
     /// failure reports.
@@ -444,78 +473,135 @@ impl Pending {
     }
 
     async fn run(self, deadline: Option<Instant>, path: &str) -> Result<WireResponse> {
-        let shared = &self.shared;
-        let chunked = self.framing == Framing::Chunked;
-        let mut upload = Upload::new(
-            self.head,
-            source(&self.body, self.framing, &self.stats, &self.activity),
-            chunked,
-        );
-        let (answer, conn) = loop {
-            let (mut conn, reused) = match shared.pool.checkout(&self.key).await {
-                Some(conn) => (conn, true),
-                None => {
-                    let connected = shared.connector.connect(&self.url, true, path).await?;
-                    (Conn::new(connected.stream), false)
+        let Pending {
+            shared,
+            mut method,
+            mut url,
+            mut headers,
+            mut prepared,
+            mut framing,
+            mut body,
+            stats,
+            activity,
+            close,
+            ..
+        } = self;
+        let mut hops = 0;
+        loop {
+            let chunked = framing == Framing::Chunked;
+            let mut upload = Upload::new(
+                std::mem::take(&mut prepared.head),
+                source(&body, framing, &stats, &activity),
+                chunked,
+            );
+            let key = &prepared.key;
+            let (answer, mut conn) = loop {
+                let (mut conn, reused) = match shared.pool.checkout(key).await {
+                    Some(conn) => (conn, true),
+                    None => {
+                        let connected = match &prepared.proxy {
+                            None => shared.connector.connect(&url, true, path).await?,
+                            Some(proxy) => {
+                                let agent = shared.defaults.get(USER_AGENT);
+                                shared
+                                    .connector
+                                    .connect_via(&url, proxy, agent, path)
+                                    .await?
+                            }
+                        };
+                        (Conn::new(connected.stream), false)
+                    }
+                };
+                // HTTP/1.0 has no chunked coding (RFC 9112, 6.1).
+                if chunked && conn.http10 {
+                    shared.pool.put(key, conn);
+                    return Err(
+                        crate::client::body_would_be_lost("nothing was sent").with_path(path)
+                    );
+                }
+                match exchange(&mut conn, &mut upload, &method, &activity).await {
+                    Ok(answer) => break (answer, conn),
+                    // A kept connection that was closed before it took an
+                    // octet: the server has seen nothing of this request
+                    // (plan 7.4).
+                    Err(f) if reused && upload.accepted == 0 && f.is_closed() => {
+                        tracing::debug!("kept connection was closed; sending on another");
+                    }
+                    Err(f) => return Err(f.into_error(path)),
                 }
             };
-            // HTTP/1.0 has no chunked coding (RFC 9112, 6.1).
-            if chunked && conn.http10 {
-                shared.pool.put(&self.key, conn);
-                return Err(crate::client::body_would_be_lost("nothing was sent").with_path(path));
-            }
-            match exchange(&mut conn, &mut upload, &self.method, &self.activity).await {
-                Ok(answer) => break (answer, conn),
-                // A kept connection that was closed before it took an octet:
-                // the server has seen nothing of this request (plan 7.4).
-                Err(f) if reused && upload.accepted == 0 && f.is_closed() => {
-                    tracing::debug!("kept connection was closed; sending on another");
-                }
-                Err(f) => return Err(f.into_error(path)),
-            }
-        };
-        let head = answer.head;
-        if let Some(limit) = shared.max_redirects
-            && let Some(to) = redirect_target(
-                &self.method,
-                &self.url,
-                &self.body,
-                head.status,
-                &head.headers,
-            )
-        {
-            let err = if !matches!(to.scheme(), "http" | "https") {
-                Error::new(ErrorKind::InvalidInput, "invalid request")
-            } else if limit == 0 {
-                Error::new(ErrorKind::Protocol, "redirect error").with_retryable(false)
-            } else {
-                unsupported("following redirects is not built yet")
+            let head = answer.head;
+            // A body is sent again only if the client holds it as one buffer.
+            let resendable = match &body {
+                RequestBody::Empty => true,
+                RequestBody::Bytes(b) => b.len() <= REUSABLE_BYTES_MAX,
+                _ => false,
             };
-            return Err(err.with_path(path));
+            let next = match shared.max_redirects {
+                None => None,
+                Some(limit) => redirect::follow(
+                    &method,
+                    &url,
+                    resendable,
+                    head.status,
+                    &head.headers,
+                    hops,
+                    limit,
+                )
+                .map_err(|refused| {
+                    match refused {
+                        Refused::Limit => {
+                            Error::new(ErrorKind::Protocol, "redirect error").with_retryable(false)
+                        }
+                        Refused::Scheme => Error::new(ErrorKind::InvalidInput, "invalid request"),
+                    }
+                    .with_path(path)
+                })?,
+            };
+            conn.http10 = head.version == fsfast_http_proto::Version::HTTP_10;
+            let mut response = Body {
+                shared: shared.clone(),
+                url,
+                key: prepared.key,
+                reusable: head.persistent && answer.sent && !close && !conn.read_failed,
+                conn: Some(conn),
+                decoder: BodyDecoder::new(head.body),
+                complete: false,
+                deadline,
+            };
+            if response.decoder.is_end() {
+                response.finish();
+            }
+            let Some(hop) = next else {
+                return Ok(WireResponse {
+                    head: Head {
+                        status: head.status,
+                        version: head.version,
+                        headers: head.headers,
+                    },
+                    body: super::Body::Native(response),
+                });
+            };
+            url = response.url.clone();
+            // The content of the redirect is not read; what has arrived of it
+            // is taken, so that its connection may be kept.
+            drop(response);
+            redirect::strip(&mut headers, &url, &hop);
+            if hop.drop_content {
+                body = RequestBody::Empty;
+                framing = Framing::Empty;
+            }
+            method = hop.method;
+            url = hop.url;
+            hops += 1;
+            prepared = shared
+                .prepare(&method, &url, &headers, framing)
+                .map_err(|e| {
+                    Error::new(ErrorKind::InvalidInput, "invalid request")
+                        .with_path(path)
+                        .with_source(io::Error::new(io::ErrorKind::InvalidInput, e))
+                })?;
         }
-        let mut conn = conn;
-        conn.http10 = head.version == fsfast_http_proto::Version::HTTP_10;
-        let mut body = Body {
-            shared: self.shared.clone(),
-            url: self.url,
-            key: self.key,
-            reusable: head.persistent && answer.sent && !self.close && !conn.read_failed,
-            conn: Some(conn),
-            decoder: BodyDecoder::new(head.body),
-            complete: false,
-            deadline,
-        };
-        if body.decoder.is_end() {
-            body.finish();
-        }
-        Ok(WireResponse {
-            head: Head {
-                status: head.status,
-                version: head.version,
-                headers: head.headers,
-            },
-            body: super::Body::Native(body),
-        })
     }
 }
 

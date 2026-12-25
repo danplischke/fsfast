@@ -66,3 +66,11 @@ pub use response::{BodyStream, RangeBody, RangeFill, Response};
 pub use fsfast_http_proto::{Method, StatusCode, Version, header};
 /// Re-exported URL type.
 pub use url::Url;
+
+/// For the `no_proxy` fuzz target, not for use: whether the native client's
+/// request for `url` would go through a proxy when `ALL_PROXY` is `value`
+/// and `NO_PROXY` is `no`.
+#[doc(hidden)]
+pub fn fuzz_proxy_route(value: &str, no: &str, url: &Url) -> bool {
+    wire::fuzz_route(value, no, url)
+}

@@ -23,10 +23,12 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::Instant;
 use url::{Host, Url};
 
+use super::proxy::{self, Proxy, refused};
 use super::tls::Tls;
 use crate::config::HttpConfig;
 use crate::error::is_tls_error;
 use crate::resolver::{RotatingResolver, dedup, rotate};
+use fsfast_http_proto::header::HeaderValue;
 
 /// The time after which the next address is attempted while the earlier
 /// attempts go on: hyper-util's value, which the client used before
@@ -300,7 +302,30 @@ impl Connector {
         http1_only: bool,
         path: &str,
     ) -> Result<Connected> {
-        let attempt = self.establish(url, http1_only, path);
+        self.bounded(self.establish(url, http1_only, path), path)
+            .await
+    }
+
+    /// Open a connection that requests for `url` go out on through `proxy`:
+    /// for an `https` URL a tunnel with TLS to the origin inside, else a
+    /// connection to the proxy itself. HTTP/1.1 is spoken on either. The
+    /// connect timeout bounds all of it.
+    pub(crate) async fn connect_via(
+        &self,
+        url: &Url,
+        proxy: &Proxy,
+        user_agent: Option<&HeaderValue>,
+        path: &str,
+    ) -> Result<Connected> {
+        self.bounded(self.establish_via(url, proxy, user_agent, path), path)
+            .await
+    }
+
+    async fn bounded(
+        &self,
+        attempt: impl Future<Output = Result<Connected>>,
+        path: &str,
+    ) -> Result<Connected> {
         match self.timeout {
             None => attempt.await,
             Some(limit) => tokio::time::timeout(limit, attempt)
@@ -313,15 +338,12 @@ impl Connector {
         }
     }
 
-    async fn establish(&self, url: &Url, http1_only: bool, path: &str) -> Result<Connected> {
-        let invalid = || Error::new(ErrorKind::InvalidInput, "invalid request").with_path(path);
-        let https = match url.scheme() {
-            "http" => false,
-            "https" => true,
-            _ => return Err(invalid()),
-        };
-        let port = url.port_or_known_default().ok_or_else(invalid)?;
-        let host = url.host().ok_or_else(invalid)?;
+    /// TCP to the host and port of `url`.
+    async fn open(&self, url: &Url, path: &str) -> Result<Box<dyn Stream>> {
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| invalid_request(path))?;
+        let host = url.host().ok_or_else(|| invalid_request(path))?;
         let addrs = match &host {
             Host::Ipv4(ip) => vec![SocketAddr::new(IpAddr::V4(*ip), port)],
             Host::Ipv6(ip) => vec![SocketAddr::new(IpAddr::V6(*ip), port)],
@@ -337,23 +359,20 @@ impl Connector {
                 interleave(dedup(addrs))
             }
         };
-        let tcp = race(self.dialer.as_ref(), addrs)
+        race(self.dialer.as_ref(), addrs)
             .await
-            .map_err(|e| connection_failed(path, e))?;
+            .map_err(|e| connection_failed(path, e))
+    }
+
+    async fn establish(&self, url: &Url, http1_only: bool, path: &str) -> Result<Connected> {
+        let https = is_https(url).ok_or_else(|| invalid_request(path))?;
+        let tcp = self.open(url, path).await?;
         let (stream, selected_h2) = if https {
+            let host = url.host().ok_or_else(|| invalid_request(path))?;
             self.tls
                 .handshake(&host, tcp, http1_only)
                 .await
-                .map_err(|e| {
-                    if is_tls_error(&e) {
-                        Error::new(ErrorKind::ConnectionFailed, "TLS handshake failed")
-                            .with_path(path)
-                            .with_retryable(false)
-                            .with_source(e)
-                    } else {
-                        connection_failed(path, e)
-                    }
-                })?
+                .map_err(|e| handshake_failed(path, e))?
         } else {
             (tcp, false)
         };
@@ -365,5 +384,73 @@ impl Connector {
             Protocol::Http1
         };
         Ok(Connected { stream, protocol })
+    }
+
+    async fn establish_via(
+        &self,
+        url: &Url,
+        proxy: &Proxy,
+        user_agent: Option<&HeaderValue>,
+        path: &str,
+    ) -> Result<Connected> {
+        let https = is_https(url).ok_or_else(|| invalid_request(path))?;
+        let address = proxy
+            .address
+            .as_ref()
+            .map_err(|why| connection_failed(path, refused(why.clone())))?;
+        let mut stream = self.open(address, path).await?;
+        if address.scheme() == "https" {
+            let host = address.host().ok_or_else(|| invalid_request(path))?;
+            stream = self
+                .tls
+                .handshake_proxy(&host, stream, https)
+                .await
+                .map_err(|e| handshake_failed(path, e))?;
+        }
+        if https {
+            let host = url.host().ok_or_else(|| invalid_request(path))?;
+            let port = url
+                .port_or_known_default()
+                .ok_or_else(|| invalid_request(path))?;
+            // An IPv6 literal keeps its brackets here.
+            let authority = format!("{}:{port}", url.host_str().unwrap_or_default());
+            let tunnel = proxy::tunnel(stream, &authority, user_agent, proxy.auth.as_ref())
+                .await
+                .map_err(|e| handshake_failed(path, e))?;
+            stream = self
+                .tls
+                .handshake(&host, tunnel, true)
+                .await
+                .map_err(|e| handshake_failed(path, e))?
+                .0;
+        }
+        Ok(Connected {
+            stream,
+            protocol: Protocol::Http1,
+        })
+    }
+}
+
+fn invalid_request(path: &str) -> Error {
+    Error::new(ErrorKind::InvalidInput, "invalid request").with_path(path)
+}
+
+fn is_https(url: &Url) -> Option<bool> {
+    match url.scheme() {
+        "http" => Some(false),
+        "https" => Some(true),
+        _ => None,
+    }
+}
+
+/// A TLS failure is final; anything else while connecting is not.
+fn handshake_failed(path: &str, e: io::Error) -> Error {
+    if is_tls_error(&e) {
+        Error::new(ErrorKind::ConnectionFailed, "TLS handshake failed")
+            .with_path(path)
+            .with_retryable(false)
+            .with_source(e)
+    } else {
+        connection_failed(path, e)
     }
 }

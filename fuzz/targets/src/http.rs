@@ -9,7 +9,7 @@ use arbitrary::Unstructured;
 use fsfast_core::ByteRange;
 use fsfast_http::links;
 use fsfast_http_transport::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap};
-use fsfast_http_transport::{ContentRange, StatusCode, Url};
+use fsfast_http_transport::{ContentRange, StatusCode, Url, fuzz_proxy_route};
 
 use crate::alloc::{Budget, check};
 
@@ -53,6 +53,82 @@ pub fn http_links(data: &[u8]) {
                 "resolved link {r:?} is neither absolute nor below {below:?}"
             );
         }
+        0
+    });
+}
+
+/// Whether the `NO_PROXY` list covers `host`, written a second way: the
+/// reference of `no_proxy`.
+fn covered(no: &str, host: &str) -> bool {
+    use std::net::IpAddr;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let octets = |a: &IpAddr| match a {
+        IpAddr::V4(a) => a.octets().to_vec(),
+        IpAddr::V6(a) => a.octets().to_vec(),
+    };
+    let bits = |a: &IpAddr| -> Vec<u8> {
+        octets(a)
+            .iter()
+            .flat_map(|o| (0..8).rev().map(move |i| (o >> i) & 1))
+            .collect()
+    };
+    let address: Option<IpAddr> = host.parse().ok();
+    for entry in no.split(',').map(str::trim) {
+        if entry == "*" {
+            return true;
+        }
+        let network = entry.split_once('/').and_then(|(net, length)| {
+            let net: IpAddr = net.parse().ok()?;
+            let digits = if net.is_ipv4() { 2 } else { 3 };
+            let plain = !length.is_empty()
+                && length.len() <= digits
+                && length.chars().all(|c| c.is_ascii_digit());
+            let length: usize = plain.then(|| length.parse().ok())??;
+            (length <= bits(&net).len()).then_some((net, length))
+        });
+        let hit = if let Some((net, length)) = network {
+            address.is_some_and(|a| {
+                a.is_ipv4() == net.is_ipv4() && bits(&a)[..length] == bits(&net)[..length]
+            })
+        } else if let Ok(one) = entry.parse::<IpAddr>() {
+            address == Some(one)
+        } else if address.is_none() && !entry.is_empty() {
+            let name = entry
+                .strip_prefix('.')
+                .unwrap_or(entry)
+                .to_ascii_lowercase();
+            let host = host.to_ascii_lowercase();
+            host == name || host.ends_with(&format!(".{name}"))
+        } else {
+            false
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+/// `no_proxy`: the first line is a URL, the second a proxy variable's value,
+/// the rest a `NO_PROXY` list. Oracles: no panic, bounded allocation, a
+/// usable proxy is bypassed exactly where the reference says, and no value
+/// makes a proxy apply to a host the list covers.
+pub fn no_proxy(data: &[u8]) {
+    check("no_proxy", data.len(), Budget::DEFAULT, || {
+        let text = String::from_utf8_lossy(data);
+        let mut lines = text.splitn(3, '\n');
+        let mut next = || lines.next().unwrap_or_default();
+        let (url, value, no) = (next(), next(), next());
+        let Ok(url) = Url::parse(url) else {
+            return 0;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return 0;
+        }
+        let covered = covered(no, url.host_str().unwrap_or_default());
+        let routed = fuzz_proxy_route("p.test:1", no, &url);
+        assert_eq!(routed, !covered, "{url} with NO_PROXY {no:?}");
+        assert!(!(covered && fuzz_proxy_route(value, no, &url)));
         0
     });
 }
@@ -211,6 +287,14 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         ]
         .concat(),
     ));
+    for case in [
+        "http://a.example.com/\nhttp://u:p@h:1\n example.com,.corp.test",
+        "http://10.1.2.3/\nsocks5://h\n10.0.0.0/8,192.168.1.1",
+        "https://[fd00::1]/\n\nfd00::/8,::1,*",
+        "http://corp.test./\n@\n.,10.0.0.0/008",
+    ] {
+        out.push(("no_proxy", case.as_bytes().to_vec()));
+    }
     for h in [
         "bytes 0-99/1000\n100\ntext/plain",
         "bytes */1000",

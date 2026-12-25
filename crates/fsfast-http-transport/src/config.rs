@@ -130,8 +130,9 @@ impl BasicAuth {
     }
 }
 
-/// Which proxy requests go through.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Which proxy requests go through. `Debug` hides the user information of a
+/// proxy URL.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub enum ProxyConfig {
     /// `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` with `NO_PROXY` exclusions
     /// (aiohttp `trust_env=True`). The default: in many environments direct
@@ -150,6 +151,32 @@ pub enum ProxyConfig {
         /// aiohttp `proxy_auth`.
         auth: Option<BasicAuth>,
     },
+}
+
+/// `url` without what may be user information: everything before its last
+/// `@`, the scheme kept.
+fn without_userinfo(url: &str) -> String {
+    let Some((before, after)) = url.rsplit_once('@') else {
+        return url.to_owned();
+    };
+    match before.split_once("://") {
+        Some((scheme, _)) => format!("{scheme}://<redacted>@{after}"),
+        None => format!("<redacted>@{after}"),
+    }
+}
+
+impl fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProxyConfig::Environment => f.write_str("Environment"),
+            ProxyConfig::Disabled => f.write_str("Disabled"),
+            ProxyConfig::Url { url, auth } => f
+                .debug_struct("Url")
+                .field("url", &without_userinfo(url))
+                .field("auth", auth)
+                .finish(),
+        }
+    }
 }
 
 /// Everything needed to build an [`HttpClient`](crate::HttpClient).

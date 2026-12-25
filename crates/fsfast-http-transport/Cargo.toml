@@ -36,6 +36,8 @@ rustls-platform-verifier = "0.7"
 socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
+# The matcher of today's client, the oracle of E7 (tests only).
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio"] }
 proptest = "1.5"
 tempfile = "3"

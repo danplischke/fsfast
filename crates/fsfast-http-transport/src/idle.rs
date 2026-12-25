@@ -36,7 +36,11 @@
 //!   75-100 KB/s per stream (16 streams on an uplink below ~10-13 Mbit/s).
 //!   s3fs/aiohttp has no such floor (it does not time body writes). Seeing
 //!   the socket's own drain (`TCP_INFO`) would remove it; reqwest does not
-//!   expose the socket.
+//!   expose the socket. Measured again with our own client (plan 7.10,
+//!   2026-12-25, loopback on a shared 4-core Linux machine, 1 s timeout,
+//!   64 MiB body, one run per rate): a reader at 0.1, 0.3, 0.6, 0.9 and
+//!   1.1 MB/s was cut off, at 1.5 and 2.5 MB/s not (watched for 25 s). The
+//!   floor is unchanged: it comes from when the socket becomes writable.
 //! * Response-body reads time out when no chunk arrives for `read_timeout`
 //!   ([`crate::Response`], [`crate::BodyStream`]).
 

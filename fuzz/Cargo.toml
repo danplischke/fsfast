@@ -341,3 +341,10 @@ path = "fuzz_targets/http_date.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "no_proxy"
+path = "fuzz_targets/no_proxy.rs"
+test = false
+doc = false
+bench = false

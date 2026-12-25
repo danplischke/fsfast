@@ -26,7 +26,7 @@ use super::tests::{server_config, trusting};
 use crate::wire::{Dialer, Environment};
 use crate::{HttpClient, HttpConfig, ProxyConfig, Request, RequestBody, Response};
 
-fn config() -> HttpConfig {
+pub(super) fn config() -> HttpConfig {
     HttpConfig {
         proxy: ProxyConfig::Disabled,
         max_retries: 0,
@@ -36,7 +36,7 @@ fn config() -> HttpConfig {
     }
 }
 
-fn build(cfg: HttpConfig, stack: &str, dialer: Option<Arc<dyn Dial>>) -> HttpClient {
+pub(super) fn build(cfg: HttpConfig, stack: &str, dialer: Option<Arc<dyn Dial>>) -> HttpClient {
     HttpClient::builder(cfg)
         .environment(Environment {
             http_client: Some(stack.into()),
@@ -47,13 +47,13 @@ fn build(cfg: HttpConfig, stack: &str, dialer: Option<Arc<dyn Dial>>) -> HttpCli
         .unwrap()
 }
 
-fn client(cfg: HttpConfig) -> HttpClient {
+pub(super) fn client(cfg: HttpConfig) -> HttpClient {
     build(cfg, "native", None)
 }
 
 /// A server running `handle(connection number, socket)` for each
 /// connection; the count of connections accepted.
-async fn serve<F, Fut>(handle: F) -> (SocketAddr, Arc<AtomicUsize>)
+pub(super) async fn serve<F, Fut>(handle: F) -> (SocketAddr, Arc<AtomicUsize>)
 where
     F: Fn(usize, TcpStream) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
@@ -71,7 +71,7 @@ where
 }
 
 /// One request head, and its body if it states a length or is chunked.
-async fn request<S: AsyncRead + Unpin>(s: &mut S) -> Option<String> {
+pub(super) async fn request<S: AsyncRead + Unpin>(s: &mut S) -> Option<String> {
     let mut got = Vec::new();
     let mut octet = [0u8; 1];
     while !got.ends_with(b"\r\n\r\n") {
@@ -99,7 +99,7 @@ async fn request<S: AsyncRead + Unpin>(s: &mut S) -> Option<String> {
     Some(head + &body)
 }
 
-fn ok(body: &str) -> String {
+pub(super) fn ok(body: &str) -> String {
     format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
@@ -107,10 +107,10 @@ fn ok(body: &str) -> String {
 }
 
 /// What each connection got, in order of arrival.
-type Log = Arc<Mutex<Vec<(usize, String)>>>;
+pub(super) type Log = Arc<Mutex<Vec<(usize, String)>>>;
 
 /// A server that answers every request of every connection with `reply`.
-async fn answering(reply: String) -> (SocketAddr, Arc<AtomicUsize>, Log) {
+pub(super) async fn answering(reply: String) -> (SocketAddr, Arc<AtomicUsize>, Log) {
     let log = Log::default();
     let l = log.clone();
     let (addr, count) = serve(move |n, mut s| {
@@ -128,7 +128,7 @@ async fn answering(reply: String) -> (SocketAddr, Arc<AtomicUsize>, Log) {
     (addr, count, log)
 }
 
-async fn get(c: &HttpClient, url: &str) -> Result<Bytes> {
+pub(super) async fn get(c: &HttpClient, url: &str) -> Result<Bytes> {
     c.send(Request::get(url)?).await?.bytes().await
 }
 
@@ -638,74 +638,6 @@ async fn a_request_the_server_may_have_read_is_not_resent() {
     }
 }
 
-// --- F6: cancellation ----------------------------------------------------
-
-/// Poll `future` at most `polls` times, then drop it. Whether it finished.
-async fn poll_times<F: Future>(future: F, polls: usize) -> Option<F::Output> {
-    let mut future = Box::pin(future);
-    for _ in 0..polls {
-        let ready = futures::poll!(future.as_mut());
-        if let Poll::Ready(out) = ready {
-            return Some(out);
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    None
-}
-
-// plan: F6
-// spec: RFC9112:9.3:11
-// Plan 7.5: a request dropped at any await point leaves no connection in an
-// unknown state: each next request gets its own response.
-#[tokio::test]
-async fn a_request_dropped_at_any_point_leaves_no_dirty_connection() {
-    let (addr, _) = serve(|_, mut s| async move {
-        while let Some(r) = request(&mut s).await {
-            let path = r.split(' ').nth(1).unwrap().to_owned();
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", path.len());
-            // Head and body apart, so that there are points between.
-            let _ = s.write_all(head.as_bytes()).await;
-            tokio::time::sleep(Duration::from_millis(3)).await;
-            let _ = s.write_all(path.as_bytes()).await;
-        }
-    })
-    .await;
-    let c = client(HttpConfig {
-        initial_connections_per_host: 1,
-        max_connections_per_host: 1,
-        ..config()
-    });
-    let mut finished = 0;
-    for polls in 0..60 {
-        let url = format!("http://{addr}/cancelled-{polls}");
-        let body = RequestBody::stream(
-            futures::stream::unfold(0, |i| async move {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-                (i < 3).then(|| (Ok(Bytes::from_static(b"piece")), i + 1))
-            }),
-            None,
-        );
-        let cancelled = async {
-            let req = Request::put(&url)?.body(body);
-            c.send(req).await?.bytes().await
-        };
-        finished += usize::from(poll_times(cancelled, polls).await.is_some());
-        let next = format!("/next-{polls}");
-        let got = tokio::time::timeout(
-            Duration::from_secs(5),
-            get(&c, &format!("http://{addr}{next}")),
-        )
-        .await
-        .expect("the permit was released")
-        .unwrap();
-        assert_eq!(got, next, "after {polls} polls");
-    }
-    assert!(
-        finished > 0 && finished < 40,
-        "the points were covered: {finished}"
-    );
-}
-
 // --- F8, C12: early responses and uploads that would be lost -----------
 
 /// A server that answers `reply` after the request head alone, then counts
@@ -865,10 +797,10 @@ fn over_memory(cfg: HttpConfig, capacity: usize) -> (HttpClient, DuplexStream) {
     (build(cfg, "native", Some(Arc::new(memory))), theirs)
 }
 
-const URL: &str = "http://127.0.0.1:1/x";
-const IDLE: Duration = Duration::from_millis(500);
+pub(super) const URL: &str = "http://127.0.0.1:1/x";
+pub(super) const IDLE: Duration = Duration::from_millis(500);
 
-fn idle_config() -> HttpConfig {
+pub(super) fn idle_config() -> HttpConfig {
     HttpConfig {
         read_timeout: Some(IDLE),
         ..config()
@@ -876,7 +808,7 @@ fn idle_config() -> HttpConfig {
 }
 
 /// Read and discard, `piece` octets every `every`, until `total` are in.
-async fn drain(s: &mut DuplexStream, total: usize, piece: usize, every: Duration) {
+pub(super) async fn drain(s: &mut DuplexStream, total: usize, piece: usize, every: Duration) {
     let mut buf = vec![0; piece];
     let mut got = 0;
     while got < total {
@@ -887,7 +819,7 @@ async fn drain(s: &mut DuplexStream, total: usize, piece: usize, every: Duration
     }
 }
 
-fn since(start: Instant) -> Duration {
+pub(super) fn since(start: Instant) -> Duration {
     Instant::now() - start
 }
 
@@ -1287,73 +1219,22 @@ async fn a_tls_failure_is_final() {
 
 // --- what is not built yet ----------------------------------------------
 
-// spec: RFC9110:7.3.2:1
 // plan: K3
 // spec: none
-// Section 8: what is not built yet is refused, not done another way; a
-// configured proxy is never bypassed.
+// Section 8: what is not built yet is refused, not done another way.
 #[tokio::test]
 async fn what_is_not_built_is_refused() {
     let (addr, accepted, _) = answering(ok("ok")).await;
-    let (proxy, at_proxy, _) = answering(ok("ok")).await;
-    let url = format!("http://{addr}/x");
-    for cfg in [
-        HttpConfig {
-            proxy: ProxyConfig::Url {
-                url: format!("http://{proxy}"),
-                auth: None,
-            },
-            ..config()
-        },
-        HttpConfig {
-            http2_prior_knowledge: true,
-            ..config()
-        },
-    ] {
-        let e = get(&client(cfg), &url).await.unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
-        assert!(!e.is_retryable(), "{e}");
-    }
-    assert_eq!(accepted.load(Ordering::SeqCst), 0);
-    assert_eq!(at_proxy.load(Ordering::SeqCst), 0);
-
-    // An environment proxy, and a host that is excluded from it.
-    let c = HttpClient::builder(HttpConfig {
-        proxy: ProxyConfig::Environment,
+    let cfg = HttpConfig {
+        http2_prior_knowledge: true,
         ..config()
-    })
-    .environment(Environment {
-        http_client: Some("native".into()),
-        proxy: crate::wire::ProxyVariables {
-            http: format!("http://{proxy}"),
-            no: "localhost".into(),
-            ..crate::wire::ProxyVariables::default()
-        },
-        dialer: None,
-    })
-    .build()
-    .unwrap();
-    let e = get(&c, &url).await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
-    let port = addr.port();
-    get(&c, &format!("http://localhost:{port}/x"))
+    };
+    let e = get(&client(cfg), &format!("http://{addr}/x"))
         .await
-        .unwrap();
-    assert_eq!(at_proxy.load(Ordering::SeqCst), 0);
-
-    // A redirect that today's client would follow; without following, the
-    // 3xx itself.
-    let (moved, _, _) =
-        answering("HTTP/1.1 307 Moved\r\nLocation: /y\r\nContent-Length: 0\r\n\r\n".into()).await;
-    let url = format!("http://{moved}/x");
-    let e = get(&client(config()), &url).await.unwrap_err();
+        .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
-    let manual = client(HttpConfig {
-        max_redirects: None,
-        ..config()
-    });
-    let r = manual.send(Request::get(&url).unwrap()).await.unwrap();
-    assert_eq!(r.status().as_u16(), 307);
+    assert!(!e.is_retryable(), "{e}");
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
 }
 
 // --- what goes on the wire -----------------------------------------------

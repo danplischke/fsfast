@@ -8,40 +8,15 @@
 # the list can only be kept or shrunk by hand; it grows only in a change that
 # says why.
 #
-# Since step 3.3d the native client serves direct HTTP/1.1: what is left
-# needs redirect following (3.3e), a proxy (3.3f) or HTTP/2 (3.4), or records
+# Since step 3.3f the native client serves HTTP/1.1, directly and through
+# proxies, and follows redirects: what is left needs HTTP/2 (3.4), or records
 # something of reqwest that the plan changes, and says which.
 
-# 3.3e: redirects.
-fsfast-http conformance suite_against_a_static_file_server
-fsfast-http conformance suite_on_a_current_thread_runtime
-fsfast-http http cat_file_returns_exact_bytes_from_every_kind_of_server
-fsfast-http http info_fields_and_fallbacks
-fsfast-http http put_and_get_files
-fsfast-http http random_ranges_match_the_source
-fsfast-http http redirected_uploads_are_resent_or_fail
-fsfast-http-transport baseline interpretation::a_redirect_loop_ends_after_the_limit
-fsfast-http-transport baseline interpretation::a_redirected_upload_whose_body_was_never_read_is_not_reported_as_done
-fsfast-http-transport baseline interpretation::an_upload_whose_body_was_never_read_is_not_reported_as_done
-fsfast-http-transport client authorization_is_dropped_on_cross_origin_redirects
-
-# 3.3f: proxies (the transcripts include proxied requests).
-fsfast-http-transport baseline children::a_socks_url_in_all_proxy
-fsfast-http-transport baseline interpretation::an_explicit_socks_proxy_fails_with_the_first_request
+# 3.4: HTTP/2 (also to an https proxy, and through a tunnel).
 fsfast-http-transport baseline interpretation::an_https_proxy_is_offered_alpn_for_http_origins_only
-fsfast-http-transport baseline transcripts::requests_are_written_as_recorded
-fsfast-http-transport baseline tunnel::a_407_to_a_plain_request_is_an_error_with_that_status
-fsfast-http-transport baseline tunnel::a_407_to_the_connect_is_an_error_that_names_the_proxy
 fsfast-http-transport baseline tunnel::a_cold_burst_opens_one_tunnel_per_request_of_the_first_window
 fsfast-http-transport baseline tunnel::alpn_offers_h2_first_and_the_servers_choice_is_spoken
-fsfast-http-transport baseline tunnel::an_https_origin_is_reached_through_a_connect_tunnel
 fsfast-http-transport baseline tunnel::concurrent_requests_share_one_http2_connection_in_one_tunnel
-fsfast-http-transport baseline tunnel::proxy_and_origin_credentials_stay_apart
-fsfast-http-transport baseline tunnel::the_certificate_in_a_tunnel_is_verified_against_the_origins_name
-fsfast-http-transport client explicit_proxy_and_default_headers
-fsfast-http-transport env_proxy environment_proxies
-
-# 3.4: HTTP/2.
 fsfast-http-transport baseline connections::a_cold_burst_over_tls_opens_a_connection_per_request_of_the_first_window
 fsfast-http-transport baseline connections::a_wait_for_a_stream_slot_ends_with_the_read_timeout
 fsfast-http-transport baseline connections::concurrent_http2_requests_use_one_connection_whatever_the_stream_limit
@@ -60,3 +35,9 @@ fsfast-http-transport client http2_prior_knowledge_multiplexes_ranged_reads
 # Changed on purpose (plan O16, D3): the native client does not reuse the
 # connection of a response with both Transfer-Encoding and Content-Length.
 fsfast-http-transport baseline interpretation::the_shapes_of_response_smuggling
+# Changed on purpose (O16 line 8): on a connection that answered HTTP/1.0 with
+# keep-alive the native client refuses a chunked upload before it sends any of
+# it; these record reqwest sending the head and then not reporting success.
+# Their twins are in src/wire/native/tests_redirect.rs.
+fsfast-http-transport baseline interpretation::a_redirected_upload_whose_body_was_never_read_is_not_reported_as_done
+fsfast-http-transport baseline interpretation::an_upload_whose_body_was_never_read_is_not_reported_as_done

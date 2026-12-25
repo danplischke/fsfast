@@ -117,6 +117,7 @@ replay_tests!(
     gcs_json,
     http_links,
     http_headers,
+    no_proxy,
     http_fields,
     h1_response,
     h1_body,

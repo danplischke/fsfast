@@ -39,14 +39,14 @@ RFC9112:3.2:2	No whitespace is allowed in the request-target.	tested	fsfast-http
 RFC9112:3.2:3	SHOULD respond with either a 400 (Bad Request) error or a 301 (Moved Permanently) redirect	not-applicable	server requirement
 RFC9112:3.2:4	A recipient SHOULD NOT attempt to autocorrect and then process the request without a redirect	not-applicable	server requirement
 RFC9112:3.2:5	A client MUST send a Host header field (Section 7.2 of [HTTP]) in all HTTP/1.1 request messages	tested	fsfast-http-proto tests/h1/request.rs c1_the_request_of_rfc_9112_3_2_1, c1_a_host_of_the_caller_is_the_only_one.
-RFC9112:3.2:6	a client MUST send a field value for Host that is identical to that authority component, excluding any userinfo subcomponent and its "@" delimiter	planned	step 3.3d: Host is host[:port] of the target URL as normalised (the port is absent when the URL omits it or gives the scheme's default, an IPv6 literal keeps its brackets) and never contains user:password@.
+RFC9112:3.2:6	a client MUST send a field value for Host that is identical to that authority component, excluding any userinfo subcomponent and its "@" delimiter	tested	fsfast-http-transport src/wire/native/tests_proxy.rs.
 RFC9112:3.2:7	a client MUST send a Host header field with an empty field value	planned	step 3.3d: cannot arise: the client accepts only http and https URLs, which the URL type refuses without a host; a test pins that such a URL fails before a connection is opened.
 RFC9112:3.2:8	MUST respond with a 400 (Bad Request) status code to any HTTP/1.1 request message that lacks a Host header field	not-applicable	server requirement
 RFC9112:3.2.1:1	origin-form = absolute-path [ "?" query ]	tested	fsfast-http-proto tests/h1/request.rs c1_the_request_of_rfc_9112_3_2_1.
-RFC9112:3.2.1:2	MUST send only the absolute path and query components of the target URI as the request-target	planned	step 3.3d: used for every request on a direct connection and on a connection through a CONNECT tunnel; scheme, authority, userinfo and fragment are not part of the target.
-RFC9112:3.2.1:3	the client MUST send "/" as the path within the origin-form of request-target	planned	step 3.3d: http://host and http://host?q=1 are sent as / and /?q=1.
+RFC9112:3.2.1:2	MUST send only the absolute path and query components of the target URI as the request-target	tested	fsfast-http-transport src/wire/native/tests_proxy.rs.
+RFC9112:3.2.1:3	the client MUST send "/" as the path within the origin-form of request-target	tested	fsfast-http-transport src/wire/native/tests_proxy.rs.
 RFC9112:3.2.1:4	GET /where?q=now HTTP/1.1	tested	fsfast-http-proto tests/h1/request.rs c1_the_request_of_rfc_9112_3_2_1.
-RFC9112:3.2.2:1	a client MUST send the target URI in "absolute-form" as the request-target	planned	step 3.3f: for an http URL sent through a plain HTTP proxy the target is scheme://host[:port]/path?query without userinfo and without fragment; https URLs go through CONNECT and then use origin-form.
+RFC9112:3.2.2:1	a client MUST send the target URI in "absolute-form" as the request-target	tested	fsfast-http-transport src/wire/native/tests_proxy.rs.
 RFC9112:3.2.2:2	absolute-form = absolute-URI	tested	fsfast-http-proto tests/h1/request.rs c2_the_target_has_the_shape_of_its_form.
 RFC9112:3.2.2:3	GET http://www.example.org/pub/WWW/TheProject.html HTTP/1.1	tested	fsfast-http-proto tests/h1/request.rs c1_the_other_forms_of_the_target.
 RFC9112:3.2.2:4	A client MUST send a Host header field in an HTTP/1.1 request even if the request-target is in the absolute-form	tested	fsfast-http-proto tests/h1/request.rs c1_the_other_forms_of_the_target.
@@ -56,7 +56,7 @@ RFC9112:3.2.2:7	the origin server MUST ignore the received Host header field (if
 RFC9112:3.2.2:8	A server MUST accept the absolute-form in requests	not-applicable	server requirement
 RFC9112:3.2.3:1	authority-form = uri-host ":" port	tested	fsfast-http-proto tests/h1/request.rs c2_the_target_has_the_shape_of_its_form.
 RFC9112:3.2.3:2	a client MUST send only the host and port of the tunnel destination as the request-target	tested	fsfast-http-proto tests/h1/request.rs c2_the_target_has_the_shape_of_its_form.
-RFC9112:3.2.3:3	it sends the scheme's default port if the target URI elides the port	planned	step 3.3f: https://example.com gives CONNECT example.com:443, http://example.com gives example.com:80.
+RFC9112:3.2.3:3	it sends the scheme's default port if the target URI elides the port	tested	fsfast-http-transport src/wire/native/tests_proxy.rs.
 RFC9112:3.2.3:4	CONNECT www.example.com:80 HTTP/1.1	tested	fsfast-http-proto tests/h1/request.rs c1_the_other_forms_of_the_target.
 RFC9112:3.2.4:1	asterisk-form = "*"	tested	fsfast-http-proto tests/h1/request.rs c1_the_other_forms_of_the_target.
 RFC9112:3.2.4:2	the client MUST send only "*" (%x2A) as the request-target	tested	fsfast-http-proto tests/h1/request.rs c1_the_other_forms_of_the_target.

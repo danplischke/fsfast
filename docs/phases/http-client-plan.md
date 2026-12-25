@@ -812,6 +812,16 @@ Rules: each step is one pull request or a short series, passes `scripts/gate.sh`
 - **Measured** on loopback: S3 backend, 4 KiB `cat_file` and `pipe_file`, 32 in flight, 20,000 operations, against a minimal HTTP/1.1 server in another process; release build, 4-core Linux VM shared with other work (load about 3.5), seven alternating runs of `reqwest` and `native`. Median wall time per operation: reads 36.7 and 26.8 us, writes 52.5 and 31.9 us; client CPU: reads 58.5 and 27.5 us, writes 72.0 and 31.0 us. Median paired ratios native/reqwest: 0.71 and 0.47 (reads), 0.62 and 0.43 (writes). Taken before one allocation per request was removed. It says nothing about TLS, large bodies or a network.
 - **Not run:** W1 to W8 and the RustFS suite (no services here); macOS and Windows; wheel size. **Not done:** the re-measurement of the idle floor (7.10); the allowance for buffered octets is unchanged, so a slow producer still delays the timeout by up to two periods. D1's memory bound is checked by what a server can get rid of, not by peak allocation. F6 drops requests after n polls on loopback, not at every await point under simulation.
 
+**Step 3.3e and 3.3f, done 2026-12-25.** `wire/native/{redirect,proxy}.rs`: redirects and proxies under `FSFAST_HTTP_CLIENT=native`; also what 3.3d left open (C13, F6, the F7 twins, the idle floor). What differs from the text above, and from today's client:
+
+- **Redirects.** What was removed for another origin stays removed for the rest of the chain. Also removed there: `Host`. A fragment is inherited. A chunked upload is not sent on a kept HTTP/1.0 connection after a redirect either (O16).
+- **Proxies.** Any 2xx opens a tunnel (today: 200 only) and octets after its head are kept. The head of the answer to `CONNECT` has the limits of any response head (today: 8 KiB). The refusal's status is in the error's source. `Proxy-Authorization` of a caller never goes to an origin. A configured proxy URL with a scheme that cannot be used fails its requests (today: `ftp://` connects directly). `*` in `NO_PROXY` covers IP literals. An IPv6 literal through a proxy works over https. The `Debug` of `ProxyConfig` hides user information, on both clients.
+- **Not built:** a reader of challenges (no behaviour depends on one; the `auth-param` rows stay `planned`), L5 (squid and Envoy need images).
+- `scripts/http-native-excluded.txt` lists only tests that need HTTP/2 and decided differences (D3, O16). `tests/baseline/transcripts.rs` compares, under `native`, the field lines of a head in any order, and allows one case (IPv6 https through a proxy, which fails today). `hyper-util` (dev) is the oracle of E7.
+- **Idle floor (7.10)** measured again: unchanged (the numbers are in `idle.rs`).
+- `tests/live_https.rs` passes under `native` and the default through this environment's HTTP proxy (a dead proxy address makes it fail, so it was used).
+- **Not run:** service-backed suites (no services here), macOS, Windows, L5, W1 to W8. `no_proxy` ran as corpus replay only, not under libFuzzer.
+
 Order inside 3.4: a, b, c can be written in parallel (they share only `validate`); d needs all three.
 
 ## 9. Performance

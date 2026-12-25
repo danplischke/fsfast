@@ -30,6 +30,8 @@ pub(crate) struct Tls {
     pub(crate) offered: Arc<ClientConfig>,
     /// Offers `http/1.1` alone.
     pub(crate) http1: Arc<ClientConfig>,
+    /// Offers no protocol: to a proxy that is asked for a tunnel, as today.
+    bare: Arc<ClientConfig>,
 }
 
 fn build_failed(e: impl std::fmt::Display) -> Error {
@@ -97,10 +99,25 @@ impl Tls {
         // A clone shares the session store: resumption works across both.
         let mut http1 = config.clone();
         http1.alpn_protocols = vec![HTTP11.to_vec()];
+        let mut bare = config.clone();
+        bare.alpn_protocols = Vec::new();
         Ok(Tls {
+            bare: Arc::new(bare),
             offered: Arc::new(config),
             http1: Arc::new(http1),
         })
+    }
+
+    /// The handshake with a proxy, verified against the proxy's own name.
+    /// `tunnel`: it will be asked for one, else spoken to in HTTP/1.1.
+    pub(crate) async fn handshake_proxy(
+        &self,
+        host: &Host<&str>,
+        stream: Box<dyn Stream>,
+        tunnel: bool,
+    ) -> io::Result<Box<dyn Stream>> {
+        let config = if tunnel { &self.bare } else { &self.http1 };
+        Ok(Box::new(connect(config, host, stream).await?))
     }
 
     /// The client handshake with `host` (the URL's, never an address it
@@ -113,23 +130,31 @@ impl Tls {
         stream: Box<dyn Stream>,
         http1_only: bool,
     ) -> io::Result<(Box<dyn Stream>, bool)> {
-        let name = match host {
-            Host::Domain(name) => ServerName::try_from((*name).to_owned())
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
-            Host::Ipv4(ip) => ServerName::IpAddress((*ip).into()),
-            Host::Ipv6(ip) => ServerName::IpAddress((*ip).into()),
-        };
         let config = if http1_only {
             &self.http1
         } else {
             &self.offered
         };
-        let tls = TlsConnector::from(config.clone())
-            .connect(name, stream)
-            .await?;
+        let tls = connect(config, host, stream).await?;
         let selected_h2 = tls.get_ref().1.alpn_protocol() == Some(H2);
         Ok((Box::new(tls), selected_h2))
     }
+}
+
+async fn connect(
+    config: &Arc<ClientConfig>,
+    host: &Host<&str>,
+    stream: Box<dyn Stream>,
+) -> io::Result<tokio_rustls::client::TlsStream<Box<dyn Stream>>> {
+    let name = match host {
+        Host::Domain(name) => ServerName::try_from((*name).to_owned())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+        Host::Ipv4(ip) => ServerName::IpAddress((*ip).into()),
+        Host::Ipv6(ip) => ServerName::IpAddress((*ip).into()),
+    };
+    TlsConnector::from(config.clone())
+        .connect(name, stream)
+        .await
 }
 
 /// `tls_verify=false`: any certificate, any name, any signature, as before.
