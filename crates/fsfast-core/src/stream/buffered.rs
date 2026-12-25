@@ -1,6 +1,10 @@
 //! [`Buffered`] and [`BufferUnordered`]: run the futures of a stream, a
 //! limited number at a time.
 
+// `pin_project!` writes `Self { field: field }`. Used inside a macro of this
+// file it looks like our code to clippy 1.101.
+#![allow(clippy::redundant_field_names)]
+
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
