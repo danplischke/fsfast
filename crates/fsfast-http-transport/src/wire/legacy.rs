@@ -31,11 +31,13 @@ use fsfast_http_proto::header::{HeaderMap, HeaderName, HeaderValue};
 use fsfast_http_proto::{Method, StatusCode, Version};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use reqwest::Proxy;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header as theirs;
-use reqwest::{Proxy, redirect};
+use tokio::time::Instant;
 use url::Url;
 
+use super::native::redirect;
 use super::{Head, WireRequest, WireResponse};
 use crate::client::no_proxy_is_wildcard;
 use crate::config::{HttpConfig, ProxyConfig};
@@ -49,12 +51,36 @@ use crate::resolver::{RotatingResolver, dedup, rotate};
 /// A reqwest client and what of the configuration a request needs.
 pub(crate) struct Client {
     client: reqwest::Client,
-    /// Whether it resends a body on a 307 or 308.
-    follows_redirects: bool,
+    /// Sent with every request that has no field of the same name. reqwest is
+    /// given only the user agent of them: it would add them to every request
+    /// of a redirect chain, and which fields those carry is decided here.
+    defaults: theirs::HeaderMap,
+    max_redirects: Option<usize>,
+    total_timeout: Option<Duration>,
 }
 
 /// A built request.
-pub(crate) struct Pending(reqwest::RequestBuilder);
+pub(crate) struct Pending {
+    client: reqwest::Client,
+    request: reqwest::Request,
+    /// What the requests after a redirect are made of; `None`: redirects are
+    /// the caller's.
+    chain: Option<Box<Chain>>,
+}
+
+/// The state of a redirect chain. reqwest follows none: the rules are those
+/// of our own client ([`redirect`]).
+struct Chain {
+    limit: usize,
+    method: Method,
+    url: Url,
+    headers: theirs::HeaderMap,
+    /// The content is empty or in `body`, so it can be sent again.
+    resendable: bool,
+    body: Option<Bytes>,
+    /// Bounds the whole chain.
+    timeout: Option<Duration>,
+}
 
 /// A response body.
 pub(crate) struct Body(reqwest::Response);
@@ -62,22 +88,26 @@ pub(crate) struct Body(reqwest::Response);
 impl Client {
     /// Set up for `cfg`. Reads the `ca_bundle` file, if configured.
     pub(crate) fn new(cfg: &HttpConfig) -> Result<Self> {
+        let mut defaults = theirs::HeaderMap::new();
+        defaults.insert(theirs::ACCEPT, theirs::HeaderValue::from_static("*/*"));
+        for (name, value) in &headers(&cfg.effective_headers()?)? {
+            defaults.insert(name.clone(), value.clone());
+        }
+        let agent = cfg
+            .user_agent
+            .clone()
+            .unwrap_or_else(|| format!("fsfast/{}", env!("CARGO_PKG_VERSION")));
+        let agent = theirs::HeaderValue::try_from(agent)
+            .map_err(|e| Error::invalid_input(format!("cannot build HTTP client: {e}")))?;
+        defaults.insert(theirs::USER_AGENT, agent.clone());
         let mut b = reqwest::Client::builder()
-            .default_headers(headers(&cfg.effective_headers()?)?)
-            .user_agent(
-                cfg.user_agent
-                    .clone()
-                    .unwrap_or_else(|| format!("fsfast/{}", env!("CARGO_PKG_VERSION"))),
-            )
+            // For the `CONNECT` to a proxy, which reqwest writes.
+            .user_agent(agent)
             .pool_max_idle_per_host(cfg.pool_max_idle_per_host)
             .pool_idle_timeout(cfg.pool_idle_timeout)
             .tcp_nodelay(true)
-            // aiohttp sends no Referer on redirects either.
-            .referer(false)
-            .redirect(match cfg.max_redirects {
-                Some(n) => redirect::Policy::limited(n),
-                None => redirect::Policy::none(),
-            })
+            // Followed in `Pending::response`.
+            .redirect(reqwest::redirect::Policy::none())
             .tls_danger_accept_invalid_certs(!cfg.tls_verify);
         if let Some(t) = cfg.connect_timeout {
             b = b.connect_timeout(t);
@@ -141,15 +171,16 @@ impl Client {
             .map_err(|e| Error::invalid_input(format!("cannot build HTTP client: {e}")))?;
         Ok(Client {
             client,
-            follows_redirects: cfg.max_redirects.is_some_and(|n| n > 0),
+            defaults,
+            max_redirects: cfg.max_redirects,
+            total_timeout: cfg.total_timeout,
         })
     }
 
     /// Build `req`.
     pub(crate) fn request(&self, req: WireRequest<'_>) -> Result<Pending> {
-        let (body, explicit_len) =
-            req.body
-                .to_reqwest(req.stats, req.activity, self.follows_redirects)?;
+        let resends = self.max_redirects.is_some_and(|n| n > 0);
+        let (body, explicit_len) = req.body.to_reqwest(req.stats, req.activity, resends)?;
         // hyper sends no Content-Length for an empty body, but RFC 9110 §8.6
         // wants one when the method gives the content a meaning (aiohttp
         // and curl send `Content-Length: 0`; S3-style servers reject an
@@ -173,20 +204,114 @@ impl Client {
         if let Some(t) = req.timeout {
             rb = rb.timeout(t);
         }
-        Ok(Pending(rb))
+        let mut request = rb.build().map_err(|e| {
+            let path = e.url().map(crate::request::redact_url);
+            from_reqwest(e, path.as_deref().unwrap_or_default())
+        })?;
+        for (name, value) in &self.defaults {
+            if let theirs::Entry::Vacant(entry) = request.headers_mut().entry(name) {
+                entry.insert(value.clone());
+            }
+        }
+        let chain = self.max_redirects.map(|limit| {
+            let body = match req.body {
+                RequestBody::Bytes(b) if resends && b.len() <= REUSABLE_BYTES_MAX => {
+                    Some(b.clone())
+                }
+                _ => None,
+            };
+            Box::new(Chain {
+                limit,
+                method: req.method.clone(),
+                url: without_fragment(request.url().clone()),
+                headers: request.headers().clone(),
+                resendable: body.is_some() || matches!(req.body, RequestBody::Empty),
+                body,
+                timeout: req.timeout.or(self.total_timeout),
+            })
+        });
+        Ok(Pending {
+            client: self.client.clone(),
+            request,
+            chain,
+        })
     }
 }
 
 impl Pending {
     pub(crate) fn response(self, path: &str) -> impl Future<Output = Result<WireResponse>> {
-        let sending = self.0.send();
+        let Pending {
+            client,
+            request,
+            mut chain,
+        } = self;
+        let sending = client.execute(request);
         async move {
-            let r = sending.await.map_err(|e| from_reqwest(e, path))?;
+            let deadline = chain
+                .as_ref()
+                .and_then(|c| Instant::now().checked_add(c.timeout?));
+            let mut r = sending.await.map_err(|e| from_reqwest(e, path))?;
+            let mut head = head(&r)?;
+            let mut hops = 0;
+            while let Some(chain) = &mut chain
+                && let Some(mut request) = chain.next(&head, hops, path)?
+            {
+                // Before the next request, which may then use the connection.
+                drop(r);
+                hops += 1;
+                *request.timeout_mut() =
+                    deadline.map(|at| at.saturating_duration_since(Instant::now()));
+                r = client
+                    .execute(request)
+                    .await
+                    .map_err(|e| from_reqwest(e, path))?;
+                head = self::head(&r)?;
+            }
             Ok(WireResponse {
-                head: head(&r)?,
+                head,
                 body: super::Body::Legacy(Body(r)),
             })
         }
+    }
+}
+
+/// The URL reported after a redirect has none, as reqwest had it.
+fn without_fragment(mut url: Url) -> Url {
+    url.set_fragment(None);
+    url
+}
+
+impl Chain {
+    /// The request that follows the response with this `head`, after `hops`
+    /// redirects.
+    fn next(&mut self, head: &Head, hops: usize, path: &str) -> Result<Option<reqwest::Request>> {
+        let next = redirect::follow(
+            &self.method,
+            &self.url,
+            self.resendable,
+            head.status,
+            &head.headers,
+            hops,
+            self.limit,
+        )
+        .map_err(|refused| refused.into_error(path))?;
+        let Some(hop) = next else {
+            return Ok(None);
+        };
+        // For good: what is left behind here is on no later request either.
+        for name in redirect::left_behind(&self.url, &hop) {
+            self.headers.remove(name);
+        }
+        if hop.drop_content {
+            self.resendable = true;
+            self.body = None;
+        }
+        self.method = hop.method;
+        self.url = without_fragment(hop.url);
+        let mut request = reqwest::Request::new(method(&self.method)?, self.url.clone());
+        *request.headers_mut() = self.headers.clone();
+        *request.body_mut() = self.body.clone().map(reqwest::Body::from);
+        Ok(Some(request))
     }
 }
 

@@ -19,6 +19,11 @@
 
 ### Changed
 
+- **HTTP: fsfast follows redirects itself** instead of leaving them to the
+  HTTP library. Fields that belong to one origin (credentials, cookies, a
+  `Host` set by the caller) are not sent to another one, nor on any later
+  request of the same chain.
+
 - **SFTP runs on our own SSH client (`fsfast-ssh`) instead of russh.**
   Option names are unchanged. What a user can notice:
   - **Breaking: SHA-1 `ssh-rsa` is off by default**, for the server's host

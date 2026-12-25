@@ -12,7 +12,7 @@ pub(crate) mod connect;
 mod h1;
 mod pool;
 pub(crate) mod proxy;
-mod redirect;
+pub(super) mod redirect;
 pub(crate) mod tls;
 
 #[cfg(test)]
@@ -53,7 +53,7 @@ use self::connect::Connector;
 use self::h1::{Conn, Failure, Source, Upload, exchange};
 use self::pool::Pool;
 use self::proxy::{Proxy, ProxyRules, ProxyVariables};
-use self::redirect::{PROXY_AUTHORIZATION, Refused};
+use self::redirect::PROXY_AUTHORIZATION;
 use super::{Head, WireRequest, WireResponse};
 use crate::config::HttpConfig;
 use crate::error::{find_in_chain, is_tls_error};
@@ -548,15 +548,7 @@ impl Pending {
                     hops,
                     limit,
                 )
-                .map_err(|refused| {
-                    match refused {
-                        Refused::Limit => {
-                            Error::new(ErrorKind::Protocol, "redirect error").with_retryable(false)
-                        }
-                        Refused::Scheme => Error::new(ErrorKind::InvalidInput, "invalid request"),
-                    }
-                    .with_path(path)
-                })?,
+                .map_err(|refused| refused.into_error(path))?,
             };
             conn.http10 = head.version == fsfast_http_proto::Version::HTTP_10;
             let mut response = Body {
@@ -586,7 +578,9 @@ impl Pending {
             // The content of the redirect is not read; what has arrived of it
             // is taken, so that its connection may be kept.
             drop(response);
-            redirect::strip(&mut headers, &url, &hop);
+            for name in redirect::left_behind(&url, &hop) {
+                headers.remove(name);
+            }
             if hop.drop_content {
                 body = RequestBody::Empty;
                 framing = Framing::Empty;
