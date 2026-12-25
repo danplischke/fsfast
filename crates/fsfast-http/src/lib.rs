@@ -36,6 +36,7 @@
 
 mod handle;
 pub mod info;
+mod link_scan;
 pub mod links;
 pub mod write;
 

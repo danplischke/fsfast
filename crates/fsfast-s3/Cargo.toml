@@ -28,8 +28,6 @@ md-5 = "0.11"
 serde_json = "1"
 # Secrets are wiped from memory when dropped.
 zeroize = "1"
-# s3fs's access-point / outposts ARN patterns in split_path.
-regex = "1"
 
 [dev-dependencies]
 fsfast-testkit.workspace = true
@@ -37,6 +35,8 @@ md-5 = "0.11"
 parking_lot.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 proptest = "1.5"
+# The oracle of the ARN matchers (plan decision D4).
+regex = "1"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util", "process"] }
 

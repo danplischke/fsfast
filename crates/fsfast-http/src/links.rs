@@ -4,10 +4,10 @@
 //! * The page is decoded like aiohttp's `text(errors="ignore")`: the
 //!   `charset` of `Content-Type` (Python codec names), UTF-8 otherwise;
 //!   undecodable bytes are dropped.
-//! * Links are found with fsspec's two regexes. The `href` regex is always
-//!   used; with `simple_links` (the default) anything that looks like an
-//!   `http(s)://` URL counts too. Python's `\s` also matches U+001C..U+001F,
-//!   which Rust's does not, so the class is spelled out.
+//! * Links are found as fsspec's two regexes find them (hand-written
+//!   matchers, `link_scan.rs`). The `href` pattern is always used; with
+//!   `simple_links` (the default) anything that looks like an `http(s)://`
+//!   URL counts too.
 //! * Links are resolved with fsspec's string rules, not RFC 3986: a link
 //!   starting with `/` is made absolute on the page's server; links starting
 //!   with `http` are kept only if they lie below the page URL; anything else
@@ -18,32 +18,17 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::sync::LazyLock;
 
-use regex::Regex;
-
-/// fsspec `ex`: `<a ... href="url"`.
-static HREF: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"<(a|A)[\s\x1C-\x1F]+(?:[^>]*?[\s\x1C-\x1F]+)?(href|HREF)=["'](?P<url>[^"']+)"#)
-        .expect("valid regex")
-});
-
-/// fsfspec `ex2`: bare `http(s)://...` URLs.
-static SIMPLE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?P<url>http[s]?://[-a-zA-Z0-9@:%_+.~#?&/=]+)").expect("valid regex")
-});
+use crate::link_scan::{bare_urls, href_targets};
 
 /// All link targets in `text`, in fsspec's order (bare URLs first when
 /// `simple_links`, then `href` targets). Duplicates are kept.
 pub fn extract_links(text: &str, simple_links: bool) -> Vec<&str> {
     let mut out = Vec::new();
     if simple_links {
-        out.extend(SIMPLE.find_iter(text).map(|m| m.as_str()));
+        bare_urls(text, &mut out);
     }
-    out.extend(
-        HREF.captures_iter(text)
-            .filter_map(|c| c.name("url").map(|m| m.as_str())),
-    );
+    href_targets(text, &mut out);
     out
 }
 
@@ -274,6 +259,8 @@ mod tests {
     /// The separator class must be exactly Python's `\s` for `str`
     /// patterns: `[c for c in map(chr, range(0x110000)) if re.match(r"\s", c)]`
     /// (Python 3.13).
+    // spec: none
+    // Source: Python 3.13, evaluated as above over all code points.
     #[test]
     fn href_whitespace_is_pythons_backslash_s() {
         let mut python: Vec<u32> = vec![0x85, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f];
