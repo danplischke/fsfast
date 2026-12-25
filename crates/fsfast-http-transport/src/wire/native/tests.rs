@@ -741,6 +741,33 @@ async fn e3_the_reference_identity_is_made_from_the_host() {
     }
 }
 
+// spec: RFC9110:4.3.4:5
+// RFC 9110, 4.3.4: a CN-ID is never used, also where the system's verifier
+// would take one (Windows does): the check that is put over it there, over a
+// verifier that accepts everything.
+#[test]
+fn e3_a_common_name_is_no_identity_whatever_the_system_accepts() {
+    use rustls::client::danger::ServerCertVerifier;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+    let verifier = super::tls::BySubjectAltName(super::tls::AcceptAny);
+    for (cert, host, accepted) in [
+        (ONLY_CN, "cn.test", false),
+        (WILDCARD, "a.wild.test", true),
+        (WILDCARD, "wild.test", false),
+        (WILDCARD, "::1", true),
+        (WILDCARD, "::2", false),
+        (ADDRESS_AS_NAME, "named.test", true),
+        (ADDRESS_AS_NAME, "127.0.0.1", false),
+    ] {
+        let cert = CertificateDer::from_pem_slice(cert.as_bytes()).unwrap();
+        let name = ServerName::try_from(host).unwrap();
+        let got = verifier.verify_server_cert(&cert, &[], &name, &[], UnixTime::now());
+        assert_eq!(got.is_ok(), accepted, "{host}: {got:?}");
+    }
+}
+
 // spec: RFC9110:4.3.4:8 RFC9110:4.3.4:9 RFC9110:4.3.4:10 RFC9110:3.5:1
 // spec: RFC9110:4.3.4:1
 // RFC 9110, 4.3.4: an automated client MUST log a certificate that is not

@@ -1,0 +1,3 @@
+# The specification texts are read by tests and by the coverage check as they
+# are: Git on Windows must not turn their line ends into CRLF.
+specs/text/** text eol=lf
