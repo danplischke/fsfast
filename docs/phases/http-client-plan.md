@@ -783,6 +783,14 @@ Rules: each step is one pull request or a short series, passes `scripts/gate.sh`
 - **Waits for later steps:** E3 and `tests/tls.rs` under `native` (3.3d; the connector's test covers its cases); E4's "no preface" on HTTP/1.1 and the preface under prior knowledge (3.3d, 3.4d); E12's `Host` and absolute-form (3.3d, 3.3f) and the authority of `CONNECT`, and E3's SNI through a proxy (3.3f); E13's checkout probe and `close_notify` on close (3.3d).
 - **Not run:** macOS and Windows (no target installed here; the `socket2` cfgs were read, not compiled). E11 ran on Linux only, where the variable is read. No benchmark: nothing on the request path changed.
 
+**Step 3.4b, done 2026-12-25.** `fsfast_http_proto::h2::frame`: `FrameDecoder` (payloads are slices of the read buffer), `data_header` and the `write_*` functions, `ErrorCode`, `Settings`, `FrameError` with its scope (stream or connection) and code. Nothing is reachable from `HttpClient`.
+
+- **Choices.** The client's side only: `PUSH_PROMISE` is refused from its header, `SETTINGS_ENABLE_PUSH` can be read and written only as 0 or absent, and nothing writes `PRIORITY` or padding. Every frame above the advertised size is a connection error, `DATA` included. A `PADDED` frame without its Pad Length octet is `FRAME_SIZE_ERROR` (RFC 9113, 4.2), not the `PROTOCOL_ERROR` of padding that does not fit; 3.4c's H17 compares this with h2.
+- **For 3.4c.** A stream error of the decoder (a `PRIORITY` of a wrong length, a `WINDOW_UPDATE` of 0) is a connection error inside a field block, and no `RST_STREAM` may be sent for an idle stream. Frames of unknown type are returned, to be counted and refused inside a field block. `flow_len` of `Data` is what flow control is charged. The server's `SETTINGS_MAX_FRAME_SIZE` must be given to the writers, and ours to the decoder once acknowledged.
+- **Tests** H1 to H3 and the value checks of H5 (`tests/h2_frame/`), against octets written out from the layouts. The `h2` crate is not added: H1 to H3 do not name it, and H17 of 3.4c does.
+- **Rows** of RFC 9113 sections 4, 6 and 7: the planned ones that the codec alone proves are `tested`; those that need stream or connection state stay `planned`, their notes now naming 3.4c.
+- Fuzz target `h2_frames` (new group `http-wire` of `fuzz.yml`). It ran as replay and under a random mutation loop on stable (6.8 million inputs in 60 s, debug build, Linux, 4 shared cores), not under libFuzzer. No benchmark and no ledger row: the codec is on no path yet.
+
 Order inside 3.4: a, b, c can be written in parallel (they share only `validate`); d needs all three.
 
 ## 9. Performance
