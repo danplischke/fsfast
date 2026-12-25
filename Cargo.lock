@@ -1167,6 +1167,7 @@ dependencies = [
  "fsfast-ssh",
  "fsfast-testkit",
  "http",
+ "httparse",
  "serde_json",
 ]
 
@@ -1228,7 +1229,9 @@ name = "fsfast-http-proto"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "fsfast-testkit",
  "http",
+ "httparse",
 ]
 
 [[package]]
