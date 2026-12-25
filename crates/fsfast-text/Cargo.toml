@@ -1,6 +1,6 @@
 [package]
 name = "fsfast-text"
-description = "Text encodings several backends need: base64 and hex (RFC 4648), HTTP dates (RFC 9110) and percent-encoding (RFC 3986), for fsfast"
+description = "Text encodings several backends need: base64 and hex (RFC 4648), HTTP dates (RFC 9110) and percent-encoding (RFC 3986), and CRC-32C (RFC 7143), for fsfast"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,9 +14,30 @@ proptest = "1.5"
 # The crates this one replaced, as oracles of tests/differential.rs (plan
 # decision D4). Never a normal dependency of any of our crates.
 base64 = "0.23"
+crc32c = "0.6"
 hex = "0.4"
 httpdate = "1"
 percent-encoding = "2.3"
 
-[lints]
-workspace = true
+# The workspace lints (root Cargo.toml, [workspace.lints]), repeated here
+# with two differences, as in fsfast-deflate:
+#
+# * `unsafe_code` is "deny" instead of "forbid". A forbidden lint cannot be
+#   allowed anywhere, and plan decision D9 allows `unsafe` in exactly one
+#   module, `src/crc32c/hw.rs` (the CPU's CRC-32C instructions), which says
+#   `#![allow(unsafe_code)]`. Everywhere else in the crate `unsafe` is still
+#   an error.
+# * `clippy::undocumented_unsafe_blocks = "deny"` is added, which the
+#   workspace does not need while it forbids `unsafe` altogether.
+#
+# Keep this table equal to the workspace's otherwise.
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+# An `unsafe` block without a `// SAFETY:` comment does not compile clean.
+undocumented_unsafe_blocks = "deny"

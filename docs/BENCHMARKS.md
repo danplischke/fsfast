@@ -1282,6 +1282,33 @@ Slower, in base64 only:
 Reproduce: `cargo test -p fsfast-text --release --test throughput --
 --ignored --nocapture`.
 
+## CRC-32C (2026-12-25)
+
+`fsfast_text::crc32c` against the crate it replaced (`crc32c` 0.6.9) and the
+strongest competitor (`crc-fast` 1.10.0, which folds with AVX-512 here).
+"Table" is the path for a CPU without CRC-32C instructions. Intel Xeon at
+2.1 GHz (Sapphire Rapids, 4 virtual cores), Linux, rustc 1.100.0, release
+build with thin LTO, load average 7 from other builds. One process, 151
+rounds in changing order, three runs; median of the three medians, per call.
+
+| Size | Ours | `crc32c` | `crc-fast` | Ours, table | `crc32c`, table |
+|---|---|---|---|---|---|
+| 64 B | 5.7 ns | 8.5 ns | 6.1 ns | 19.8 ns | 25.0 ns |
+| 1 KiB | 47.9 ns | 55.9 ns | 18.8 ns | 493 ns | 625 ns |
+| 64 KiB | 2.93 us | 2.95 us | 0.72 us | 32.2 us | 40.3 us |
+| 1 MiB | 49.7 us (21 GB/s) | 57.1 us | 18.4 us | 567 us | 699 us |
+| 16 MiB | 1.33 ms | 1.46 ms | 1.50 ms | 10.5 ms | 12.4 ms |
+
+The spread between the quartiles is 5 to 15% up to 1 MiB and 40 to 60% at
+16 MiB, where neighbours share the memory: ours and `crc32c` are level from
+64 KiB on, whatever the medians say. Slower than `crc-fast` from 1 KiB to
+1 MiB (`docs/PLAN.md`, status note of 2026-12-25). `combine` takes 1.0 to
+1.2 us for 8 MiB, the old crate 66 to 94 us. aarch64 was not measured.
+
+Reproduce ours against `crc32c`: `cargo test -p fsfast-text --release --test
+throughput -- --ignored --nocapture crc32c`. `crc-fast` and the table paths
+were measured in a throwaway program that is not in the tree.
+
 ## Results per backend
 
 Each cell shows **median (best)** of 3 timed iterations. The ratio

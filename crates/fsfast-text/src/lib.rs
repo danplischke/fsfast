@@ -1,11 +1,14 @@
-//! Text encodings that several fsfast backends need, without dependencies
-//! (`docs/phases/dependencies-plan.md`, steps 1.1 to 1.3).
+//! Text encodings and a checksum that several fsfast backends need, without
+//! dependencies (`docs/phases/dependencies-plan.md`, steps 1.1 to 1.3 and
+//! 1.12).
 //!
 //! * [`base64`]: base64 and base64url, strict decoding (RFC 4648, 4 and 5).
 //! * [`hex`]: base16 (RFC 4648, 8).
 //! * [`percent`]: percent-encoding (RFC 3986, 2) in the forms botocore,
 //!   google-cloud-storage and `application/x-www-form-urlencoded` use.
 //! * [`date`]: HTTP dates (RFC 9110, 5.6.7), all three forms.
+//! * [`crc32c`]: CRC-32C (RFC 7143, 13.1), with the CPU's instructions where
+//!   it has them.
 //!
 //! Request signatures are computed over the output of these encoders, so
 //! their output is fixed octet for octet.
@@ -17,6 +20,7 @@
 //! says what the input was.
 
 pub mod base64;
+pub mod crc32c;
 pub mod date;
 pub mod hex;
 pub mod percent;

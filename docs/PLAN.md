@@ -177,7 +177,7 @@ crates/
   fsfast-smb/             SMB client: transport, session, tree, credits, crypto, DFS, handles
   fsfast-ssh/             SSH client: transport, key exchange, authentication, channels, key files, agent
   fsfast-deflate/         deflate, zlib and gzip (SSH compression today)
-  fsfast-text/            base64, hex, HTTP dates, percent-encoding
+  fsfast-text/            base64, hex, HTTP dates, percent-encoding, CRC-32C
   fsfast-sftp/            SFTP v3 codec + client on fsfast-ssh
   fsfast-ftp/  fsfast-archive/ (zip, tar)  fsfast-reference/  fsfast-hdfs/ (wraps hdfs-native)
   fsfast-testkit/         backend conformance suite, fault injection, golden FileInfo schemas
@@ -353,7 +353,7 @@ concurrency below into online control loops.
 | SMB compression | Our own MS-XCA implementation (LZ77, LZ77+Huffman, LZNT1, Pattern_V1) | No solid crates exist |
 | SSH | Our own client, `fsfast-ssh`, on tokio and aws-lc-rs + our own SFTP codec (russh until 2026-12-22; it stays a test peer) | `docs/BENCHMARKS.md`, "Our own SSH client and deflate codec" |
 | HDFS | `hdfs-native` | Reused, not reimplemented |
-| Checksums | `crc32c`, `crc-fast` (CRC64NVME), `md-5`, `sha2` | |
+| Checksums | Our own CRC-32C (`fsfast-text`; the `crc32c` crate until 2026-12-25), `crc-fast` (CRC64NVME), `md-5`, `sha2` | |
 | Python | pyo3, pyo3-async-runtimes, maturin | abi3 (3.10+) plus separate free-threaded wheels |
 | Allocator | mimalloc (feature flag) | |
 | Testing | proptest, cargo-fuzz, criterion, testcontainers; pytest, hypothesis | |
@@ -1821,3 +1821,12 @@ Measured in `docs/BENCHMARKS.md`, "Text codecs". What would close each gap:
 - **base64 of a 16 or 32 byte digest, 6 to 23 ns behind the crate's table
   lookups.** We compute the characters without a table because keys pass
   through the same code. Not planned.
+
+## Status note (2026-12-25): where CRC-32C is slower
+
+Measured in `docs/BENCHMARKS.md`, "CRC-32C". `crc-fast` takes a quarter to
+two fifths of our time between 1 KiB and 1 MiB on a Xeon with AVX-512. Folding
+with 512-bit carry-less multiplication (VPCLMULQDQ), as it does, would close
+the gap, in the `unsafe` module that exists. Not planned for now: at 1 MiB we
+hash about 20 GB/s per core, more than a download delivers, and at 16 MiB
+memory is the limit for both.

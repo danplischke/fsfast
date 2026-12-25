@@ -274,12 +274,12 @@ core's traits, so tier 2 migrates them in the same steps.
 | 1.4 | `bitflags` | plain constants with hand-written impls | Low |
 | 1.5 | `fastrand` | a small seeded generator in `fsfast-core/src/entropy.rs`, seeded from `getrandom` | Low: its uses are retry jitter, tuning seeds and test names; secrets use `fill_secure` (checked by the review) |
 | 1.6 | `tokio-util` | one call (`ReaderStream`); a file-chunk stream of our own | Leaves with reqwest (step 3.5): its stream feeds `reqwest::Body` |
-| 1.7 | `rustix` | `libc` calls (D9) | New `unsafe` at two sites |
+| 1.7 | `rustix` | **Done 2026-12-25 (section 24).** `libc` calls (D9) | New `unsafe` at two sites |
 | 1.8 | `memchr` | a word-at-a-time byte search and a substring search (`memmem`) in `fsfast-py/src/file.rs` | Medium: `readline` speed; benchmark decides |
 | 1.9 | `arc-swap` | see below | Medium: fork safety, and it is on every call from Python |
 | 1.10 | `regex` | hand-written matchers: fsspec's two link patterns, four S3 ARN patterns | Medium: Unicode whitespace must match what fsspec's patterns accept |
 | 1.11 | `clap` | an argument parser in `fsfast-cli` | Low; help and error texts change. **Done on 2026-12-22: section 19** |
-| 1.12 | `crc32c` | `fsfast-text`: hardware CRC through `std::arch` with runtime detection, a table fallback, and `combine` | Medium: GCS checksums every byte; one audited `unsafe` module (D9) |
+| 1.12 | `crc32c` | **Done 2026-12-25 (section 24).** `fsfast-text`: hardware CRC through `std::arch` with runtime detection, a table fallback, and `combine` | Medium: GCS checksums every byte; one audited `unsafe` module (D9) |
 | 1.13 | `encoding_rs` | **Deferred** (D6, 2026-12-22): kept for now, staged for a later reimplementation | None while it is kept |
 | 1.14 | `flate2` | a gzip **encoder** only (RFC 1952 container, DEFLATE with fixed Huffman codes and matching): its one use is writing `.gz` traces in `fsfast-py/src/record.rs` | Low. A decoder is written only if step 4.2 needs zlib. The crate stays in the lockfile while russh does |
 
@@ -1213,3 +1213,54 @@ Measured against the old crates: `docs/BENCHMARKS.md`, "Text codecs". Base64
 of 16 and 32 bytes is slower, by 6 to 23 ns a call, and decoding 1 MiB
 takes 1.9 times as long as the `base64` crate's SIMD engine, which we did
 not use and never pass inputs of that size.
+
+## 24. Steps 1.7 and 1.12 done: `rustix` and `crc32c` (2026-12-25)
+
+Neither crate is a normal dependency of ours any more, and neither is in the
+wheel's dependency graph. Both stay in the lockfile: `crc32c` as a
+dev-dependency of `fsfast-text` (oracle) and `fsfast-gcs` (the mock servers'
+checksums, so that they check ours and not themselves, D4), `rustix`
+through `tempfile`, which only tests use.
+
+**1.12.** `fsfast_text::crc32c` has `checksum`, `append` and `combine`. The
+new `unsafe` is one block in one module, `src/crc32c/hw.rs`: the call of the
+kernel behind the run-time detection of SSE 4.2 or the aarch64 CRC
+extension. The crate repeats the workspace lints with `unsafe_code = "deny"`,
+as `fsfast-deflate` does. x86-64 and aarch64 share one kernel, three lanes
+side by side joined with lookup tables, as in the old crate; PCLMULQDQ is
+not used. All tables are computed from the generator at compile time.
+`combine` takes a `u64` length. One difference: for length 0 the old crate
+ignored the second checksum; ours adds it, which is the same for the only
+checksum an empty piece has (0).
+
+Specification: RFC 3720 is not in the tree; RFC 7143, which replaced it, is,
+and its section A.4 has the examples. Its 19 planned rows are tested now.
+Tests that broke as they should: a wrong lane distance (long and short), a
+wrong join order, one wrong tail byte, one wrong table, the generator of
+CRC-32, and a length cut to 32 bits.
+
+Measured (`docs/BENCHMARKS.md`, "CRC-32C"): level with the old crate from
+64 KiB on, faster below; the table path is a fifth faster than the old
+one's. `crc-fast` is up to four times as fast where the data is in the CPU's
+cache and level at 16 MiB (`docs/PLAN.md`, status note of the same day).
+
+**1.7.** `utimensat` with `UTIME_NOW` is one `unsafe` block in
+`fsfast-local/src/ops.rs`; `O_NONBLOCK` and `ESPIPE` are constants. For
+`getuid`, `fsfast-sftp` calls `fsfast_core::localio::current_uid`, which
+already wraps `libc::getuid`: no `unsafe` and no `libc` dependency there.
+Errors are the same `errno` values, a NUL byte in the path included
+(`EINVAL`). We only ever set "now", so no time before 1970 is passed; a file
+that has one is tested. The permission rule (write access is enough) was run
+as user `nobody` on `/dev/null`; as root its test cannot fail.
+
+One difference, on macOS 10.12 only: rustix looked `utimensat` up at run
+time and had a substitute, since that system lacks it. We link it, so there
+the module would not load or `touch` would fail. No supported Python was
+checked against that version.
+
+Not run: macOS and Windows (type-checked: `fsfast-text` and `fsfast-local`
+with their tests for aarch64 and x86-64 macOS, aarch64 Linux, x86-64
+Windows and 32-bit x86 Linux). The aarch64 kernel ran under QEMU's user
+emulation, all unit tests passing; it was never run on real hardware and its
+speed is not measured. `fsfast-gcs` and `fsfast-sftp` were not checked for
+other systems (they build aws-lc). SMB and SFTP services were down.

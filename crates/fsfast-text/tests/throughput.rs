@@ -16,7 +16,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as OLD64;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
-use fsfast_text::{base64 as text64, date, hex as text_hex, percent};
+use fsfast_text::{base64 as text64, crc32c, date, hex as text_hex, percent};
 
 const RUNS: usize = 15;
 
@@ -179,6 +179,52 @@ fn against_the_replaced_crates() {
         },
         || {
             let _ = black_box(httpdate::parse_http_date(black_box(&text)));
+        },
+    );
+}
+
+// spec: none
+// A measurement, not a requirement (CLAUDE.md, "Benchmarks").
+#[test]
+#[ignore = "a benchmark: run by hand in a release build"]
+fn crc32c_against_the_replaced_crate() {
+    let data: Vec<u8> = (0..(16u32 << 20) + 1)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    // An odd address too: the bytes of an HTTP body start anywhere.
+    for offset in [0, 1] {
+        for (name, len, iters) in [
+            ("64 B", 64, 500_000),
+            ("1 KiB", 1 << 10, 100_000),
+            ("64 KiB", 64 << 10, 4_000),
+            ("1 MiB", 1 << 20, 250),
+            ("16 MiB", 16 << 20, 16),
+        ] {
+            let data = &data[offset..offset + len];
+            compare(
+                &format!("crc32c {name}, offset {offset}"),
+                iters,
+                || {
+                    black_box(crc32c::checksum(black_box(data)));
+                },
+                || {
+                    black_box(::crc32c::crc32c(black_box(data)));
+                },
+            );
+        }
+    }
+    compare(
+        "crc32c combine, 8 MiB",
+        2_000,
+        || {
+            black_box(crc32c::combine(black_box(1), black_box(2), 8 << 20));
+        },
+        || {
+            black_box(::crc32c::crc32c_combine(
+                black_box(1),
+                black_box(2),
+                8 << 20,
+            ));
         },
     );
 }

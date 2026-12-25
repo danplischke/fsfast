@@ -549,16 +549,25 @@ pub(crate) fn rename_or_move(src: &Path, dst: &Path) -> io::Result<()> {
 /// permission rules of `os.utime(path, None)` (write access suffices).
 #[cfg(unix)]
 fn utime_now(path: &Path) -> io::Result<()> {
-    use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_NOW, utimensat};
-    let now = Timespec {
+    use std::os::unix::ffi::OsStrExt;
+    // No file has a name with a NUL byte in it: the error a system call
+    // gives for a malformed argument.
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let now = libc::timespec {
         tv_sec: 0,
-        tv_nsec: UTIME_NOW,
+        tv_nsec: libc::UTIME_NOW,
     };
-    let times = Timestamps {
-        last_access: now,
-        last_modification: now,
-    };
-    utimensat(CWD, path, &times, AtFlags::empty()).map_err(io::Error::from)
+    let times = [now; 2];
+    // SAFETY: `path` is a NUL-terminated string and `times` an array of two
+    // `timespec`, as utimensat(2) asks for. Both live until the call returns,
+    // which only reads them and keeps neither pointer.
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// The same on Windows, with the access rights and flags of CPython's
@@ -600,7 +609,7 @@ fn truncate_path(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        oo.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        oo.custom_flags(libc::O_NONBLOCK);
     }
     oo.open(path)?.set_len(0)
 }
@@ -906,5 +915,75 @@ mod tests {
             }
         );
         touch(t.path(), false).unwrap();
+    }
+
+    /// `utime_now` alone: `touch` asks `Path::exists` first, which hides
+    /// these errors.
+    #[cfg(unix)]
+    #[test]
+    fn utime_now_reports_the_errno() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("file");
+        fs::write(&file, b"").unwrap();
+        let errno = |p: &Path| utime_now(p).unwrap_err().raw_os_error();
+        assert_eq!(errno(&t.path().join("missing")), Some(libc::ENOENT));
+        assert_eq!(errno(&file.join("below")), Some(libc::ENOTDIR));
+        // A NUL byte must not cut the path off: `file` exists.
+        let mut nul = file.clone().into_os_string();
+        nul.push(std::ffi::OsStr::from_bytes(b"\0tail"));
+        assert_eq!(errno(Path::new(&nul)), Some(libc::EINVAL));
+    }
+
+    /// Both times become the time of the call, whatever they were (here
+    /// before 1970), and a symlink is followed.
+    #[cfg(unix)]
+    #[test]
+    fn utime_now_through_a_symlink_from_before_1970() {
+        use std::time::{Duration, SystemTime};
+        let t = tempfile::tempdir().unwrap();
+        let (file, link) = (t.path().join("file"), t.path().join("link"));
+        fs::write(&file, b"").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let old = SystemTime::UNIX_EPOCH - Duration::new(86_400, 500_000_000);
+        let times = fs::FileTimes::new().set_modified(old).set_accessed(old);
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), old);
+        // The clock of the file system may lag by a tick.
+        let before = SystemTime::now() - Duration::from_secs(2);
+        utime_now(&link).unwrap();
+        let after = SystemTime::now() + Duration::from_secs(2);
+        let m = fs::metadata(&file).unwrap();
+        for time in [m.modified().unwrap(), m.accessed().unwrap()] {
+            assert!(before <= time && time <= after, "{time:?}");
+        }
+    }
+
+    /// Write access is enough, as for `os.utime(path, None)`: `/dev/null` is
+    /// root's and everyone may write to it. Setting the same times
+    /// explicitly is for the owner only (`EPERM`). As root both work, so
+    /// this proves something only for other users.
+    #[cfg(unix)]
+    #[test]
+    fn utime_now_of_a_writable_file_of_another_user() {
+        utime_now(Path::new("/dev/null")).unwrap();
+    }
+
+    /// The path goes to the system as its bytes. Linux only: macOS refuses
+    /// to create a name that is not UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn touch_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join(std::ffi::OsStr::from_bytes(b"\xff\xfe"));
+        touch(&file, false).unwrap();
+        touch(&file, false).unwrap();
+        assert!(file.exists());
     }
 }

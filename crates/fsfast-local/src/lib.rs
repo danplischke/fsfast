@@ -252,9 +252,7 @@ fn read_stream(file: std::fs::File, range: ByteRange) -> std::io::Result<Bytes> 
         ByteRange::Bounded { start: 0, end } => Some(end),
         #[cfg(unix)]
         _ => {
-            return Err(std::io::Error::from_raw_os_error(
-                rustix::io::Errno::SPIPE.raw_os_error(),
-            ));
+            return Err(std::io::Error::from_raw_os_error(libc::ESPIPE));
         }
         // No `ESPIPE` outside POSIX (and no FIFOs reach here on Windows).
         #[cfg(not(unix))]

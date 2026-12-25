@@ -33,7 +33,7 @@ pub fn local_user() -> Option<String> {
 /// `(name, home)` of the current uid from `/etc/passwd`.
 #[cfg(unix)]
 fn passwd_entry() -> Option<(String, String)> {
-    let uid = rustix::process::getuid().as_raw();
+    let uid = fsfast_core::localio::current_uid()?;
     let text = std::fs::read_to_string("/etc/passwd").ok()?;
     text.lines().find_map(|l| {
         let f: Vec<&str> = l.split(':').collect();
@@ -45,4 +45,26 @@ fn passwd_entry() -> Option<(String, String)> {
 #[cfg(not(unix))]
 fn passwd_entry() -> Option<(String, String)> {
     None
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::passwd_entry;
+
+    /// `id` is the witness. A user it knows from elsewhere (LDAP) is not in
+    /// the file and has no entry.
+    #[test]
+    fn the_passwd_entry_is_that_of_the_current_user() {
+        let id = std::process::Command::new("id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        let name = String::from_utf8(id.stdout).unwrap().trim().to_owned();
+        let known = std::fs::read_to_string("/etc/passwd")
+            .unwrap()
+            .lines()
+            .any(|l| l.split(':').next() == Some(&name));
+        let expected = known.then_some(name);
+        assert_eq!(passwd_entry().map(|(name, _)| name), expected);
+    }
 }

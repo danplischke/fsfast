@@ -18,8 +18,9 @@ tracing.workspace = true
 [target.'cfg(unix)'.dependencies]
 # utimensat(UTIME_NOW): `touch` must update timestamps with the permission
 # rules of os.utime(path, None) (write access suffices), which std's
-# File::set_times (explicit times, owner only) cannot express.
-rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+# File::set_times (explicit times, owner only) cannot express. Also
+# O_NONBLOCK and errno values.
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # GetFileInformationByHandle(Ex): `st_ino`/`st_nlink` as os.stat reports
