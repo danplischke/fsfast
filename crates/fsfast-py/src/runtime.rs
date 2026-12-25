@@ -36,6 +36,15 @@
 //!   eventfd completion queue (see the section comment before
 //!   [`spawn_async`]). Loops that cannot watch descriptors get a tokio task
 //!   and `call_soon_threadsafe` instead ([`future_into_py`]).
+//! * **Abandoned loops.** A loop that is closed, or collected, under pending
+//!   calls will never deliver them, and a call that waits for a server may
+//!   never end by itself: its concurrency permits would stay taken. So every
+//!   pending call is listed with its loop's [`Completer`], and whatever the
+//!   loop drops when it closes (the reader callback; without one, a timer)
+//!   ends them all ([`Completer::shut_down`]). That object is also the only
+//!   one that owns the awaiting futures on the Rust side, and it shows them
+//!   to the garbage collector, so an unclosed loop that nothing else refers
+//!   to is collected, and closed, as usual.
 //! * **Switches** (read once per process, for diagnosis and for measuring
 //!   what each mechanism saves; see `tests/python/bench_overhead.py
 //!   --compare`): `FSFAST_SYNC_INLINE=0` (no inline blocking steps in sync
@@ -43,6 +52,7 @@
 //!   0 disables), `FSFAST_ASYNC_COMPLETION=pyo3` (no completion queue; the
 //!   value is the name of the crate that used to do this).
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -50,6 +60,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
+use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use tokio::runtime::{Handle, Runtime};
@@ -187,6 +198,7 @@ fn sync_inline_enabled() -> bool {
 /// ([`spawn_async`]); `FSFAST_ASYNC_COMPLETION=pyo3` uses
 /// [`future_into_py`] for every pending call instead (a diagnostic
 /// switch, also used to measure the saving). Read once.
+#[cfg_attr(not(unix), allow(dead_code))] // no completion queue there
 fn completion_queue_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -526,7 +538,8 @@ fn run_with_signal_checks<F: Future>(
 //
 // Cancelling the asyncio future drops the Rust future (or aborts its tokio
 // task). Loops without `add_reader` (Windows' proactor loop) fall back to
-// [`future_into_py`].
+// [`future_into_py`]. A closed or collected loop drops every pending one
+// ([`Completer::shut_down`]).
 // ---------------------------------------------------------------------------
 
 /// The future of an async operation, with its result converted to Python
@@ -550,16 +563,14 @@ fn running_loop(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
 pub(crate) fn spawn_async<'py>(py: Python<'py>, fut: OpFuture) -> PyResult<Bound<'py, PyAny>> {
     let event_loop = running_loop(py)?;
     let slot = runtime();
-    if !completion_queue_enabled() {
-        return spawn_async_fallback(py, event_loop, slot, fut);
+    let completer = completer_for(py, &event_loop)?;
+    if completer.notify.is_none() {
+        return spawn_async_fallback(py, event_loop, slot, completer, fut);
     }
-    let Some(completer) = completer_for(py, &event_loop)? else {
-        return spawn_async_fallback(py, event_loop, slot, fut);
-    };
     let spin = completer.spin_budget(py);
     let task = Arc::new(Task {
         fut: parking_lot::Mutex::new(Stage::Loop(fut)),
-        py_future: std::sync::OnceLock::new(),
+        id: std::sync::OnceLock::new(),
         completer,
         scheduled: AtomicBool::new(false),
         spin: std::sync::atomic::AtomicU8::new(SPIN_ARMED),
@@ -577,7 +588,12 @@ pub(crate) fn spawn_async<'py>(py: Python<'py>, fut: OpFuture) -> PyResult<Bound
             // Wakes that already happened are queued and only processed by
             // the loop, i.e. after this returns and the future is set.
             let py_future = event_loop.call_method0(pyo3::intern!(py, "create_future"))?;
-            let _ = task.py_future.set(py_future.clone().unbind());
+            let id = task.completer.register(Pending {
+                future: py_future.clone().unbind(),
+                handover: None,
+                op: Some(Op::Loop(task.clone())),
+            });
+            let _ = task.id.set(id);
             let on_done = Bound::new(py, CancelOnDone(task))?;
             py_future.call_method1(pyo3::intern!(py, "add_done_callback"), (on_done,))?;
             Ok(py_future)
@@ -592,6 +608,7 @@ fn spawn_async_fallback<'py>(
     py: Python<'py>,
     event_loop: Bound<'py, PyAny>,
     slot: &RuntimeSlot,
+    completer: Arc<Completer>,
     mut fut: OpFuture,
 ) -> PyResult<Bound<'py, PyAny>> {
     let first = py.detach(|| {
@@ -600,7 +617,7 @@ fn spawn_async_fallback<'py>(
     });
     match first {
         Poll::Ready(out) => resolved_future(py, &event_loop, outcome_into_py(py, out)),
-        Poll::Pending => future_into_py(py, &event_loop, slot, fut),
+        Poll::Pending => future_into_py(py, &event_loop, slot, completer, fut),
     }
 }
 
@@ -623,6 +640,7 @@ fn future_into_py<'py>(
     py: Python<'py>,
     event_loop: &Bound<'py, PyAny>,
     slot: &RuntimeSlot,
+    completer: Arc<Completer>,
     mut fut: OpFuture,
 ) -> PyResult<Bound<'py, PyAny>> {
     static COPY_CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -630,11 +648,16 @@ fn future_into_py<'py>(
         .import(py, "contextvars", "copy_context")?
         .call0()?;
     let py_future = event_loop.call_method0(pyo3::intern!(py, "create_future"))?;
-    let handover = Handover {
-        event_loop: event_loop.clone().unbind(),
-        py_future: py_future.clone().unbind(),
-        context: context.unbind(),
-    };
+    // Listed before the task exists, so that it finds its entry.
+    let id = completer.register(Pending {
+        future: py_future.clone().unbind(),
+        handover: Some(Handover {
+            event_loop: event_loop.clone().unbind(),
+            context: context.unbind(),
+        }),
+        op: None,
+    });
+    let listed = completer.clone();
     let task = slot.handle().spawn(async move {
         // Only `fut` runs inside the fork gate: the handover attaches to the
         // interpreter, which must never happen while holding a gate entry
@@ -646,37 +669,45 @@ fn future_into_py<'py>(
         tokio::task::spawn_blocking(move || {
             // Not at the end of the process, when the interpreter is gone or
             // going: nobody is left to be told.
-            Python::try_attach(|py| handover.finish(py, out));
+            Python::try_attach(|py| {
+                // Gone: cancelled, or the loop is.
+                if let Some(pending) = listed.take(id) {
+                    pending.hand_over(py, out);
+                }
+            });
         });
     });
-    let on_done = Bound::new(py, AbortOnCancel(task.abort_handle()))?;
+    completer.set_op(id, Op::Tokio(task.abort_handle()));
+    let on_done = Bound::new(py, AbortOnCancel(completer, id))?;
     py_future.call_method1(pyo3::intern!(py, "add_done_callback"), (on_done,))?;
     Ok(py_future)
 }
 
-/// What brings a result from [`future_into_py`]'s task to its asyncio future.
+/// What [`future_into_py`] needs to bring a result to its asyncio future.
 struct Handover {
     event_loop: Py<PyAny>,
-    py_future: Py<PyAny>,
     context: Py<PyAny>,
 }
 
-impl Handover {
+impl Pending {
     /// Convert the task's result (or the panic that ended it) and have the
     /// loop's thread resolve the asyncio future with it.
-    fn finish(self, py: Python<'_>, out: Outcome) {
+    fn hand_over(self, py: Python<'_>, out: Outcome) {
+        let Some(handover) = self.handover else {
+            return;
+        };
         let handed = || -> PyResult<()> {
-            if is_done(self.py_future.bind(py))? {
+            if is_done(self.future.bind(py))? {
                 return Ok(()); // cancelled: spare the conversion
             }
             let result = outcome_into_py(py, out);
             let resolve = Resolve {
-                py_future: self.py_future.clone_ref(py),
+                py_future: self.future.clone_ref(py),
                 result: result.map(Bound::unbind),
             };
             let kwargs = pyo3::types::PyDict::new(py);
-            kwargs.set_item(pyo3::intern!(py, "context"), &self.context)?;
-            self.event_loop.bind(py).call_method(
+            kwargs.set_item(pyo3::intern!(py, "context"), &handover.context)?;
+            handover.event_loop.bind(py).call_method(
                 pyo3::intern!(py, "call_soon_threadsafe"),
                 (resolve,),
                 Some(&kwargs),
@@ -729,12 +760,17 @@ impl Resolve {
         };
         set_outcome(py, fut, result)
     }
+
+    /// The queued callback is the loop's: see [`Completer::shut_down`].
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.py_future)
+    }
 }
 
 /// `add_done_callback` hook of [`future_into_py`]: a cancelled asyncio future
 /// ends the tokio task, which drops the Rust future.
 #[pyclass(frozen)]
-struct AbortOnCancel(tokio::task::AbortHandle);
+struct AbortOnCancel(Arc<Completer>, u64);
 
 #[pymethods]
 impl AbortOnCancel {
@@ -743,7 +779,14 @@ impl AbortOnCancel {
             .call_method0(pyo3::intern!(fut.py(), "cancelled"))?
             .is_truthy()?
         {
-            self.0.abort();
+            // The entry's future is this one, still referenced by `fut`.
+            if let Some(Pending {
+                op: Some(Op::Tokio(task)),
+                ..
+            }) = self.0.take(self.1)
+            {
+                task.abort();
+            }
         }
         Ok(())
     }
@@ -845,8 +888,8 @@ fn async_spin() -> Duration {
 /// One awaited operation.
 struct Task {
     fut: parking_lot::Mutex<Stage>,
-    /// The asyncio future awaiting it (set right after the first poll).
-    py_future: std::sync::OnceLock<Py<PyAny>>,
+    /// Its entry in [`Completer::pending`] (set right after the first poll).
+    id: std::sync::OnceLock<u64>,
     completer: Arc<Completer>,
     /// Queued for a poll on the loop thread (coalesces repeated wakes).
     scheduled: AtomicBool,
@@ -994,17 +1037,18 @@ impl Task {
     /// Resolve the asyncio future with `out` (on the loop thread), unless
     /// it was cancelled meanwhile.
     fn resolve(&self, py: Python<'_>, out: Outcome) -> PyResult<()> {
-        let Some(fut) = self.py_future.get() else {
+        let Some(&id) = self.id.get() else {
             return Ok(());
         };
-        let fut = fut.bind(py);
-        if is_done(fut)? {
+        let pending = self.completer.take(id);
+        let fut = pending.as_ref().map(|p| p.future.bind(py));
+        let Some(fut) = fut.filter(|fut| !matches!(is_done(fut), Ok(true))) else {
             // The caller was told "cancelled" and `out` is dropped here,
             // whatever it holds (C3). Count-only: the loop thread is
             // attached.
             crate::failpoint("py.async.resolve.discarded");
             return Ok(());
-        }
+        };
         set_outcome(py, fut, outcome_into_py(py, out))
     }
 
@@ -1013,6 +1057,9 @@ impl Task {
     fn cancel(&self, py: Python<'_>) {
         // Count-only (attached).
         crate::failpoint("py.async.cancel");
+        if let Some(&id) = self.id.get() {
+            drop(self.completer.take(id));
+        }
         let stage = std::mem::replace(&mut *self.fut.lock(), Stage::Gone);
         match stage {
             Stage::Loop(fut) => {
@@ -1021,6 +1068,23 @@ impl Task {
                 py.detach(move || {
                     let _gate = gate::enter();
                     let _ctx = slot.handle().enter();
+                    drop(fut);
+                });
+            }
+            Stage::Spawned(abort) => abort.abort(),
+            Stage::Gone => {}
+        }
+    }
+
+    /// Drop the operation of an abandoned loop. Never waits and never calls
+    /// Python: this runs while the loop closes or the collector works, so a
+    /// future still held here is dropped on a runtime worker.
+    fn abandon(&self) {
+        let stage = std::mem::replace(&mut *self.fut.lock(), Stage::Gone);
+        match stage {
+            Stage::Loop(fut) => {
+                runtime().handle().spawn(async move {
+                    let _gate = gate::enter();
                     drop(fut);
                 });
             }
@@ -1056,9 +1120,71 @@ enum Completion {
     Done(Arc<Task>, Outcome),
 }
 
-/// The completion queue of one event loop, with the file descriptor the
+/// A pending call, as its loop's [`Completer`] lists it.
+struct Pending {
+    /// The asyncio future awaiting it.
+    future: Py<PyAny>,
+    /// Set by [`future_into_py`] only.
+    handover: Option<Handover>,
+    /// How to end it (`None` only until its task is spawned).
+    op: Option<Op>,
+}
+
+/// What runs a pending call.
+enum Op {
+    Loop(Arc<Task>),
+    Tokio(tokio::task::AbortHandle),
+}
+
+impl Op {
+    fn abandon(self) {
+        match self {
+            Op::Loop(task) => task.abandon(),
+            Op::Tokio(task) => task.abort(),
+        }
+    }
+}
+
+/// The pending calls of one loop. Changed and read with the interpreter
+/// attached only, and no Python code runs while it is locked.
+#[derive(Default)]
+struct PendingCalls {
+    next: u64,
+    calls: HashMap<u64, Pending>,
+}
+
+/// How a [`Completer`] finds its loop again, without keeping it alive.
+enum LoopRef {
+    Weak(Py<pyo3::types::PyWeakrefReference>),
+    /// A loop without weak references is never collected while it is listed.
+    Strong(Py<PyAny>),
+}
+
+impl LoopRef {
+    fn new(event_loop: &Bound<'_, PyAny>) -> Self {
+        match pyo3::types::PyWeakrefReference::new(event_loop) {
+            Ok(weak) => LoopRef::Weak(weak.unbind()),
+            Err(_) => LoopRef::Strong(event_loop.clone().unbind()),
+        }
+    }
+
+    fn get<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyAny>> {
+        use pyo3::types::PyWeakrefMethods;
+        match self {
+            LoopRef::Weak(weak) => weak.bind(py).upgrade(),
+            LoopRef::Strong(event_loop) => Some(event_loop.bind(py).clone()),
+        }
+    }
+}
+
+/// What fsfast keeps for one event loop: its pending calls and, where the
+/// loop watches descriptors, the completion queue with the descriptor the
 /// loop watches (`add_reader`) to learn that the queue is not empty.
 struct Completer {
+    event_loop: LoopRef,
+    pending: parking_lot::Mutex<PendingCalls>,
+    /// Set once by [`Completer::shut_down`], under the queue's lock.
+    shut: AtomicBool,
     queue: parking_lot::Mutex<Vec<Completion>>,
     /// The loop's queue of ready callbacks (`BaseEventLoop._ready`, a
     /// deque), if it has one: async calls only busy-wait while it is empty
@@ -1073,7 +1199,8 @@ struct Completer {
     /// Whether the descriptor has been signalled since the loop last
     /// drained the queue: one `write` per batch of completions.
     signaled: AtomicBool,
-    notify: Notifier,
+    /// `None`: results arrive through [`future_into_py`].
+    notify: Option<Notifier>,
     /// Fork generation that created it (the descriptor is shared with the
     /// parent after a fork).
     generation: u64,
@@ -1113,26 +1240,128 @@ impl Completer {
             .map(Bound::unbind);
     }
 
+    fn register(&self, pending: Pending) -> u64 {
+        let mut list = self.pending.lock();
+        let id = list.next;
+        list.next += 1;
+        list.calls.insert(id, pending);
+        id
+    }
+
+    fn set_op(&self, id: u64, op: Op) {
+        if let Some(pending) = self.pending.lock().calls.get_mut(&id) {
+            pending.op = Some(op);
+        }
+    }
+
+    fn take(&self, id: u64) -> Option<Pending> {
+        self.pending.lock().calls.remove(&id)
+    }
+
+    /// The loop will deliver nothing any more: drop every pending call, so
+    /// that what it holds (concurrency permits above all) is free again.
+    /// Returns their entries, for the caller to release. Does nothing in a
+    /// forked child to what the parent left: the loop, its descriptor and
+    /// its calls are the parent's.
+    fn shut_down(&self) -> Vec<Pending> {
+        if self.generation != fork_generation() {
+            return Vec::new();
+        }
+        let queued = {
+            let mut queue = self.queue.lock();
+            self.shut.store(true, Ordering::Release);
+            std::mem::take(&mut *queue)
+        };
+        // Also breaks the task <-> completer reference cycle.
+        drop(queued);
+        let mut calls: Vec<Pending> = {
+            let mut list = self.pending.lock();
+            list.calls.drain().map(|(_, pending)| pending).collect()
+        };
+        for pending in &mut calls {
+            if let Some(op) = pending.op.take() {
+                op.abandon();
+            }
+        }
+        calls
+    }
+
+    /// [`Completer::shut_down`], and if the loop is in fact still open (it
+    /// dropped its reader or timer for another reason), cancel the awaiting
+    /// futures, which would otherwise wait for ever.
+    fn shut_down_and_tell(&self, py: Python<'_>) {
+        let calls = self.shut_down();
+        if calls.is_empty() {
+            return;
+        }
+        // This may run while an exception is propagating.
+        let raised = PyErr::take(py);
+        let open = self.event_loop.get(py).filter(|event_loop| {
+            let closed = event_loop.call_method0(pyo3::intern!(py, "is_closed"));
+            matches!(closed.and_then(|v| v.is_truthy()), Ok(false))
+        });
+        if let Some(event_loop) = open {
+            for pending in &calls {
+                let told = pending
+                    .future
+                    .bind(py)
+                    .getattr(pyo3::intern!(py, "cancel"))
+                    .and_then(|cancel| {
+                        event_loop
+                            .call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (cancel,))
+                    });
+                if let Err(e) = told {
+                    e.write_unraisable(py, Some(&event_loop));
+                }
+            }
+        }
+        if let Some(e) = raised {
+            e.restore(py);
+        }
+    }
+
     fn push(&self, c: Completion) {
-        self.queue.lock().push(c);
+        let mut queue = self.queue.lock();
+        if self.shut.load(Ordering::Acquire) {
+            return;
+        }
+        queue.push(c);
+        drop(queue);
         // AcqRel RMW on both sides (see `CompletionReader::__call__`): if
         // this sees `true`, the loop's later swap to `false` synchronises
         // with it and its drain sees the item just pushed.
-        if !self.signaled.swap(true, Ordering::AcqRel) {
-            self.notify.signal();
+        if !self.signaled.swap(true, Ordering::AcqRel)
+            && let Some(notify) = &self.notify
+        {
+            notify.signal();
         }
     }
 }
 
-/// The loop's `add_reader` callback: drains the queue on the loop thread.
+/// What the loop holds for fsfast, and drops when it is closed: its
+/// `add_reader` callback, which drains the queue on the loop thread, or,
+/// without one, a timer that never comes due. Dropping it ends the loop's
+/// pending calls. It alone shows their futures to the garbage collector.
 #[pyclass(frozen)]
-struct CompletionReader(Arc<Completer>);
+struct CompletionReader {
+    completer: Arc<Completer>,
+    /// Whether the loop took it. Otherwise dropping it means nothing.
+    held: AtomicBool,
+}
 
 #[pymethods]
 impl CompletionReader {
-    fn __call__(&self, py: Python<'_>) -> PyResult<()> {
-        let completer = &self.0;
-        completer.notify.drain();
+    fn __call__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        let py = slf.py();
+        let completer = &slf.get().completer;
+        let Some(notify) = &completer.notify else {
+            // A loop with a virtual clock reached the timer: set it again.
+            if let Some(event_loop) = completer.event_loop.get(py) {
+                call_never(&event_loop, slf)?;
+            }
+            return Ok(());
+        };
+        notify.drain();
         completer.signaled.swap(false, Ordering::AcqRel);
         let items = std::mem::take(&mut *completer.queue.lock());
         if items.is_empty() {
@@ -1159,6 +1388,56 @@ impl CompletionReader {
         }
         first_err.map_or(Ok(()), Err)
     }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        let completer = &self.completer;
+        if completer.generation != fork_generation() {
+            return Ok(());
+        }
+        if let Some(ready) = &completer.ready {
+            visit.call(ready)?;
+        }
+        // Not listed now: the collector takes what it is not shown as
+        // referenced from outside, which only postpones a collection.
+        if let Some(list) = completer.pending.try_lock() {
+            for pending in list.calls.values() {
+                visit.call(&pending.future)?;
+                if let Some(handover) = &pending.handover {
+                    visit.call(&handover.event_loop)?;
+                    visit.call(&handover.context)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The loop is garbage, and so is this.
+    fn __clear__(&self) {
+        drop(self.completer.shut_down());
+    }
+}
+
+impl Drop for CompletionReader {
+    fn drop(&mut self) {
+        if self.completer.generation != fork_generation() {
+            // Never dropped in the child: see `completer_for`.
+            std::mem::forget(self.completer.clone());
+        } else if *self.held.get_mut()
+            && Python::try_attach(|py| self.completer.shut_down_and_tell(py)).is_none()
+        {
+            drop(self.completer.shut_down());
+        }
+    }
+}
+
+/// Have `event_loop` hold `reader` until it is closed, with a timer: closing
+/// a loop drops its timers.
+fn call_never(event_loop: &Bound<'_, PyAny>, reader: &Bound<'_, CompletionReader>) -> PyResult<()> {
+    /// About three years, within what every loop accepts.
+    const NEVER_SECS: f64 = 1e8;
+    let py = event_loop.py();
+    event_loop.call_method1(pyo3::intern!(py, "call_later"), (NEVER_SECS, reader))?;
+    Ok(())
 }
 
 /// A non-blocking, close-on-exec descriptor pair to wake the event loop.
@@ -1248,7 +1527,7 @@ impl Notifier {
     }
 }
 
-/// Never constructed off Unix ([`register_completer`] returns `None`).
+/// Never constructed off Unix ([`register_completer`] makes no notifier).
 #[cfg(not(unix))]
 struct Notifier;
 
@@ -1258,120 +1537,119 @@ impl Notifier {
     fn drain(&self) {}
 }
 
-/// A loop with its completer (`None`: the loop has no `add_reader`).
-type LoopEntry = (Py<PyAny>, Option<Arc<Completer>>);
-
 thread_local! {
-    /// The event loops this thread ran async calls on, with their
-    /// completers; normally one. Holding each loop keeps its identity unique
-    /// while listed. Entries are pruned when their loop is closed.
-    static LOOPS: std::cell::RefCell<Vec<LoopEntry>> =
+    /// The completers of the event loops this thread ran async calls on;
+    /// normally one. They refer to their loops weakly. Entries are pruned
+    /// when their loop is closed or gone.
+    static LOOPS: std::cell::RefCell<Vec<Arc<Completer>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The completer registered with `event_loop` (the running loop of this
-/// thread), creating and registering one on first use; `None` when the loop
-/// cannot watch file descriptors.
+/// The completer of `event_loop` (the running loop of this thread), creating
+/// and registering one on first use.
 ///
 /// A loop keeps its completer while it is open, even when the thread runs
 /// another loop meanwhile: futures pending on it still complete when it
 /// runs again.
-fn completer_for(
-    py: Python<'_>,
-    event_loop: &Bound<'_, PyAny>,
-) -> PyResult<Option<Arc<Completer>>> {
+fn completer_for(py: Python<'_>, event_loop: &Bound<'_, PyAny>) -> PyResult<Arc<Completer>> {
     let generation = fork_generation();
     let hit = LOOPS.with(|l| {
-        let l = l.borrow();
-        let (_, comp) = l.iter().find(|(lp, _)| lp.bind(py).is(event_loop))?;
-        comp.as_ref()
-            .is_none_or(|c| c.generation == generation)
-            .then(|| comp.clone())
+        l.borrow()
+            .iter()
+            .find(|c| {
+                c.generation == generation
+                    && !c.shut.load(Ordering::Acquire)
+                    && c.event_loop.get(py).is_some_and(|lp| lp.is(event_loop))
+            })
+            .cloned()
     });
     if let Some(c) = hit {
         return Ok(c);
     }
     // Miss (rare): drop entries of closed loops and of a parent process,
-    // then register with this loop.
-    let stale: Vec<LoopEntry> = LOOPS.with(|l| {
-        let mut l = l.borrow_mut();
-        let mut stale = Vec::new();
-        let mut i = 0;
-        while i < l.len() {
-            let (lp, comp) = &l[i];
-            let inherited = comp.as_ref().is_some_and(|c| c.generation != generation);
-            let closed = lp
-                .bind(py)
-                .call_method0(pyo3::intern!(py, "is_closed"))
-                .and_then(|v| v.is_truthy())
-                .unwrap_or(true);
-            if inherited || closed {
-                stale.push(l.swap_remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        stale
-    });
-    for (_, comp) in stale {
-        let Some(comp) = comp else { continue };
+    // then register with this loop. (Listed loops are looked at outside the
+    // borrow: that runs Python code.)
+    let listed: Vec<Arc<Completer>> = LOOPS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    let mut keep = Vec::with_capacity(listed.len() + 1);
+    for comp in listed {
         if comp.generation != generation {
             // Inherited across a fork: the parent may still use the
             // descriptor and the loop's selector; touch neither.
             std::mem::forget(comp);
             continue;
         }
-        // Completions that a closed loop will never process: dropping them
-        // breaks the task <-> completer reference cycle.
-        let orphans = std::mem::take(&mut *comp.queue.lock());
-        drop(orphans);
+        let closed = comp.shut.load(Ordering::Acquire)
+            || comp.event_loop.get(py).is_none_or(|lp| {
+                lp.call_method0(pyo3::intern!(py, "is_closed"))
+                    .and_then(|v| v.is_truthy())
+                    .unwrap_or(true)
+            });
+        if closed {
+            // For a loop that did not drop its reader when it closed.
+            comp.shut_down_and_tell(py);
+        } else {
+            keep.push(comp);
+        }
     }
     let completer = register_completer(event_loop, generation)?;
-    LOOPS.with(|l| {
-        l.borrow_mut()
-            .push((event_loop.clone().unbind(), completer.clone()))
-    });
+    keep.push(completer.clone());
+    LOOPS.with(|l| l.borrow_mut().append(&mut keep));
     Ok(completer)
 }
 
-#[cfg(unix)]
-fn register_completer(
-    event_loop: &Bound<'_, PyAny>,
-    generation: u64,
-) -> PyResult<Option<Arc<Completer>>> {
+/// A new completer for `event_loop`, held by the loop.
+fn register_completer(event_loop: &Bound<'_, PyAny>, generation: u64) -> PyResult<Arc<Completer>> {
     let py = event_loop.py();
-    let notify = Notifier::new()?;
-    let fd = notify.raw_read_fd();
-    // `_ready` is an implementation detail of asyncio's `BaseEventLoop`
-    // (one deque for the loop's lifetime). Anything else: no spinning.
-    let deque = py.import("collections")?.getattr("deque")?;
-    let ready = event_loop
-        .getattr(pyo3::intern!(py, "_ready"))
-        .ok()
-        .filter(|r| r.get_type().is(&deque))
-        .map(Bound::unbind);
-    let completer = Arc::new(Completer {
-        queue: parking_lot::Mutex::new(Vec::new()),
-        ready,
-        last_spun: parking_lot::Mutex::new(None),
-        signaled: AtomicBool::new(false),
-        notify,
-        generation,
-    });
-    let reader = Bound::new(py, CompletionReader(completer.clone()))?;
-    match event_loop.call_method1(pyo3::intern!(py, "add_reader"), (fd, reader)) {
-        Ok(_) => Ok(Some(completer)),
-        Err(e) if e.is_instance_of::<pyo3::exceptions::PyNotImplementedError>(py) => Ok(None),
-        Err(e) => Err(e),
+    let new = |notify: Option<Notifier>| -> PyResult<Bound<'_, CompletionReader>> {
+        // `_ready` is an implementation detail of asyncio's `BaseEventLoop`
+        // (one deque for the loop's lifetime). Anything else: no spinning.
+        let deque = py.import("collections")?.getattr("deque")?;
+        let ready = event_loop
+            .getattr(pyo3::intern!(py, "_ready"))
+            .ok()
+            .filter(|r| r.get_type().is(&deque))
+            .map(Bound::unbind);
+        let completer = Arc::new(Completer {
+            event_loop: LoopRef::new(event_loop),
+            pending: parking_lot::Mutex::default(),
+            shut: AtomicBool::new(false),
+            queue: parking_lot::Mutex::new(Vec::new()),
+            ready,
+            last_spun: parking_lot::Mutex::new(None),
+            signaled: AtomicBool::new(false),
+            notify,
+            generation,
+        });
+        Bound::new(
+            py,
+            CompletionReader {
+                completer,
+                held: AtomicBool::new(false),
+            },
+        )
+    };
+    #[cfg(unix)]
+    if completion_queue_enabled() {
+        let notify = Notifier::new()?;
+        let fd = notify.raw_read_fd();
+        let reader = new(Some(notify))?;
+        match event_loop.call_method1(pyo3::intern!(py, "add_reader"), (fd, &reader)) {
+            Ok(_) => {
+                reader.get().held.store(true, Ordering::Release);
+                return Ok(reader.get().completer.clone());
+            }
+            Err(e) if e.is_instance_of::<pyo3::exceptions::PyNotImplementedError>(py) => {}
+            Err(e) => return Err(e),
+        }
     }
-}
-
-#[cfg(not(unix))]
-fn register_completer(
-    _event_loop: &Bound<'_, PyAny>,
-    _generation: u64,
-) -> PyResult<Option<Arc<Completer>>> {
-    Ok(None)
+    let reader = new(None)?;
+    // A loop that has no timers either is not watched: its calls are only
+    // dropped when they end.
+    match call_never(event_loop, &reader) {
+        Ok(()) => reader.get().held.store(true, Ordering::Release),
+        Err(e) => tracing::debug!(error = %e, "fsfast: this event loop has no call_later"),
+    }
+    Ok(reader.get().completer.clone())
 }
 
 #[cfg(test)]
@@ -1736,7 +2014,8 @@ mod tests {
     #[pyfunction]
     fn fallback_op<'py>(py: Python<'py>, kind: String, id: u64) -> PyResult<Bound<'py, PyAny>> {
         let event_loop = running_loop(py)?;
-        spawn_async_fallback(py, event_loop, runtime(), op_future(kind, id))
+        let completer = completer_for(py, &event_loop)?;
+        spawn_async_fallback(py, event_loop, runtime(), completer, op_future(kind, id))
     }
 
     fn op_future(kind: String, id: u64) -> OpFuture {
@@ -1825,7 +2104,7 @@ mod tests {
     #[pyfunction]
     fn spin_now(py: Python<'_>) -> PyResult<bool> {
         let lp = running_loop(py)?;
-        let c = completer_for(py, &lp)?.expect("loop with add_reader");
+        let c = completer_for(py, &lp)?;
         Ok(c.spin_budget(py).is_some())
     }
 
@@ -2222,6 +2501,49 @@ loop.run_until_complete(main())
 loop.close()
 assert {t for _, t in seen} == {threading.get_ident()}
 assert sorted(v for v, _ in seen) == list(range(50)), seen
+",
+        );
+    }
+
+    // spec: none
+    // fsfast's own promise: a call nobody can ever await again is dropped,
+    // on the loop thread's side ('never': no wake-up, the future is still
+    // there) and on tokio's ('wake_then_never'), by closing the loop and by
+    // collecting it.
+    #[test]
+    fn an_abandoned_loop_drops_its_operations() {
+        run_py_on_both_bridges(
+            c"
+import asyncio, gc, time, warnings, weakref
+def gone(ids):
+    left = set(ids)
+    for _ in range(500):
+        left -= {i for i in left if dropped(i)}
+        if not left:
+            return True
+        time.sleep(0.01)
+    return False
+
+for n, close in enumerate((True, False)):
+    loop = asyncio.new_event_loop()
+    async def start(base):
+        futs = [op(kind, base + i)
+                for i, kind in enumerate(['never', 'wake_then_never'] * 3)]
+        await asyncio.sleep(0.02)
+        return futs
+    base = 30000 + 100 * n + (50 if op is fallback_op else 0)
+    futs = loop.run_until_complete(start(base))
+    assert not any(dropped(base + i) for i in range(6))
+    if close:
+        loop.close()
+    else:
+        ref = weakref.ref(loop)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', ResourceWarning)
+            del loop, futs
+            gc.collect()
+        assert ref() is None
+    assert gone(range(base, base + 6)), close
 ",
         );
     }

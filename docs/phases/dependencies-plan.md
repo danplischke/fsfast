@@ -1464,7 +1464,7 @@ async-signal-safe there.
 | Conversion without blocking a runtime worker | covered (blocking pool) |
 | Exceptions with their types | covered |
 | Panic becomes `RustPanic` | covered. The old crate always said "unknown error" (it inspected the box and not its content); ours has the message |
-| Loop closed before the result | covered: the `RuntimeError` is printed to stderr, as before |
+| Loop closed before the result | covered: the call is dropped when the loop closes (below), so nothing is printed |
 | Interpreter shutdown | covered (`try_attach`); with abi3 for 3.10 PyO3 cannot ask whether the interpreter is finalizing, as before |
 | Several loops and threads, uvloop | covered (the uvloop cases run only where it is installed; it is not among the test packages) |
 | Context variables | covered, and new: the old crate ran the resolving callback in an empty context |
@@ -1502,11 +1502,32 @@ panic: the asyncio future never completed, and other results of the same
 batch were lost. Both bridges raise `RustPanic` now, also for a panic in the
 first poll (test `a_panic_is_raised_where_the_result_is_awaited`).
 
-**Found, not changed.**
+**Found, fixed afterwards.** Closing a loop under pending calls kept their
+share of the filesystem's concurrency limit: 16 such calls on one
+`HTTPFileSystem` blocked every later call on it, on both bridges. Each loop
+now has a list of its pending calls, and one object that the loop holds: the
+`add_reader` callback, or without one a timer (`call_later`, about three
+years). `loop.close()` drops it, which drops every pending call. It is also
+the only Rust-side owner of the awaiting futures, and shows them to the
+garbage collector, so an unclosed asyncio loop that nothing refers to is
+collected and its calls go with it. No new `unsafe`.
 
-- Closing a loop under pending calls keeps their share of the filesystem's
-  concurrency limit; 16 such calls on one `HTTPFileSystem` block every later
-  call on it.
+- Not detected: an unclosed uvloop loop that has run is never collected
+  (seen with uvloop 0.24, without fsfast too); a loop that is stopped but
+  still referenced, which may run again.
+- A loop that drops the reader or timer while open (a program cancelling all
+  its timers) has its pending futures cancelled.
+- A loop without `add_reader` (Windows' default) now carries one timer.
+- Cost: a call that completes at once upgrades one weak reference; a pending
+  call adds one entry to the list and removes it. No difference measured:
+  async calls/s, release wheel, medians of 8 alternating runs pinned to two
+  of 4 cores, best of 40 batches each: memory `cat_file` 665k before and 667k
+  after, local `info` 86k and 89k; on the other bridge 720k and 724k, 34k and
+  34k. The runs spread more than these differences.
+- A forked child that closes an inherited asyncio loop unregisters the loop's
+  self-pipe from the epoll instance the parent shares, so the parent's
+  `call_soon_threadsafe` no longer wakes it. That is asyncio's, with or
+  without fsfast; the descriptor bridge is not affected, the other one is.
 
 **Not run:** macOS, Windows (so the real proactor loop) and free-threaded
 builds; the SMB and SFTP tests, whose servers were down.

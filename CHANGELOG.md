@@ -17,6 +17,10 @@
 
 ### Fixed
 
+- **Closing an event loop ends the fsfast calls that were pending on it.**
+  They kept their concurrency permits before, and after enough of them every
+  later call on the same filesystem waited for ever.
+
 - **HTTP: an upload of unknown length could lose its data and be reported
   as successful.** After an HTTP/1.0 server or proxy had kept a connection
   open, a streamed upload on it was sent without its content. It now fails
