@@ -17,7 +17,9 @@ file is the day-to-day contract.
 - `crates/fsfast-testkit` — backend conformance suite every backend must pass.
 - `crates/fsfast-<backend>` — one crate per backend (`local`, `memory`,
   `http`, `s3`, `smb` + `smb-proto`, `sftp`, ...). `fsfast-http-transport` is
-  the shared HTTP client for all HTTP-based backends.
+  the shared HTTP client for all HTTP-based backends. `fsfast-ssh` is our
+  own SSH client (transport, key exchange, keys, authentication, channels)
+  under `fsfast-sftp`; `fsfast-deflate` is our DEFLATE/zlib/gzip codec.
 - `crates/fsfast-py` — PyO3 extension module `fsfast._core`;
   `python/fsfast/` — thin fsspec-compatible Python classes.
 - `scripts/test-services.sh` — local S3 (RustFS container), Samba, sshd.
@@ -65,6 +67,9 @@ file is the day-to-day contract.
   - SFTP: OpenSSH on 127.0.0.1:2222, user `fsfast` / `fsfastpw`.
   - GCS: fake-gcs-server on `$FSFAST_TEST_GCS_ENDPOINT` (http, no auth).
   - Azure: Azurite blob service, `$FSFAST_TEST_AZURE_*` (no ADLS Gen2/DFS).
+  - Foreign web servers and proxies (nginx, Caddy, Envoy; optional, only by
+    `start web`): `eval "$(scripts/test-services.sh env web)"` sets
+    `FSFAST_TEST_WEB_*`; `stop web` stops this group alone.
   - `scripts/test-services.sh status` shows what is listening; `start` only
     starts services that are down, so it is always safe to run.
 - Local services need `NO_PROXY=127.0.0.1,localhost` (outbound HTTPS goes via
