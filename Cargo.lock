@@ -1270,8 +1270,8 @@ dependencies = [
  "fsfast-core",
  "fsfast-testkit",
  "futures",
+ "libc",
  "proptest",
- "rustix",
  "tempfile",
  "tokio",
  "tracing",
@@ -1372,7 +1372,6 @@ dependencies = [
  "hmac",
  "parking_lot",
  "proptest",
- "rustix",
  "sha1",
  "sha2",
  "tempfile",
@@ -1486,10 +1485,13 @@ name = "fsfast-text"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "crc32c",
+ "fsfast-testkit",
  "hex",
  "httpdate",
  "percent-encoding",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]

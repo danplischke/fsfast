@@ -25,10 +25,6 @@ sha1 = "0.11"
 # Passwords, passphrases and key text are wiped on drop.
 zeroize = "1.8"
 
-[target.'cfg(unix)'.dependencies]
-# getuid() for the passwd lookup of the default user name (no unsafe).
-rustix = { version = "1", default-features = false, features = ["std", "process"] }
-
 [dev-dependencies]
 fsfast-testkit.workspace = true
 fsfast-engine.workspace = true

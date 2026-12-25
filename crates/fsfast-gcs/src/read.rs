@@ -37,6 +37,7 @@ use fsfast_engine::ranged::{
 use fsfast_engine::tune::hints::{HintOverrides, HintsView};
 use fsfast_http_transport::header::{ACCEPT_ENCODING, HeaderValue};
 use fsfast_http_transport::{Method, RangeBody, RangeFill, Response};
+use fsfast_text::crc32c;
 use futures::{StreamExt, stream};
 
 use crate::GCSFileSystem;
@@ -886,7 +887,7 @@ impl GCSFileSystem {
                 .filter(|_| first.hashable && self.inner.opts.verify_crc32c);
             let file = Arc::new(tokio::fs::File::create(local).await?.into_std().await);
             let first_data = first.body.data.clone();
-            let mut crc = crc32c::crc32c(&first_data);
+            let mut crc = crc32c::checksum(&first_data);
             {
                 let f = file.clone();
                 blocking(move || {
@@ -927,7 +928,7 @@ impl GCSFileSystem {
                             let data = reader.read_at(r.start, (r.end - r.start) as usize).await?;
                             let n = data.len();
                             let part_crc = tokio::task::spawn_blocking(move || {
-                                write_all_at(&f, r.start, &data).map(|()| crc32c::crc32c(&data))
+                                write_all_at(&f, r.start, &data).map(|()| crc32c::checksum(&data))
                             })
                             .await
                             .map_err(|e| {
@@ -945,7 +946,7 @@ impl GCSFileSystem {
                     .collect::<Result<Vec<_>>>()?;
                 parts.sort_unstable_by_key(|p| p.0);
                 for (_, c, n) in parts {
-                    crc = crc32c::crc32c_combine(crc, c, n);
+                    crc = crc32c::combine(crc, c, n as u64);
                 }
             }
             if let Some(want) = expected_crc
@@ -999,7 +1000,7 @@ fn checksum_error(path: &str, want: u32, got: u32) -> Error {
 
 fn verify_crc(expected: Option<u32>, data: &[u8], path: &str) -> Result<()> {
     if let Some(want) = expected {
-        let got = crc32c::crc32c(data);
+        let got = crc32c::checksum(data);
         if got != want {
             return Err(checksum_error(path, want, got));
         }
@@ -1053,19 +1054,19 @@ mod tests {
             "x-goog-hash",
             HeaderValue::from_static("crc32c=yZRlqg==,md5=XrY7u+Ae7tCTyyK7j1rNww=="),
         );
-        assert_eq!(goog_hash_crc32c(&h), Some(crc32c::crc32c(b"hello world")));
+        assert_eq!(goog_hash_crc32c(&h), Some(::crc32c::crc32c(b"hello world")));
         let mut h = HeaderMap::new();
         h.append(
             "x-goog-hash",
             HeaderValue::from_static("md5=XrY7u+Ae7tCTyyK7j1rNww=="),
         );
         h.append("x-goog-hash", HeaderValue::from_static("crc32c=yZRlqg=="));
-        assert_eq!(goog_hash_crc32c(&h), Some(crc32c::crc32c(b"hello world")));
+        assert_eq!(goog_hash_crc32c(&h), Some(::crc32c::crc32c(b"hello world")));
         let mut h = HeaderMap::new();
         h.insert("x-goog-hash", HeaderValue::from_static("crc32c=!!"));
         assert_eq!(goog_hash_crc32c(&h), None);
         assert_eq!(goog_hash_crc32c(&HeaderMap::new()), None);
-        assert_eq!(crc32c_b64(crc32c::crc32c(b"hello world")), "yZRlqg==");
+        assert_eq!(crc32c_b64(::crc32c::crc32c(b"hello world")), "yZRlqg==");
         assert_eq!(crc32c_b64(0), "AAAAAA==");
     }
 
@@ -1073,9 +1074,9 @@ mod tests {
     fn crc_combine_matches_whole() {
         let data: Vec<u8> = (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect();
         let (a, b) = data.split_at(33_333);
-        let combined = crc32c::crc32c_combine(crc32c::crc32c(a), crc32c::crc32c(b), b.len());
-        assert_eq!(combined, crc32c::crc32c(&data));
-        assert!(verify_crc(Some(crc32c::crc32c(&data)), &data, "p").is_ok());
+        let combined = crc32c::combine(crc32c::checksum(a), crc32c::checksum(b), b.len() as u64);
+        assert_eq!(combined, ::crc32c::crc32c(&data));
+        assert!(verify_crc(Some(::crc32c::crc32c(&data)), &data, "p").is_ok());
         assert!(verify_crc(Some(1), &data, "p").is_err());
         assert!(verify_crc(None, &data, "p").is_ok());
     }

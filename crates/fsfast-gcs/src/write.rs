@@ -42,6 +42,7 @@ use fsfast_engine::concurrency::AbortOnDrop;
 use fsfast_engine::retry::retry_with_stats;
 use fsfast_http_transport::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use fsfast_http_transport::{Method, Request, RequestBody, Response};
+use fsfast_text::crc32c;
 use md5::Digest as _;
 use serde_json::{Map, Value as Json};
 
@@ -176,7 +177,7 @@ impl Hasher {
     fn update(&mut self, data: &[u8]) {
         self.size += data.len() as u64;
         match self.mode {
-            Consistency::Crc32c => self.crc = crc32c::crc32c_append(self.crc, data),
+            Consistency::Crc32c => self.crc = crc32c::append(self.crc, data),
             Consistency::Md5 => {
                 if let Some(m) = &mut self.md5 {
                     m.update(data);

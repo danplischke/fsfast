@@ -1112,10 +1112,6 @@ fn cancelled_write_poisons_the_handle() {
     });
 }
 
-/// `ENAMETOOLONG` of this system (36 on Linux, 63 on macOS).
-#[cfg(unix)]
-const ENAMETOOLONG: i32 = rustix::io::Errno::NAMETOOLONG.raw_os_error();
-
 /// Regression: errnos for which Python raises a plain `OSError` (here
 /// `ENAMETOOLONG` and `EINVAL`) were reported as `InvalidInput`, which the
 /// bindings turn into `ValueError`, so `except OSError` stopped catching
@@ -1131,7 +1127,10 @@ async fn os_errors_without_a_python_subclass_are_io() {
     let long = format!("{root}/{}", "n".repeat(300));
     let e = fs_.info(&long).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Io, "{e}");
-    assert!(e.details().contains(&Detail::Errno(ENAMETOOLONG)), "{e:?}");
+    assert!(
+        e.details().contains(&Detail::Errno(libc::ENAMETOOLONG)),
+        "{e:?}"
+    );
     assert_eq!(e.path(), Some(long.as_str()));
     let e = fs_
         .pipe_file(&long, Bytes::from_static(b"x"), &WriteOptions::default())
@@ -1147,7 +1146,10 @@ async fn os_errors_without_a_python_subclass_are_io() {
         .await
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Io, "{e}");
-    assert!(e.details().contains(&Detail::Errno(ENAMETOOLONG)), "{e:?}");
+    assert!(
+        e.details().contains(&Detail::Errno(libc::ENAMETOOLONG)),
+        "{e:?}"
+    );
     // rename(2) reports the destination problem (ENOTDIR: `src` is a file),
     // but shutil.move's fallback opens the source first: its error wins.
     let e = fs_
@@ -1155,7 +1157,10 @@ async fn os_errors_without_a_python_subclass_are_io() {
         .await
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Io, "{e}");
-    assert!(e.details().contains(&Detail::Errno(ENAMETOOLONG)), "{e:?}");
+    assert!(
+        e.details().contains(&Detail::Errno(libc::ENAMETOOLONG)),
+        "{e:?}"
+    );
 
     fs::create_dir_all(format!("{root}/d/sub")).unwrap();
     let e = fs_
@@ -1178,7 +1183,8 @@ async fn os_errors_without_a_python_subclass_are_io() {
         .unwrap_err()
         .to_string();
     assert_eq!(
-        msg.matches(&format!("(errno {ENAMETOOLONG})")).count(),
+        msg.matches(&format!("(errno {})", libc::ENAMETOOLONG))
+            .count(),
         1,
         "{msg}"
     );
@@ -1215,8 +1221,8 @@ async fn makedirs_with_a_trailing_dot_component() {
     }
 }
 
-/// A named pipe at `path`. `mkfifo(1)` exists on every Unix; rustix's
-/// `mknodat`/`mkfifoat` are not available on macOS.
+/// A named pipe at `path`. `mkfifo(1)` exists on every Unix and
+/// needs no `unsafe`, unlike `libc::mkfifo`.
 #[cfg(unix)]
 fn mkfifo(path: &str) {
     let st = std::process::Command::new("mkfifo")
@@ -1302,9 +1308,9 @@ async fn cat_file_reads_a_fifo_as_a_stream() {
         .unwrap_err();
     writer.join().unwrap();
     assert!(
-        e.details().iter().any(
-            |d| matches!(d, Detail::Errno(n) if *n == rustix::io::Errno::SPIPE.raw_os_error())
-        ),
+        e.details()
+            .iter()
+            .any(|d| matches!(d, Detail::Errno(n) if *n == libc::ESPIPE)),
         "{e:?}"
     );
 }
@@ -1364,7 +1370,7 @@ async fn failed_write_through_symlink_keeps_the_symlink() {
     let enospc = |e: &Error| {
         e.details()
             .iter()
-            .any(|d| matches!(d, Detail::Errno(n) if *n == rustix::io::Errno::NOSPC.raw_os_error()))
+            .any(|d| matches!(d, Detail::Errno(n) if *n == libc::ENOSPC))
     };
     let e = fs_
         .pipe_file(

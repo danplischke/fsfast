@@ -274,12 +274,12 @@ core's traits, so tier 2 migrates them in the same steps.
 | 1.4 | `bitflags` | plain constants with hand-written impls | Low |
 | 1.5 | `fastrand` | a small seeded generator in `fsfast-core/src/entropy.rs`, seeded from `getrandom` | Low: its uses are retry jitter, tuning seeds and test names; secrets use `fill_secure` (checked by the review) |
 | 1.6 | `tokio-util` | one call (`ReaderStream`); a file-chunk stream of our own | Leaves with reqwest (step 3.5): its stream feeds `reqwest::Body` |
-| 1.7 | `rustix` | `libc` calls (D9) | New `unsafe` at two sites |
+| 1.7 | `rustix` | **Done 2026-12-25 (section 24).** `libc` calls (D9) | New `unsafe` at two sites |
 | 1.8 | `memchr` | a word-at-a-time byte search and a substring search (`memmem`) in `fsfast-py/src/file.rs` | Medium: `readline` speed; benchmark decides |
 | 1.9 | `arc-swap` | see below | Medium: fork safety, and it is on every call from Python |
 | 1.10 | `regex` | hand-written matchers: fsspec's two link patterns, four S3 ARN patterns | Medium: Unicode whitespace must match what fsspec's patterns accept |
 | 1.11 | `clap` | an argument parser in `fsfast-cli` | Low; help and error texts change. **Done on 2026-12-22: section 19** |
-| 1.12 | `crc32c` | `fsfast-text`: hardware CRC through `std::arch` with runtime detection, a table fallback, and `combine` | Medium: GCS checksums every byte; one audited `unsafe` module (D9) |
+| 1.12 | `crc32c` | **Done 2026-12-25 (section 24).** `fsfast-text`: hardware CRC through `std::arch` with runtime detection, a table fallback, and `combine` | Medium: GCS checksums every byte; one audited `unsafe` module (D9) |
 | 1.13 | `encoding_rs` | **Deferred** (D6, 2026-12-22): kept for now, staged for a later reimplementation | None while it is kept |
 | 1.14 | `flate2` | a gzip **encoder** only (RFC 1952 container, DEFLATE with fixed Huffman codes and matching): its one use is writing `.gz` traces in `fsfast-py/src/record.rs` | Low. A decoder is written only if step 4.2 needs zlib. The crate stays in the lockfile while russh does |
 
@@ -1213,3 +1213,167 @@ Measured against the old crates: `docs/BENCHMARKS.md`, "Text codecs". Base64
 of 16 and 32 bytes is slower, by 6 to 23 ns a call, and decoding 1 MiB
 takes 1.9 times as long as the `base64` crate's SIMD engine, which we did
 not use and never pass inputs of that size.
+
+## 24. Steps 1.7 and 1.12 done: `rustix` and `crc32c` (2026-12-25)
+
+Neither crate is a normal dependency of ours any more, and neither is in the
+wheel's dependency graph. Both stay in the lockfile: `crc32c` as a
+dev-dependency of `fsfast-text` (oracle) and `fsfast-gcs` (the mock servers'
+checksums, so that they check ours and not themselves, D4), `rustix`
+through `tempfile`, which only tests use.
+
+**1.12.** `fsfast_text::crc32c` has `checksum`, `append` and `combine`. The
+new `unsafe` is one block in one module, `src/crc32c/hw.rs`: the call of the
+kernel behind the run-time detection of SSE 4.2 or the aarch64 CRC
+extension. The crate repeats the workspace lints with `unsafe_code = "deny"`,
+as `fsfast-deflate` does. x86-64 and aarch64 share one kernel, three lanes
+side by side joined with lookup tables, as in the old crate; PCLMULQDQ is
+not used. All tables are computed from the generator at compile time.
+`combine` takes a `u64` length. One difference: for length 0 the old crate
+ignored the second checksum; ours adds it, which is the same for the only
+checksum an empty piece has (0).
+
+Specification: RFC 3720 is not in the tree; RFC 7143, which replaced it, is,
+and its section A.4 has the examples. Its 19 planned rows are tested now.
+Tests that broke as they should: a wrong lane distance (long and short), a
+wrong join order, one wrong tail byte, one wrong table, the generator of
+CRC-32, and a length cut to 32 bits.
+
+Measured (`docs/BENCHMARKS.md`, "CRC-32C"): level with the old crate from
+64 KiB on, faster below; the table path is a fifth faster than the old
+one's. `crc-fast` is up to four times as fast where the data is in the CPU's
+cache and level at 16 MiB (`docs/PLAN.md`, status note of the same day).
+
+**1.7.** `utimensat` with `UTIME_NOW` is one `unsafe` block in
+`fsfast-local/src/ops.rs`; `O_NONBLOCK` and `ESPIPE` are constants. For
+`getuid`, `fsfast-sftp` calls `fsfast_core::localio::current_uid`, which
+already wraps `libc::getuid`: no `unsafe` and no `libc` dependency there.
+Errors are the same `errno` values, a NUL byte in the path included
+(`EINVAL`). We only ever set "now", so no time before 1970 is passed; a file
+that has one is tested. The permission rule (write access is enough) was run
+as user `nobody` on `/dev/null`; as root its test cannot fail.
+
+One difference, on macOS 10.12 only: rustix looked `utimensat` up at run
+time and had a substitute, since that system lacks it. We link it, so there
+the module would not load or `touch` would fail. No supported Python was
+checked against that version.
+
+Not run: macOS and Windows (type-checked: `fsfast-text` and `fsfast-local`
+with their tests for aarch64 and x86-64 macOS, aarch64 Linux, x86-64
+Windows and 32-bit x86 Linux). The aarch64 kernel ran under QEMU's user
+emulation, all unit tests passing; it was never run on real hardware and its
+speed is not measured. `fsfast-gcs` and `fsfast-sftp` were not checked for
+other systems (they build aws-lc). SMB and SFTP services were down.
+
+## 26. Step 2.5, first part: `fsfast_text::json` (2026-12-25)
+
+The module only; no caller is migrated, and `serde` and `serde_json` are
+where they were. New in the lockfile are two edges of `fsfast-text`, both for
+tests: `serde_json` (oracle, D4) and `fsfast-testkit` (ledger).
+
+**What it is.** `from_slice` and `from_str` give a `Value` whose strings and
+names are slices of the text unless they hold escapes; `to_vec`, `to_string`
+and `to_string_pretty` write one, `json!` builds one, and `ObjectWriter`
+writes one object member by member without a tree. No `unsafe`, no
+dependency. The parser recurses to at most 127 levels (64 KiB of stack in a
+release build, 192 KiB in a debug build).
+
+**Specification.** RFC 8259 was read section by section against its rows:
+every MUST, SHOULD and MAY and every ABNF rule has one. Three rows were
+missing and added (1:3, 12:1, 12:2). Of 103 rows 99 are tested, 3 not
+applicable and one (11:2, no charset parameter) stays planned for the crates
+that read responses. The tests take the examples out of `specs/text`. What
+was *not* checked: RFC 3629 (UTF-8), which governs 8.1, is not in the tree
+and rfc-editor.org is not reachable from here. Its rows are missing. The
+decoder is the standard library's; a test compares it with the encoding of
+every character over all sequences of one to four edge bytes. ECMA-404,
+the RFC's other normative reference, was not checked either.
+
+**`serde_json` and the RFC.** No contradiction: each narrowing is one that
+section 9 allows ("An implementation may set limits on the maximum depth of
+nesting", "on the range and precision of numbers", "on the length and
+character contents of strings"). Ours has the same ones: 127 levels, no
+number beyond f64, no lone surrogate, no byte order mark, the last of equal
+names. The settled points: `preserve_order` is off, so members are iterated
+and written in the order of their names; `-0` is a float; integers are exact
+in the ranges of u64 and i64.
+
+**What differs from `serde_json`**, all of it in floats and in messages:
+
+- Numbers become the nearest f64. `serde_json`, without `float_roundtrip`,
+  is off in the last bits at times; a differential test allows two.
+- Where two shortest texts of a float are equally near (600000000000000.25),
+  ours ends in 3 and theirs in 2. Both read back as the same value.
+- The wording of errors. They name kind, line, column and offset, never the
+  text. `Debug` of a `Value` shows names and shape, not strings or numbers;
+  that of `serde_json` prints everything.
+
+**Tests that broke as they should**, each with one deliberate fault: the
+scanner missing 0x1F or a borrow, a 20-digit integer wrapping, `-0` as an
+integer, a leading zero, one level more, the first of equal names, an
+unstable sort, infinity accepted, zeros lost and 0x1F misnamed when writing,
+form feed as whitespace, a wrong surrogate range, `g` as a digit.
+
+**Ledger.** `text.json.gcs_list_page.allocs` is 3,013; `serde_json` makes
+43,017 on the same page. The page is made up in the test, because no stored
+one exists.
+
+**Measured** (`docs/BENCHMARKS.md`, "JSON"): a page of 1,000 objects parses in
+36% and is written in about half of the time of `serde_json`; with the
+conversion to owned maps that follows, 80%. Slower: a trace line by 0.1 to
+0.2 us against the derived code, long arrays of numbers, and parsing against
+`sonic-rs` (`docs/PLAN.md`, status note of the same day). **For the owner:**
+the trace line misses "not slower" of section 11, for `fsf` traces only.
+
+### Migration
+
+Lines that name `serde_json` or `json!`: 307, of them 186 in tests, which can
+keep `serde_json` (D4). Counts below are lines in `src/`, unit tests included.
+
+| Today | Lines | Becomes |
+|---|---|---|
+| `from_slice`, `from_str` (`::<Value>`) | 22 | the same names; the tree borrows from the text |
+| `to_vec` | 2 | the same, without a `Result` |
+| `to_writer_pretty(out, v)` | 2 | `out.write_all(to_string_pretty(v).as_bytes())` |
+| `Value::to_string`, `{v}` | 4 | the same |
+| `json!` | 43 | `fsfast_text::json!`; values are moved, so `&self.url` instead of `self.url` |
+| `Map::new`, `insert`, `get`, `remove`, `contains_key`, iteration | 4 (`new`) | the same; `insert` takes `&str` too |
+| `Number::from_f64(x).map_or(Null, ..)` | 3 | the same, or `Value::from(x)` |
+| `as_*`, `get`, `v["a"]`, `== "x"`, `== 1` | many | the same |
+| `v["a"] = x` | 3 | `as_object_mut()` and `insert` |
+| `Serialize`, `Deserialize` derives | 2 | by hand, see below |
+
+Sites that need thought:
+
+- `fsfast-gcs/src/client.rs`, `json` and `parse_json_object`: they return a
+  map that would now borrow from a body they own. Return the body and parse
+  at the caller, or pass a closure. `into_owned` works everywhere but gives
+  the saving back.
+- `fsfast-gcs/src/info.rs` and `list.rs`: `Json::String(s)` moves a `String`
+  into `FileInfo` today; it becomes `s.into_owned()`, one allocation that the
+  parser no longer makes. The public functions get a lifetime.
+- `fsfast-engine/src/tune/trace.rs`: write with `ObjectWriter`, because the
+  tag `t` comes first (a test holds that) and a tree would sort it. Reading
+  must ignore unknown members, refuse a number that does not fit its field,
+  and refuse a repeated member, as the derive does; a tree keeps the last
+  one instead, which is a change to decide on. `parse` returns
+  `serde_json::Error`, so its public signature changes.
+- `fsfast-cli/src/units.rs` and `bench.rs`: the last digit of some floats, as
+  above.
+
+**Secrets.** No tree is wiped today. Wiped are the texts of credential files
+(`gcs/src/auth/adc.rs`, `read_json_file`) and of GCS token responses
+(`auth/mod.rs`, `token_request`), and the fields taken out: tokens, client
+secrets, refresh tokens, the PEM body, AWS secret keys. Not wiped are the
+bodies of Azure token responses, ECS and IMDS credentials and the output of
+`credential_process`. The migration has to keep each `Zeroizing`; since
+strings without escapes are slices, wiping the text then leaves no copy in
+the tree. `private_key` has escapes and is one allocation of its own: take it
+with `remove` and put it into `Zeroizing`.
+
+**Fuzzing.** Target `json` (a document through both parsers and writers); its
+seeds are replayed on stable. It never ran under libFuzzer here (no nightly
+toolchain). `gen-seeds` also writes a new `smb_transform` seed at every run,
+which was there before and is not part of this step.
+
+Not run: macOS, Windows, aarch64, the real service.

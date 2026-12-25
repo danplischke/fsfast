@@ -68,13 +68,13 @@ direct fsfast-fuzz-targets normal http@1.5.0 registry+https://github.com/rust-la
 direct fsfast-fuzz-targets normal httparse@1.10.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-fuzz-targets normal serde_json@1.0.157 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-gcs dev axum@0.8.9 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-gcs dev crc32c@0.6.9 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-gcs dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-gcs dev tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-gcs dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-gcs normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-gcs normal aws-lc-rs@1.19.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-gcs normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
-direct fsfast-gcs normal crc32c@0.6.9 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-gcs normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-gcs normal md-5@0.11.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-gcs normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
@@ -127,7 +127,7 @@ direct fsfast-local dev tokio@1.54.1 registry+https://github.com/rust-lang/crate
 direct fsfast-local normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-local normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-local normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
-direct fsfast-local normal rustix@1.1.6 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-local normal libc@0.2.191 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-local normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-local normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-local normal windows-sys@0.61.2 registry+https://github.com/rust-lang/crates.io-index
@@ -182,7 +182,6 @@ direct fsfast-sftp normal bytes@1.12.2 registry+https://github.com/rust-lang/cra
 direct fsfast-sftp normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-sftp normal hmac@0.13.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-sftp normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
-direct fsfast-sftp normal rustix@1.1.6 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-sftp normal sha1@0.11.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-sftp normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-sftp normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
@@ -251,10 +250,12 @@ direct fsfast-testkit normal futures@0.3.34 registry+https://github.com/rust-lan
 direct fsfast-testkit normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-testkit normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-text dev base64@0.23.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-text dev crc32c@0.6.9 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-text dev hex@0.4.3 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-text dev httpdate@1.0.3 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-text dev percent-encoding@2.3.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-text dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-text dev serde_json@1.0.157 registry+https://github.com/rust-lang/crates.io-index
 package adler2@2.0.1 registry+https://github.com/rust-lang/crates.io-index
 package aead@0.6.1 registry+https://github.com/rust-lang/crates.io-index
 package aes-gcm@0.11.1 registry+https://github.com/rust-lang/crates.io-index
