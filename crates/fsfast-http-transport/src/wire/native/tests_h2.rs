@@ -123,6 +123,8 @@ struct Got {
     method: String,
     path: String,
     authority: String,
+    /// All of them, the pseudo-header fields too, in order.
+    fields: Vec<(String, String)>,
     end: bool,
 }
 
@@ -219,11 +221,14 @@ impl Peer {
             method: String::new(),
             path: String::new(),
             authority: String::new(),
+            fields: Vec::new(),
             end: f.flags & END_STREAM != 0,
         };
         self.decoder
             .decode(&Bytes::from(f.payload.clone()), |field| {
                 let value = String::from_utf8_lossy(&field.value).into_owned();
+                let name = String::from_utf8_lossy(&field.name).into_owned();
+                got.fields.push((name, value.clone()));
                 match &field.name[..] {
                     b":method" => got.method = value,
                     b":path" => got.path = value,
@@ -1800,6 +1805,101 @@ async fn a_redirect_is_followed_over_http2() {
     assert_eq!(w.dialed.load(Ordering::SeqCst), 1);
 }
 
+// spec: RFC9110:6.2:4 RFC9110:7.6.1:4 RFC9110:2.2:4 RFC9110:5.3:4
+// spec: RFC9110:10.1.3:5 RFC9110:10.1.5:1 RFC9110:12.5.4:3 RFC9110:16:1
+// spec: RFC9110:4.1:13 RFC9110:15.4:5
+// RFC 9110, 6.2: over HTTP/2 the control data goes in pseudo-header fields.
+// Every request the client makes of itself, before and after a redirect, has
+// these and the fields named here, each once, and none that is about a
+// connection (7.6.1); the rest means what it means over HTTP/1.1 (16). The
+// path and the `Location` are of 8000 octets (4.1).
+#[tokio::test(start_paused = true)]
+async fn every_request_over_http2_has_the_fields_it_may_have() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let w = world(1 << 16, move |_, _, s| {
+        let log = log.clone();
+        async move {
+            let mut peer = Peer::accept(s, &[]).await;
+            while let Some(r) = peer.request().await {
+                let id = r.stream;
+                if r.path.starts_with("/a") {
+                    // Not indexed, and too long for the length octet of `head`.
+                    let to = format!("/{}", "b".repeat(7999));
+                    let mut block = vec![0, 7];
+                    block.extend_from_slice(b":status\x03307");
+                    block.extend_from_slice(b"\x00\x08location\x7f");
+                    let mut rest = to.len() - 127;
+                    while rest > 127 {
+                        block.push(u8::try_from(rest % 128).unwrap() | 128);
+                        rest /= 128;
+                    }
+                    block.push(u8::try_from(rest).unwrap());
+                    block.extend_from_slice(to.as_bytes());
+                    let out = frame(HEADERS, END_HEADERS | END_STREAM, id, &block);
+                    peer.send(&out).await;
+                } else if r.method == "HEAD" {
+                    peer.send(&head(id, 200, &[], true)).await;
+                } else {
+                    peer.ok(id, b"ok").await;
+                }
+                log.lock().push(r);
+            }
+        }
+    });
+    let agent = concat!("fsfast/", env!("CARGO_PKG_VERSION"));
+    let path = |c: &str| format!("/{}", c.repeat(7999));
+    for no_pool in [false, true] {
+        let mut cfg = h2c();
+        if no_pool {
+            cfg.pool_max_idle_per_host = 0;
+        }
+        let c = over(cfg, &w);
+        for method in [
+            "GET", "HEAD", "DELETE", "PUT", "POST", "PATCH", "OPTIONS", "TRACE",
+        ] {
+            for content in [false, true] {
+                if content && matches!(method, "OPTIONS" | "TRACE") {
+                    continue;
+                }
+                seen.lock().clear();
+                let m = crate::Method::from_bytes(method.as_bytes()).unwrap();
+                let mut req =
+                    Request::new(m, &format!("http://10.0.0.1:81{}#f", path("a"))).unwrap();
+                if content {
+                    req = req.body(RequestBody::Bytes(Bytes::from_static(b"abc")));
+                }
+                let got = c.send(req).await.unwrap();
+                assert_eq!(got.url().path(), path("b"));
+                let length = match (content, method) {
+                    (true, _) => Some("3"),
+                    (false, "PUT" | "POST" | "PATCH") => Some("0"),
+                    _ => None,
+                };
+                let seen = seen.lock();
+                assert_eq!(seen.len(), 2);
+                for (r, path) in seen.iter().zip([path("a"), path("b")]) {
+                    let mut want = vec![
+                        (":authority", "10.0.0.1:81"),
+                        (":method", method),
+                        (":path", path.as_str()),
+                        (":scheme", "http"),
+                        ("accept", "*/*"),
+                        ("user-agent", agent),
+                    ];
+                    want.extend(length.map(|n| ("content-length", n)));
+                    want.sort_unstable();
+                    let mut have: Vec<_> = (r.fields.iter())
+                        .map(|(n, v)| (n.as_str(), v.as_str()))
+                        .collect();
+                    have.sort_unstable();
+                    assert_eq!(have, want, "{method} {content}");
+                }
+            }
+        }
+    }
+}
+
 // --- J10: nothing copied --------------------------------------------------------
 
 /// The buffers of each write, as addresses and lengths.
@@ -1969,6 +2069,7 @@ fn trusted(dir: &tempfile::TempDir) -> HttpConfig {
 }
 
 // plan: E4
+// spec: RFC9112:12.4:1 RFC9110:6.2:5 RFC9110:6.2:7
 // spec: RFC9113:3:1
 // spec: RFC9113:3.1:1 RFC9113:3.1:2 RFC9113:3.2:1 RFC9113:3.2:2
 // spec: RFC9113:3.1:3 RFC9113:3.1:4 RFC9113:11:1 RFC9113:12.2:6
@@ -2116,6 +2217,7 @@ async fn cleartext_http2_is_prior_knowledge_only() {
     assert_eq!(seen.lock()[3], ":path /");
 }
 
+// spec: RFC9110:4.3.3:2
 // spec: RFC9113:9.1:1 RFC9113:9.1:4 RFC9113:10.8:2
 // spec: RFC9113:9.1.1:1 RFC9113:9.1.1:2 RFC9113:9.1.1:3 RFC9113:9.1.1:4
 // spec: RFC9113:10.1:1

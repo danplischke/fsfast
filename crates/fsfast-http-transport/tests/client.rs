@@ -388,6 +388,7 @@ async fn retry_after_is_honoured_and_throttles_counted() {
     assert_eq!((snap.retries, snap.throttles), (1, 1));
 }
 
+// spec: RFC9110:9.3.1:2 RFC9110:14.1.2:7 RFC9110:14.1.2:8 RFC9110:14.1.2:10 RFC9110:14.3:3 RFC9110:15.5.17:4
 #[tokio::test]
 async fn range_bytes_handles_206_200_and_416() {
     let (addr, _) = serve().await;

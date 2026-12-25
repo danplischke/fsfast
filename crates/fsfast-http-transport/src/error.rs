@@ -314,6 +314,34 @@ mod tests {
         assert_eq!(parse_retry_after("soon", now), None);
     }
 
+    // spec: RFC9110:10.2.3:3 RFC9110:10.2.3:5 RFC9110:10.2.3:6 RFC9110:10.2.3:7
+    // RFC 9110, 10.2.3: the two examples, against a clock a minute before the
+    // date. Seconds are digits and nothing else, and as many as one likes: a
+    // number beyond 64 bits is the longest delay and not a short one.
+    #[test]
+    fn retry_after_as_rfc_9110_writes_it() {
+        // Fri, 31 Dec 1999 23:58:59 GMT.
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(946_684_739);
+        for (value, seconds) in [
+            ("Fri, 31 Dec 1999 23:59:59 GMT", Some(60)),
+            ("120", Some(120)),
+            ("0", Some(0)),
+            ("000120", Some(120)),
+            ("18446744073709551616", Some(u64::MAX)),
+            ("999999999999999999999999999999", Some(u64::MAX)),
+            ("+120", None),
+            ("-120", None),
+            ("1.5", None),
+            ("1e3", None),
+            ("0x10", None),
+            ("2 minutes", None),
+            ("", None),
+        ] {
+            let got = parse_retry_after(value, now);
+            assert_eq!(got, seconds.map(Duration::from_secs), "{value:?}");
+        }
+    }
+
     #[derive(Debug)]
     struct XmlCode;
     impl ErrorParser for XmlCode {

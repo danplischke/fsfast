@@ -303,6 +303,26 @@ pub fn redact_url(url: &Url) -> String {
     u.to_string()
 }
 
+/// Whether `reference`, to be read as an `http` or `https` URI, names an empty
+/// host: `http:///path`. RFC 9110, 4.2.1 and 4.2.2 have such a URI rejected;
+/// the `url` crate (WHATWG) passes over the slashes and takes `path` for the
+/// host, so a request would go to a machine nobody named. The octets skipped
+/// here are those the crate skips, and it reads a backslash as a slash.
+pub(crate) fn names_no_host(reference: &str) -> bool {
+    // No allocation: this runs for every request.
+    let octets = reference
+        .bytes()
+        .skip_while(|b| *b <= b' ')
+        .filter(|b| !matches!(b, b'\t' | b'\r' | b'\n'))
+        .map(|b| match b {
+            b'\\' => b'/',
+            b => b.to_ascii_lowercase(),
+        });
+    [&b"https:///"[..], b"http:///", b"///"]
+        .iter()
+        .any(|start| octets.clone().take(start.len()).eq(start.iter().copied()))
+}
+
 fn default_op(m: &Method) -> OpKind {
     match *m {
         Method::HEAD => OpKind::Info,
@@ -316,9 +336,13 @@ fn default_op(m: &Method) -> OpKind {
 impl Request {
     /// A request for an absolute `http`/`https` URL.
     pub fn new(method: Method, url: &str) -> Result<Self> {
-        let parsed = Url::parse(url).map_err(|e| {
+        let invalid = |e: url::ParseError| {
             Error::invalid_input(format!("invalid URL: {e}")).with_path(url.to_owned())
-        })?;
+        };
+        let parsed = Url::parse(url).map_err(invalid)?;
+        if matches!(parsed.scheme(), "http" | "https") && names_no_host(url) {
+            return Err(invalid(url::ParseError::EmptyHost));
+        }
         Self::from_url(method, parsed)
     }
 
@@ -588,6 +612,103 @@ mod tests {
             ]));
         assert!(r.is_retry_safe());
         assert_eq!(r.body_ref().len(), Some(3));
+    }
+
+    // spec: RFC9110:4.2.1:4 RFC9110:4.2.2:4 RFC9110:4.2.1:3 RFC9110:4.2.2:3
+    // RFC 9110, 4.2.1 and 4.2.2: a recipient that processes an "http" or
+    // "https" URI with an empty host MUST reject it as invalid. The `url`
+    // crate alone takes the first path segment of `http:///path` for the host.
+    #[test]
+    fn a_url_with_an_empty_host_is_invalid() {
+        for scheme in ["http", "https", "HTTP", "HttpS"] {
+            for rest in [
+                "///path",
+                "///",
+                "////h/x",
+                "//",
+                "//:80/",
+                "//?q",
+                "//#f",
+                "//u:p@/x",
+                "/\\/path",
+                "\t//\n/path",
+            ] {
+                let url = format!("{scheme}:{rest}");
+                let e = Request::get(&url).expect_err(&url);
+                assert_eq!(e.kind(), ErrorKind::InvalidInput, "{url:?}: {e}");
+                assert!(e.message().starts_with("invalid URL: "), "{url:?}: {e}");
+            }
+            assert!(Request::get(&format!(" \t{scheme}:///path")).is_err());
+            // A host, whatever follows it.
+            for rest in ["//h///p", "//h", "//[::1]:80//x", "//h/?u=http:///p"] {
+                let got = Request::get(&format!("{scheme}:{rest}")).unwrap();
+                assert!(got.url().has_host() && !got.url().host_str().unwrap().is_empty());
+            }
+        }
+        // Nor can a URL that has a host lose it.
+        let mut url = Url::parse("http://h/").unwrap();
+        assert!(url.set_host(Some("")).is_err() && url.set_host(None).is_err());
+        assert_eq!(url.as_str(), "http://h/");
+    }
+
+    // spec: RFC9110:14.2:8 RFC9110:17.15:2
+    // spec: RFC9110:14.1.1:1 RFC9110:14.1.1:2 RFC9110:14.1.1:3 RFC9110:14.1.1:4
+    // spec: RFC9110:14.1.1:5 RFC9110:14.1.1:6 RFC9110:14.1.1:7 RFC9110:14.1.1:8
+    // spec: RFC9110:14.1.1:9 RFC9110:14.1.1:11 RFC9110:14.1.2:2 RFC9110:14.1.2:3
+    // spec: RFC9110:14.1.2:4 RFC9110:14.1.2:6 RFC9110:14.1.2:9 RFC9110:14.2:2
+    // spec: RFC9110:14.2:10 RFC9110:15.3.7.2:9
+    // RFC 9110, 14.1.1 and 14.1.2: the examples of the text that are one
+    // range, and the grammar over many values: "bytes=", one int-range whose
+    // last-pos is inclusive and not below its first-pos, or one
+    // suffix-range, and never a list, which would bring a
+    // multipart/byteranges response.
+    #[test]
+    fn a_range_field_holds_one_range_of_the_grammar() {
+        let sent = |r| {
+            let req = Request::get("http://h/x").unwrap().range(r);
+            let mut lines = req.headers().get_all(RANGE).iter();
+            let line = lines.next().map(|v| v.to_str().unwrap().to_owned());
+            assert!(lines.next().is_none());
+            line
+        };
+        let bounded = |start, end| ByteRange::Bounded { start, end };
+        for (range, want) in [
+            (bounded(0, 500), "bytes=0-499"),
+            (bounded(500, 1000), "bytes=500-999"),
+            (ByteRange::Suffix(500), "bytes=-500"),
+            (ByteRange::From(9500), "bytes=9500-"),
+            (bounded(0, 1), "bytes=0-0"),
+        ] {
+            assert_eq!(sent(range).as_deref(), Some(want));
+        }
+        assert_eq!(sent(ByteRange::Full), None);
+        let edges = [0, 1, 2, 9, 10, 499, 1 << 32, u64::MAX - 1, u64::MAX];
+        let digits = |s: &str| {
+            assert!(
+                !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
+                "{s}"
+            );
+            s.parse::<u64>().unwrap()
+        };
+        for a in edges {
+            let from = sent(ByteRange::From(a)).unwrap();
+            let n = from
+                .strip_prefix("bytes=")
+                .unwrap()
+                .strip_suffix('-')
+                .unwrap();
+            assert_eq!(digits(n), a);
+            let suffix = sent(ByteRange::Suffix(a)).unwrap();
+            assert_eq!(digits(suffix.strip_prefix("bytes=-").unwrap()), a);
+            for b in edges {
+                let both = sent(bounded(a, b)).unwrap();
+                let set = both.strip_prefix("bytes=").unwrap();
+                let (first, last) = set.split_once('-').unwrap();
+                let (first, last) = (digits(first), digits(last));
+                assert!(first == a && last >= first, "{both}");
+                assert!(b <= a || last == b - 1, "{both}");
+            }
+        }
     }
 
     #[test]

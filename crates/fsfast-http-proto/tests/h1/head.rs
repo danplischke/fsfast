@@ -346,7 +346,7 @@ fn c4_a_folded_line_continues_the_value() {
 }
 
 // plan: C4
-// spec: none
+// spec: RFC9110:2.3:1
 // Differential with httparse, the parser inside today's client: on generated
 // heads we agree, except that we are stricter or lenient where listed.
 #[test]
@@ -537,6 +537,7 @@ fn interim(n: usize) -> String {
 }
 
 // plan: C11
+// spec: RFC9110:15:7
 // spec: RFC9112:9.2:2 RFC9110:15.2:2 RFC9110:15.2:3 RFC9110:15.2:4 RFC9110:15.2.1:2 RFC9110:6.4.1:3 RFC9112:6.3:2 RFC9112:6.3:3 RFC9110:8.6:11 RFC9112:4:5
 // RFC 9110, 15.2: interim responses, expected or not, end with their header
 // section; a client parses one or more of them before the final response.
@@ -627,6 +628,7 @@ fn c12_an_http_1_0_response_says_whether_its_connection_stays() {
 }
 
 // plan: C13
+// spec: RFC9110:7.8:10
 // spec: RFC9110:7.6.1:8
 // Plan C13: a 426 and an Upgrade field are a status and a field like any
 // other; nothing is upgraded and the connection stays.
@@ -717,4 +719,67 @@ fn c5_a_parser_reads_one_response() {
     }
     assert_eq!(parser.eof(), DecodeError::HeadAlreadyRead);
     assert_eq!(buf, OK.as_bytes());
+}
+
+// spec: RFC9110:3.9:1
+// RFC 9110, 3.9 "Example Message Exchange": the request, as we write it with
+// its fields, and the response, read from the text of the specification.
+#[test]
+fn the_example_exchange_of_rfc_9110() {
+    let text = include_str!("../../../../specs/text/RFC9110.txt");
+    let (_, example) = text.split_once("\n   Client request:\n\n").unwrap();
+    let (example, _) = example.split_once("\n4.  Identifiers").unwrap();
+    let (asked, answer) = example.split_once("\n\n   Server response:\n\n").unwrap();
+    let lines = |s: &str| -> Vec<String> { s.lines().map(|l| l.trim().to_owned()).collect() };
+
+    let mut headers = fsfast_http_proto::header::HeaderMap::new();
+    let asked = lines(asked);
+    for line in &asked[1..] {
+        let (name, value) = line.split_once(": ").unwrap();
+        if name != "Host" {
+            let name = fsfast_http_proto::header::HeaderName::from_bytes(name.as_bytes()).unwrap();
+            headers.append(name, value.parse().unwrap());
+        }
+    }
+    let mut sent = Vec::new();
+    let head = fsfast_http_proto::h1::RequestHead {
+        method: &Method::GET,
+        target: fsfast_http_proto::h1::Target::Origin("/hello.txt"),
+        host: "www.example.com",
+        headers: &headers,
+        body: fsfast_http_proto::h1::RequestBody::Empty,
+    };
+    fsfast_http_proto::h1::encode_request_head(&head, &mut sent).unwrap();
+    // Names have no case and `Host` comes first; the rest is the example.
+    let mut sent = lines(std::str::from_utf8(&sent).unwrap());
+    assert_eq!(sent.pop().as_deref(), Some(""));
+    assert_eq!(sent.remove(0), asked[0]);
+    let mut want = asked[1..].to_vec();
+    for line in &mut want {
+        let (name, value) = line.split_once(": ").unwrap();
+        *line = format!("{}: {value}", name.to_ascii_lowercase());
+    }
+    sent.sort();
+    want.sort();
+    assert_eq!(sent, want);
+
+    let mut answer = lines(answer);
+    while answer.last().is_some_and(String::is_empty) {
+        answer.pop();
+    }
+    // The content ends in a CRLF, which counts.
+    let wire = answer.join("\r\n") + "\r\n";
+    let out = every_split(&Method::GET, wire.as_bytes());
+    assert_eq!((out.status(), out.end), (200, End::Complete));
+    assert_eq!(out.kind(), BodyKind::Length(51));
+    assert_eq!(out.fields.len(), 8);
+    assert!(
+        out.fields
+            .contains(&"etag: \"34aa387-d-1568eb00\"".to_owned())
+    );
+    assert_eq!(
+        out.body,
+        b"Hello World! My content includes a trailing CRLF.\r\n"
+    );
+    assert!(out.rest.is_empty() && out.persistent());
 }

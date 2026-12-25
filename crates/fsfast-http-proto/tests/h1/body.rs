@@ -50,6 +50,7 @@ fn c6_a_response_to_head_has_no_body() {
 }
 
 // plan: C6
+// spec: RFC9110:15.3.5:2
 // spec: RFC9112:6.3:2 RFC9112:6.3:3 RFC9110:6.4.1:3 RFC9110:15.4.5:5 RFC9110:8.6:9 RFC9110:8.6:11
 // RFC 9112, 6.3 case 1: 204 and 304 have no body whatever the fields say.
 #[test]
@@ -94,6 +95,7 @@ fn c6_a_2xx_to_connect_is_a_tunnel() {
 }
 
 // plan: C6
+// spec: RFC9112:C.3:3
 // spec: RFC9112:6.3:6 RFC9112:6.1:14 RFC9112:6.3:9
 // RFC 9112, 6.3 case 3: Transfer-Encoding overrides Content-Length. The
 // response is delivered and the connection is not used again.

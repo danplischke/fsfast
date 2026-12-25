@@ -869,6 +869,14 @@ Order inside 3.4: a, b, c can be written in parallel (they share only `validate`
 - The servers' window is never below 65,535: `h2` 0.4.20 (hyper's server, and reqwest's client) sends no `WINDOW_UPDATE` when shrinking its window frees capacity, and an upload stalls until the timeout (22 of 3,000 seeds with 1,024; none with `h2` 0.4.21). Updating `h2` is left to a change of its own.
 - Not simulated: TLS, so no `CONNECT` tunnel.
 
+**Specification rows of the client, done 2026-12-25.** The rows of RFC 9110, 9112 and 7617 that were still `planned` were read against the code; most tests are in `wire/native/tests_semantics.rs` (the grammar and the exact fields of every request the client makes, every status from 200 to 599, what is repeated, what is ignored, what is logged). Changed because the code did not comply:
+
+- A `TRACE` with content or credentials, and an `OPTIONS` with content but no valid `Content-Type`, are refused before anything is dialled (RFC 9110, 9.3.8 and 9.3.7; native client only).
+- A URL with an empty host (`http:///path`) is refused, and a `Location` like it is not followed: the `url` crate took the first path segment as the host (4.2.1). For the caller's URL this holds under either client, but not for `Request::from_url`, which S3, GCS and Azure use.
+- A refused certificate is logged as an error with host, port and reason (4.3.4; native client only).
+
+What is kept as today, against the specification, is a `deviation` row with the test that pins it. Left `planned`: 67 rows of RFC 9110, all but 2.4:1 of a consumer named in the note; RFC 9113 8.5 (step 3.6) and 9.2.3:2 (needs a foreign server).
+
 ## 9. Performance
 
 ### 9.1 What "on par or better everywhere" means here
