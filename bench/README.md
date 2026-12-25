@@ -199,11 +199,8 @@ are verified (byte and entry counts). Profiles: `tiny` (smoke test, CI),
 ## Which HTTP client runs
 
 `--http-client NAME` (default: `$FSFAST_HTTP_CLIENT`) is handed to fsfast's
-process as `FSFAST_HTTP_CLIENT` and recorded as `meta.http_client`. **fsfast
-does not read the variable yet** (`read_by_client: false`): `reqwest` is what
-runs either way, and `native` is refused, because the run would measure
-reqwest. The step that adds the client changes `HTTP_CLIENT_IS_READ` and
-`HTTP_CLIENT_NATIVE` in `benchcfg.py`.
+process as `FSFAST_HTTP_CLIENT` and recorded as `meta.http_client`: `reqwest`
+(what runs when nothing is asked for) or `native`, fsfast's own client.
 
 ## Old against new
 

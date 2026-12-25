@@ -44,3 +44,6 @@ specs/tla/states/
 # Specification texts that may not be redistributed (scripts/fetch-specs.sh).
 specs/pdf/
 specs/text/MS-*.txt
+
+# macOS Finder
+.DS_Store

@@ -109,15 +109,24 @@ impl Tls {
     }
 
     /// The handshake with a proxy, verified against the proxy's own name.
-    /// `tunnel`: it will be asked for one, else spoken to in HTTP/1.1.
+    /// `tunnel`: it will be asked for one (over HTTP/1.1, with no protocol
+    /// offered), else requests are sent to it, in what it selects of what an
+    /// origin would be offered. Returns whether it selected HTTP/2.
     pub(crate) async fn handshake_proxy(
         &self,
         host: &Host<&str>,
         stream: Box<dyn Stream>,
         tunnel: bool,
-    ) -> io::Result<Box<dyn Stream>> {
-        let config = if tunnel { &self.bare } else { &self.http1 };
-        Ok(Box::new(connect(config, host, stream).await?))
+        http1_only: bool,
+    ) -> io::Result<(Box<dyn Stream>, bool)> {
+        let config = match (tunnel, http1_only) {
+            (true, _) => &self.bare,
+            (false, true) => &self.http1,
+            (false, false) => &self.offered,
+        };
+        let tls = connect(config, host, stream).await?;
+        let selected_h2 = tls.get_ref().1.alpn_protocol() == Some(H2);
+        Ok((Box::new(tls), selected_h2))
     }
 
     /// The client handshake with `host` (the URL's, never an address it

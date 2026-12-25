@@ -1219,26 +1219,6 @@ async fn a_tls_failure_is_final() {
     }
 }
 
-// --- what is not built yet ----------------------------------------------
-
-// plan: K3
-// spec: none
-// Section 8: what is not built yet is refused, not done another way.
-#[tokio::test]
-async fn what_is_not_built_is_refused() {
-    let (addr, accepted, _) = answering(ok("ok")).await;
-    let cfg = HttpConfig {
-        http2_prior_knowledge: true,
-        ..config()
-    };
-    let e = get(&client(cfg), &format!("http://{addr}/x"))
-        .await
-        .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
-    assert!(!e.is_retryable(), "{e}");
-    assert_eq!(accepted.load(Ordering::SeqCst), 0);
-}
-
 // --- what goes on the wire -----------------------------------------------
 
 // spec: RFC9110:7.1:3

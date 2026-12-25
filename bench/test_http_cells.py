@@ -63,34 +63,32 @@ CELLS = {
 
 
 def test_the_client_is_recorded_as_what_really_runs() -> None:
-    for asked in (None, "reqwest"):
+    for asked, used in ((None, "reqwest"), ("reqwest", "reqwest"), ("native", "native")):
         got = benchcfg.http_client(asked)
-        assert got == {"requested": asked, "used": "reqwest", "read_by_client": False}
+        assert got == {"requested": asked, "used": used, "read_by_client": True}
 
 
-def test_native_is_refused_until_the_client_has_it() -> None:
-    with pytest.raises(ValueError, match="native.*not built"):
-        benchcfg.http_client("native")
-    for bad in ("", "hyper", "Native"):
-        with pytest.raises(ValueError, match="reqwest or native"):
-            benchcfg.http_client(bad)
+@pytest.mark.parametrize("bad", ["", "hyper", "Native"])
+def test_an_unknown_client_is_refused(bad: str) -> None:
+    with pytest.raises(ValueError, match="reqwest or native"):
+        benchcfg.http_client(bad)
 
 
 @pytest.mark.parametrize("how", ["option", "environment"])
-def test_the_harness_refuses_native_before_it_measures(
+def test_the_harness_refuses_an_unknown_client_before_it_measures(
     how: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     args = ["--targets", "memory", "--out", str(tmp_path)]
     if how == "option":
-        args += ["--http-client", "native"]
+        args += ["--http-client", "hyper"]
     else:
-        monkeypatch.setenv("FSFAST_HTTP_CLIENT", "native")
-    with pytest.raises(SystemExit, match="not built"):
+        monkeypatch.setenv("FSFAST_HTTP_CLIENT", "hyper")
+    with pytest.raises(SystemExit):
         run.main(args)
     assert list(tmp_path.iterdir()) == []
 
 
-def test_the_worker_gets_the_client_and_refuses_native_too(
+def test_the_worker_gets_the_client_and_refuses_an_unknown_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen: list[dict[str, str]] = []
@@ -101,8 +99,9 @@ def test_the_worker_gets_the_client_and_refuses_native_too(
 
     monkeypatch.setattr(run, "run_json", fake)
     target = run.Target("memory", "u", Path("/x"), None)
-    run.run_python("py", target, "fsfast", TINY, ["W1"], 1, http_client="reqwest")
-    assert seen[-1]["FSFAST_HTTP_CLIENT"] == "reqwest"
+    for name in ("reqwest", "native"):
+        run.run_python("py", target, "fsfast", TINY, ["W1"], 1, http_client=name)
+        assert seen[-1]["FSFAST_HTTP_CLIENT"] == name
     # Nothing asked for: the variable stays unset, as for a user.
     monkeypatch.delenv("FSFAST_HTTP_CLIENT", raising=False)
     run.run_python("py", target, "fsfast", TINY, ["W1"], 1)
@@ -110,12 +109,12 @@ def test_the_worker_gets_the_client_and_refuses_native_too(
     out = subprocess.run(
         [sys.executable, str(HERE / "pyworker.py"), "--target", "memory"]
         + ["--impl", "fsfast", "--root", "/x", "--params", "{}"],
-        env={**os.environ, "FSFAST_HTTP_CLIENT": "native"},
+        env={**os.environ, "FSFAST_HTTP_CLIENT": "hyper"},
         capture_output=True,
         text=True,
         check=False,
     )
-    assert out.returncode != 0 and "not built" in out.stderr
+    assert out.returncode != 0 and "reqwest or native" in out.stderr
 
 
 # -- targets over TLS ---------------------------------------------------------
@@ -583,8 +582,6 @@ def test_a_failed_run_is_not_a_fast_one() -> None:
 
 def test_oldnew_refuses_what_it_cannot_compare(tmp_path: Path) -> None:
     out = ["--targets", "memory", "-w", "W1", "--out", str(tmp_path)]
-    with pytest.raises(SystemExit, match="not built"):
-        oldnew.main([*out, "--new-client", "native"])
     with pytest.raises(SystemExit, match="same as the old"):
         oldnew.main([*out, "--new-client", "reqwest"])
     assert list(tmp_path.iterdir()) == []

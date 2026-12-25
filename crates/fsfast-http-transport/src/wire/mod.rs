@@ -50,6 +50,9 @@ pub(crate) struct Environment {
     /// What the native stack opens connections with, instead of TCP.
     #[cfg(test)]
     pub(crate) dialer: Option<Dialer>,
+    /// How the native stack makes its HTTP/2 connections.
+    #[cfg(test)]
+    pub(crate) h2: Option<native::h2::Options>,
 }
 
 impl Environment {
@@ -61,6 +64,8 @@ impl Environment {
             proxy: ProxyVariables::from_process(),
             #[cfg(test)]
             dialer: None,
+            #[cfg(test)]
+            h2: None,
         }
     }
 }
@@ -142,6 +147,11 @@ impl Stack {
                     Some(dialer) => client.with_dialer(dialer.0.clone()),
                     None => client,
                 };
+                #[cfg(test)]
+                let client = match &env.h2 {
+                    Some(options) => client.with_h2(options.clone()),
+                    None => client,
+                };
                 return Ok(Stack::Native(client));
             }
             Some(v) => {
@@ -149,6 +159,13 @@ impl Stack {
                     "{ENV_HTTP_CLIENT} must be `reqwest` or `native`, not {v:?}"
                 )));
             }
+        }
+        // Options only our own client can act on: reqwest has no such
+        // thing, and a `storage_options` dict that names one stays usable.
+        if cfg.http2_connections > 1 || cfg.http2_ping {
+            tracing::warn!(
+                "http2_connections and http2_ping have no effect without {ENV_HTTP_CLIENT}=native"
+            );
         }
         legacy::Client::new(cfg).map(Stack::Legacy)
     }

@@ -203,6 +203,16 @@ pub struct HttpConfig {
     pub http2: bool,
     /// Speak HTTP/2 without negotiation (h2c), for servers known to support it.
     pub http2_prior_knowledge: bool,
+    /// HTTP/2 connections per origin (and proxy route), at least 1, the
+    /// default. A further one is opened only when all streams of the others
+    /// are in use. Only fsfast's own client (`FSFAST_HTTP_CLIENT=native`)
+    /// acts on it.
+    pub http2_connections: usize,
+    /// Send a `PING` with the first request on an HTTP/2 connection that was
+    /// idle for more than 10 s, and give the connection up if it is not
+    /// answered within 10 s. Off by default. Only fsfast's own client
+    /// (`FSFAST_HTTP_CLIENT=native`) acts on it.
+    pub http2_ping: bool,
     /// Verify server certificates (aiohttp `ssl=False` turns this off).
     pub tls_verify: bool,
     /// Extra trusted root certificates (PEM bundle), added to the OS store.
@@ -268,6 +278,8 @@ impl Default for HttpConfig {
             initial_connections_per_host: DEFAULT_INITIAL_CONNECTIONS_PER_HOST,
             http2: true,
             http2_prior_knowledge: false,
+            http2_connections: 1,
+            http2_ping: false,
             tls_verify: true,
             ca_bundle: None,
             headers: HeaderMap::new(),
@@ -430,6 +442,8 @@ impl HttpConfig {
     /// | `max_retries` | retries after the first attempt (default 4) |
     /// | `limit_per_host` | max concurrent requests per host (0 = 1024) |
     /// | `http2` | offer HTTP/2 via ALPN (default true) |
+    /// | `http2_connections` | HTTP/2 connections per origin (default 1; own client only) |
+    /// | `http2_ping` | probe an idle HTTP/2 connection (default false; own client only) |
     /// | `ca_bundle` | PEM file with extra trusted roots |
     /// | `user_agent` | `User-Agent` header |
     /// | `rotate_dns` | spread connections over all resolved IPs |
@@ -471,6 +485,17 @@ impl HttpConfig {
         if let Some(b) = r.bool("http2")? {
             self.http2 = b;
         }
+        if let Some(n) = r.usize("http2_connections")? {
+            if n == 0 {
+                return Err(Error::invalid_input(
+                    "option 'http2_connections' must be > 0",
+                ));
+            }
+            self.http2_connections = n;
+        }
+        if let Some(b) = r.bool("http2_ping")? {
+            self.http2_ping = b;
+        }
         if let Some(p) = r.string("ca_bundle")? {
             self.ca_bundle = Some(PathBuf::from(p));
         }
@@ -494,6 +519,9 @@ impl HttpConfig {
         }
         if self.max_connections_per_host == 0 {
             return Err(Error::invalid_input("max_connections_per_host must be > 0"));
+        }
+        if self.http2_connections == 0 {
+            return Err(Error::invalid_input("http2_connections must be > 0"));
         }
         Ok(())
     }
@@ -969,6 +997,8 @@ mod tests {
             ("max_retries", Value::Int(0)),
             ("limit_per_host", Value::Int(4)),
             ("http2", Value::Bool(false)),
+            ("http2_connections", Value::Int(4)),
+            ("http2_ping", Value::Bool(true)),
             ("ca_bundle", "/tmp/ca.pem".into()),
             ("user_agent", "me/1".into()),
             ("rotate_dns", Value::Bool(true)),
@@ -982,8 +1012,31 @@ mod tests {
         assert_eq!(cfg.max_connections_per_host, 4);
         assert_eq!(cfg.initial_connections_per_host, 4);
         assert!(!cfg.http2);
+        assert_eq!(cfg.http2_connections, 4);
+        assert!(cfg.http2_ping);
         assert!(cfg.rotate_dns);
         assert_eq!(cfg.total_timeout, Some(Duration::from_secs(3)));
+    }
+
+    // spec: none
+    // docs/phases/http-client-plan.md, decisions O4 and O5: one HTTP/2
+    // connection and no probe unless asked for; 0 connections is refused.
+    #[test]
+    fn http2_connections_and_ping_default_to_one_and_off() {
+        let cfg = HttpConfig::default();
+        assert_eq!((cfg.http2_connections, cfg.http2_ping), (1, false));
+        for zero in [Value::Int(0), "0".into()] {
+            let mut cfg = HttpConfig::default();
+            let mut r = reader(&[("http2_connections", zero)]);
+            let e = cfg.apply_fsfast_options(&mut r).unwrap_err();
+            assert_eq!(e.kind(), fsfast_core::ErrorKind::InvalidInput);
+            assert!(e.message().contains("http2_connections"), "{e}");
+        }
+        let cfg = HttpConfig {
+            http2_connections: 0,
+            ..HttpConfig::default()
+        };
+        assert!(cfg.validate().is_err());
     }
 
     fn autotune_cfg(pairs: &[(&str, Value)], env: &AutotuneEnv) -> HttpConfig {

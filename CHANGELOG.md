@@ -4,6 +4,12 @@
 
 ### Added
 
+- **HTTP: options `http2_connections` (default 1) and `http2_ping` (default
+  off)**, also new fields of the Rust `HttpConfig` (code that builds it
+  without `..Default::default()` must name them). Only fsfast's own client
+  (`FSFAST_HTTP_CLIENT=native`) acts on them; with the default client they
+  are accepted and a warning is logged. 0 connections is refused.
+
 - **HTTP: the variable `FSFAST_HTTP_CLIENT`** chooses the HTTP client while
   fsfast's own is being built: `reqwest` (the default) is the only one that
   works. `native` fails with "not built yet", and any other value is an
