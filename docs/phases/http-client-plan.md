@@ -850,6 +850,15 @@ Rules: each step is one pull request or a short series, passes `scripts/gate.sh`
 - **`fsfast-http-proto`:** `Connection` gained `http1_required`, `settled` and `assume_max_streams`.
 - **Not run:** service-backed suites, L5, macOS, Windows, a real server that sends the code. Nothing was measured; the probe is one comparison per stream opened and is off.
 
+**Step 3.4g, foreign servers, done in part 2026-12-25.** Group L in `fsfast-http-transport/tests/web/` (and a line in `tests/live_https.rs`), gated on `FSFAST_TEST_WEB_*`; run log `docs/dev/http-web-servers-run.md`. The rest of 3.4g (group N, netem, real services, windows) is not part of this.
+
+- **Run, under `native` and reqwest:** L1 (nginx), L2 (Caddy), L3 (nghttpd), L5 with squid and Envoy (`CONNECT` over HTTP/1.1 and forwarding), L6 (curl), L9. All pass; nothing in `src` changed.
+- **Images.** On 2026-12-25 the owner allowed Canonical's `ubuntu/squid` and Ubuntu's nghttp2 package (O17). J11 and L5 over HTTP/2 wait for 3.6.
+- **A bug of nghttpd's.** Over TLS it leaves the end of an upload unread when its last record is longer than 8 KiB; with windows of 16 KiB the upload then hangs, with either client. The upload test therefore uses its clear-text port (details in the run log).
+- **Differences found.** reqwest against nginx's `keepalive_requests` (HTTP/2, 32 reads or 16 uploads at a time): 1 to 13 requests of a run fail as "connection closed" with `max_retries=0`, where ours sends them again; the tests print and accept exactly this for reqwest. A refused `CONNECT` names its status only in ours.
+- **Differs from the table.** Caddy takes no WebDAV PUT without a plugin: uploads are echoed back by it. Its "GOAWAY" is its idle timeout, set to 2 s. Only what a server says about the connection (added response fields) shows GOAWAY and stream limits; frames are not inspected.
+- **Script:** nginx names the connection and its request number, serves `/chunked/` and `/echo-proxy-auth`; Caddy has the idle timeout, the connection's port, `/echo-body` and `/chunked/`; nghttpd gets `--echo-upload -w 14 -W 16 -m 8`, on one port with TLS and one without.
+
 Order inside 3.4: a, b, c can be written in parallel (they share only `validate`); d needs all three.
 
 **Step 3.4g, simulation, done 2026-12-25.** Group N: the worlds `http`, `http-octets` and `http-timers` (`crates/fsfast-sim`, `docs/dst/simulator.md`) and `tests/http_world.rs`. The transport has a `sim` feature with the builder methods of 7.13 (`resolver`, `dialer`, `environment_vars`) and counters for the oracles. What differs from the text above, and what was not done:
@@ -1037,7 +1046,7 @@ Now answered: credentials for the real services come from the owner from 2026-12
 
 - Whether a quiet Linux machine with root exists for the netem cells that come out inconclusive on a shared runner (O15).
 - Whether a conformance tool for HTTP/2 **clients** can be run. `h2spec` is not installed and, as far as the planner and the reviewer know, tests servers only.
-- Which images to use for nghttpd and squid. nginx, Caddy and Envoy (as the HTTP/2 proxy) are pinned in `scripts/test-services.sh` and answered curl on 2026-12-22. nghttp2 and squid publish no image of their own and Docker's official set has none, and O17 allows only those; `FSFAST_NGHTTPD_IMAGE` and `FSFAST_SQUID_IMAGE` take one once the owner names it (`ubuntu/squid` is Canonical's). Until then L3 and the squid part of L5 cannot run. S3, GCS, Azure and SFTP test services were down when checked, so no emulator test was run for this plan or its revision.
+- Which images to use for nghttpd and squid: **answered 2026-12-25**, Canonical's `ubuntu/squid`, pinned by digest, and Ubuntu's nghttp2 package on the host. nginx, Caddy and Envoy (as the HTTP/2 proxy) are pinned in `scripts/test-services.sh`.
 - Which competitor is the strongest per backend and workload today. `bench/run.py` reports it per run; this plan names the candidates and did not run the benchmark.
 - Exact row counts per step for RFC 9110: its sections are shared between steps 3.2, 3.3b, 3.3d, 3.3e and 3.3f. Step 3.2 took 25 rows of sections 2, 5, 9.1 and 15 (24 `tested`, 1 `deviation`); the notes of the rows it left name their step. Section 3.3 gives counts per top-level section only.
 - (Answered by step 3.2.) One existing test needed an edit beyond imports: `verify_signature` in `crates/fsfast-azure/tests/mock.rs` copies header fields from axum's map into a `Request` and now converts them.
