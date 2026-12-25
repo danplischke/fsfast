@@ -1,6 +1,6 @@
 [package]
 name = "fsfast-text"
-description = "Text encodings several backends need: base64 and hex (RFC 4648), HTTP dates (RFC 9110) and percent-encoding (RFC 3986), and CRC-32C (RFC 7143), for fsfast"
+description = "Text encodings several backends need: base64 and hex (RFC 4648), HTTP dates (RFC 9110), percent-encoding (RFC 3986), CRC-32C (RFC 7143) and JSON (RFC 8259), for fsfast"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,6 +18,9 @@ crc32c = "0.6"
 hex = "0.4"
 httpdate = "1"
 percent-encoding = "2.3"
+serde_json = "1"
+# The resource ledger and the allocator that counts for it.
+fsfast-testkit.workspace = true
 
 # The workspace lints (root Cargo.toml, [workspace.lints]), repeated here
 # with two differences, as in fsfast-deflate:

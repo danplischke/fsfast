@@ -1485,10 +1485,12 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "crc32c",
+ "fsfast-testkit",
  "hex",
  "httpdate",
  "percent-encoding",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]

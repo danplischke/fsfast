@@ -1264,3 +1264,116 @@ Windows and 32-bit x86 Linux). The aarch64 kernel ran under QEMU's user
 emulation, all unit tests passing; it was never run on real hardware and its
 speed is not measured. `fsfast-gcs` and `fsfast-sftp` were not checked for
 other systems (they build aws-lc). SMB and SFTP services were down.
+
+## 26. Step 2.5, first part: `fsfast_text::json` (2026-12-25)
+
+The module only; no caller is migrated, and `serde` and `serde_json` are
+where they were. New in the lockfile are two edges of `fsfast-text`, both for
+tests: `serde_json` (oracle, D4) and `fsfast-testkit` (ledger).
+
+**What it is.** `from_slice` and `from_str` give a `Value` whose strings and
+names are slices of the text unless they hold escapes; `to_vec`, `to_string`
+and `to_string_pretty` write one, `json!` builds one, and `ObjectWriter`
+writes one object member by member without a tree. No `unsafe`, no
+dependency. The parser recurses to at most 127 levels (64 KiB of stack in a
+release build, 192 KiB in a debug build).
+
+**Specification.** RFC 8259 was read section by section against its rows:
+every MUST, SHOULD and MAY and every ABNF rule has one. Three rows were
+missing and added (1:3, 12:1, 12:2). Of 103 rows 99 are tested, 3 not
+applicable and one (11:2, no charset parameter) stays planned for the crates
+that read responses. The tests take the examples out of `specs/text`. What
+was *not* checked: RFC 3629 (UTF-8), which governs 8.1, is not in the tree
+and rfc-editor.org is not reachable from here. Its rows are missing. The
+decoder is the standard library's; a test compares it with the encoding of
+every character over all sequences of one to four edge bytes. ECMA-404,
+the RFC's other normative reference, was not checked either.
+
+**`serde_json` and the RFC.** No contradiction: each narrowing is one that
+section 9 allows ("An implementation may set limits on the maximum depth of
+nesting", "on the range and precision of numbers", "on the length and
+character contents of strings"). Ours has the same ones: 127 levels, no
+number beyond f64, no lone surrogate, no byte order mark, the last of equal
+names. The settled points: `preserve_order` is off, so members are iterated
+and written in the order of their names; `-0` is a float; integers are exact
+in the ranges of u64 and i64.
+
+**What differs from `serde_json`**, all of it in floats and in messages:
+
+- Numbers become the nearest f64. `serde_json`, without `float_roundtrip`,
+  is off in the last bits at times; a differential test allows two.
+- Where two shortest texts of a float are equally near (600000000000000.25),
+  ours ends in 3 and theirs in 2. Both read back as the same value.
+- The wording of errors. They name kind, line, column and offset, never the
+  text. `Debug` of a `Value` shows names and shape, not strings or numbers;
+  that of `serde_json` prints everything.
+
+**Tests that broke as they should**, each with one deliberate fault: the
+scanner missing 0x1F or a borrow, a 20-digit integer wrapping, `-0` as an
+integer, a leading zero, one level more, the first of equal names, an
+unstable sort, infinity accepted, zeros lost and 0x1F misnamed when writing,
+form feed as whitespace, a wrong surrogate range, `g` as a digit.
+
+**Ledger.** `text.json.gcs_list_page.allocs` is 3,013; `serde_json` makes
+43,017 on the same page. The page is made up in the test, because no stored
+one exists.
+
+**Measured** (`docs/BENCHMARKS.md`, "JSON"): a page of 1,000 objects parses in
+36% and is written in about half of the time of `serde_json`; with the
+conversion to owned maps that follows, 80%. Slower: a trace line by 0.1 to
+0.2 us against the derived code, long arrays of numbers, and parsing against
+`sonic-rs` (`docs/PLAN.md`, status note of the same day). **For the owner:**
+the trace line misses "not slower" of section 11, for `fsf` traces only.
+
+### Migration
+
+Lines that name `serde_json` or `json!`: 307, of them 186 in tests, which can
+keep `serde_json` (D4). Counts below are lines in `src/`, unit tests included.
+
+| Today | Lines | Becomes |
+|---|---|---|
+| `from_slice`, `from_str` (`::<Value>`) | 22 | the same names; the tree borrows from the text |
+| `to_vec` | 2 | the same, without a `Result` |
+| `to_writer_pretty(out, v)` | 2 | `out.write_all(to_string_pretty(v).as_bytes())` |
+| `Value::to_string`, `{v}` | 4 | the same |
+| `json!` | 43 | `fsfast_text::json!`; values are moved, so `&self.url` instead of `self.url` |
+| `Map::new`, `insert`, `get`, `remove`, `contains_key`, iteration | 4 (`new`) | the same; `insert` takes `&str` too |
+| `Number::from_f64(x).map_or(Null, ..)` | 3 | the same, or `Value::from(x)` |
+| `as_*`, `get`, `v["a"]`, `== "x"`, `== 1` | many | the same |
+| `v["a"] = x` | 3 | `as_object_mut()` and `insert` |
+| `Serialize`, `Deserialize` derives | 2 | by hand, see below |
+
+Sites that need thought:
+
+- `fsfast-gcs/src/client.rs`, `json` and `parse_json_object`: they return a
+  map that would now borrow from a body they own. Return the body and parse
+  at the caller, or pass a closure. `into_owned` works everywhere but gives
+  the saving back.
+- `fsfast-gcs/src/info.rs` and `list.rs`: `Json::String(s)` moves a `String`
+  into `FileInfo` today; it becomes `s.into_owned()`, one allocation that the
+  parser no longer makes. The public functions get a lifetime.
+- `fsfast-engine/src/tune/trace.rs`: write with `ObjectWriter`, because the
+  tag `t` comes first (a test holds that) and a tree would sort it. Reading
+  must ignore unknown members, refuse a number that does not fit its field,
+  and refuse a repeated member, as the derive does; a tree keeps the last
+  one instead, which is a change to decide on. `parse` returns
+  `serde_json::Error`, so its public signature changes.
+- `fsfast-cli/src/units.rs` and `bench.rs`: the last digit of some floats, as
+  above.
+
+**Secrets.** No tree is wiped today. Wiped are the texts of credential files
+(`gcs/src/auth/adc.rs`, `read_json_file`) and of GCS token responses
+(`auth/mod.rs`, `token_request`), and the fields taken out: tokens, client
+secrets, refresh tokens, the PEM body, AWS secret keys. Not wiped are the
+bodies of Azure token responses, ECS and IMDS credentials and the output of
+`credential_process`. The migration has to keep each `Zeroizing`; since
+strings without escapes are slices, wiping the text then leaves no copy in
+the tree. `private_key` has escapes and is one allocation of its own: take it
+with `remove` and put it into `Zeroizing`.
+
+**Fuzzing.** Target `json` (a document through both parsers and writers); its
+seeds are replayed on stable. It never ran under libFuzzer here (no nightly
+toolchain). `gen-seeds` also writes a new `smb_transform` seed at every run,
+which was there before and is not part of this step.
+
+Not run: macOS, Windows, aarch64, the real service.

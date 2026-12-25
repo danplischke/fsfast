@@ -1309,6 +1309,41 @@ Reproduce ours against `crc32c`: `cargo test -p fsfast-text --release --test
 throughput -- --ignored --nocapture crc32c`. `crc-fast` and the table paths
 were measured in a throwaway program that is not in the tree.
 
+## JSON (2026-12-25)
+
+`fsfast_text::json` against `serde_json` 1.0.157, which it is to replace,
+and the strongest competitors, `sonic-rs` 0.5.12 and `simd-json` 0.19.0
+(which writes into its input, so the copy it needs is included). The input is
+a made-up `objects.list` page of 1,000 objects with 18 members each, indented
+as the service sends it, 1,168,085 bytes. Intel Xeon at 2.1 GHz (4 virtual
+cores), Linux, rustc 1.100.0, release build with full LTO and without
+`target-cpu`, load average 6 from other builds. One process, 15 alternating
+rounds, three runs; median of the three medians. "Allocations" counts
+reallocations too.
+
+| | Ours | `serde_json` | `sonic-rs` | `simd-json` |
+|---|---|---|---|---|
+| Parse the page into a tree | 1.36 ms | 3.79 ms | 0.98 ms | 1.58 ms |
+| allocations | 3,013 | 43,017 | 15 | 4,011 |
+| bytes allocated | 1.24 MB | 3.55 MB | 11.6 MB | 7.4 MB |
+| Parse it and make an owned map of each item | 4.13 ms | 5.14 ms | | |
+| allocations | 45,014 | 49,018 | | |
+| Write the tree | 0.55 ms | 1.14 ms | 0.54 ms | 0.86 ms |
+| Read one trace line (`serde`: derived) | 0.93 us | 0.71 us | | |
+| Write one trace line (`serde`: derived) | 0.37 us | 0.23 us | | |
+
+The medians of one contender differ by up to 40% between the runs, the order
+only between ours and `sonic-rs` when writing. A token response of 75 bytes
+takes 154 ns to parse (`serde_json` 240 ns) and 72 ns to write (level). Arrays
+of 400 numbers are slower than with `serde_json`: integers 12.5 us against
+9.6 to read and 5.8 against 4.2 to write, floats 22 against 14 and 42 against
+10. What would close the gaps: `docs/PLAN.md`, status note of 2026-12-25.
+aarch64 was not measured, nor a listing from the real service.
+
+Reproduce ours against `serde_json`: `cargo test -p fsfast-text --release
+--test throughput -- --ignored --nocapture json`. The table comes from a
+throwaway program that is not in the tree.
+
 ## Results per backend
 
 Each cell shows **median (best)** of 3 timed iterations. The ratio

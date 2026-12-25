@@ -177,7 +177,7 @@ crates/
   fsfast-smb/             SMB client: transport, session, tree, credits, crypto, DFS, handles
   fsfast-ssh/             SSH client: transport, key exchange, authentication, channels, key files, agent
   fsfast-deflate/         deflate, zlib and gzip (SSH compression today)
-  fsfast-text/            base64, hex, HTTP dates, percent-encoding, CRC-32C
+  fsfast-text/            base64, hex, HTTP dates, percent-encoding, CRC-32C, JSON
   fsfast-sftp/            SFTP v3 codec + client on fsfast-ssh
   fsfast-ftp/  fsfast-archive/ (zip, tar)  fsfast-reference/  fsfast-hdfs/ (wraps hdfs-native)
   fsfast-testkit/         backend conformance suite, fault injection, golden FileInfo schemas
@@ -1830,3 +1830,23 @@ with 512-bit carry-less multiplication (VPCLMULQDQ), as it does, would close
 the gap, in the `unsafe` module that exists. Not planned for now: at 1 MiB we
 hash about 20 GB/s per core, more than a download delivers, and at 16 MiB
 memory is the limit for both.
+
+## Status note (2026-12-25): where JSON is slower
+
+Measured in `docs/BENCHMARKS.md`, "JSON". Our parser and writer are faster
+than `serde_json` on what our backends read and send. Three gaps:
+
+- **Parsing a listing page, 1.4 times the time of `sonic-rs`.** It finds the
+  ends of strings and tokens with AVX2 and puts the tree into one arena, at
+  nine times our memory. Skipping whitespace and scanning strings with
+  `std::arch` would close part of it, in a new `unsafe` module; D9 does not
+  name one. No work planned: turning the page into entries costs twice as
+  much as parsing it.
+- **Lines of an operation trace, 0.1 to 0.2 us each behind the derived code
+  of `serde`** (read 1.4 times, written 1.5 times its time). A reader that
+  hands out members without a tree would close the first. No work planned:
+  only `fsf` traces pay it.
+- **Long arrays of numbers** (integers 1.3 times to read and 1.5 to write,
+  floats 1.6 and 4.7 times). A shortest-digits algorithm of our own instead
+  of the standard library's formatting would close the last. No backend
+  reads or writes such arrays.

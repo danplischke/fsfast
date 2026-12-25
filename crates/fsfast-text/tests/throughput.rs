@@ -16,7 +16,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as OLD64;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
-use fsfast_text::{base64 as text64, crc32c, date, hex as text_hex, percent};
+use fsfast_text::{base64 as text64, crc32c, date, hex as text_hex, json, percent};
+
+mod common;
 
 const RUNS: usize = 15;
 
@@ -227,4 +229,51 @@ fn crc32c_against_the_replaced_crate() {
             ));
         },
     );
+}
+
+// spec: none
+// A measurement, not a requirement (CLAUDE.md, "Benchmarks").
+#[test]
+#[ignore = "a benchmark: run by hand in a release build"]
+fn json_against_the_replaced_crate() {
+    let page = common::gcs_page(1_000);
+    let small = r#"{"access_token":"ya29.a0AfH6SMBx","expires_in":3599,"token_type":"Bearer"}"#;
+    let list = |f: &dyn Fn(u64) -> String| {
+        let items: Vec<String> = (1..=400).map(f).collect();
+        format!("[{}]", items.join(","))
+    };
+    let integers = list(&|i| (i * i * 104_729).to_string());
+    let floats = list(&|i| format!("{:?}", (i as f64).sqrt() * 1e3));
+    let compact = json::to_string(&json::from_str(&page).unwrap());
+    println!(
+        "page: {} bytes, {} without whitespace",
+        page.len(),
+        compact.len()
+    );
+    for (name, text, iters) in [
+        ("page of 1,000 objects", page.as_str(), 10),
+        ("the same, compact", compact.as_str(), 10),
+        ("token response", small, 100_000),
+        ("400 integers", integers.as_str(), 1_000),
+        ("400 floats", floats.as_str(), 1_000),
+    ] {
+        let ours = json::from_str(text).unwrap();
+        let old: serde_json::Value = serde_json::from_str(text).unwrap();
+        compare(
+            &format!("json parse, {name}"),
+            iters,
+            || drop(black_box(json::from_slice(black_box(text.as_bytes())))),
+            || {
+                drop(black_box(serde_json::from_slice::<serde_json::Value>(
+                    black_box(text.as_bytes()),
+                )))
+            },
+        );
+        compare(
+            &format!("json write, {name}"),
+            iters,
+            || drop(black_box(json::to_vec(black_box(&ours)))),
+            || drop(black_box(serde_json::to_vec(black_box(&old)))),
+        );
+    }
 }

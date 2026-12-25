@@ -15,7 +15,8 @@
 //!   other, the ssh_config glob matcher against a reference matcher, the
 //!   DEFLATE decoders against flate2, the HTTP value types against the
 //!   `http` crate, the HTTP/1.1 response head against `httparse`, the
-//!   chunked decoder and the HPACK decoder against a second one each.
+//!   chunked decoder and the HPACK decoder against a second one each, the
+//!   JSON parser and writer against `serde_json`.
 //!   The HTTP/2 frame codec writes again what it read.
 //!
 //! The same functions are driven by libFuzzer (`fuzz/fuzz_targets/*.rs`,
@@ -36,6 +37,7 @@ pub mod h2_frames;
 pub mod hpack;
 pub mod http;
 pub mod http_fields;
+pub mod json;
 mod naive;
 pub mod objstore;
 pub mod sftp;
@@ -104,6 +106,7 @@ pub const TARGETS: &[Target] = &[
     ("ssh_verify", ssh_session::ssh_verify),
     ("text_codecs", text::text_codecs),
     ("http_date", text::http_date),
+    ("json", json::json),
 ];
 
 /// The entry point of target `name`.
@@ -130,6 +133,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     out.extend(ssh_transport::seeds());
     out.extend(ssh_session::seeds());
     out.extend(text::seeds());
+    out.extend(json::seeds());
     out
 }
 
