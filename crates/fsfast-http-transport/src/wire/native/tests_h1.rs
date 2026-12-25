@@ -1204,7 +1204,9 @@ async fn a_tls_failure_is_final() {
         let mut buf = [0; 64];
         let _ = s.read(&mut buf).await;
         let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
-        let _ = s.read(&mut buf).await;
+        // To the end: closing with octets unread resets the connection, and
+        // Windows then drops the answer before the client has read it.
+        while s.read(&mut buf).await.is_ok_and(|n| n > 0) {}
     })
     .await;
     for stack in ["native", "reqwest"] {
