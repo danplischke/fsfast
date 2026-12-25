@@ -131,10 +131,13 @@ jobs:
           # Both tables have the sizes of the plan's section 9: run.py's own
           # default is `tiny`.
           size=(--profile default --set "stream_size=$STREAM_SIZE")
+          # The competitors' table shows our own client.
+          export FSFAST_HTTP_CLIENT=native
           out=(--out bench-results --label "$TARGET-$NET-$WORKLOADS")
           table=(bench/run.py --targets "$TARGET" -w "$WORKLOADS" --rounds 3 --set repeat=2 "${size[@]}"
                  --location "GitHub-hosted runner" "${out[@]}")
           arms=(bench/oldnew.py --targets "$TARGET" -w "$WORKLOADS" --runs "$RUNS" --old2-python "$old2"
+                --old-client reqwest --new-client native
                 "${size[@]}" "${out[@]}")
           if [ "$NET" = loopback ]; then
             exec_in=()
