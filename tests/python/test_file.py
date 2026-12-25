@@ -575,3 +575,39 @@ def test_long_lines_cost_linear_time(tmp):
         t_until = time.perf_counter() - t0
     assert t_line < 8 * t_read + 0.5, (t_line, t_read)
     assert t_until < 8 * t_read + 0.5, (t_until, t_read)
+
+
+# spec: none
+# Python's documentation of io.IOBase.readline: "Read and return one line from
+# the stream. If size is specified, at most size bytes will be read. The line
+# terminator is always b'\n' for binary files". io.BytesIO is the oracle;
+# for readuntil (fsspec only) it is bytes.find, because fsspec's own misses a
+# delimiter that straddles two of its blocks.
+def test_lines_agree_with_io(memory_fs):
+    import io
+    import random
+
+    rng = random.Random(11)
+    data = b"".join(
+        bytes(rng.choices(b"ab\r", k=rng.choice([0, 1, 15, 16, 17, 63, 64, 65, 200, 9000]))) + b"\n"
+        for _ in range(300)
+    )
+    data += b"no newline at the end"
+    memory_fs.pipe_file("/lines", data)
+    ref = io.BytesIO(data)
+    with memory_fs.open("/lines", "rb") as f:
+        while True:
+            size = rng.choice([-1, None, 0, 1, 16, 64, 100, 10000])
+            line = ref.readline(size)
+            assert f.readline(size) == line
+            assert f.tell() == ref.tell()
+            if not line and size != 0:
+                break
+        for delim in (b"\r", b"b\n", b"\r\r", b"aba", b"ab" * 9 + b"\n", b"\n\n"):
+            f.seek(0)
+            at = 0
+            while at < len(data):
+                found = data.find(delim, at)
+                end = found + len(delim) if found >= 0 else len(data)
+                assert f.readuntil(delim) == data[at:end]
+                at = end

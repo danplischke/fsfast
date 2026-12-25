@@ -235,14 +235,14 @@ pub(crate) fn reset_in_child() -> bool {
 }
 
 /// Spin briefly, then yield, then sleep with growing pauses (up to 1 ms).
-struct Backoff(u32);
+pub(crate) struct Backoff(u32);
 
 impl Backoff {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Backoff(0)
     }
 
-    fn wait(&mut self) {
+    pub(crate) fn wait(&mut self) {
         match self.0 {
             0..10 => std::hint::spin_loop(),
             10..20 => std::thread::yield_now(),

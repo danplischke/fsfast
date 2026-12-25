@@ -1282,6 +1282,53 @@ Slower, in base64 only:
 Reproduce: `cargo test -p fsfast-text --release --test throughput --
 --ignored --nocapture`.
 
+## Python bridge (2026-12-25)
+
+Steps 1.8, 1.9 and 4.1 of `docs/phases/dependencies-plan.md`. Intel Xeon
+2.10 GHz (4 shared cores, load average 4 to 13 from other builds), release
+builds, x86-64. The machine was busy, so the numbers are noisy.
+
+Reading the runtime slot, in one process, 11 alternating runs of 2 million
+reads, median (2nd to 10th value):
+
+| Threads | `arc-swap` (before) | Ours | `RwLock<Arc>` |
+|---|---|---|---|
+| 1 | 32.4 ns (31.6 to 36.8) | 2.5 ns (2.4 to 2.5) | 24.9 ns |
+| 2 | 123 ns (63 to 237) | 4.5 ns (2.6 to 5.3) | 228 ns |
+| 4 | 207 ns (128 to 482) | 10.4 ns (7.2 to 14.6) | 203 ns |
+
+Whole calls from Python, old and new wheel in alternating processes, 15 runs
+each; "old again" is a second set of runs of the old wheel, i.e. the noise:
+
+| Call | New / old | Old again / old |
+|---|---|---|
+| `info`, memory, sync | 0.94 | 0.93 |
+| `info`, local, sync | 0.98 | 0.95 |
+| `cat_file`, 100 B, local, sync | 1.07 (0.90 and 1.00 in two other sessions) | 1.01 |
+| `_cat_file`, 100 B, local, async | 1.05 | 1.04 |
+| the same, `gather` of 100 | 0.99 | 1.02 |
+| async through `call_soon_threadsafe` | 0.90 | 0.94 |
+| the same, `gather` of 100 | 1.03 | 0.89 |
+
+Finding a delimiter in safe code against the `memchr` crate (**not adopted**).
+In one process, 15 alternating runs, median:
+
+| Delimiter and distance | Safe code | `memchr` |
+|---|---|---|
+| 1 B after 20 B | 4.0 ns | 4.0 ns |
+| 1 B after 100 B | 8.4 ns | 6.3 ns |
+| 1 B after 1000 B | 21 ns | 12 ns |
+| 1 B after 1 MiB, in cache | 17 us | 11 us |
+| 1 B not in 1 MiB, just copied | 65 to 69 us | 39 to 41 us |
+| 2 B after 20 B | 9 ns | 41 ns |
+| 2 B after 1 MiB | 39 us | 35 us |
+| 31 B after 100 B | 21 ns | 79 ns |
+
+`readline` through the wheel, new / old: 0.99 to 1.10 for lines of 20 B to
+1000 B and 0.92 for 8 KiB (the old wheel against itself: 0.95 to 1.05), but
+1.12 and 1.13 for lines of 1 MiB in a local file in two sessions (1.01 in a
+third, very busy one) and 1.29 in the memory filesystem.
+
 ## Results per backend
 
 Each cell shows **median (best)** of 3 timed iterations. The ratio

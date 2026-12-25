@@ -50,7 +50,6 @@ fsfast-azure = { workspace = true, optional = true }
 # Test-only, behind the `sim` feature (path dependency: the simulator is
 # not a workspace dependency of production crates).
 fsfast-sim = { path = "../fsfast-sim", optional = true }
-arc-swap = "1"
 # gzip for `.gz` trace files.
 fsfast-deflate = { path = "../fsfast-deflate" }
 bytes.workspace = true
@@ -58,7 +57,6 @@ futures.workspace = true
 memchr = "2"
 parking_lot.workspace = true
 pyo3 = { version = "0.30", features = ["abi3-py310"] }
-pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 tokio.workspace = true
 tracing.workspace = true
 
