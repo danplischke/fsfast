@@ -93,7 +93,7 @@ fn same_resource(a: &Url, b: &Url) -> bool {
 
 /// The error of an upload of unknown length to an HTTP/1.0 server: hyper
 /// would send the request without its body and report success.
-fn body_would_be_lost(what: &str) -> Error {
+pub(crate) fn body_would_be_lost(what: &str) -> Error {
     Error::new(
         ErrorKind::Unsupported,
         format!(
