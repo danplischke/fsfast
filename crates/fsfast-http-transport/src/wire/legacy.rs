@@ -1,5 +1,10 @@
-//! Conversions between our HTTP types and those of the `http` crate, which
-//! reqwest speaks. What our types hold, the `http` crate's hold too, except
+//! The stack made of reqwest (removed with it,
+//! docs/phases/http-client-plan.md step 3.5b): the client set up from an
+//! [`HttpConfig`], one request, its response body, and the conversions
+//! between our HTTP types and those of the `http` crate, which reqwest
+//! speaks.
+//!
+//! What our types hold, the `http` crate's hold too, except
 //! that its map has a limit on the number of names: more are an error.
 //!
 //! The other way there is one difference: the `http` crate takes a `"` in a
@@ -8,15 +13,356 @@
 //! refuse it. The server has acted on the request by then, so such a field
 //! is left out of the response and the request does not fail.
 //!
-//! They run once or twice per request, so they are built not to allocate per
+//! The conversions run once or twice per request, so they are built not to allocate per
 //! field: values cross to reqwest without a copy, and the header fields of a
 //! response are copied into one buffer.
 
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
 use bytes::Bytes;
-use fsfast_core::{Error, Result};
+use fsfast_core::{Error, ErrorKind, Result};
+use fsfast_engine::stats::Stats;
 use fsfast_http_proto::header::{HeaderMap, HeaderName, HeaderValue};
 use fsfast_http_proto::{Method, StatusCode, Version};
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header as theirs;
+use reqwest::{Proxy, redirect};
+use url::Url;
+
+use super::{Head, WireRequest, WireResponse};
+use crate::client::no_proxy_is_wildcard;
+use crate::config::{HttpConfig, ProxyConfig};
+use crate::error::{find_in_chain, is_tls_error};
+use crate::idle::{self, Activity, Tracked};
+use crate::request::{
+    FILE_CHUNK, REUSABLE_BYTES_MAX, RequestBody, UNTRACKED_MIN_RATE, length_checked,
+};
+use crate::resolver::{RotatingResolver, dedup, rotate};
+
+/// A reqwest client and what of the configuration a request needs.
+pub(crate) struct Client {
+    client: reqwest::Client,
+    /// Whether it resends a body on a 307 or 308.
+    follows_redirects: bool,
+}
+
+/// A built request.
+pub(crate) struct Pending(reqwest::RequestBuilder);
+
+/// A response body.
+pub(crate) struct Body(reqwest::Response);
+
+impl Client {
+    /// Set up for `cfg`. Reads the `ca_bundle` file, if configured.
+    pub(crate) fn new(cfg: &HttpConfig) -> Result<Self> {
+        let mut b = reqwest::Client::builder()
+            .default_headers(headers(&cfg.effective_headers()?)?)
+            .user_agent(
+                cfg.user_agent
+                    .clone()
+                    .unwrap_or_else(|| format!("fsfast/{}", env!("CARGO_PKG_VERSION"))),
+            )
+            .pool_max_idle_per_host(cfg.pool_max_idle_per_host)
+            .pool_idle_timeout(cfg.pool_idle_timeout)
+            .tcp_nodelay(true)
+            // aiohttp sends no Referer on redirects either.
+            .referer(false)
+            .redirect(match cfg.max_redirects {
+                Some(n) => redirect::Policy::limited(n),
+                None => redirect::Policy::none(),
+            })
+            .tls_danger_accept_invalid_certs(!cfg.tls_verify);
+        if let Some(t) = cfg.connect_timeout {
+            b = b.connect_timeout(t);
+        }
+        // `read_timeout` is enforced by fsfast (see `crate::idle`), not by
+        // reqwest: reqwest's is a fixed deadline from sending the request
+        // to the response head, which cuts off any upload that takes longer
+        // to transmit, however steadily it progresses.
+        if let Some(t) = cfg.total_timeout {
+            b = b.timeout(t);
+        }
+        if !cfg.http2 {
+            b = b.http1_only();
+        } else {
+            if cfg.http2_prior_knowledge {
+                b = b.http2_prior_knowledge();
+            }
+            // Large parallel downloads multiplexed on one HTTP/2 connection
+            // are otherwise capped by the default 64 KiB flow-control windows.
+            b = b.http2_adaptive_window(true);
+        }
+        if !cfg.tls_verify {
+            tracing::warn!("TLS certificate verification is disabled");
+        }
+        if let Some(path) = &cfg.ca_bundle {
+            // Construction-time only and small: read synchronously.
+            let pem = std::fs::read(path).map_err(|e| {
+                Error::invalid_input(format!("cannot read ca_bundle {path:?}: {e}"))
+            })?;
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|e| Error::invalid_input(format!("invalid ca_bundle {path:?}: {e}")))?;
+            if certs.is_empty() {
+                return Err(Error::invalid_input(format!(
+                    "ca_bundle {path:?} contains no certificates"
+                )));
+            }
+            b = b.tls_certs_merge(certs);
+        }
+        match &cfg.proxy {
+            // reqwest (hyper-util) reads the variables when the client is
+            // built. Its NO_PROXY matcher applies `*` to host names only,
+            // so IP-literal URLs would still be proxied; curl and Python's
+            // `proxy_bypass_environment` bypass every host.
+            ProxyConfig::Environment if no_proxy_is_wildcard() => b = b.no_proxy(),
+            ProxyConfig::Environment => {}
+            ProxyConfig::Disabled => b = b.no_proxy(),
+            ProxyConfig::Url { url, auth } => {
+                let mut p = Proxy::all(url.as_str())
+                    .map_err(|e| Error::invalid_input(format!("invalid proxy URL: {e}")))?;
+                if let Some(a) = auth {
+                    p = p.basic_auth(&a.login, &a.password);
+                }
+                b = b.no_proxy().proxy(p);
+            }
+        }
+        if cfg.rotate_dns {
+            b = b.dns_resolver(Arc::new(RotatingResolver::new()));
+        }
+        let client = b
+            .build()
+            .map_err(|e| Error::invalid_input(format!("cannot build HTTP client: {e}")))?;
+        Ok(Client {
+            client,
+            follows_redirects: cfg.max_redirects.is_some_and(|n| n > 0),
+        })
+    }
+
+    /// Build `req`.
+    pub(crate) fn request(&self, req: WireRequest<'_>) -> Result<Pending> {
+        let (body, explicit_len) =
+            req.body
+                .to_reqwest(req.stats, req.activity, self.follows_redirects)?;
+        // hyper sends no Content-Length for an empty body, but RFC 9110 §8.6
+        // wants one when the method gives the content a meaning (aiohttp
+        // and curl send `Content-Length: 0`; S3-style servers reject an
+        // empty PUT without it with 411).
+        let explicit_len = explicit_len.or_else(|| {
+            (req.body.is_empty()
+                && matches!(*req.method, Method::PUT | Method::POST | Method::PATCH))
+            .then_some(0)
+        });
+        let mut headers = headers(req.headers)?;
+        if let Some(len) = explicit_len {
+            headers.insert(reqwest::header::CONTENT_LENGTH, len.into());
+        }
+        let mut rb = self
+            .client
+            .request(method(req.method)?, req.url)
+            .headers(headers);
+        if let Some(b) = body {
+            rb = rb.body(b);
+        }
+        if let Some(t) = req.timeout {
+            rb = rb.timeout(t);
+        }
+        Ok(Pending(rb))
+    }
+}
+
+impl Pending {
+    pub(crate) fn response(self, path: &str) -> impl Future<Output = Result<WireResponse>> {
+        let sending = self.0.send();
+        async move {
+            let r = sending.await.map_err(|e| from_reqwest(e, path))?;
+            Ok(WireResponse {
+                head: head(&r)?,
+                body: super::Body::Legacy(Body(r)),
+            })
+        }
+    }
+}
+
+impl Body {
+    pub(crate) fn url(&self) -> &Url {
+        self.0.url()
+    }
+
+    pub(crate) async fn chunk(&mut self, path: &str) -> Result<Option<Bytes>> {
+        self.0.chunk().await.map_err(|e| from_reqwest(e, path))
+    }
+
+    pub(crate) fn into_stream(self, path: Arc<str>) -> BoxStream<'static, Result<Bytes>> {
+        self.0
+            .bytes_stream()
+            .map_err(move |e| from_reqwest(e, &path))
+            .boxed()
+    }
+}
+
+impl RequestBody {
+    /// The reqwest body for one attempt, plus a `Content-Length` to set
+    /// explicitly (for stream-backed bodies hyper cannot size on its own; it
+    /// honours an explicit header instead of using chunked encoding).
+    ///
+    /// Sent bytes are counted into `stats`. Every chunk hyper takes from a
+    /// stream body marks `activity` (the read timeout measures idleness, see
+    /// [`crate::idle`]); chunks above [`idle::SLICE`] are handed over in
+    /// zero-copy slices so progress stays visible.
+    ///
+    /// `follows_redirects` says whether the client may resend the body on a
+    /// 307/308; only then is a small in-memory body sent as one reusable
+    /// buffer (see [`REUSABLE_BYTES_MAX`]).
+    pub(crate) fn to_reqwest(
+        &self,
+        stats: &Arc<Stats>,
+        activity: &Activity,
+        follows_redirects: bool,
+    ) -> Result<(Option<reqwest::Body>, Option<u64>)> {
+        fn tracked<S>(
+            s: S,
+            stats: &Arc<Stats>,
+            activity: &Activity,
+            len: Option<u64>,
+        ) -> reqwest::Body
+        where
+            S: futures::Stream<Item = io::Result<Bytes>> + Send + 'static,
+        {
+            let stats = stats.clone();
+            let sliced = s
+                .map_ok(|b| futures::stream::iter(idle::slices(b).map(Ok::<_, io::Error>)))
+                .try_flatten()
+                .inspect_ok(move |b| stats.add_bytes_written(b.len() as u64))
+                .boxed();
+            reqwest::Body::wrap_stream(Tracked::new(sliced, activity.clone(), len))
+        }
+        Ok(match self {
+            RequestBody::Empty => (None, None),
+            RequestBody::Bytes(b) if follows_redirects && b.len() <= REUSABLE_BYTES_MAX => {
+                // One reusable buffer: the redirect logic can resend it. Its
+                // progress is invisible, so the idle clock starts late.
+                stats.add_bytes_written(b.len() as u64);
+                activity.defer(Duration::from_secs_f64(
+                    b.len() as f64 / UNTRACKED_MIN_RATE as f64,
+                ));
+                (Some(reqwest::Body::from(b.clone())), None)
+            }
+            RequestBody::Bytes(b) => {
+                let s = futures::stream::iter(std::iter::once(Ok::<_, io::Error>(b.clone())));
+                let len = Some(b.len() as u64);
+                (Some(tracked(s, stats, activity, len)), len)
+            }
+            RequestBody::Chunks(c) => {
+                let len = self.len();
+                let chunks = c.clone();
+                let s = futures::stream::iter(
+                    (0..chunks.len()).map(move |i| Ok::<_, io::Error>(chunks[i].clone())),
+                );
+                (Some(tracked(s, stats, activity, len)), len)
+            }
+            RequestBody::File { path, len } => {
+                let path = path.clone();
+                let s = futures::stream::once(async move { tokio::fs::File::open(path).await })
+                    .map_ok(|f| tokio_util::io::ReaderStream::with_capacity(f, FILE_CHUNK))
+                    .try_flatten();
+                (
+                    Some(tracked(
+                        length_checked(s, *len),
+                        stats,
+                        activity,
+                        Some(*len),
+                    )),
+                    Some(*len),
+                )
+            }
+            RequestBody::Stream(slot, len) => {
+                let s = slot.lock().take().ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InvalidInput,
+                        "a streaming request body can only be sent once",
+                    )
+                    .with_retryable(false)
+                })?;
+                match *len {
+                    Some(n) => (
+                        Some(tracked(length_checked(s, n), stats, activity, Some(n))),
+                        Some(n),
+                    ),
+                    None => (Some(tracked(s, stats, activity, None)), None),
+                }
+            }
+        })
+    }
+}
+
+impl Resolve for RotatingResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let turn = self.lookups.fetch_add(1, Ordering::Relaxed);
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            // `lookup_host` runs getaddrinfo via spawn_blocking: the runtime
+            // is never blocked. Port 0: the connector sets the real port.
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let addrs = rotate(dedup(addrs), turn);
+            tracing::trace!(%host, ?addrs, "resolved");
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Map a transport failure.
+pub(crate) fn from_reqwest(e: reqwest::Error, path: &str) -> Error {
+    let e = e.without_url();
+    if let Some(m) = find_in_chain::<crate::request::BodyLengthMismatch>(&e) {
+        return Error::new(ErrorKind::Io, m.to_string())
+            .with_path(path)
+            .with_retryable(false)
+            .with_source(e);
+    }
+    let (kind, retryable, what) = if e.is_timeout() {
+        (ErrorKind::Timeout, None, "request timed out")
+    } else if is_tls_error(&e) {
+        (
+            ErrorKind::ConnectionFailed,
+            Some(false),
+            "TLS handshake failed",
+        )
+    } else if e.is_connect() {
+        (ErrorKind::ConnectionFailed, None, "connection failed")
+    } else if e.is_builder() {
+        (ErrorKind::InvalidInput, None, "invalid request")
+    } else if e.is_redirect() {
+        (ErrorKind::Protocol, Some(false), "redirect error")
+    } else if e.is_decode() {
+        // reqwest reports every failure while reading a response body as
+        // "decode" (fsfast enables no decoders): a connection reset or a
+        // server dying mid-transfer (hyper's IncompleteBody), an HTTP/2
+        // stream reset, a broken chunked encoding. These are transport
+        // failures, worth retrying like a failure before the response head.
+        (
+            ErrorKind::ConnectionFailed,
+            None,
+            "connection lost while reading the response body",
+        )
+    } else if e.is_body() || e.is_request() {
+        (ErrorKind::ConnectionFailed, None, "connection error")
+    } else {
+        (ErrorKind::Io, None, "HTTP error")
+    };
+    let mut err = Error::new(kind, what).with_path(path).with_source(e);
+    if let Some(r) = retryable {
+        err = err.with_retryable(r);
+    }
+    err
+}
 
 /// The method as reqwest takes it.
 pub(crate) fn method(m: &Method) -> Result<reqwest::Method> {
@@ -59,14 +405,6 @@ pub(crate) fn headers(map: &HeaderMap) -> Result<theirs::HeaderMap> {
         out.try_append(name, v).map_err(too_many)?;
     }
     Ok(out)
-}
-
-/// What stands before the body of a response.
-#[derive(Debug)]
-pub(crate) struct Head {
-    pub(crate) status: StatusCode,
-    pub(crate) version: Version,
-    pub(crate) headers: HeaderMap,
 }
 
 /// The head of a response in our types.
