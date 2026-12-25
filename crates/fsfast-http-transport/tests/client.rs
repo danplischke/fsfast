@@ -715,6 +715,111 @@ async fn authorization_is_dropped_on_cross_origin_redirects() {
     assert_eq!(r.status(), 302);
 }
 
+/// A server on its own origin that waits `delay`, answers `/n` with a redirect
+/// to what `next` says, and returns the request heads it read.
+async fn redirector(
+    delay: Duration,
+    next: impl Fn(&str) -> Option<String> + Send + 'static,
+) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let seen = heads.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                match s.read_u8().await {
+                    Ok(b) => head.push(b),
+                    Err(_) => break,
+                }
+            }
+            let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+            let to = next(head.split(' ').nth(1).unwrap_or(""));
+            seen.lock().push(head);
+            tokio::time::sleep(delay).await;
+            let reply = match to {
+                Some(to) => format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {to}\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                None => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            };
+            let _ = s.write_all(reply.as_bytes()).await;
+        }
+    });
+    (addr, heads)
+}
+
+// spec: RFC9110:15.4:9
+// spec: RFC9110:15.4:12
+// RFC 9110, 15.4 "Redirection 3xx": credentials are for the origin they were
+// given for. Every request after the first redirect to another origin goes
+// without them, those the client is configured with and those of the request.
+#[tokio::test]
+async fn credentials_stay_behind_for_the_whole_chain() {
+    let (b, at_b) = redirector(Duration::ZERO, |path| match path {
+        "/1" => Some("/2".into()),
+        "/2" => Some("/3".into()),
+        _ => None,
+    })
+    .await;
+    let (a, at_a) = redirector(Duration::ZERO, move |path| match path {
+        "/0" => Some("/same".into()),
+        _ => Some(format!("http://{b}/1")),
+    })
+    .await;
+    for own in [false, true] {
+        let mut cfg = fast_retries();
+        cfg.cookies = [("sid".to_owned(), "secret".to_owned())].into();
+        let mut req = Request::get(&format!("http://{a}/0")).unwrap();
+        if own {
+            req = req.try_header("Authorization", "Bearer secret").unwrap();
+        } else {
+            cfg.auth = Some(fsfast_http_transport::BasicAuth::new("u", "p"));
+        }
+        let r = HttpClient::new(cfg).unwrap().send(req).await.unwrap();
+        assert_eq!(r.url().as_str(), format!("http://{b}/3"));
+        let (at_a, at_b) = (
+            std::mem::take(&mut *at_a.lock()),
+            std::mem::take(&mut *at_b.lock()),
+        );
+        assert_eq!((at_a.len(), at_b.len()), (2, 3));
+        for head in &at_a {
+            assert!(head.contains("\r\nauthorization: "), "{head}");
+            assert!(head.contains("\r\ncookie: sid=secret"), "{head}");
+        }
+        for head in &at_b {
+            assert!(!head.contains("\r\nauthorization:"), "{head}");
+            assert!(!head.contains("\r\ncookie:"), "{head}");
+            // The other defaults are still there.
+            assert!(head.contains("\r\nuser-agent: fsfast/"), "{head}");
+        }
+    }
+}
+
+// spec: none
+// The total timeout is aiohttp's: it covers all requests of a redirect chain
+// together: here none takes as long, and all four do.
+#[tokio::test]
+async fn the_total_timeout_covers_the_redirects() {
+    let (a, seen) = redirector(Duration::from_millis(400), |path| {
+        (path != "/3").then(|| format!("/{}", path[1..].parse::<u8>().unwrap() + 1))
+    })
+    .await;
+    let mut cfg = fast_retries();
+    cfg.max_retries = 0;
+    cfg.total_timeout = Some(Duration::from_millis(600));
+    let e = HttpClient::new(cfg)
+        .unwrap()
+        .send(Request::get(&format!("http://{a}/0")).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Timeout, "{e}");
+    assert!(seen.lock().len() < 4);
+}
+
 #[tokio::test]
 async fn explicit_proxy_and_default_headers() {
     let (proxy, st) = serve().await;

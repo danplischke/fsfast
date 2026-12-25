@@ -4,10 +4,8 @@
 //! origin, and `Proxy-Authorization` is only ever sent to a proxy. The
 //! fragment is inherited (RFC 9110, 10.2.2), which changes the final URL and not the wire.
 
-use fsfast_http_proto::header::{
-    AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName,
-    LOCATION,
-};
+use fsfast_core::{Error, ErrorKind};
+use fsfast_http_proto::header::{HeaderMap, HeaderName, LOCATION};
 use fsfast_http_proto::{Method, StatusCode};
 use url::Url;
 
@@ -15,35 +13,43 @@ use url::Url;
 /// today's client does (`http::Uri` holds no more).
 pub(super) const MAX_LOCATION: usize = 65_534;
 
-const COOKIE2: HeaderName = HeaderName::from_static("cookie2");
-const HOST: HeaderName = HeaderName::from_static("host");
 pub(super) const PROXY_AUTHORIZATION: HeaderName = HeaderName::from_static("proxy-authorization");
-const TRANSFER_ENCODING: HeaderName = HeaderName::from_static("transfer-encoding");
-const WWW_AUTHENTICATE: HeaderName = HeaderName::from_static("www-authenticate");
 
 /// The request that follows a response.
 #[derive(Debug)]
-pub(super) struct Hop {
-    pub(super) method: Method,
+pub(in crate::wire) struct Hop {
+    pub(in crate::wire) method: Method,
     /// Without user information.
-    pub(super) url: Url,
+    pub(in crate::wire) url: Url,
     /// The content, and the fields about it, stay behind.
-    pub(super) drop_content: bool,
+    pub(in crate::wire) drop_content: bool,
 }
 
 /// A redirect that is an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Refused {
+pub(in crate::wire) enum Refused {
     /// The limit is used up.
     Limit,
     /// The target is neither `http` nor `https`.
     Scheme,
 }
 
+impl Refused {
+    pub(in crate::wire) fn into_error(self, path: &str) -> Error {
+        match self {
+            Refused::Limit => {
+                Error::new(ErrorKind::Protocol, "redirect error").with_retryable(false)
+            }
+            Refused::Scheme => Error::new(ErrorKind::InvalidInput, "invalid request"),
+        }
+        .with_path(path)
+    }
+}
+
 /// What follows the response `status`, `headers` to `method url`, after
 /// `hops` redirects of at most `limit`. `resendable` says that the content is
 /// still at hand. `None`: the response is the caller's.
-pub(super) fn follow(
+pub(in crate::wire) fn follow(
     method: &Method,
     url: &Url,
     resendable: bool,
@@ -99,36 +105,31 @@ pub(super) fn follow(
 }
 
 /// Whether two URLs name one origin: scheme, host and port.
-pub(super) fn same_origin(a: &Url, b: &Url) -> bool {
+pub(in crate::wire) fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme()
         && a.host_str() == b.host_str()
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-/// Take out of `headers` what `hop`, coming from `from`, must not carry.
-pub(super) fn strip(headers: &mut HeaderMap, from: &Url, hop: &Hop) {
-    if hop.drop_content {
-        for name in [
-            CONTENT_TYPE,
-            CONTENT_LENGTH,
-            CONTENT_ENCODING,
-            TRANSFER_ENCODING,
-        ] {
-            headers.remove(name);
-        }
-    }
-    if !same_origin(from, &hop.url) {
-        for name in [
-            AUTHORIZATION,
-            COOKIE,
-            COOKIE2,
-            PROXY_AUTHORIZATION,
-            WWW_AUTHENTICATE,
-            HOST,
-        ] {
-            headers.remove(name);
-        }
-    }
+/// The names of the fields that `hop`, coming from `from`, must not carry.
+pub(in crate::wire) fn left_behind(from: &Url, hop: &Hop) -> impl Iterator<Item = &'static str> {
+    const CONTENT: [&str; 4] = [
+        "content-type",
+        "content-length",
+        "content-encoding",
+        "transfer-encoding",
+    ];
+    const ORIGIN: [&str; 6] = [
+        "authorization",
+        "cookie",
+        "cookie2",
+        "proxy-authorization",
+        "www-authenticate",
+        "host",
+    ];
+    let content = CONTENT.into_iter().filter(|_| hop.drop_content);
+    let elsewhere = !same_origin(from, &hop.url);
+    content.chain(ORIGIN.into_iter().filter(move |_| elsewhere))
 }
 
 #[cfg(test)]
