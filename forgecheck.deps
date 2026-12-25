@@ -28,8 +28,11 @@ direct fsfast-cli normal tokio@1.54.1 registry+https://github.com/rust-lang/crat
 direct fsfast-cli normal tracing-subscriber@0.3.23 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-cli normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-core dev fastrand@2.5.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-core dev parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-core dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-core dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-core dev tracing-subscriber@0.3.23 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-core dev tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-core normal async-trait@0.1.92 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-core normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-core normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index

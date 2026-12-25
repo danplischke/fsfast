@@ -1089,12 +1089,16 @@ dependencies = [
  "async-trait",
  "bytes",
  "fastrand",
+ "fsfast-testkit",
  "futures",
  "getrandom 0.4.3",
  "libc",
+ "parking_lot",
  "pin-project-lite",
  "proptest",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
