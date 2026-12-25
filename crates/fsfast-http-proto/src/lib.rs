@@ -6,6 +6,7 @@
 //!   [`header::HeaderMap`] and the names in use;
 //! * [`h1`]: the HTTP/1.1 codec of RFC 9112;
 //! * [`h2::frame`]: the frames of RFC 9113;
+//! * [`hpack`]: the field compression of HTTP/2 (RFC 7541);
 //! * [`validate`]: the checks of RFC 9110's grammar behind them.
 //!
 //! Every constructor checks its input, so a value that exists can be written
@@ -18,6 +19,7 @@
 pub mod h1;
 pub mod h2;
 pub mod header;
+pub mod hpack;
 pub mod types;
 pub mod validate;
 

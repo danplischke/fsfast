@@ -121,6 +121,8 @@ replay_tests!(
     h1_response,
     h1_body,
     h2_frames,
+    hpack_decode,
+    hpack_roundtrip,
     ssh_config,
     known_hosts,
     sftp_url,

@@ -147,6 +147,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "hpack_decode"
+path = "fuzz_targets/hpack_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hpack_roundtrip"
+path = "fuzz_targets/hpack_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ssh_config"
 path = "fuzz_targets/ssh_config.rs"
 test = false
