@@ -277,12 +277,14 @@ impl Connector {
     }
 
     /// Resolve with `resolver` instead.
+    #[cfg(test)]
     pub(crate) fn with_resolver(mut self, resolver: Arc<dyn Resolve>) -> Self {
         self.resolver = resolver;
         self
     }
 
     /// Open streams with `dialer` instead.
+    #[cfg(test)]
     pub(crate) fn with_dialer(mut self, dialer: Arc<dyn Dial>) -> Self {
         self.dialer = dialer;
         self

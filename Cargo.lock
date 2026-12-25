@@ -1241,6 +1241,7 @@ dependencies = [
  "fsfast-core",
  "fsfast-engine",
  "fsfast-http-proto",
+ "fsfast-testkit",
  "fsfast-text",
  "futures",
  "parking_lot",
