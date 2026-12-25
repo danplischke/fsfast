@@ -73,6 +73,13 @@ use crate::request::{
 const ACCEPT: HeaderName = HeaderName::from_static("accept");
 const USER_AGENT: HeaderName = HeaderName::from_static("user-agent");
 
+/// A map whose order of iteration depends on what was put into it and not on
+/// a random key: what is woken or closed while walking it happens in the same
+/// order in a simulated world's replay. No peer chooses the keys (stream
+/// identifiers are ours; pool keys are bounded in number).
+type OrderedByHistory<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<std::hash::DefaultHasher>>;
+
 /// How often a request the server refused is sent again (plan 7.9, J4).
 const MAX_REFUSALS: u32 = 2;
 
@@ -687,16 +694,29 @@ impl Client {
     }
 
     /// Open connections with `dialer` instead of TCP.
-    #[cfg(test)]
-    pub(crate) fn with_dialer(mut self, dialer: Arc<dyn connect::Dial>) -> Self {
+    #[cfg(any(test, feature = "sim"))]
+    pub(crate) fn with_connector(
+        mut self,
+        change: impl FnOnce(Connector) -> Connector,
+    ) -> Result<Self> {
+        let cfg = HttpConfig {
+            // Stands in while the connector is changed; never connects.
+            tls_verify: false,
+            ..HttpConfig::default()
+        };
         if let Some(shared) = Arc::get_mut(&mut self.shared) {
-            let connector = std::mem::replace(
-                &mut shared.connector,
-                Connector::new(&HttpConfig::default()).expect("the default configuration"),
-            );
-            shared.connector = connector.with_dialer(dialer);
+            let spare = Connector::new(&cfg)?;
+            let connector = std::mem::replace(&mut shared.connector, spare);
+            shared.connector = change(connector);
         }
-        self
+        Ok(self)
+    }
+
+    /// What the pool holds: idle HTTP/1.1 connections, HTTP/2 connections
+    /// and their open streams.
+    #[cfg(feature = "sim")]
+    pub(crate) fn pool_state(&self) -> (usize, usize, usize) {
+        self.shared.pool.state()
     }
 
     /// Make HTTP/2 connections as `options` say.

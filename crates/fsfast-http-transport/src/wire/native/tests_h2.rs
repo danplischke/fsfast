@@ -305,6 +305,7 @@ fn with_options(cfg: HttpConfig, world: &Arc<World>, options: Options) -> HttpCl
         .environment(Environment {
             http_client: Some("native".into()),
             dialer: Some(Dialer(Arc::new(world.clone()))),
+            resolver: None,
             h2: Some(options),
             ..Environment::default()
         })

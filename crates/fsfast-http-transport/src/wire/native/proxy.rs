@@ -9,6 +9,7 @@
 //! header value, apart from the address, and appear in no error or `Debug`
 //! output.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
@@ -49,16 +50,21 @@ impl ProxyVariables {
     /// The process's: the first variable of each pair that is set, also when
     /// it is empty.
     pub(crate) fn from_process() -> Self {
+        // dst-allow(environment): read once per client; tests pass their own values
+        Self::from_lookup(|name| std::env::var_os(name))
+    }
+
+    /// The variables as `lookup` has them. A value that is not UTF-8 counts
+    /// as unset.
+    pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
         let first = |names: [&str; 2]| {
-            // dst-allow(environment): read once per client; tests pass their own values
             names
                 .iter()
-                .find_map(|n| std::env::var(n).ok())
+                .find_map(|n| lookup(n)?.into_string().ok())
                 .unwrap_or_default()
         };
         ProxyVariables {
-            // dst-allow(environment): as above
-            cgi: std::env::var_os("REQUEST_METHOD").is_some(),
+            cgi: lookup("REQUEST_METHOD").is_some(),
             all: first(["ALL_PROXY", "all_proxy"]),
             http: first(["HTTP_PROXY", "http_proxy"]),
             https: first(["HTTPS_PROXY", "https_proxy"]),

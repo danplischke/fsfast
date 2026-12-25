@@ -1389,6 +1389,7 @@ dependencies = [
  "bytes",
  "fsfast-core",
  "fsfast-engine",
+ "fsfast-http-transport",
  "fsfast-memory",
  "fsfast-testkit",
  "futures",

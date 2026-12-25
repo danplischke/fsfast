@@ -41,6 +41,7 @@ pub(super) fn build(cfg: HttpConfig, stack: &str, dialer: Option<Arc<dyn Dial>>)
         .environment(Environment {
             http_client: Some(stack.into()),
             dialer: dialer.map(Dialer),
+            resolver: None,
             ..Environment::default()
         })
         .build()

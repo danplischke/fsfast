@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Test-only, for `fsfast-sim` (docs/phases/http-client-plan.md, 7.13): the
+# resolver, the dialer and the environment of a client as values on
+# `HttpClientBuilder`, and a few observers. Never part of a release build.
+sim = ["fsfast-core/sim", "fsfast-engine/sim"]
+
 [dependencies]
 fsfast-core.workspace = true
 fsfast-engine.workspace = true

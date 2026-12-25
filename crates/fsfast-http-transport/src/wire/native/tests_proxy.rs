@@ -107,6 +107,7 @@ fn from_environment(cfg: HttpConfig, variables: ProxyVariables, w: &Arc<World>) 
         http_client: Some("native".into()),
         proxy: variables,
         dialer: Some(crate::wire::Dialer(Arc::new(w.clone()))),
+        resolver: None,
         ..Environment::default()
     })
     .build()

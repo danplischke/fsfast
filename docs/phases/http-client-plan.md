@@ -852,6 +852,14 @@ Rules: each step is one pull request or a short series, passes `scripts/gate.sh`
 
 Order inside 3.4: a, b, c can be written in parallel (they share only `validate`); d needs all three.
 
+**Step 3.4g, simulation, done 2026-12-25.** Group N: the worlds `http`, `http-octets` and `http-timers` (`crates/fsfast-sim`, `docs/dst/simulator.md`) and `tests/http_world.rs`. The transport has a `sim` feature with the builder methods of 7.13 (`resolver`, `dialer`, `environment_vars`) and counters for the oracles. What differs from the text above, and what was not done:
+
+- `forgecheck.deps` gains `hyper`, `hyper-util` and `http-body-util` as direct normal lines of `fsfast-sim` (the dst binary serves the worlds); no new package. The step names no such line.
+- Found: the pool and the HTTP/2 task walked `HashMap`s with a random key, so the order of closes and wakes differed between runs of a seed (N1, `http` seed 7 with two origins). Now a fixed hasher; `ledger_http1` and `ledger_http2` pass unchanged.
+- Accepted by the oracle, beyond "something was lost": a `read_timeout` on a link both delayed and fragmented; `REFUSED_STREAM` for a one-shot body sent before the server's `SETTINGS` allow one stream (133 of 23,087 seeds).
+- The servers' window is never below 65,535: `h2` 0.4.20 (hyper's server, and reqwest's client) sends no `WINDOW_UPDATE` when shrinking its window frees capacity, and an upload stalls until the timeout (22 of 3,000 seeds with 1,024; none with `h2` 0.4.21). Updating `h2` is left to a change of its own.
+- Not simulated: TLS, so no `CONNECT` tunnel.
+
 ## 9. Performance
 
 ### 9.1 What "on par or better everywhere" means here

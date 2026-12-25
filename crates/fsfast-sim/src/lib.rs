@@ -28,6 +28,7 @@ pub mod perf;
 pub mod rng;
 pub mod sched;
 pub mod simfs;
+pub mod simhttp;
 pub mod trace;
 pub mod versions;
 pub mod vobj;
