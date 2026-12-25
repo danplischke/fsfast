@@ -782,6 +782,24 @@ Loopback measures CPU and request overhead. A statement about a cloud backend ci
 2. One round of work: a profile of the cell (`perf` or a flamegraph, `py-spy --native` from Python), a change, a new measurement.
 3. If it is still slower, the effort stops and goes to the owner (parent "Stop" rule), with the cell, the profile and the options: accept with a line in `docs/BENCHMARKS.md` and a note in `docs/PLAN.md`; keep reqwest as the default for that backend or protocol; or the fallback of O10.
 
+### 9.5 Baselines still owed
+
+The setup of step 3.1 is built (`bench/README.md`: "HTTP/2 and TLS", "Old against new"); its measurements are not taken. On 2026-12-23 **every cell is owed**; what has run so far were smoke tests at reduced size on a busy machine, and none of them is a result. A line goes when its table is in `docs/BENCHMARKS.md`. Step 3.1 is not done while a loopback line is here, and X10 cannot be met while any line is.
+
+| Environment | Targets | Cells | Waits for |
+|---|---|---|---|
+| loopback | `http-h1`, `http-h2`, `s3`, `gcs-h1`, `gcs-h2`, `azure-h1`, `azure-h2` | W1 to W8 where the target has them, C1 to C4 | a quiet machine with the emulators, two builds, obstore, OpenDAL and s5cmd |
+| netem `rtt20-1g` | the same seven | the same | a run of `.github/workflows/bench-http-client.yml` (O15), once with `workloads=cells`, once with `all` |
+| netem `rtt80-100m` | the same seven | the same | the same |
+| netem `rtt80-1g` | the same seven for C3 and C4; `http-h2`, `gcs-h2`, `azure-h2` for W1 | C3, C4, W1 | the same, with `workloads=C3`, `C4` and `W1` |
+| real S3 | `s3` (HTTP/1.1) | W1 to W8, C1 to C4 | the owner's credentials and transfer cap (O8) |
+| real GCS | `gcs-h1`, `gcs-h2` | the same | the same |
+| real Azure | `azure-h1`, `azure-h2` | the same | the same, if Azure is included (O8) |
+
+The size of C3 and C4 is 4 GiB (9.2). At 100 Mbit/s one such stream takes about six minutes (calculated, not measured), so ten runs of two arms do not fit in a hosted runner's six hours. The workflow defaults to 256 MiB; a baseline at another size than 4 GiB says so and needs the owner's agreement for X10.
+
+fsfast's C3 is a sequence of 64 MiB ranged GETs and not one GET: its download holds each request in memory (`crates/fsfast-http/src/lib.rs`, `download`). Both clients do the same, so the comparison of 9.1 holds; the row against a competitor compares it with one GET.
+
 ## 10. Risks
 
 | Risk | What is done |
