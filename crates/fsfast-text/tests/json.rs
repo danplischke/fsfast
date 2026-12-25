@@ -683,8 +683,8 @@ fn utf8_is_that_of_rfc_3629() {
                 text.push(EDGES[i % n]);
                 i /= n;
             }
-            let got = from_slice(&quoted(&text));
-            assert_eq!(got.is_ok(), characters(&text), "{text:x?}");
+            let read = from_slice(&quoted(&text)).is_ok();
+            assert_eq!(read, characters(&text), "{text:x?}");
         }
     }
     for invalid in [
