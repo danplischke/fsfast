@@ -97,6 +97,10 @@ pub struct Connection {
     goaway: Option<(u32, ErrorCode)>,
     /// We sent `GOAWAY` without an error.
     closing: bool,
+    /// The server sent `HTTP_1_1_REQUIRED`.
+    http1_required: bool,
+    /// Streams assumed to be allowed before the server's `SETTINGS`.
+    assumed_streams: u32,
     failed: Option<ConnectionError>,
 }
 
@@ -170,6 +174,8 @@ impl Connection {
             small_cost: 0,
             goaway: None,
             closing: false,
+            http1_required: false,
+            assumed_streams: limits::INITIAL_MAX_STREAMS,
             failed: None,
             config,
         }
@@ -199,14 +205,35 @@ impl Connection {
         self.streams.len() + self.resets.len()
     }
 
-    /// How many streams may be open at a time: 100 until the server's
+    /// Whether the server has said, with `RST_STREAM` on any stream or with
+    /// `GOAWAY`, that it requires HTTP/1.1 (`HTTP_1_1_REQUIRED`).
+    #[must_use]
+    pub fn http1_required(&self) -> bool {
+        self.http1_required
+    }
+
+    /// Whether the server's `SETTINGS` have arrived, so that
+    /// [`Connection::max_streams`] is what it said.
+    #[must_use]
+    pub fn settled(&self) -> bool {
+        self.got_settings
+    }
+
+    /// Assume `most` streams instead of 100 until the server's `SETTINGS`:
+    /// what another connection to the same server was told.
+    pub fn assume_max_streams(&mut self, most: u32) {
+        self.assumed_streams = most.min(limits::INITIAL_MAX_STREAMS);
+    }
+
+    /// How many streams may be open at a time: 100 (or what
+    /// [`Connection::assume_max_streams`] said) until the server's
     /// `SETTINGS`, then what they say.
     #[must_use]
     pub fn max_streams(&self) -> u32 {
         if self.got_settings {
             self.peer_streams.unwrap_or(u32::MAX)
         } else {
-            limits::INITIAL_MAX_STREAMS
+            self.assumed_streams
         }
     }
 

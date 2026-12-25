@@ -192,13 +192,8 @@ def base(target: str) -> str:
 #: Where the web servers of the script answer with nginx's ``stub_status``.
 STATUS_PATH = "/_fsfast_status"
 
-#: The variable that will choose fsfast's HTTP client.
+#: The variable that chooses fsfast's HTTP client.
 HTTP_CLIENT_ENV = "FSFAST_HTTP_CLIENT"
-#: No fsfast reads the variable yet (step 3.3a of the plan makes it do so),
-#: and the native client does not exist (step 3.3d). Whoever builds them
-#: changes these two, and nothing else here.
-HTTP_CLIENT_IS_READ = False
-HTTP_CLIENT_NATIVE = False
 
 
 def http_client(requested: str | None) -> dict[str, Any]:
@@ -208,16 +203,10 @@ def http_client(requested: str | None) -> dict[str, Any]:
         raise ValueError(
             f"{HTTP_CLIENT_ENV}={requested!r}: the client is reqwest or native"
         )
-    if requested == "native" and not HTTP_CLIENT_NATIVE:
-        raise ValueError(
-            "the native HTTP client is not built yet (step 3.3d of "
-            "docs/phases/http-client-plan.md): the run would measure reqwest "
-            "and call it native"
-        )
     return {
         "requested": requested,
         "used": requested or "reqwest",
-        "read_by_client": HTTP_CLIENT_IS_READ,
+        "read_by_client": True,
     }
 
 

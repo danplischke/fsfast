@@ -8,29 +8,35 @@
 # the list can only be kept or shrunk by hand; it grows only in a change that
 # says why.
 #
-# Since step 3.3f the native client serves HTTP/1.1, directly and through
-# proxies, and follows redirects: what is left needs HTTP/2 (3.4), or records
-# something of reqwest that the plan changes, and says which.
+# Since step 3.4d the native client serves HTTP/1.1 and HTTP/2, directly and
+# through proxies, and follows redirects: what is left records something of
+# reqwest that the plan or a specification changes, and says which.
 
-# 3.4: HTTP/2 (also to an https proxy, and through a tunnel).
-fsfast-http-transport baseline interpretation::an_https_proxy_is_offered_alpn_for_http_origins_only
-fsfast-http-transport baseline tunnel::a_cold_burst_opens_one_tunnel_per_request_of_the_first_window
-fsfast-http-transport baseline tunnel::alpn_offers_h2_first_and_the_servers_choice_is_spoken
-fsfast-http-transport baseline tunnel::concurrent_requests_share_one_http2_connection_in_one_tunnel
+# Plan J1, decision O3: the first request of a cold burst connects and the
+# others wait for the protocol, so one HTTP/2 connection (and one tunnel) is
+# opened, not one per request. Twins in src/wire/native/tests_h2.rs.
 fsfast-http-transport baseline connections::a_cold_burst_over_tls_opens_a_connection_per_request_of_the_first_window
+fsfast-http-transport baseline tunnel::a_cold_burst_opens_one_tunnel_per_request_of_the_first_window
+# A request that waits for a stream slot sends nothing; today's client opens
+# its stream and resets it. Twin in tests_h2.rs.
 fsfast-http-transport baseline connections::a_wait_for_a_stream_slot_ends_with_the_read_timeout
-fsfast-http-transport baseline connections::concurrent_http2_requests_use_one_connection_whatever_the_stream_limit
-fsfast-http-transport baseline fields::a_field_whose_name_is_no_token_is_left_out
-fsfast-http-transport baseline fields::a_response_over_http2_has_version_2_0
-fsfast-http-transport baseline interpretation::prior_knowledge_over_tls_never_falls_back_to_http1
-fsfast-http-transport baseline limits::a_connection_ends_with_the_1025th_stream_the_client_has_to_reset
+# The server sends PING before its SETTINGS, which RFC 9113, 3.4 forbids and
+# plan H4 refuses. Twin in tests_h2.rs (100 streams before the SETTINGS).
+fsfast-http-transport baseline limits::a_hundred_streams_are_opened_before_the_servers_settings
+# Records `host` after the other fields of a request to an HTTP/1.1 proxy; we
+# write it first (RFC 9110, 7.2). Twin in tests_h2.rs.
+fsfast-http-transport baseline interpretation::an_https_proxy_is_offered_alpn_for_http_origins_only
+# Plan 7.8, the limits of our HTTP/2 core: 64 CONTINUATION frames (today 6);
+# an allowance of 1,024 frames that do no work, refilled by work, for empty
+# DATA (today 100 per connection) and for WINDOW_UPDATE on closed streams
+# (today unlimited: 10,000 of them after one response now end the connection).
 fsfast-http-transport baseline limits::a_connection_takes_100_empty_data_frames
 fsfast-http-transport baseline limits::a_field_block_has_at_most_six_continuation_frames
-fsfast-http-transport baseline limits::a_hundred_streams_are_opened_before_the_servers_settings
-fsfast-http-transport baseline limits::an_http2_header_list_is_limited_to_less_than_16_kib
 fsfast-http-transport baseline limits::ten_thousand_window_updates_on_a_closed_stream_are_ignored
+# Records a request left waiting on a dead connection until read_timeout, and
+# no RST_STREAM for responses that ended their stream; we reset them
+# (tests/h2_conn/h2-differences.txt in fsfast-http-proto).
 fsfast-http-transport baseline limits::the_1025th_malformed_response_that_ends_its_stream_leaves_its_request_waiting
-fsfast-http-transport client http2_prior_knowledge_multiplexes_ranged_reads
 
 # Changed on purpose (plan O16, D3): the native client does not reuse the
 # connection of a response with both Transfer-Encoding and Content-Length.

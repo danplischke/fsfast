@@ -116,7 +116,10 @@ impl Connection {
                 fragment,
             } => self.continuation(stream, end_headers, &fragment),
             Frame::Priority { .. } | Frame::Unknown { .. } => self.spend(),
-            Frame::RstStream { stream, code } => self.reset_by_server(stream, code),
+            Frame::RstStream { stream, code } => {
+                self.http1_required |= code == ErrorCode::HTTP_1_1_REQUIRED;
+                self.reset_by_server(stream, code)
+            }
             Frame::Settings(settings) => self.settings(&settings),
             Frame::SettingsAck => self.settings_ack(),
             Frame::Ping {
@@ -520,6 +523,7 @@ impl Connection {
     }
 
     fn goaway(&mut self, last: u32, code: ErrorCode) {
+        self.http1_required |= code == ErrorCode::HTTP_1_1_REQUIRED;
         // A later GOAWAY may only name an earlier stream.
         let last = self.goaway.map_or(last, |(before, _)| before.min(last));
         self.goaway = Some((last, code));
