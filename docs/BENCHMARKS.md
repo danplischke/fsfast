@@ -1235,6 +1235,38 @@ Measured on 2026-11-25 between 22:12 and 23:34 UTC. The documents are `bench/res
 * **Local target.** `/dev/shm` (tmpfs). The VM's ext4 disk creates new files at only 2–3k/s, and that rate swung by 20× between runs.
 * **Native tools.** smbclient 4.19.5, OpenSSH 9.6p1 `sftp` (through `sshpass`), curl 8.5.0, GNU coreutils.
 
+## Locks and log events (2026-12-25)
+
+`fsfast_core::sync` against `parking_lot` 0.12.5 and `fsfast_core::log`
+against `tracing` 0.1.44 with `tracing-subscriber` 0.3.23 (what we use until
+the callers are migrated). Linux x86-64 VM, Xeon at 2.1 GHz, 4 cores,
+release build, load average 3 to 12 from other builds. One process, 15
+alternating runs of each side; the table gives the least and the
+greatest median of four such processes. The machine was busy: single runs vary by a factor of 2, under
+contention by up to 10.
+`cargo test -p fsfast-core --release --test log_sync_throughput -- --ignored --nocapture`
+
+| Operation | Ours | Replaced |
+|---|---|---|
+| `Mutex`, free, lock and unlock | 20.2 to 31.5 ns | 20.8 to 32.0 ns |
+| `ForkMutex`, free, against `Mutex` | 18.8 to 26.7 ns | 19.6 to 26.4 ns |
+| `RwLock`, free, read | 19.9 to 29.6 ns | 21.2 to 30.5 ns |
+| `RwLock`, free, write | 18.8 to 29.7 ns | 19.9 to 29.4 ns |
+| `Mutex`, 2 threads, nothing else done | 25 to 48 M/s | 30 to 56 M/s |
+| `Mutex`, 2 threads, short work in and between | 3.9 to 8.8 M/s | 4.9 to 8.9 M/s |
+| `Mutex`, 4 threads, nothing else done | 13 to 33 M/s | 19 to 43 M/s |
+| `Mutex`, 4 threads, short work in and between | 4.5 to 7.8 M/s | 3.9 to 9.9 M/s |
+| `RwLock`, 2 threads, one writes | 5.3 to 8.0 M/s | 6.0 to 11.0 M/s |
+| `RwLock`, 4 threads, one writes | 4.8 to 10.4 M/s | 4.8 to 9.7 M/s |
+| event below the wanted level | 0.33 to 0.45 ns, once 1.9 | 0.34 to 0.37 ns |
+| event whose target is filtered out | 0.70 to 0.93 ns | 0.68 to 1.03 ns |
+| event rendered and thrown away | 428 to 598 ns | 1,141 to 1,296 ns |
+
+`parking_lot` was ahead in most, not all, medians under contention
+(at most 2.3 times, in one of four processes with four threads that do
+nothing but lock; behind in another). It spins longer before it sleeps. No
+caller does that: our locks are held for a few instructions once per request.
+
 ## Text codecs (2026-12-23)
 
 `fsfast-text` against the crates it replaced (`base64` 0.23.1, `hex` 0.4.3,

@@ -1213,3 +1213,156 @@ Measured against the old crates: `docs/BENCHMARKS.md`, "Text codecs". Base64
 of 16 and 32 bytes is slower, by 6 to 23 ns a call, and decoding 1 MiB
 takes 1.9 times as long as the `base64` crate's SIMD engine, which we did
 not use and never pass inputs of that size.
+
+## 27. Steps 2.3 and 2.4, the modules: `fsfast_core::sync` and `fsfast_core::log` (2026-12-25)
+
+The modules, their tests, a benchmark and one ledger row. No caller is
+migrated. Neither module has `unsafe` (`forbid`) or a new package:
+`parking_lot`, `tracing` and `tracing-subscriber` are now also
+dev-dependencies of `fsfast-core`, as oracles (D4), and `fsfast-testkit`
+for the ledger's gate.
+
+Specifications: locks and logging have none, so every test is
+`// spec: none` and names its source. The sink prints times in the form
+`2026-12-25T09:30:00.000001Z`. **RFC 3339 is not in `specs/text`, and
+www.rfc-editor.org is refused by the network rules here, so that form was
+checked against CPython and `tracing-subscriber`, not against the RFC.**
+Its text and rows are to be added when it can be fetched.
+
+### What is used, and what it becomes
+
+`parking_lot`: 61 files, 36 of them production code.
+
+| Used today | Count (production) | Becomes | Thought needed |
+|---|---|---|---|
+| `Mutex::new`, `Default`, statics | 111 (58), 9 in statics | `sync::Mutex`, `const fn new` | no |
+| `RwLock::new` | 3 (3), 5 fields | `sync::RwLock` | the memory store: see "Order" |
+| `lock()` | about 580 (219) | the same | the file state: see "Order" |
+| `read()`, `write()` | 19, 23 | the same | no nested `read` found |
+| `try_lock()` | 2 | the same, an `Option` | both in the two fork sites |
+| `into_inner()`, `get_mut()` | a few | the same | no |
+| `MutexGuard` | 1 file | std's, re-exported | `owned.rs` |
+| `Debug` of a lock | derived | the same text (tested) | no |
+| `force_unlock()` | 2 | see "Fork" | **yes** |
+| `Condvar`, mapped or owned guards, timeouts, `unlock_fair`, `const_mutex` | 0 | not provided | `runtime.rs` uses std's `Condvar` with std's `Mutex` already |
+
+`fsfast-models/build.rs` replaces the text `use parking_lot::Mutex;` of
+`sm/budget.rs` by loom's or shuttle's mutex; that text changes in the step
+that migrates `fsfast-engine`. Its two stand-ins have the same `new`,
+`lock` and `Default`, so nothing else does. `fsfast-sim` has its own locks
+over std and uses neither crate.
+
+`tracing`: 169 calls (`debug!` 106, `warn!` 48, `trace!` 11, `info!` 3, one
+`$lvl!`), no span, no `instrument`, no `event!`.
+
+| Used today | Count | Becomes | Thought needed |
+|---|---|---|---|
+| `tracing::warn!(..)` and the others | 168 | `fsfast_core::log::warn!(..)` | no |
+| `tracing::$lvl!(..)` in a macro | 1 (`tune/host.rs`) | `fsfast_core::log::$lvl!(..)` | no |
+| `target: ".."` | 5 | the same | no |
+| `tracing_subscriber::fmt()..` | 1 (`init_logging`, `fsfast-cli/src/cli.rs`) | `log::set_global_default(StderrSink::from_env(level))` | no |
+| `impl tracing::Subscriber` | **3, not 2**: `fsfast-http/tests/logging.rs`, `fsfast-smb/tests/common/tla_trace.rs` and `fsfast-sftp/src/ssh/known_hosts.rs` (tests) | `impl log::Sink` | rewritten: they need a sink per thread that lives across `.await` (`set_default`, `with_default`), one per process (`set_global_default`), level, target, field names in order and typed values. All are there; a `Visit` becomes a `match` on `log::Value` |
+
+Python users get no log output today: `fsfast._core` installs no
+subscriber and nothing passes events to `logging`. That stays.
+
+Tried on a throw-away copy: `sed` over the paths (`tracing::warn!` and
+`parking_lot::`) and `ForkMutex` in the registry. `cargo check` of the
+libraries of all sixteen crates (default features, Linux) then had one
+error, the `force_unlock` of `owned.rs`. Their tests were not compiled or
+run that way.
+
+### `log`
+
+- An event nobody wants costs one relaxed load. The process's sink is set
+  once (a second try is refused, as in `tracing`) and read without a lock,
+  so there is no exchange an event could meet and no lock a fork could
+  leave locked.
+- A sink that logs, or a `Display` impl it calls that logs, does not
+  recurse: the inner event is dropped. (`tracing` delivered it, or recursed
+  without end if it came from the sink's own code.) A panic in a sink
+  reaches the caller as before, and logging works afterwards.
+- Lines are those of `tracing-subscriber`, colours and times included,
+  tested for every form of call in use. **One intended difference:**
+  control characters but tab, and Unicode's line and direction marks, are
+  escaped in the message *and* in every value. The old sink escaped ESC,
+  BEL, BS, FF, DEL and C1 in the message only, so a server's text in a `%`
+  field could send terminal commands, and a line break anywhere could forge
+  a line.
+- A plain field takes numbers, `bool`, strings and `format_args!` only;
+  `Debug` is used for `?` alone, so no field shows more than today.
+- `RUST_LOG` and `NO_COLOR` mean what they meant (tested in processes next
+  to today's `init_logging`), with one difference: a directive with a field
+  *value* that is not a valid regular expression was refused and is now
+  accepted. Such directives select spans, and there are none.
+
+Kept although it looks wrong, for the owner to decide:
+
+- `RUST_LOG=""` turns off all output, warnings too.
+- Colours are written also when standard error is not a terminal.
+- A space after a comma (`warn, fsfast_s3=debug`) makes the filter invalid,
+  and then the default is used without a word; `warn, info` is read as the
+  target ` info`. The documented `[{a,b}]` cannot be written either.
+
+**Lost with the migration of `fsf`:** `RUST_LOG=h2=debug`, `hyper_util=..`
+print the events of those crates today, because they log through `tracing`.
+Ours does not hear them. That matters until reqwest goes.
+
+### Fork
+
+- *The registry* (`tune/registry.rs`): `sync::ForkMutex<State>`. In the
+  child, `renew_if_held()` puts a new lock and an empty value behind a held
+  one; the old value is neither read nor dropped, which is what
+  `force_unlock` and `mem::forget` do there now. No `unsafe`, so `after_fork`
+  need not be an `unsafe fn` any more. One atomic load more per `lock`. Tested
+  with threads that vanish while they hold the lock; also by a throw-away
+  program with real forks (500 while the lock was held, 500 while it was
+  free, another thread logging all the time: no failure). It is not in the
+  tree, because `libc::fork` needs `unsafe`, which D9 does not cover; the
+  fork test of section 8, item 5, comes with the migration. `after_fork` has
+  no caller outside its test today (`docs/autotune/a0-status.md`).
+- *The file state* (`fsfast-py/src/owned.rs`): the child must go on with the
+  value, and **safe code cannot do that**: the vanished thread's guard is a
+  live `&mut` as far as any safe type can know. Options for the owner:
+
+  | | What | Costs |
+  |---|---|---|
+  | A | The child gets an error for a file that another thread was using at the fork ("open it again") | No `unsafe` at all; takes back what finding F-p1-015 gave |
+  | B | A lock of our own in `owned.rs`: the owner word is the lock, the value is in an `UnsafeCell`, waiting is a `Condvar` and a mutex around `()`, re-created per fork generation | Behaviour as today; three or four `unsafe` sites instead of one, so an extension of D9; needs a model test |
+  | C | `parking_lot` stays for this one lock, as a named exception | Nothing changes; its packages stay in the wheel |
+
+  Recommended: B if the packages must go, else C. A narrows behaviour.
+
+A lock a parent's thread held at the fork stays locked in the child with
+both crates, for every other lock.
+
+### Order: where `parking_lot` is fairer
+
+Its documentation promises a fair hand-over about every 0.5 ms and after
+every critical section longer than 1 ms, for both locks, and a task-fair
+`RwLock`. std promises nothing. Callers this could matter to:
+
+- **The file state** (`owned.rs`): held for a whole read or write. Two
+  Python threads that loop over calls on one file now take turns; with std
+  the one that unlocks may take the lock again at once, repeatedly. To be
+  tested in the migration; option B can hand over by itself.
+- **The memory store** (`fsfast-memory`, `RwLock<Inner>`): `find` and `ls`
+  walk the store under `read`. A writer among looping readers, or readers
+  among looping writers, have no promise any more.
+- The rest hold a lock for a few instructions, once per request or
+  completion (the completion queue of `runtime.rs`, the tuner's gate, the
+  pending maps of SMB, SFTP and HTTP/2): no thread loops on them alone.
+
+### Measured
+
+`tests/log_sync_throughput.rs`, results in `docs/BENCHMARKS.md`, "Locks and
+log events". A free lock costs the same as `parking_lot`'s. Under contention
+the medians lie on both sides and the spread is larger than the difference.
+A disabled event costs the same, a rendered line under half.
+Ledger: `core.log.disabled.allocs` is 0, with `tracing` too.
+
+### Not run, and left
+
+macOS and Windows (only Linux here). The migration of the callers, the fork
+tests in it, and the 0.3 check that the oracles stay out of the wheel: the
+`cargo tree` of `fsfast-core` with normal edges does not show them.

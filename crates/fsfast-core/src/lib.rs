@@ -14,6 +14,7 @@
 //!   pool and threads) and [`localio`] (local files). Each compiles to the
 //!   plain std/tokio call; with the `sim` feature a simulator can install
 //!   per-thread hooks through them (module [`sim`]).
+//! * [`log`]: event macros and sinks; [`sync`]: locks without poisoning.
 //!
 //! Backend crates expose a constructor with the signature
 //! `fn from_options(opts: fsfast_core::Options) -> fsfast_core::Result<Self>`
@@ -26,11 +27,13 @@ pub mod error;
 pub mod fs;
 pub mod info;
 pub mod localio;
+pub mod log;
 pub mod options;
 pub mod path;
 pub mod range;
 #[cfg(feature = "sim")]
 pub mod sim;
+pub mod sync;
 pub mod task;
 pub mod value;
 
