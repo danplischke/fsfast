@@ -1282,6 +1282,52 @@ Slower, in base64 only:
 Reproduce: `cargo test -p fsfast-text --release --test throughput --
 --ignored --nocapture`.
 
+## Stream combinators (2026-12-25)
+
+`fsfast_core::stream` against the `futures` crate 0.3.34, which it replaces
+and which is also the strongest competitor in the lockfile (tokio's
+`JoinSet` spawns a task per future; `futures-buffered` is not a dependency
+and was not measured). Intel Xeon 2.1 GHz, 4 cores, shared with other builds
+(load average 9 to 17), release build. One process, 31 alternating runs of
+each, three times; the cells are the ranges of the three medians of
+*ours / futures*, time per future. The machine was busy: the middle half of
+one side's runs often spans a factor of 1.5, so only differences above some
+10 % mean something.
+
+| Futures in flight | Size | Ready at once | Woken one by one, 1 and 3 waits | All woken at once, 3 waits |
+|---|---|---|---|---|
+| `buffered`, 16 | 16 B | 0.80-0.86 | 0.72-0.90 | 0.53-0.93 |
+| `buffered`, 16 | 4 KiB | 0.46-0.88 | 0.82-0.93 | 0.67-0.85 |
+| `buffered`, 64 | 16 B | 0.77-0.82 | 0.82-0.93 | 0.66-0.76 |
+| `buffered`, 64 | 4 KiB | 0.95-1.00 | 0.86-1.12 | 0.80-0.96 |
+| `buffered`, 1,000 | 16 B | 0.81-0.83 | 0.85-0.92 | 0.71-0.78 |
+| `buffered`, 1,000 | 4 KiB | 0.98-1.18 | 0.93-1.06 | 0.87-0.91 |
+| `buffer_unordered`, 16 | 16 B | 0.62-0.69 | 0.42-0.84 | 0.58-0.78 |
+| `buffer_unordered`, 16 | 4 KiB | 0.46-0.90 | 0.73-0.90 | 0.76-0.79 |
+| `buffer_unordered`, 64 | 16 B | 0.68-0.70 | 0.83-0.88 | 0.63-0.75 |
+| `buffer_unordered`, 64 | 4 KiB | 0.92-0.98 | 0.84-1.13 | 0.73-0.81 |
+| `buffer_unordered`, 1,000 | 16 B | 0.66-0.69 | 0.78-0.87 | 0.64-0.69 |
+| `buffer_unordered`, 1,000 | 4 KiB | 1.00-1.05 | 0.83-1.03 | 0.90-0.93 |
+
+In absolute numbers a small future costs 58 to 100 ns when it is ready (the
+crate: 85 to 129) and 184 to 458 ns when it waits once (235 to 511).
+
+Slower:
+
+- `join_all` of 16 small futures: 1.26 to 1.33 (57 ns instead of 44 per
+  future in the quietest run, 0.2 us per call). Without `unsafe` an array of
+  futures cannot be pinned as a whole, so it takes five allocations instead of
+  two. fsfast calls it to close connections and to await responses.
+- 1,000 futures of 4 KiB in flight: up to 1.18 in one cell, and `join_all`
+  of 1,000 of them 1.04 to 1.11. Above 512 B a future and its waker are two
+  allocations instead of one; a place that is used again allocates nothing.
+  The spread of these cells is larger than the difference.
+
+Allocations are in `docs/resource-ledger.tsv`, `core.buffered.*`.
+
+Reproduce: `cargo test -p fsfast-core --release --test stream_bench --
+--ignored --nocapture`.
+
 ## Results per backend
 
 Each cell shows **median (best)** of 3 timed iterations. The ratio

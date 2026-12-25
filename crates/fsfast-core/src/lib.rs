@@ -9,6 +9,8 @@
 //!   range arithmetic and the one range planner.
 //! * [`blocking()`]: run blocking work inline (when the polling thread
 //!   allows it) or on tokio's blocking pool.
+//! * [`stream`]: the `Stream` trait and the combinators over streams and
+//!   futures.
 //! * Determinism seams (docs/dst/contract.md): [`clock`] (wall clock),
 //!   [`entropy`] (randomness), [`task`] (spawning), [`blocking`] (blocking
 //!   pool and threads) and [`localio`] (local files). Each compiles to the
@@ -31,6 +33,7 @@ pub mod path;
 pub mod range;
 #[cfg(feature = "sim")]
 pub mod sim;
+pub mod stream;
 pub mod task;
 pub mod value;
 

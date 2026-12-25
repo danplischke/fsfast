@@ -1213,3 +1213,105 @@ Measured against the old crates: `docs/BENCHMARKS.md`, "Text codecs". Base64
 of 16 and 32 bytes is slower, by 6 to 23 ns a call, and decoding 1 MiB
 takes 1.9 times as long as the `base64` crate's SIMD engine, which we did
 not use and never pass inputs of that size.
+
+## 28. Step 2.2, the module: `fsfast_core::stream` (2026-12-25)
+
+The replacement of `futures` is there; no caller was migrated. `futures`
+stays a normal dependency of `fsfast-core` until then (`fs.rs`, `localio.rs`)
+and a dev-dependency afterwards, for the differential tests (D4). New is one
+dev-dependency of `fsfast-core`, our own `fsfast-testkit`; `forgecheck.deps`
+does not change.
+
+**Design.** `FuturesUnordered` keeps its futures in blocks of 8 (one box each
+above 512 B), pinned through `pin-project-lite`; no `unsafe`. Each future has
+a waker of its own (`std::task::Wake` on an `Arc`), which puts it into a
+queue behind a mutex. Only woken futures are polled. A place that is used
+again keeps its memory, and its waker if nobody holds a clone. Everything
+that runs on several threads is in `stream/ready.rs`, and `fsfast-models`
+checks that text under loom, with four planted mutants, all caught.
+
+**Order.** The traces are those of `futures` 0.3.34 in every respect the
+differential tests see: which future is polled when, what comes out, when
+`Pending` is returned to be fair, and in which order a dropped set drops its
+futures (last polled first). So the simulator's schedules should not move
+with the migration; that is to be checked then with its stored seeds.
+
+**Checked against the documented contracts** (there is no other
+specification): `Future::poll`, `Poll`, `Waker`, `Wake` and `Context` of
+rust-lang/rust at tag 1.100.0, and `Stream` of futures-core 0.3.34. The tests
+are tagged `// spec: none` with file and clause. `doc.rust-lang.org` is not
+reachable here; the sources it is generated from were read. Where the
+`futures` crate contradicts them, ours differs:
+
+| `futures` 0.3.34 | The contract | Ours |
+|---|---|---|
+| `buffered(0)` and `buffer_unordered(0)` return `Pending` and nobody ever wakes the task | "Implementations will ensure that the current task will be notified" (`Stream::poll_next`) | 0 counts as 1. No caller passes 0 today: all use `.max(1)` or a constant |
+| `Shared`: a clone that comes while another one polls misses a wake-up that came just before, and hangs if the other is dropped | "the function *must* also ensure that the current task is scheduled to be awoken" (`Poll::Pending`) | It is woken when that poll ends |
+| `FuturesOrdered` reports the end after a future panicked and loses the outputs behind it | None: a panic is not covered | The outputs behind it are yielded |
+| `Unfold` panics when it is polled after its end | Allowed ("may panic") | `Ready(None)` again, as all streams of the module |
+
+Also different, and not visible to a correct caller: the task is woken only
+when the set has returned `Pending`, not also for wake-ups during its poll.
+
+**Migration table.** Lines, recounted: production code without
+`fsfast-http-transport` and `fsfast-sim`, then tests, examples and the
+simulator. `X` is `fsfast_core::stream`.
+
+| Used | Src | Tests | Becomes |
+|---|---|---|---|
+| `StreamExt`, `stream::iter` | 33 | 33 | the same names in `X` |
+| `.buffered(n)` | 17 | 1 | the same |
+| `.buffer_unordered(n)` | 16 | 25 | the same |
+| `.next()`, `.map`, `.collect()`, `.boxed()` | many | many | the same |
+| `.try_collect()`, `.try_filter_map` | 3, 1 | 0 | the same (`X::TryStreamExt`) |
+| `FuturesUnordered` | 5 | 0 | the same; `push` takes `&mut self`, which every caller has |
+| `FuturesOrdered` (`push_back`) | 2 | 0 | the same, as above |
+| `stream::once`, `stream::unfold` | 2, 1 | 0 | the same |
+| `BoxFuture`, `BoxStream` | 16, 3 | 2, 1 | the same; `BoxStream` changes the type of `ls_pages` and `find_pages` (D8) |
+| `join_all` | 5 | 26 | the same |
+| `.shared()`, `Shared`, `.peek()` | 1 | 0 | the same; the future must be `Unpin` (it is a `BoxFuture`) |
+| `.now_or_never()` | 4 | 6 | the same (`X::FutureExt`) |
+| `.catch_unwind()` | 1 | 2 | the same |
+| `executor::block_on` | 2 | 0 | `X::block_on` |
+| `join!` | 4 | 4 | `tokio::join!(biased; ..)`. **`biased;` is needed**: tokio rotates which one it polls first |
+| `future::try_join` | 1 | 0 | `tokio::try_join!(biased; a, b)` |
+| `abortable`, `AbortHandle` | 1 | 0 | `tokio::sync::oneshot` and `tokio::select!` with `biased;` (tested as a recipe in `tests/stream/small.rs`) |
+| `task::noop_waker` | 1 | 0 | `std::task::Waker::noop()` |
+| `future::pending`, `ready`, `poll_fn` | few | few | `std::future` |
+| `stream::poll_fn` | 1 | 0 | stays with the transport, below |
+| `.fold` | 0 | 1 | a `while let` loop (`fsfast-smb` `tests/bench.rs`) |
+| `select`, `Either` | 0 | 5 | `tokio::select! { biased; .. }`: `fsfast-sim` (`perf.rs`, `tests/spike_shuttle.rs`) |
+| `select_all`, and `select` around it | 0 | 2 | `fsfast-models` keeps `futures`: a test-only crate |
+
+Sites that need thought:
+
+- `fsfast-http` `src/lib.rs:349` and `:718` (`Response::into_stream`) and
+  `src/write.rs:220` (`RequestBody::stream`): streams of the transport, which
+  keep the `futures` trait until step 3.5. The adapter belongs into
+  `fsfast-http-transport`, which then has both traits in one place.
+- `fsfast-py` `src/ops.rs:624`: `StopHelper` becomes the `oneshot` sender
+  itself; its drop stops the helper.
+- `fsfast-azure` `src/ops.rs:223`, `:294`, `:510` and `fsfast-local`
+  `src/handles.rs:308`: the four `join!`.
+- Test servers with `axum::Body::from_stream` need the `futures` trait: there
+  the crate stays as a dev-dependency.
+- `fsfast-memory` and `fsfast-chaos` list `futures` and do not use it.
+- `engine.read_parallel_into.native_8x1mib.allocations` should fall when
+  `fsfast-engine` moves; the row has to be lowered then.
+
+`fsfast-http-transport` additionally uses `empty`, `try_unfold`, `map_ok`,
+`try_flatten`, `filter_map`, `chain`, `Either` as a future, `poll!` and
+`AtomicWaker`. They are not in the module: step 3.5 adds what is still used
+when reqwest goes.
+
+**Measured.** `core.buffered.16.allocs`: 18 with `futures`, 7 with ours (the
+row). A second row, `core.buffered.960x16.waiting.allocs`: 963 against 24. A
+single round of 16 futures that wait takes 24 against 19. Times:
+`docs/BENCHMARKS.md`, "Stream combinators": as fast or faster for `buffered`
+and `buffer_unordered`, with 1,000 futures of 4 KiB level within the noise;
+`join_all` of 16 small futures is slower by about 13 ns each. By section 11
+that one needs the owner's word, or an exception for `join_all`.
+
+**Not run**: macOS and Windows, real backends, the simulator, Miri (no
+`unsafe`). `Shared` has thread tests but no loom model, because `OnceLock` is
+not in loom.

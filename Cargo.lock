@@ -1090,6 +1090,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "fastrand",
+ "fsfast-testkit",
  "futures",
  "getrandom 0.4.3",
  "libc",
