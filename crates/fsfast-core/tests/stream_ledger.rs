@@ -12,6 +12,12 @@ use fsfast_testkit::ledger::{CountingAllocator, gate};
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator::new();
 
+/// What std's `Mutex` allocates by itself: on macOS it puts a `pthread` mutex
+/// into a box when it is first locked; on Linux and Windows it is a futex and
+/// allocates nothing. Each stream here has one lock, that of its queue, and the
+/// ledger's rows are without it.
+const LOCK: u64 = if cfg!(target_os = "macos") { 1 } else { 0 };
+
 /// The allocations of `run`, which returns the sum of 0 to 15.
 fn count(run: impl Fn() -> u32) -> u64 {
     assert_eq!(run(), 120);
@@ -46,7 +52,7 @@ fn sixteen_ready_futures_through_buffered() {
         sum
     });
     println!("16 ready futures: ours {ours}, the futures crate {theirs}");
-    gate("core.buffered.16.allocs", ours);
+    gate("core.buffered.16.allocs", ours - LOCK);
     assert!(ours <= theirs);
 
     // Futures that wait once and so need a waker each. `block_on` allocates
@@ -87,7 +93,7 @@ fn sixteen_ready_futures_through_buffered() {
         let n = rounds * 16;
         println!("{n} waiting futures: ours {ours}, the futures crate {theirs}");
     }
-    gate("core.buffered.960x16.waiting.allocs", ours(60));
+    gate("core.buffered.960x16.waiting.allocs", ours(60) - LOCK);
 }
 
 /// Poll once: everything here is ready.
