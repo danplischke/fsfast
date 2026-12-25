@@ -15,6 +15,8 @@ Markdown summary. Method, environment, results and caveats are in
 | `sweep.py` | static knob sweeps for the autotuner baseline: ≤ 3 knobs per cell on a √2 ladder (only in the cells they act on), workloads W1-W6 (PLAN §8), toxiproxy profiles, randomised mirrored blocks of rounds, run counts for power against the 0.95 margin, paired one-sided config ÷ default test (Bonferroni-adjusted for the grid; `--candidate` for the pre-specified cross-cell verdict), requests by price class, bytes wasted, link utilisation, CPU per unit, network and CPU-pressure checks, a runtime estimate with a `--budget` ([docs/autotune/sweep.md](../docs/autotune/sweep.md)) |
 | `sweepstats.py` | the sweep's pure statistics and planning functions (t and chi-square quantiles, paired log-ratio bound, bootstrap, Bonferroni, power-based run counts, deadband calibration, ladder, round order) |
 | `test_sweep.py` | tests of the statistics, planner, analysis (one per review finding) and a memory/local smoke sweep (`.venv/bin/python -m pytest bench/test_sweep.py -q`) |
+| `oldnew.py` | an old against a new build or HTTP client, taking turns, with a verdict per cell ("Old against new" below) |
+| `test_http_cells.py` | tests of the client cells, the TLS targets and `oldnew.py` (`.venv/bin/python -m pytest bench/test_http_cells.py`) |
 | `compare.py` | compare a document with a baseline document or with the trailing median of a history directory; exit 1 on a regression beyond the threshold (default 5%) |
 | `stacks.py` | real programs on top of the filesystems: pandas, a pyarrow dataset, DuckDB, dask, xarray with zarr; against the reference, the program's own S3 reader and the local disk, with requests, bytes and peak memory (`requirements-programs.txt`); `--record` writes down what they read (`record_reads.py`) |
 | `netem/` | network emulation profiles (20/80 ms RTT, 100 Mbit/s and 1 Gbit/s caps) on a private network namespace: `netem.py` applies/removes them, `validate.py` measures them, `run.py --net-profile NAME` benchmarks under one (root; see docs/BENCHMARKS.md, "Network emulation profiles") |
@@ -82,6 +84,41 @@ python bench/run.py --targets s3 --profile default --rounds 3 --location "eu-cen
   connection is the limit, and every implementation looks the same.
 * Bucket names are replaced in the written documents.
 
+## HTTP/2 and TLS: `http-h1 http-h2 gcs-h1 gcs-h2 azure-h1 azure-h2`
+
+fake-gcs-server and Azurite speak HTTP/1.1 in clear text only. The optional
+service `front` puts nginx with TLS and HTTP/2 before them, and `bench` is an
+nginx for the http targets:
+
+```sh
+scripts/test-services.sh start web front bench    # "stop web" stops them
+eval "$(scripts/test-services.sh env)"
+eval "$(scripts/test-services.sh env web)"
+python bench/run.py --targets http-h1 http-h2 gcs-h1 gcs-h2 azure-h1 azure-h2 -w cells,W1 --rounds 3
+```
+
+* `-h1` and `-h2` are the same server at the same address. For fsfast the
+  suffix sets `http2=false` or `http2=true`, for `curl` `--http1.1` or
+  `--http2`. **The others keep their own default in both**: aiohttp, s3fs,
+  gcsfs and adlfs speak HTTP/1.1 only, and object_store (obstore) offers
+  HTTP/1.1 unless told otherwise. Their two rows should measure the same
+  thing; the report's protocol column shows what the server saw.
+* Both servers log the protocol of every request (`FSFAST_TEST_WEB_FRONT_LOG`,
+  `FSFAST_TEST_WEB_BENCH_LOG`), and both answer `/_fsfast_status`, on 18447
+  (Azure) too: no storage path starts with an underscore there.
+* The front sends on path, query and signed headers as they came and does not
+  collect bodies. One exception: fake-gcs-server serves its XML API
+  (`/bucket/object`, used by obstore and OpenDAL) only under its own public
+  host, so `Host` is replaced on those paths. It checks no signatures.
+* With `FSFAST_BENCH_GCS_ROOT` or `FSFAST_BENCH_AZURE_ROOT` set, `gcs-h1` etc.
+  use the real service and no front.
+* The targets are not part of `--targets all`.
+* The plain `http` target uses the server of `bench` too when
+  `FSFAST_TEST_WEB_BENCH_HTTP` is set. Under a network profile it has to.
+* The test of the front itself needs two free ports instead of the emulators:
+  start `front` with `FSFAST_WEB_GCS_UPSTREAM` and `FSFAST_WEB_AZURE_UPSTREAM`
+  set to them, keep both set and run `bench/test_http_cells.py`.
+
 ## Workloads (`-w`)
 
 | id | name | Python call that is timed | fsf |
@@ -98,12 +135,149 @@ python bench/run.py --targets s3 --profile default --rounds 3 --location "eu-cen
 | W7 | `copy` | `copy(srcs, dsts)` of `copy_count` × `copy_size` | server-side `cp_file` |
 | W8 | `delete` | `rm([delete_count paths])` | `rm_files` |
 
+`-w cells` runs four more that isolate the HTTP client. They exist for the
+http, s3, gcs and azure targets, `all` does not include them, and each has a
+process of its own:
+
+| id | name | what is timed |
+|---|---|---|
+| C1 | `cold-start` | a new filesystem object and `cold_count` (64) reads of 1 KiB at once |
+| C2 | `many-small` | `many_count` (10,000) reads of 1 KiB, `many_concurrency` (64) at a time, on warm connections |
+| C3 | `stream-read` | one download of `stream_size` (4 GiB) on one connection, thrown away |
+| C4 | `stream-write` | one upload of the same size on one connection |
+
+* The report has a table of their own: throughput, CPU per GiB or per 1,000
+  operations, peak memory of the process, the requests, connections and
+  protocols of the last iteration, and what each client was asked to do
+  (`method`). The server counts on the nginx targets and behind the front, so
+  every Python implementation has the figures there; on `s3`, `gcs` and
+  `azure` without the front only fsfast's own request count is shown. `curl`
+  and `s5cmd` have no counts. Nothing else may use that nginx then.
+* Below the table, a C1 that opened no new connection is flagged (it was not a
+  cold start), and so is an `-h1` cell in which the server saw HTTP/2. A log
+  line is written when nginx is done with a request, so the last one of an
+  iteration can be missing from the protocol column.
+* **Not verified: OpenDAL and obstore.** Neither was installed where this
+  harness was written; their code paths are tested with stub libraries only.
+  It is suspected that OpenDAL shares one HTTP client per process (its C1
+  would then not be cold) and that it may negotiate HTTP/2 on `-h1` targets.
+  The flags above show either one on a counted target. On the plain `s3`
+  target there is no server count, so a warm C1 would not be seen.
+* The tasks are not all alike:
+  * C3 is one GET for obstore (OpenDAL: one reader; the requests column says
+    how many GETs that made). fsfast has no download that streams one GET to
+    a file: it sends GETs of 64 MiB, one after another, and holds each one in
+    memory before it is thrown away. Its peak memory therefore includes at
+    least 64 MiB of data, and its CPU the copy of every segment into a Python
+    object (both follow from the code; neither was measured apart).
+  * C4 against the fake GCS server: it has no multipart upload, so obstore
+    and OpenDAL send one request. OpenDAL's Python binding takes the whole
+    object as `bytes` then: the harness reads the file into memory, so that
+    cell's peak memory is at least `stream_size` and says nothing about
+    OpenDAL elsewhere. (Its writer streams in parts, and is used where the
+    service takes them.)
+  * C1 and C2 of `s5cmd` are `cp prefix/*`: it lists the prefix first (more
+    requests than the reads) and writes every object to a file (below
+    `/dev/shm` where there is one).
+* The CPU and memory of `curl` and `s5cmd` are those of the command, which a
+  small launcher process starts: Linux keeps the parent's peak memory across
+  `exec`. A command that stays below the launcher's own peak is shown as "not
+  measurable, at most N".
+* The competitors' buckets are made and removed by the reference
+  implementation in a separate process, so that it is not in their peak
+  memory.
+* `--set stream_size=256M` and `--set many_count=1000` make them smaller. The
+  profile `tiny` is for smoke tests.
+
 Every workload runs `warmup` untimed and `repeat` timed iterations;
 setup, verification and cleanup are untimed. Caches (`invalidate_cache`)
 are cleared and the garbage collector runs before each iteration. Results
 are verified (byte and entry counts). Profiles: `tiny` (smoke test, CI),
 `default` (the documented numbers), `large` (1 GiB objects, 5 repeats);
 `--set name=value` overrides any parameter (`--set size=1G`).
+
+## Which HTTP client runs
+
+`--http-client NAME` (default: `$FSFAST_HTTP_CLIENT`) is handed to fsfast's
+process as `FSFAST_HTTP_CLIENT` and recorded as `meta.http_client`. **fsfast
+does not read the variable yet** (`read_by_client: false`): `reqwest` is what
+runs either way, and `native` is refused, because the run would measure
+reqwest. The step that adds the client changes `HTTP_CLIENT_IS_READ` and
+`HTTP_CLIENT_NATIVE` in `benchcfg.py`.
+
+## Old against new
+
+`oldnew.py` answers whether a change made fsfast slower, by the rule of
+[docs/phases/http-client-plan.md](../docs/phases/http-client-plan.md), 9.1.
+`old`, `old2` (a second build of the old code) and `new` take turns, at least
+ten runs each, one process per workload and run:
+
+```sh
+# the baseline: old against old
+python bench/oldnew.py --targets http-h1 http-h2 -w cells --old2-python OLD2/bin/python
+# two builds
+python bench/oldnew.py --targets s3 -w cells,all --old2-python OLD2/bin/python --new-python NEW/bin/python
+# two clients of one build, once there are two
+python bench/oldnew.py --targets gcs-h2 -w cells --old-client reqwest --new-client native
+```
+
+For throughput, CPU and peak memory, `new` is "not slower" if its median is
+within 3 % of that of `old`, or within the distance of `old` and `old2` if
+that is larger. Fewer than ten good runs, or `old` and `old2` more than 10 %
+apart, is "inconclusive", which is not a pass. The requests must be equal: no
+run of `new` may send a count that no old run sent, nor more or fewer on
+average than either old arm, so that retries in a few runs show. The exit
+status is 1 if a run failed, a cell is slower or its requests differ; an
+inconclusive cell is only reported. A run in which **no** cell is conclusive
+says so in a heading and in a GitHub `::warning::`, and still exits 0.
+
+Without `--old2-python` both old arms are the same binary, and the report says
+that the spread is that of the machine only. A `new` whose extension module
+has the same hash as that of `old` or `old2`, with the same client, is refused
+(`--self-check` allows it); a run that imported another module than its arm's
+fails. The tables are written after every round, marked "Partial", so a job
+that is killed leaves what it had. The competitors are not in it: run `run.py`
+on the same cells next to it.
+
+Under a network profile (Linux, root): `sudo -E python bench/netem/netem.py
+exec rtt80-1g -- python bench/oldnew.py --targets gcs-h2 -w C3,C4`. On GitHub,
+the workflow "Benchmark of the HTTP client" does both for every target:
+
+```sh
+gh workflow run bench-http-client.yml -f net=rtt20-1g -f workloads=cells -f stream_size=256M -f runs=10
+```
+
+Both tables use `--profile default`, the sizes of the plan's section 9.
+
+### Does a job fit in 350 minutes?
+
+One job is one target. **These are estimates from the sizes, not
+measurements**: they count the time on the wire of the defaults
+(`rtt20-1g`, `cells`, 256 MiB, 10 runs), for the target with the most
+implementations (`s3`, five).
+
+* `oldnew.py`: 2 arms x 10 runs = 20 processes per cell. C3 moves the object
+  three times (setup, warm-up, timed) and C4 twice, 2.15 s each at 1 Gbit/s:
+  11 s. C2 reads 10,000 objects twice, 64 at a time at 20 ms (3.1 s each), and
+  writes them once, 32 at a time (6.3 s): 13 s. 20 x 24 s = 8 min.
+* `run.py`: 5 implementations x 3 rounds. C3 and C4 move the object 7 times
+  (15 s), C2 is setup plus 3 reads (16 s). 15 x 31 s = 8 min.
+
+That is about 16 minutes on the wire, plus about 10 to install (a guess). CPU
+time, the emulator and process starts come on top and were not measured; the
+job still fits if they make it twenty times slower than the wire.
+
+Larger choices do not all fit. C3 and C4 alone move the object about 205 times
+in a job (100 in `oldnew.py`, 105 in `run.py`):
+
+| `stream_size` | 1 Gbit/s | 100 Mbit/s |
+|---|---|---|
+| 256M | 7 min | 73 min |
+| 1G | 29 min | 4.9 h: does not fit |
+| 4G | 2 h | 20 h: does not fit |
+
+(Arithmetic on the wire time only.) `runs` 20 adds half as much again.
+`workloads=all` has not been estimated.
 
 ## Examples
 
@@ -122,7 +296,8 @@ The `http` target needs an `nginx` binary (WebDAV PUT, autoindex
 listings); without root it can come from the distribution package:
 `apt-get download nginx && dpkg -x nginx_*.deb DIR`, then
 `--nginx DIR/usr/sbin/nginx`. `run.py` starts its own nginx on a free
-loopback port and stops it afterwards.
+loopback port and stops it afterwards (unless `start web bench` is up, see
+above).
 
 Each run works under unique names (`fsbench-<stamp>-<pid>-<impl>`) and
 removes them; a sweep with `fsf rm -r` removes what a crashed worker left.

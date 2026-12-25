@@ -30,7 +30,17 @@ def test_profiles_file_has_the_required_grid() -> None:
     for rtt in (20, 80):
         for rate in (None, 100, 1000):
             assert (rtt, rate) in grid
-    assert {s.name for s in c.services} == {"s3", "smb", "sftp", "gcs", "azure"}
+    assert {s.name for s in c.services} == {
+        "s3",
+        "smb",
+        "sftp",
+        "gcs",
+        "azure",
+        "http",
+        "http-tls",
+        "gcs-tls",
+        "azure-tls",
+    }
     # Every listener differs from every upstream port: docker publishes
     # the upstream ports on 0.0.0.0, so the same port would collide.
     listens = [s.listen_port for s in c.services]
