@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed
+
+- **HTTP: an upload of unknown length could lose its data and be reported
+  as successful.** After an HTTP/1.0 server or proxy had kept a connection
+  open, a streamed upload on it was sent without its content. It now fails
+  (`Unsupported`) before anything is sent; uploads of known length work as
+  before.
+
 ### Changed
 
 - **SFTP runs on our own SSH client (`fsfast-ssh`) instead of russh.**
@@ -49,6 +57,17 @@
   outside the years 1 to 9999 is no date, and an S3 timestamp parameter that
   is after the year 9999, or a number that is negative or not finite, is an
   error instead of a panic, a five-digit year or 1970.
+- **Breaking (Rust API only): `fsfast-http-transport` has its own HTTP
+  types.** `Method`, `StatusCode`, `Version` and everything in `header` are
+  re-exports of the new crate `fsfast-http-proto` instead of the `http`
+  crate's types. Names and behaviour are the same for what is there: names
+  and values are accepted by the same rules, fields keep the same order, and
+  sensitive values stay out of `Debug` output. Code that passes values of the
+  `http` crate into the transport, or implements `ErrorParser` with them,
+  changes its imports; parts of the `http` API that fsfast does not use are
+  missing. `Url` is still `url::Url`. One response is read differently: a
+  field that comes over HTTP/2 with a `"` in its name, which is no valid
+  name, is left out instead of delivered.
 - **`fsf` reads its command line with a parser of its own instead of
   clap.** What a command line means is unchanged (pinned by
   `crates/fsfast-cli/tests/args.rs`, which passed against clap first), and

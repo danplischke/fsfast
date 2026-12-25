@@ -38,6 +38,13 @@ smb = [445, 30445]
 sftp = [2222, 32222]
 gcs = [4443, 34443]
 azure = [10000, 40000]
+# The optional web servers of `scripts/test-services.sh start web front bench`.
+# The private nginx bench/run.py starts without them is not shaped: it would
+# run inside the namespace, on the client's side of the path.
+http = [18448, 38448]
+http-tls = [18449, 38449]
+gcs-tls = [18446, 38446]
+azure-tls = [18447, 38447]
 
 [profile.rtt20]
 description = "20 ms RTT, no rate cap"

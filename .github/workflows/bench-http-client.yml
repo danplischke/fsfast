@@ -1,0 +1,160 @@
+# The netem cells of docs/phases/http-client-plan.md, 9.2 (decision O15): one
+# HTTP client against another needs Linux and root, which these runners have.
+# Started by hand only. Shared runners are noisy: a cell in which two builds of
+# the old code are more than 10 % apart comes out as "inconclusive", and
+# nothing here is a gate. See bench/README.md, "Old against new".
+name: Benchmark of the HTTP client
+
+on:
+  workflow_dispatch:
+    inputs:
+      net:
+        description: "bench/netem profile (loopback: none)"
+        type: choice
+        options: [rtt20-1g, rtt80-100m, rtt80-1g, loopback]
+        default: rtt20-1g
+      workloads:
+        description: "cells: C1-C4; all: W1-W8"
+        type: choice
+        options: [cells, all, C3, C4, W1]
+        default: cells
+      stream_size:
+        description: "size of the one large stream (at 100 Mbit/s only 256M and less fit the job, see bench/README.md)"
+        type: choice
+        options: [64M, 256M, 1G, 4G]
+        default: 256M
+      runs:
+        description: "runs of each arm (fewer than 10 prove nothing)"
+        type: choice
+        options: ["10", "15", "20", "2"]
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-http-client-${{ github.ref }}-${{ inputs.net }}-${{ inputs.workloads }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # The pinned Rust toolchain: keep equal to rust-toolchain.toml.
+  RUST_TOOLCHAIN: "1.100.0"
+
+jobs:
+  # Twice from the same commit: the spread of the rule is that of two builds.
+  build:
+    name: build-${{ matrix.arm }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        arm: [old, old2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bench
+      - name: Build the Python package (release)
+        run: |
+          python -m pip install -q maturin==1.16.0
+          maturin build --release --locked -m crates/fsfast-py/Cargo.toml -i python --compatibility linux -o dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: http-client-build-${{ matrix.arm }}
+          path: dist/
+
+  bench:
+    needs: build
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    # The limit of a hosted runner is 360.
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [http-h1, http-h2, s3, gcs-h1, gcs-h2, azure-h1, azure-h2]
+    env:
+      TARGET: ${{ matrix.target }}
+      NET: ${{ inputs.net }}
+      WORKLOADS: ${{ inputs.workloads }}
+      STREAM_SIZE: ${{ inputs.stream_size }}
+      RUNS: ${{ inputs.runs }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: http-client-build-*
+          path: dist
+      - name: Install both builds, the references and the competitors
+        run: |
+          for arm in old old2; do
+            python -m venv "$RUNNER_TEMP/$arm"
+            "$RUNNER_TEMP/$arm/bin/python" -m pip install -q -r .github/requirements-test.txt \
+              obstore==0.12.1 opendal==0.48.0 "dist/http-client-build-$arm"/*.whl
+          done
+          # Built from source: the Go checksum database verifies it.
+          go install github.com/peak/s5cmd/v2@v2.3.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends iproute2 iptables
+      - name: Start the emulators
+        if: ${{ !startsWith(matrix.target, 'http-') }}
+        run: .github/scripts/ci-services.sh
+      - name: Start the web server and the TLS front
+        run: |
+          # As root, like the emulators: the state directory is root's then.
+          sudo scripts/test-services.sh start web front bench >/dev/null
+          bash -c 'eval "$(scripts/test-services.sh env web)"; env' |
+            grep -E '^(FSFAST_TEST_WEB_[A-Z0-9_]+|NO_PROXY|no_proxy)=' >> "$GITHUB_ENV"
+      - name: The front reaches the emulators
+        if: ${{ startsWith(matrix.target, 'gcs-') || startsWith(matrix.target, 'azure-') }}
+        run: |
+          : "${FSFAST_TEST_WEB_GCS_ENDPOINT:?}" "${FSFAST_TEST_WEB_AZURE_ENDPOINT:?}"
+          curl -fsS --cacert "$FSFAST_TEST_WEB_CA" "$FSFAST_TEST_WEB_GCS_ENDPOINT/storage/v1/b?project=test"
+          # Azurite refuses a request without a signature; a dead one is 502.
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --cacert "$FSFAST_TEST_WEB_CA" "$FSFAST_TEST_WEB_AZURE_ENDPOINT?comp=list")
+          [ "$code" -lt 500 ]
+      - name: Run the benchmarks
+        run: |
+          old="$RUNNER_TEMP/old/bin/python"
+          old2="$RUNNER_TEMP/old2/bin/python"
+          # Both tables have the sizes of the plan's section 9: run.py's own
+          # default is `tiny`.
+          size=(--profile default --set "stream_size=$STREAM_SIZE")
+          out=(--out bench-results --label "$TARGET-$NET-$WORKLOADS")
+          table=(bench/run.py --targets "$TARGET" -w "$WORKLOADS" --rounds 3 --set repeat=2 "${size[@]}"
+                 --location "GitHub-hosted runner" "${out[@]}")
+          arms=(bench/oldnew.py --targets "$TARGET" -w "$WORKLOADS" --runs "$RUNS" --old2-python "$old2"
+                "${size[@]}" "${out[@]}")
+          if [ "$NET" = loopback ]; then
+            exec_in=()
+          else
+            sudo scripts/test-services.sh start proxy
+            # sudo drops the environment, and not every sudo has -E.
+            mapfile -t vars < <(env | grep -E '^(FSFAST_[A-Z0-9_]+|PATH|HOME|LD_LIBRARY_PATH|NO_PROXY|no_proxy)=')
+            table+=(--net-profile "$NET")
+            exec_in=(sudo env "${vars[@]}" "$old" bench/netem/netem.py exec "$NET" --)
+          fi
+          # Both, whatever the first one says.
+          status=0
+          "${exec_in[@]}" "$old" "${arms[@]}" || status=$?
+          "${exec_in[@]}" "$old" "${table[@]}" || status=$?
+          exit "$status"
+      - name: Summary
+        if: always()
+        run: cat bench-results/*.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: http-client-${{ matrix.target }}
+          path: bench-results/

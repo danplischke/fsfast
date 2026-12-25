@@ -1,5 +1,6 @@
 //! [`HttpClient`]: a pooled reqwest client plus fsfast's request policy.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -15,9 +16,12 @@ use fsfast_engine::tune::options::Mode;
 use fsfast_engine::tune::pins::{KnobSource, PinClass, source_for};
 use fsfast_engine::tune::registry::{EndpointRegistry, HostHandle, HostKey, TuneContext};
 use fsfast_engine::tune::signals::is_speculative;
-use reqwest::header::{CONTENT_LENGTH, HeaderValue};
-use reqwest::{Method, Proxy, Url, redirect};
+use fsfast_http_proto::header::{CONNECTION, CONTENT_LENGTH, HeaderMap};
+use fsfast_http_proto::{Method, StatusCode, Version};
+use parking_lot::Mutex;
+use reqwest::{Proxy, redirect};
 use tokio::time::Instant;
+use url::Url;
 
 use crate::config::{HttpConfig, ProxyConfig};
 use crate::error::{
@@ -27,6 +31,7 @@ use crate::idle::{self, Activity};
 use crate::request::{Request, redact_url};
 use crate::resolver::RotatingResolver;
 use crate::response::{Response, TuneGuard};
+use crate::wire::legacy;
 
 /// A shared HTTP client: connection pool (HTTP/1.1 and HTTP/2), proxy and
 /// TLS configuration, retries with backoff for retry-safe requests, an
@@ -54,6 +59,52 @@ struct Inner {
     /// tuner is attached to every host. `false` leaves the request path as
     /// it was before the tuner existed.
     online: bool,
+    /// Hosts that answered HTTP/1.0 and kept the connection open: hyper
+    /// drops a body of unknown length on such a connection, so none is sent
+    /// to them ([`body_would_be_lost`]). Such servers are rare; a host stays
+    /// in the set, because an idle connection to it may.
+    persistent_http10: Mutex<HashSet<HostKey>>,
+}
+
+/// How many hosts are remembered in [`Inner::persistent_http10`]. An upload
+/// to one beyond them is still not reported as done if its body was lost.
+const MAX_PERSISTENT_HTTP10: usize = 1024;
+
+/// Whether hyper uses the connection of this HTTP/1.0 response again: it has
+/// a `keep-alive` option in `Connection`, and its end is known without the
+/// end of the connection.
+fn connection_is_reused(method: &Method, status: StatusCode, headers: &HeaderMap) -> bool {
+    let keep_alive = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|option| option.trim().eq_ignore_ascii_case("keep-alive"));
+    let delimited = headers.contains_key(CONTENT_LENGTH)
+        || *method == Method::HEAD
+        || matches!(status.as_u16(), 204 | 304);
+    keep_alive && delimited
+}
+
+/// Whether `a` and `b` name the same resource: reqwest takes the user
+/// information out of the URL it sends, and a fragment is never sent.
+fn same_resource(a: &Url, b: &Url) -> bool {
+    HttpClient::host_key(a) == HttpClient::host_key(b)
+        && a.path() == b.path()
+        && a.query() == b.query()
+}
+
+/// The error of an upload of unknown length to an HTTP/1.0 server: hyper
+/// would send the request without its body and report success.
+fn body_would_be_lost(what: &str) -> Error {
+    Error::new(
+        ErrorKind::Unsupported,
+        format!(
+            "the server speaks HTTP/1.0, which cannot receive an upload of unknown length \
+             ({what}); upload the data with a known length instead"
+        ),
+    )
+    .with_retryable(false)
 }
 
 impl fmt::Debug for HttpClient {
@@ -107,7 +158,7 @@ impl HttpClientBuilder {
         }
         cfg.validate()?;
         let mut b = reqwest::Client::builder()
-            .default_headers(cfg.effective_headers()?)
+            .default_headers(legacy::headers(&cfg.effective_headers()?)?)
             .user_agent(
                 cfg.user_agent
                     .clone()
@@ -222,6 +273,7 @@ impl HttpClientBuilder {
                 query: cfg.query.clone(),
                 config: cfg,
                 online,
+                persistent_http10: Mutex::new(HashSet::new()),
             }),
         })
     }
@@ -400,6 +452,19 @@ impl HttpClient {
             t.admit().await;
         }
         let permit = host.limiter.acquire().await;
+        // Chunked transfer coding is the only way to send a body of unknown
+        // length over HTTP/1.1, and HTTP/1.0 has none. Asked after the
+        // waits: the answer that tells may come during them.
+        let unsized_body = req.body.len().is_none() && !req.headers.contains_key(CONTENT_LENGTH);
+        if unsized_body
+            && inner
+                .persistent_http10
+                .lock()
+                .contains(&Self::host_key(&req.url))
+        {
+            return Err(body_would_be_lost("nothing was sent").with_path(path.to_string()));
+        }
+        let sent_to = unsized_body.then(|| url.clone());
         let ticket = host.tuner.as_ref().map(|t| t.issue());
         // Signals for `stats()` (observation only, ADR-0004 §7).
         let mut record = RequestRecord::new(req.op, Duration::ZERO, false);
@@ -429,13 +494,13 @@ impl HttpClient {
                 && matches!(req.method, Method::PUT | Method::POST | Method::PATCH))
             .then_some(0)
         });
-        let mut headers = req.headers.clone();
+        let mut headers = legacy::headers(&req.headers)?;
         if let Some(len) = explicit_len {
-            headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+            headers.insert(reqwest::header::CONTENT_LENGTH, len.into());
         }
         let mut rb = inner
             .client
-            .request(req.method.clone(), url)
+            .request(legacy::method(&req.method)?, url)
             .headers(headers);
         if let Some(b) = body {
             rb = rb.body(b);
@@ -447,12 +512,14 @@ impl HttpClient {
         let started = Instant::now();
         let read_timeout = inner.config.read_timeout;
         let sent = match idle::until_idle(rb.send(), read_timeout, &activity).await {
-            Ok(r) => r.map_err(|e| from_reqwest(e, &path)),
+            Ok(r) => r
+                .map_err(|e| from_reqwest(e, &path))
+                .and_then(|r| Ok((legacy::head(&r)?, r))),
             Err(elapsed) => Err(elapsed.into_error("waiting for the response", &path)),
         };
         let elapsed = started.elapsed();
         record.latency = elapsed;
-        let resp = match sent {
+        let (head, resp) = match sent {
             Ok(r) => r,
             Err(err) => {
                 inner.stats.record(&record);
@@ -475,24 +542,49 @@ impl HttpClient {
                 return Err(err);
             }
         };
-        let status = resp.status();
-        let version = match resp.version() {
-            reqwest::Version::HTTP_2 | reqwest::Version::HTTP_3 => HttpVersion::Http2,
+        let status = head.status;
+        let version = match head.version {
+            Version::HTTP_2 | Version::HTTP_3 => HttpVersion::Http2,
             _ => HttpVersion::Http1,
         };
         host.note_http_version(version);
         record.http_version = version;
         record.ttfb = Some(elapsed);
+        let http10 = head.version == Version::HTTP_10;
+        if http10 && connection_is_reused(&req.method, status, &head.headers) {
+            // Before the caller sees the response, and so before its
+            // connection can be used again.
+            let mut hosts = inner.persistent_http10.lock();
+            if hosts.len() < MAX_PERSISTENT_HTTP10 {
+                hosts.insert(Self::host_key(resp.url()));
+            }
+        }
+        // The connection's earlier HTTP/1.0 response may be one we did not
+        // see (a redirect that reqwest followed, or an answer that came just
+        // now). Then hyper never asked for the body. After a redirect of the
+        // upload itself, the version is that of another response.
+        if let Some(sent_to) = sent_to
+            && status.as_u16() < 400
+            && !activity.body_was_polled()
+            && (http10 || !same_resource(&sent_to, resp.url()))
+        {
+            inner.stats.record(&record);
+            return Err(body_would_be_lost(
+                "the request was sent without its content, and the server may have stored an \
+                 empty file",
+            )
+            .with_path(path.to_string()));
+        }
         if status.as_u16() < 400 || req.pass.contains(&status.as_u16()) {
             record.ok = true;
             let resp = Response::new(
                 resp,
+                head,
                 permit,
                 inner.stats.clone(),
                 path,
                 req.method.clone(),
                 read_timeout,
-                None,
             );
             record.bytes_in = resp.expected_body_len().unwrap_or(0);
             inner.stats.record(&record);
@@ -527,13 +619,12 @@ impl HttpClient {
                 _ => resp,
             });
         }
-        let headers = resp.headers().clone();
         let body = read_error_body(resp, read_timeout).await;
         inner.stats.record(&record);
         let parser = req.parser.as_deref().or(inner.parser.as_deref());
         let err = from_status(
             status,
-            &headers,
+            &head.headers,
             &body,
             &ErrorContext {
                 path: &path,

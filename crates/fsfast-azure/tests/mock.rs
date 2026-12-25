@@ -15,6 +15,7 @@ use fsfast_azure::connstr::DEVSTORE_ACCOUNT_KEY;
 use fsfast_core::{
     ByteRange, Detail, ErrorKind, FileInfo, FileSystem, Options, ReadOptions, Value,
 };
+use fsfast_http_transport::header::{HeaderName, HeaderValue};
 use fsfast_http_transport::{Method, Request};
 use fsfast_testkit::ledger;
 
@@ -44,7 +45,9 @@ fn verify_signature(mock: &Mock, s: &Seen) {
     };
     let mut req = Request::new(Method::from_bytes(s.method.as_bytes()).unwrap(), &url).unwrap();
     for (k, v) in &s.headers {
-        req.headers_mut().insert(k.clone(), v.clone());
+        let name = HeaderName::from_bytes(k.as_ref()).unwrap();
+        let value = HeaderValue::from_bytes(v.as_bytes()).unwrap();
+        req.headers_mut().insert(name, value);
     }
     let key = SharedKey::new("acct", DEVSTORE_ACCOUNT_KEY).unwrap();
     let sts = key.string_to_sign(&s.method, req.url(), req.headers(), s.body.len() as u64);

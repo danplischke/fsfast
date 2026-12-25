@@ -1738,10 +1738,11 @@ measures the added RTT over both HTTP/1.1 and h2c wherever the endpoint
 supports the protocol (curl, one connection per sample run). fsfast's
 object-store backends offer HTTP/2 only via ALPN (`http2`, a TLS feature).
 The transport's `http2_prior_knowledge` setting is not exposed as a
-`storage_options` key. A fsfast h2 benchmark against these local endpoints
-therefore needs either a TLS-terminating front end or a new option, and
-neither exists yet. It is a follow-up for the A2b h2 connection-count
-work, not part of A0a.
+`storage_options` key. fsfast is therefore measured over HTTP/2 through a
+TLS front: `scripts/test-services.sh start web front bench` and the targets
+`gcs-h2`, `azure-h2` and `http-h2` (bench/README.md). No result has been
+recorded with them yet; docs/phases/http-client-plan.md, 9.5, lists what is
+owed.
 
 ### Benchmarks under a profile
 
@@ -1756,9 +1757,12 @@ sudo -E .venv/bin/python bench/netem/netem.py exec rtt80-100m -- \
 
 `--net-profile NAME` applies the profile and re-runs the same `run.py`
 command inside the namespace. After the run it removes the profile, unless
-you pass `--net-keep`. Only `s3 gcs azure smb smb-enc sftp` are shaped.
-With a profile, `--targets all` means those six targets, and an explicit
-`local`, `memory`, `http` or URL target is an error. The document records
+you pass `--net-keep`. `s3 gcs azure smb smb-enc sftp` are shaped, and
+`--targets all` means those six. `http` and the targets over TLS (`http-h1`
+to `azure-h2`) are shaped as well, if named and served by
+`scripts/test-services.sh start web front bench`; the private nginx of the
+`http` target would run on the client's side of the path and is refused. An
+explicit `local`, `memory` or URL target is an error. The document records
 the profile and its delay backend as `meta.net_profile`. The file name ends
 in `-net-<profile>`, and the Markdown report starts with a line naming the
 profile. `compare.py` only compares documents made under the same

@@ -18,7 +18,7 @@ regressions, so a crasher found once is checked on every pull request.
 | `fuzz/regressions/<target>/` | Minimised crashers. `F-fuzz-NNN-*` files are findings in `docs/dst/findings.md`. `oracle-*` files are past oracle false positives and must pass. |
 | `fuzz/regressions/known-failures.txt` | Open findings: `<target>/<file> <finding id>`. The replay test requires these inputs to still fail (so a fix is noticed) and every other input to pass. |
 | `fuzz/run.sh` | Build and run targets for a bounded time each (local and CI). |
-| `.github/workflows/fuzz.yml` | Nightly job: seven groups in parallel, a fixed time per target, corpus kept in the Actions cache, crashers uploaded as artifacts. |
+| `.github/workflows/fuzz.yml` | Nightly job: eight groups in parallel, a fixed time per target, corpus kept in the Actions cache, crashers uploaded as artifacts. |
 
 ## Targets
 
@@ -38,6 +38,7 @@ regressions, so a crasher found once is checked on every pull request.
 | `gcs_json` | `objects.list` pages (`fuzz_list_page`), object and bucket resources, error bodies, OAuth token responses, ADC documents (`authorized_user`, `service_account` with PEM key parsing), Azure token responses and `az` CLI output, AWS credential JSON (ECS/IMDS/`credential_process`) | JSON body | |
 | `http_links` | `decode_page` (charset from byte 0), fsspec's link regexes, `resolve_links`, `scheme_and_netloc` | Line 1 = page URL, rest = body | Every extracted link is a slice of the page; every resolved child is absolute `http(s)` or below the page URL |
 | `http_headers` | `Content-Range`, the range classifier, `Retry-After`, HTTP dates, `size_from_headers`, strong ETags, the ISO 8601 parsers of S3, Azure and GCS, `redact_url` | Header values | Content-Range re-format round trip; **differential**: the three ISO 8601 parsers agree on the second when two accept; formatter/parser round trips for every second of years 1970..=9999; redaction never keeps the password |
+| `http_fields` | `fsfast-http-proto`: `HeaderName`, `HeaderValue`, `Method`, `StatusCode`, `HeaderMap`. The list parsers and the request encoder join with step 3.3b of `docs/phases/http-client-plan.md` | Bytes 0-1 = status code, rest = one name, value or method, and field lines (`=` replaces, `!` removes, else added) | **Differential** against the `http` crate: same acceptance and text of names, values and methods, same fields in the same order after every input; no accepted value holds CR, LF or NUL; the combined value is the values joined with `, ` |
 | `ssh_config` | `resolve_str` (with `Include` lines removed, so the target never reads files), token expansion, `host_matches` | Line 1 = host alias, rest = config | **Differential**: `wildcard_match` against a reference dynamic-programming glob matcher |
 | `known_hosts` | `KnownHosts::parse` (plain, hashed, negated, markers, key blobs through `fsfast_ssh::keys::PublicKey`), `check` with three fixed keys, `algorithms_for` | Line 1 = `host[:port]`, rest = file | |
 | `sftp_url` | `strip_protocol`, `get_kwargs_from_urls`, `parent` for `sftp://` and `ssh://` | URL | |

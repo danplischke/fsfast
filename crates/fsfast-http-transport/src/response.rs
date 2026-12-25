@@ -29,15 +29,17 @@ use fsfast_engine::retry::retry_after_hint;
 use fsfast_engine::stats::{OpKind, RequestRecord, Stats};
 use fsfast_engine::tune::host::{HostTuner, Ticket};
 use fsfast_engine::tune::observe::Signal;
+use fsfast_http_proto::header::{AsHeaderName, ETAG, HeaderMap};
+use fsfast_http_proto::{Method, StatusCode, Version};
 use futures::stream::BoxStream;
 use futures::{Future, Stream, StreamExt};
-use reqwest::header::{AsHeaderName, ETAG, HeaderMap};
-use reqwest::{Method, StatusCode, Url};
 use tokio::time::{Instant, Sleep};
+use url::Url;
 
 use crate::error::from_reqwest;
 use crate::idle::Elapsed;
 use crate::range::{self, ContentRange, RangeReply};
+use crate::wire::legacy::Head;
 
 /// A request the host tuner has been told about and not yet heard the end
 /// of. Completing it consumes the guard; dropping it unfinished completes
@@ -164,7 +166,9 @@ impl Drop for TuneGuard {
 
 /// A response whose status was accepted (below 400, or explicitly allowed).
 pub struct Response {
+    /// Read for its body and URL; the rest is in `head`.
     inner: reqwest::Response,
+    head: Head,
     permit: Option<AimdPermit>,
     stats: Arc<Stats>,
     path: Arc<str>,
@@ -183,8 +187,8 @@ pub struct Response {
 impl fmt::Debug for Response {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Response")
-            .field("status", &self.inner.status())
-            .field("version", &self.inner.version())
+            .field("status", &self.head.status)
+            .field("version", &self.head.version)
             .field("path", &self.path)
             .finish_non_exhaustive()
     }
@@ -224,22 +228,23 @@ pub struct RangeFill {
 impl Response {
     pub(crate) fn new(
         inner: reqwest::Response,
+        head: Head,
         permit: AimdPermit,
         stats: Arc<Stats>,
         path: Arc<str>,
         method: Method,
         read_timeout: Option<Duration>,
-        tuning: Option<TuneGuard>,
     ) -> Self {
         Response {
             inner,
+            head,
             permit: Some(permit),
             stats,
             path,
             method,
             read_timeout,
             timing: None,
-            tuning,
+            tuning: None,
         }
     }
 
@@ -264,12 +269,12 @@ impl Response {
 
     /// The status code.
     pub fn status(&self) -> StatusCode {
-        self.inner.status()
+        self.head.status
     }
 
     /// The response headers.
     pub fn headers(&self) -> &HeaderMap {
-        self.inner.headers()
+        &self.head.headers
     }
 
     /// The final URL, after redirects.
@@ -278,8 +283,8 @@ impl Response {
     }
 
     /// The HTTP version spoken.
-    pub fn version(&self) -> reqwest::Version {
-        self.inner.version()
+    pub fn version(&self) -> Version {
+        self.head.version
     }
 
     /// The fsfast path errors from this response report.
@@ -289,17 +294,17 @@ impl Response {
 
     /// A header value as text (`None` if absent or not visible ASCII).
     pub fn header_str(&self, name: impl AsHeaderName) -> Option<&str> {
-        self.inner.headers().get(name).and_then(|v| v.to_str().ok())
+        self.head.headers.get(name).and_then(|v| v.to_str().ok())
     }
 
     /// `Content-Length` from the header (also meaningful for HEAD responses).
     pub fn content_length(&self) -> Option<u64> {
-        range::content_length(self.inner.headers())
+        range::content_length(&self.head.headers)
     }
 
     /// The parsed `Content-Range` header.
     pub fn content_range(&self) -> Option<ContentRange> {
-        range::content_range(self.inner.headers())
+        range::content_range(&self.head.headers)
     }
 
     /// The `ETag` header.
@@ -310,7 +315,7 @@ impl Response {
     /// Bytes the body will carry. fsfast never decompresses, so
     /// `Content-Length` is exact even with a content coding.
     fn body_len_hint(&self) -> Option<u64> {
-        if self.method == Method::HEAD || matches!(self.inner.status().as_u16(), 204 | 304) {
+        if self.method == Method::HEAD || matches!(self.head.status.as_u16(), 204 | 304) {
             return None;
         }
         self.content_length()

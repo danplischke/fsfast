@@ -64,6 +64,7 @@ direct fsfast-ftp normal zeroize@1.9.2 registry+https://github.com/rust-lang/cra
 direct fsfast-fuzz-targets normal arbitrary@1.5.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-fuzz-targets normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-fuzz-targets normal flate2@1.1.11 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-fuzz-targets normal http@1.5.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-fuzz-targets normal serde_json@1.0.157 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-gcs dev axum@0.8.9 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-gcs dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
@@ -95,6 +96,8 @@ direct fsfast-http normal futures@0.3.34 registry+https://github.com/rust-lang/c
 direct fsfast-http normal regex@1.13.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-proto dev http@1.5.0 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-proto normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport dev axum@0.8.9 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport dev rustls@0.23.46 registry+https://github.com/rust-lang/crates.io-index
@@ -109,6 +112,7 @@ direct fsfast-http-transport normal rustls@0.23.46 registry+https://github.com/r
 direct fsfast-http-transport normal tokio-util@0.7.20 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-transport normal url@2.5.9 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-local dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-local dev tempfile@3.27.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-local dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
