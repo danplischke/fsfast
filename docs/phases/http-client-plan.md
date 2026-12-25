@@ -841,6 +841,15 @@ Rules: each step is one pull request or a short series, passes `scripts/gate.sh`
 - **Measured** (loopback comparison, not section 9): prior knowledge against an axum (h2) server in another process, release build, 4-core Linux VM shared with other work, four alternating runs each. 10,000 sequential 2-octet GETs: ours 3,700 to 4,100 req/s, reqwest 2,400 to 3,000. 32 concurrent: ours 26,000 to 37,000, reqwest 30,000 to 34,000 (no difference shown). One 256 MiB response, mean of four: ours 1,400 to 1,800 MiB/s, reqwest 120 to 155; why reqwest is that slow here was not looked into, so no claim rests on it.
 - **Not run:** L7 and the RustFS suite (no services here), the GCS and Azure emulators, macOS and Windows, section 9's cells. I3 has no driver test of its own. A port taken by one test of `tests_h1` can be given to another's server, which fails `close_and_http_1_0_end_reuse` and the class test once in a while (seen once).
 
+**Step 3.4e, done 2026-12-25.** `HTTP_1_1_REQUIRED` fallback, the PING probe and the options `http2_connections` (default 1) and `http2_ping` (default off), read with `http2` in `apply_fsfast_options`, so every HTTP backend takes them. Tests J2 (cap above 1), J5, J6 and the fallback half of E13 in `wire/native/tests_h2.rs`.
+
+- **Fallback.** Resent over HTTP/1.1 at once, any method, not counted as a retry: a request reset with the code before a response head, above the last stream of the `GOAWAY`, or of which the socket took nothing. One the `GOAWAY` names as possibly processed, or reset after its head, fails as row 8 or 7 of 7.9 (the engine retries what is retry-safe, over HTTP/1.1). A one-shot body crosses only if no octet was taken from it, which for a ready stream means it usually fails. The driver marks the origin also when no request fails.
+- **The mark** is a set in the pool, apart from the origins it forgets, of at most 4,096 keys. When one more key asks, every key of that client is HTTP/1.1 from then on: nothing is forgotten and memory is bounded.
+- **More connections.** One more only when all streams of the others are in use and each of them has had its server's `SETTINGS`; it assumes their smallest limit until its own, or the refused requests would use up their two resends. A further connection that cannot be opened fails no request; none is tried for 1 s. While one is being opened, the requests behind it wait for it, also if a stream frees meanwhile. The cap does not spread load while streams are free.
+- **The default client** (reqwest) accepts both options and logs a warning if either is set: the plan says nothing about it.
+- **`fsfast-http-proto`:** `Connection` gained `http1_required`, `settled` and `assume_max_streams`.
+- **Not run:** service-backed suites, L5, macOS, Windows, a real server that sends the code. Nothing was measured; the probe is one comparison per stream opened and is off.
+
 Order inside 3.4: a, b, c can be written in parallel (they share only `validate`); d needs all three.
 
 ## 9. Performance

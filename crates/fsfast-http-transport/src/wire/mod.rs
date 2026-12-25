@@ -160,6 +160,13 @@ impl Stack {
                 )));
             }
         }
+        // Options only our own client can act on: reqwest has no such
+        // thing, and a `storage_options` dict that names one stays usable.
+        if cfg.http2_connections > 1 || cfg.http2_ping {
+            tracing::warn!(
+                "http2_connections and http2_ping have no effect without {ENV_HTTP_CLIENT}=native"
+            );
+        }
         legacy::Client::new(cfg).map(Stack::Legacy)
     }
 

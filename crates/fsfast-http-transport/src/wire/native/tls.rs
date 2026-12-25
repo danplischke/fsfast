@@ -117,8 +117,13 @@ impl Tls {
         host: &Host<&str>,
         stream: Box<dyn Stream>,
         tunnel: bool,
+        http1_only: bool,
     ) -> io::Result<(Box<dyn Stream>, bool)> {
-        let config = if tunnel { &self.bare } else { &self.offered };
+        let config = match (tunnel, http1_only) {
+            (true, _) => &self.bare,
+            (false, true) => &self.http1,
+            (false, false) => &self.offered,
+        };
         let tls = connect(config, host, stream).await?;
         let selected_h2 = tls.get_ref().1.alpn_protocol() == Some(H2);
         Ok((Box::new(tls), selected_h2))

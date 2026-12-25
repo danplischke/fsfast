@@ -310,16 +310,18 @@ impl Connector {
     /// for an `https` URL a tunnel with TLS to the origin inside, else a
     /// connection to the proxy itself. The protocol is that of the origin in
     /// the tunnel, or of the proxy; a tunnel is asked for over HTTP/1.1. The
-    /// connect timeout bounds all of it.
+    /// connect timeout bounds all of it. `http1_only` as for
+    /// [`Connector::connect`].
     pub(crate) async fn connect_via(
         &self,
         url: &Url,
         proxy: &Proxy,
         user_agent: Option<&HeaderValue>,
+        http1_only: bool,
         path: &str,
     ) -> Result<Connected> {
-        self.bounded(self.establish_via(url, proxy, user_agent, path), path)
-            .await
+        let attempt = self.establish_via(url, proxy, user_agent, http1_only, path);
+        self.bounded(attempt, path).await
     }
 
     async fn bounded(
@@ -396,6 +398,7 @@ impl Connector {
         url: &Url,
         proxy: &Proxy,
         user_agent: Option<&HeaderValue>,
+        http1_only: bool,
         path: &str,
     ) -> Result<Connected> {
         let https = is_https(url).ok_or_else(|| invalid_request(path))?;
@@ -409,7 +412,7 @@ impl Connector {
             let host = address.host().ok_or_else(|| invalid_request(path))?;
             (stream, selected_h2) = self
                 .tls
-                .handshake_proxy(&host, stream, https)
+                .handshake_proxy(&host, stream, https, http1_only)
                 .await
                 .map_err(|e| handshake_failed(path, e))?;
         }
@@ -425,11 +428,11 @@ impl Connector {
                 .map_err(|e| handshake_failed(path, e))?;
             (stream, selected_h2) = self
                 .tls
-                .handshake(&host, tunnel, false)
+                .handshake(&host, tunnel, http1_only)
                 .await
                 .map_err(|e| handshake_failed(path, e))?;
         }
-        let protocol = self.protocol(false, selected_h2);
+        let protocol = self.protocol(http1_only, selected_h2);
         Ok(Connected { stream, protocol })
     }
 }

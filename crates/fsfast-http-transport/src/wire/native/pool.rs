@@ -11,10 +11,10 @@
 //! connects while the protocol is not known, and who gets the next free
 //! stream.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::Poll;
 use std::time::Duration;
@@ -32,9 +32,61 @@ use super::h2::H2Conn;
 /// dropped with what is known about them.
 const MAX_ORIGINS: usize = 1024;
 
+/// The pool keys that are remembered one by one as requiring HTTP/1.1. When
+/// one more asks, every key of the client is HTTP/1.1 from then on: nothing
+/// that was learnt is lost and the memory stays bounded.
+const MAX_HTTP1_KEYS: usize = 4096;
+
+/// The pool keys whose server asked for HTTP/1.1 (`HTTP_1_1_REQUIRED`), kept
+/// apart from [`Origin`]s, which are forgotten.
+#[derive(Debug, Default)]
+pub(crate) struct Http1Marks {
+    /// Nothing is ever marked: with prior knowledge there is no fallback.
+    never: bool,
+    /// Whether any key is marked, so that the usual request takes no lock.
+    any: AtomicBool,
+    /// The keys, or `None` for all of them.
+    keys: Mutex<Option<HashSet<Arc<str>>>>,
+}
+
+impl Http1Marks {
+    fn new(never: bool) -> Self {
+        Http1Marks {
+            never,
+            any: AtomicBool::new(false),
+            keys: Mutex::new(Some(HashSet::new())),
+        }
+    }
+
+    fn insert(&self, key: &Arc<str>) {
+        if self.never {
+            return;
+        }
+        let mut keys = self.keys.lock();
+        if let Some(set) = keys.as_mut()
+            && !set.contains(key)
+        {
+            if set.len() < MAX_HTTP1_KEYS {
+                tracing::debug!(%key, "the server requires HTTP/1.1");
+                set.insert(key.clone());
+            } else {
+                tracing::warn!("too many servers require HTTP/1.1: it is used for all of them now");
+                *keys = None;
+            }
+        }
+        self.any.store(true, Ordering::SeqCst);
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.any.load(Ordering::SeqCst) && self.keys.lock().as_ref().is_none_or(|k| k.contains(key))
+    }
+}
+
 /// What requests to one pool key share where HTTP/2 may be spoken.
-#[derive(Default)]
 pub(crate) struct Origin {
+    /// The pool key.
+    key: Arc<str>,
+    marks: Arc<Http1Marks>,
     /// Held by one request at a time while it looks for a stream, connects or
     /// waits: the lock is fair, so the longest waiter gets what frees.
     pub(super) turn: tokio::sync::Mutex<()>,
@@ -60,12 +112,47 @@ impl Drop for Queued<'_> {
 #[derive(Default)]
 pub(crate) struct Known {
     pub(super) h2: Vec<Arc<H2Conn>>,
+    /// An attempt to open one connection more failed: none before this.
+    pub(super) no_growth_until: Option<Instant>,
     /// The last handshake chose HTTP/1.1: a hint for how many connections to
     /// open, never for which protocol to speak (RFC 9113, 3.3).
     pub(super) http1: bool,
 }
 
 impl Origin {
+    fn new(key: Arc<str>, marks: Arc<Http1Marks>) -> Self {
+        Origin {
+            key,
+            marks,
+            turn: tokio::sync::Mutex::default(),
+            changed: Notify::default(),
+            queued: AtomicUsize::new(0),
+            failures: AtomicU64::new(0),
+            known: Mutex::default(),
+        }
+    }
+
+    /// Whether requests to this key speak HTTP/1.1 only.
+    pub(super) fn http1_required(&self) -> bool {
+        self.marks.contains(&self.key)
+    }
+
+    /// The server requires HTTP/1.1: mark the key, retire its HTTP/2
+    /// connections (their open streams go on).
+    pub(super) fn require_http1(&self) {
+        // Marked before the lock: a connection that is being added sees the
+        // mark under it, or is here to be taken out.
+        self.marks.insert(&self.key);
+        if !self.http1_required() {
+            return;
+        }
+        let conns = std::mem::take(&mut self.known.lock().h2);
+        // Retiring wakes who waits for a stream.
+        for conn in conns {
+            conn.retire();
+        }
+    }
+
     /// Whether no request is ahead of a newcomer.
     pub(super) fn unqueued(&self) -> bool {
         self.queued.load(Ordering::SeqCst) == 0
@@ -88,6 +175,7 @@ impl Origin {
 pub(crate) struct Pool {
     state: Arc<Mutex<State>>,
     origins: Mutex<HashMap<Arc<str>, Arc<Origin>>>,
+    marks: Arc<Http1Marks>,
     per_host: usize,
     idle_timeout: Option<Duration>,
 }
@@ -125,10 +213,12 @@ impl Drop for Pool {
 }
 
 impl Pool {
-    pub(crate) fn new(per_host: usize, idle_timeout: Option<Duration>) -> Self {
+    /// `fallback`: whether a server that requires HTTP/1.1 gets it.
+    pub(crate) fn new(per_host: usize, idle_timeout: Option<Duration>, fallback: bool) -> Self {
         Pool {
             state: Arc::default(),
             origins: Mutex::default(),
+            marks: Arc::new(Http1Marks::new(!fallback)),
             per_host,
             idle_timeout,
         }
@@ -143,7 +233,16 @@ impl Pool {
         if origins.len() >= MAX_ORIGINS {
             origins.retain(|_, o| Arc::strong_count(o) > 1 || !o.known.lock().h2.is_empty());
         }
-        origins.entry(key.clone()).or_default().clone()
+        origins
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(Origin::new(key.clone(), self.marks.clone())))
+            .clone()
+    }
+
+    /// Whether requests to `key` speak HTTP/1.1 only, for the life of the
+    /// pool.
+    pub(crate) fn http1_required(&self, key: &str) -> bool {
+        self.marks.contains(key)
     }
 
     /// The most recently used connection to `key` that is still usable.

@@ -53,13 +53,21 @@ const SLICES: usize = 64;
 /// Turns of the driver's loop before it lets other tasks run.
 const TURNS: usize = 32;
 
+/// A connection without a stream for longer than this gets a `PING` with its
+/// next request, where the probe is on (plan 7.12).
+const PING_AFTER_IDLE: Duration = Duration::from_secs(10);
+
 /// How the HTTP/2 connections of one client are made.
 #[derive(Debug, Clone)]
 pub(crate) struct Options {
     /// Windows and timeouts (plan 7.7).
     pub(crate) config: Config,
-    /// Connections per pool key. The option that raises it is step 3.4e's.
+    /// Connections per pool key (`HttpConfig::http2_connections`): one more
+    /// is opened only when every one of them has all its streams in use.
     pub(crate) connections: usize,
+    /// Probe a connection that was idle (`HttpConfig::http2_ping`); the
+    /// answer is due within `config.ping_timeout`.
+    pub(crate) ping: bool,
     /// Read buffers that queued slices may keep alive (plan 7.7, rule 2).
     pub(crate) buffers: usize,
 }
@@ -69,6 +77,7 @@ impl Default for Options {
         Options {
             config: Config::default(),
             connections: 1,
+            ping: false,
             buffers: 512,
         }
     }
@@ -79,6 +88,7 @@ pub(crate) struct H2Conn {
     state: Mutex<State>,
     driver: AtomicWaker,
     origin: Weak<Origin>,
+    ping: bool,
 }
 
 struct State {
@@ -196,6 +206,8 @@ pub(super) enum Ended {
         failed: StreamFailed,
         /// The socket took nothing of the request.
         unstarted: bool,
+        /// The head of a final response had arrived.
+        answered: bool,
     },
     /// The caller's content failed.
     Content(io::Error),
@@ -226,6 +238,12 @@ impl Content {
             first: None,
             held: None,
         }
+    }
+
+    /// The source itself, for a request that goes out over HTTP/1.1
+    /// instead: `None` once an octet has been taken out of it.
+    pub(super) fn into_source(self) -> Option<Source> {
+        (self.pulled == 0).then_some(self.source)
     }
 
     /// Whether an octet has been taken out of the source.
@@ -327,11 +345,16 @@ impl H2Conn {
         options: &Options,
         idle: Option<Duration>,
         origin: Weak<Origin>,
+        assumed_streams: Option<u32>,
     ) -> (Arc<H2Conn>, impl Future<Output = ()> + Send + use<>) {
         let now = Instant::now();
+        let mut h2 = Connection::new(options.config.clone(), now.into_std());
+        if let Some(most) = assumed_streams {
+            h2.assume_max_streams(most);
+        }
         let conn = Arc::new(H2Conn {
             state: Mutex::new(State {
-                h2: Connection::new(options.config.clone(), now.into_std()),
+                h2,
                 slots: HashMap::new(),
                 sending: VecDeque::new(),
                 opened: Vec::new(),
@@ -345,6 +368,7 @@ impl H2Conn {
             }),
             driver: AtomicWaker::new(),
             origin,
+            ping: options.ping,
         });
         let driver = Driver {
             guard: Guard(conn.clone()),
@@ -360,6 +384,7 @@ impl H2Conn {
             write_error: None,
             idle,
             buffers: options.buffers,
+            told_http1: false,
         };
         (conn, driver.run())
     }
@@ -373,6 +398,12 @@ impl H2Conn {
 
     pub(super) fn active_streams(&self) -> u32 {
         self.state.lock().h2.active_streams()
+    }
+
+    /// The streams the server allows, once it has said.
+    pub(super) fn stream_limit(&self) -> Option<u32> {
+        let state = self.state.lock();
+        state.h2.settled().then(|| state.h2.max_streams())
     }
 
     /// Take no new stream and close once the open ones have ended.
@@ -393,6 +424,16 @@ impl H2Conn {
             if state.ended || state.retired {
                 return Err(Unopened::Gone);
             }
+            let now = Instant::now();
+            // Only the first request after a pause asks: it finds no stream
+            // open, and its own restarts the clock.
+            if self.ping
+                && state.h2.active_streams() == 0
+                && state.h2.can_open()
+                && now.saturating_duration_since(state.used) > PING_AFTER_IDLE
+            {
+                state.h2.ping(now.into_std());
+            }
             let id = match state.h2.open(request) {
                 Ok(id) => id,
                 Err(SendError::TooManyStreams) => return Err(Unopened::Full),
@@ -410,7 +451,7 @@ impl H2Conn {
                 },
             );
             state.opened.push(id.get());
-            state.used = Instant::now();
+            state.used = now;
             id
         };
         self.driver.wake();
@@ -442,12 +483,14 @@ impl StreamHandle {
                     slot.register(cx);
                     if let Some(failure) = slot.failed {
                         let unstarted = !slot.started;
+                        let answered = slot.head.is_some();
                         return Poll::Ready(Err(Ended::Stream {
                             failed: StreamFailed {
                                 failure,
                                 io: state.io_error.clone(),
                             },
                             unstarted,
+                            answered,
                         }));
                     }
                     let uploading = !slot.sent_end && !slot.stop && !slot.abandoned;
@@ -683,6 +726,8 @@ struct Driver {
     write_error: Option<io::Error>,
     idle: Option<Duration>,
     buffers: usize,
+    /// The origin has been told that the server requires HTTP/1.1.
+    told_http1: bool,
 }
 
 /// Why the task ends.
@@ -864,13 +909,24 @@ impl Driver {
     }
 
     fn receive(&mut self) {
+        let http1;
         {
             let mut state = self.guard.0.state.lock();
             state.heard = true;
             // An error is kept by the state machine and seen by the caller.
             self.full = matches!(state.h2.receive(&mut self.rbuf), Ok(true));
+            http1 = state.h2.http1_required();
             state.dispatch();
             state.unpin_beyond(self.buffers);
+        }
+        // Also when no request is there to see it (a `GOAWAY` on a connection
+        // whose streams all go on). Outside the lock: it retires every
+        // connection of the origin, this one among them.
+        if http1 && !self.told_http1 {
+            self.told_http1 = true;
+            if let Some(origin) = self.guard.0.origin.upgrade() {
+                origin.require_http1();
+            }
         }
         self.guard.0.changed();
     }

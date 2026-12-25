@@ -23,6 +23,7 @@ use tokio::time::Instant;
 
 use super::connect::{Dial, Stream};
 use super::h2::Options;
+use super::pool::Pool;
 use super::tests::{server_config, trusting};
 use super::tests_h1::{build, config, request, since};
 use super::tests_sim::{Shape, World, dropped_everywhere, over, world};
@@ -349,11 +350,19 @@ async fn limited<S>(io: S, limit: usize, most: Arc<AtomicUsize>)
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
+    holding(io, limit, most, Duration::from_millis(5)).await;
+}
+
+/// [`limited`], where nothing more has arrived for `hold`.
+async fn holding<S>(io: S, limit: usize, most: Arc<AtomicUsize>, hold: Duration)
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
     let settings = [(MAX_CONCURRENT_STREAMS, u32::try_from(limit).unwrap())];
     let mut peer = Peer::accept(io, &settings).await;
     let mut open: Vec<Got> = Vec::new();
     loop {
-        match tokio::time::timeout(Duration::from_millis(5), peer.request()).await {
+        match tokio::time::timeout(hold, peer.request()).await {
             Ok(Some(r)) => {
                 if open.len() == limit {
                     peer.send(&rst(r.stream, REFUSED_STREAM)).await;
@@ -2223,4 +2232,699 @@ async fn large_bodies_go_both_ways_against_axum() {
         }
     });
     all.buffer_unordered(4).collect::<()>().await;
+}
+
+// --- J2: more than one connection -------------------------------------------
+
+// plan: J2
+// spec: RFC9113:5.1.2:1
+// RFC 9113, 5.1.2: with `http2_connections=4` and a limit of 10 streams, a
+// hundred requests use four connections, none with more than 10 streams. A
+// connection opened after the first assumes the limit the others were told,
+// so its server refuses nothing and no request runs out of resends.
+#[tokio::test(start_paused = true)]
+async fn four_connections_serve_a_hundred_requests_within_each_limit() {
+    let most = Arc::new(AtomicUsize::new(0));
+    let m = most.clone();
+    let w = world(1 << 16, move |_, _, s| limited(s, 10, m.clone()));
+    let c = over(
+        HttpConfig {
+            http2_connections: 4,
+            ..h2c()
+        },
+        &w,
+    );
+    hundred(&c, "http://127.0.0.1:1").await;
+    assert_eq!(most.load(Ordering::SeqCst), 10);
+    assert_eq!(w.dialed.load(Ordering::SeqCst), 4);
+    assert_eq!(c.stats().snapshot().retries, 0);
+    // The four are kept, and a burst on them opens no more.
+    hundred(&c, "http://127.0.0.1:1").await;
+    assert_eq!(w.dialed.load(Ordering::SeqCst), 4);
+}
+
+// plan: J2
+// spec: none
+// Decision O4: the option is a cap. A connection more is opened only when
+// every stream of the others is in use.
+#[tokio::test(start_paused = true)]
+async fn connections_under_the_cap_are_opened_only_when_streams_run_out() {
+    for (limit, requests, dialed) in [(100, 100, 1), (30, 45, 2)] {
+        let w = world(1 << 16, move |_, _, s| limited(s, limit, Arc::default()));
+        let c = over(
+            HttpConfig {
+                http2_connections: 4,
+                ..h2c()
+            },
+            &w,
+        );
+        // One request first, so that the server's limit is known.
+        get(&c, URL).await.unwrap();
+        let all: Vec<_> = (0..requests).map(|_| spawn_get(&c, URL)).collect();
+        for one in all {
+            one.await.unwrap().unwrap();
+        }
+        assert_eq!(w.dialed.load(Ordering::SeqCst), dialed, "limit {limit}");
+    }
+}
+
+// plan: J2
+// spec: none
+// A cold burst on a server whose SETTINGS are slow: no connection more is
+// opened before a connection has said how many streams it takes, and a new
+// one is not sent more than the others were told (it would refuse them until
+// no resend is left).
+#[tokio::test(start_paused = true)]
+async fn slow_settings_open_no_connection_without_need() {
+    for (limit, requests, dialed) in [(1000, 150, 1), (10, 100, 4)] {
+        let w = world(1 << 16, move |_, _, s| async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            holding(s, limit, Arc::default(), Duration::from_secs(1)).await;
+        });
+        let c = over(
+            HttpConfig {
+                http2_connections: 4,
+                initial_connections_per_host: 150,
+                max_connections_per_host: 150,
+                ..h2c()
+            },
+            &w,
+        );
+        let all: Vec<_> = (0..requests).map(|_| spawn_get(&c, URL)).collect();
+        for one in all {
+            one.await.unwrap().unwrap();
+        }
+        assert_eq!(w.dialed.load(Ordering::SeqCst), dialed, "limit {limit}");
+    }
+}
+
+/// The first connection serves three streams at a time; no other is to be
+/// had.
+struct OneOnly(AtomicUsize);
+
+impl Dial for OneOnly {
+    fn dial(&self, _: SocketAddr) -> BoxFuture<'static, io::Result<Box<dyn Stream>>> {
+        let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            if !first {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            let (stream, theirs) = tokio::io::duplex(1 << 16);
+            tokio::spawn(limited(theirs, 3, Arc::default()));
+            Ok(Box::new(stream) as Box<dyn Stream>)
+        })
+    }
+}
+
+// spec: none
+// A further connection is an extra: if it cannot be opened, the requests wait
+// for streams of the one there is, and none of them fails.
+#[tokio::test(start_paused = true)]
+async fn a_connection_more_that_cannot_be_opened_fails_no_request() {
+    let dial = Arc::new(OneOnly(AtomicUsize::new(0)));
+    let c = build(
+        HttpConfig {
+            http2_connections: 4,
+            max_retries: 0,
+            ..h2c()
+        },
+        "native",
+        Some(dial.clone()),
+    );
+    get(&c, URL).await.unwrap();
+    let all: Vec<_> = (0..20).map(|_| spawn_get(&c, URL)).collect();
+    for one in all {
+        one.await.unwrap().unwrap();
+    }
+    let tried = dial.0.load(Ordering::SeqCst);
+    assert!(
+        (2..=4).contains(&tried),
+        "not one attempt a request: {tried}"
+    );
+}
+
+// --- J5, E13: HTTP_1_1_REQUIRED ----------------------------------------------
+
+const HTTP_1_1_REQUIRED: u32 = 0xd;
+
+/// How the HTTP/2 side of a server asks for HTTP/1.1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ask {
+    /// `RST_STREAM` on the request.
+    Reset,
+    /// `GOAWAY` naming no stream as processed.
+    GoAway,
+    /// `GOAWAY` naming the request's stream, then the end.
+    GoAwayNaming,
+    /// `GOAWAY` naming the request's stream, which is then answered.
+    GoAwayAndAnswer,
+    /// A response head, then `RST_STREAM`.
+    HeadThenReset,
+}
+
+/// What a server that wants HTTP/1.1 saw.
+#[derive(Default)]
+struct Saw {
+    /// ALPN offered and kind of handshake, per connection.
+    hellos: Vec<(Vec<String>, rustls::HandshakeKind)>,
+    h2: usize,
+    /// Heads with bodies of the HTTP/1.1 requests.
+    h1: Vec<String>,
+}
+
+/// A TLS server that selects h2 where it is offered and asks for HTTP/1.1
+/// there. Port 3128 is a proxy that opens a tunnel to it. `alpn` is what the
+/// server can select from.
+fn demanding(ask: Ask, alpn: &'static [&'static [u8]]) -> (Arc<World>, Arc<Mutex<Saw>>) {
+    let saw = Arc::new(Mutex::new(Saw::default()));
+    let log = saw.clone();
+    // One configuration, so that sessions can be resumed.
+    let config = server_config(alpn);
+    let w = world(1 << 16, move |_, addr: SocketAddr, mut s| {
+        let (log, config) = (log.clone(), config.clone());
+        async move {
+            if addr.port() == 3128 {
+                let Some(connect) = request(&mut s).await else {
+                    return;
+                };
+                assert!(connect.starts_with("CONNECT "), "{connect}");
+                s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            let start = tokio_rustls::LazyConfigAcceptor::new(Default::default(), s);
+            let Ok(start) = start.await else { return };
+            let offered: Vec<String> = start
+                .client_hello()
+                .alpn()
+                .into_iter()
+                .flatten()
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect();
+            let Ok(mut tls) = start.into_stream(config).await else {
+                return;
+            };
+            let kind = tls.get_ref().1.handshake_kind().unwrap();
+            log.lock().hellos.push((offered, kind));
+            if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
+                while let Some(head) = request(&mut tls).await {
+                    log.lock().h1.push(head);
+                    let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nh1";
+                    if tls.write_all(reply).await.is_err() {
+                        return;
+                    }
+                }
+                return;
+            }
+            // A window of 4 octets, so that an upload can be caught midway.
+            let mut peer = Peer::accept(tls, &[(INITIAL_WINDOW_SIZE, 4)]).await;
+            while let Some(r) = peer.request().await {
+                log.lock().h2 += 1;
+                match ask {
+                    Ask::Reset => peer.send(&rst(r.stream, HTTP_1_1_REQUIRED)).await,
+                    Ask::GoAway => {
+                        peer.send(&goaway(r.stream - 1, HTTP_1_1_REQUIRED)).await;
+                    }
+                    Ask::GoAwayNaming => {
+                        peer.send(&goaway(r.stream, HTTP_1_1_REQUIRED)).await;
+                        peer.close().await;
+                        peer.drain().await;
+                        return;
+                    }
+                    Ask::GoAwayAndAnswer => {
+                        peer.send(&goaway(r.stream, HTTP_1_1_REQUIRED)).await;
+                        peer.ok(r.stream, b"h2").await;
+                    }
+                    Ask::HeadThenReset => {
+                        peer.send(&head(r.stream, 200, &[], false)).await;
+                        peer.send(&rst(r.stream, HTTP_1_1_REQUIRED)).await;
+                    }
+                }
+            }
+        }
+    });
+    (w, saw)
+}
+
+const BOTH_PROTOCOLS: &[&[u8]] = &[b"h2", b"http/1.1"];
+
+fn to_demanding(dir: &tempfile::TempDir, w: &Arc<World>, tunnel: bool) -> HttpClient {
+    let proxy = if tunnel {
+        ProxyConfig::Url {
+            url: "http://127.0.0.1:3128".to_owned(),
+            auth: None,
+        }
+    } else {
+        ProxyConfig::Disabled
+    };
+    let cfg = HttpConfig {
+        proxy,
+        ..trusted(dir)
+    };
+    over(cfg, w)
+}
+
+async fn over_http1(c: &HttpClient, request: Request) -> Result<(), Error> {
+    let r = c.send(request).await?;
+    assert_eq!(r.version(), Version::HTTP_11);
+    assert_eq!(r.bytes().await?, "h1");
+    Ok(())
+}
+
+// plan: J5
+// plan: E13
+// spec: RFC9113:7:16
+// spec: RFC9113:9.2.1:8
+// RFC 9113, 7: "The endpoint requires that HTTP/1.1 be used instead of
+// HTTP/2". On RST_STREAM and on GOAWAY, directly and through a tunnel: the
+// request is sent again, whatever its method, on a connection that offers
+// only "http/1.1" and resumes the TLS session; later requests to the origin
+// stay there, and another origin is still offered HTTP/2.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_requires_http1_gets_it_on_a_new_connection() {
+    for ask in [Ask::Reset, Ask::GoAway] {
+        for tunnel in [false, true] {
+            let (w, saw) = demanding(ask, BOTH_PROTOCOLS);
+            let dir = tempfile::tempdir().unwrap();
+            let c = to_demanding(&dir, &w, tunnel);
+            let url = "https://localhost/x";
+            let post = Request::post(url).unwrap().body(Bytes::from_static(b"abc"));
+            over_http1(&c, post).await.unwrap();
+            for _ in 0..3 {
+                settle().await;
+                over_http1(&c, Request::get(url).unwrap()).await.unwrap();
+            }
+            assert_eq!(c.stats().snapshot().retries, 0, "{ask:?} {tunnel}");
+            {
+                let saw = saw.lock();
+                assert_eq!(saw.h2, 1, "{ask:?} {tunnel}");
+                assert_eq!(saw.h1.len(), 4, "{ask:?} {tunnel}");
+                assert!(saw.h1[0].starts_with("POST /x "), "{}", saw.h1[0]);
+                assert!(saw.h1[0].ends_with("abc"), "{}", saw.h1[0]);
+                let offered: Vec<_> = saw.hellos.iter().map(|(o, _)| o.clone()).collect();
+                assert_eq!(offered, [vec!["h2", "http/1.1"], vec!["http/1.1"]]);
+                assert_eq!(saw.hellos[1].1, rustls::HandshakeKind::Resumed);
+            }
+            let other = Request::get("https://localhost:444/y").unwrap();
+            over_http1(&c, other).await.unwrap();
+            let saw = saw.lock();
+            assert_eq!(saw.hellos[2].0, ["h2", "http/1.1"]);
+        }
+    }
+}
+
+// plan: J5
+// spec: none
+// A GOAWAY that names the stream as one it may act on: the request is not
+// sent again by the client, as it may have been processed. One that is safe
+// to retry is retried above, over HTTP/1.1; so is every later request. A
+// stream the server still answers is answered, and the next one is HTTP/1.1.
+#[tokio::test(start_paused = true)]
+async fn a_request_the_server_may_have_acted_on_is_not_sent_again() {
+    let url = "https://localhost/x";
+    for ask in [Ask::GoAwayNaming, Ask::HeadThenReset] {
+        let (w, saw) = demanding(ask, BOTH_PROTOCOLS);
+        let dir = tempfile::tempdir().unwrap();
+        let c = to_demanding(&dir, &w, false);
+        let post = Request::post(url)
+            .unwrap()
+            .body(Bytes::from_static(b"abcdefgh"));
+        let e = c.send(post).await.map(drop).unwrap_err();
+        assert_connection_error(&e);
+        assert!(chain(&e).contains("HTTP_1_1_REQUIRED"), "{}", chain(&e));
+        assert_eq!(saw.lock().h1.len(), 0, "{ask:?}");
+        over_http1(&c, Request::get(url).unwrap()).await.unwrap();
+        let saw = saw.lock();
+        assert_eq!((saw.h2, saw.h1.len()), (1, 1), "{ask:?}");
+    }
+    let (w, saw) = demanding(Ask::GoAwayNaming, BOTH_PROTOCOLS);
+    let dir = tempfile::tempdir().unwrap();
+    let c = over(
+        HttpConfig {
+            max_retries: 1,
+            ..to_demanding(&dir, &w, false).config().clone()
+        },
+        &w,
+    );
+    over_http1(&c, Request::get(url).unwrap()).await.unwrap();
+    assert_eq!(c.stats().snapshot().retries, 1);
+    assert_eq!(saw.lock().h2, 1);
+
+    let (w, saw) = demanding(Ask::GoAwayAndAnswer, BOTH_PROTOCOLS);
+    let c = to_demanding(&dir, &w, false);
+    assert_eq!(get(&c, url).await.unwrap(), "h2");
+    over_http1(&c, Request::get(url).unwrap()).await.unwrap();
+    assert_eq!(saw.lock().h2, 1);
+}
+
+// plan: J5
+// spec: none
+// Plan 7.4: a body that can be taken once is never sent twice or in part.
+// Taken for HTTP/2, the request fails; not yet taken, it goes out over
+// HTTP/1.1, whole and once.
+#[tokio::test(start_paused = true)]
+async fn a_one_shot_body_crosses_to_http1_only_if_nothing_was_taken() {
+    let url = "https://localhost/x";
+    for late in [false, true] {
+        for declared in [None, Some(8)] {
+            let (w, saw) = demanding(Ask::Reset, BOTH_PROTOCOLS);
+            let dir = tempfile::tempdir().unwrap();
+            let c = to_demanding(&dir, &w, false);
+            let pieces = futures::stream::iter([b"abcd", b"efgh"])
+                .map(|p| Ok::<_, io::Error>(Bytes::from_static(p)));
+            let body = if late {
+                // The first octet comes long after the server's answer.
+                RequestBody::stream(
+                    futures::stream::once(tokio::time::sleep(Duration::from_secs(1)))
+                        .filter_map(|()| async { None })
+                        .chain(pieces),
+                    declared,
+                )
+            } else {
+                RequestBody::stream(pieces, declared)
+            };
+            let out = over_http1(&c, Request::put(url).unwrap().body(body)).await;
+            settle().await;
+            let saw = saw.lock();
+            if late {
+                out.unwrap();
+                assert_eq!(saw.h1.len(), 1);
+                let sent = &saw.h1[0];
+                match declared {
+                    Some(_) => assert!(sent.ends_with("\r\n\r\nabcdefgh"), "{sent}"),
+                    None => assert!(
+                        sent.ends_with("\r\n\r\n4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n"),
+                        "{sent}"
+                    ),
+                }
+            } else {
+                assert_connection_error(&out.unwrap_err());
+                assert_eq!(saw.h1.len(), 0);
+            }
+        }
+    }
+}
+
+// plan: J5
+// spec: none
+// Requests that wait for a stream when the origin turns HTTP/1.1-only are
+// woken and go there.
+#[tokio::test(start_paused = true)]
+async fn requests_waiting_for_a_stream_move_to_http1() {
+    let saw = Arc::new(Mutex::new((0usize, 0usize)));
+    let log = saw.clone();
+    let w = world(1 << 16, move |_, _, s| {
+        let log = log.clone();
+        async move {
+            let config = server_config(BOTH_PROTOCOLS);
+            let mut tls = tokio_rustls::TlsAcceptor::from(config)
+                .accept(s)
+                .await
+                .unwrap();
+            if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
+                while request(&mut tls).await.is_some() {
+                    log.lock().1 += 1;
+                    let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nh1";
+                    tls.write_all(reply).await.unwrap();
+                }
+                return;
+            }
+            let mut peer = Peer::accept(tls, &[(MAX_CONCURRENT_STREAMS, 1)]).await;
+            let first = peer.request().await.unwrap();
+            peer.ok(first.stream, b"h2").await;
+            let second = peer.request().await.unwrap();
+            log.lock().0 = 2;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            peer.send(&rst(second.stream, HTTP_1_1_REQUIRED)).await;
+            peer.drain().await;
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let c = over(
+        HttpConfig {
+            initial_connections_per_host: 64,
+            read_timeout: Some(Duration::from_secs(30)),
+            max_retries: 0,
+            ..to_demanding(&dir, &w, false).config().clone()
+        },
+        &w,
+    );
+    let url = "https://localhost/x";
+    assert_eq!(get(&c, url).await.unwrap(), "h2");
+    let start = Instant::now();
+    let all: Vec<_> = (0..20)
+        .map(|_| {
+            let c = c.clone();
+            tokio::spawn(async move { over_http1(&c, Request::get(url).unwrap()).await })
+        })
+        .collect();
+    for one in all {
+        one.await.unwrap().unwrap();
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(*saw.lock(), (2, 20));
+}
+
+// plan: J5
+// spec: none
+// A server that asks for HTTP/1.1 and cannot speak it: one attempt, an
+// error, no loop.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_cannot_speak_http1_is_an_error_not_a_loop() {
+    let (w, saw) = demanding(Ask::Reset, &[b"h2"]);
+    let dir = tempfile::tempdir().unwrap();
+    let c = to_demanding(&dir, &w, false);
+    let post = Request::post("https://localhost/x")
+        .unwrap()
+        .body(Bytes::from_static(b"abc"));
+    let e = c.send(post).await.map(drop).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ConnectionFailed, "{e}");
+    assert_eq!(w.dialed.load(Ordering::SeqCst), 2);
+    assert_eq!(saw.lock().h2, 1);
+}
+
+// plan: J5
+// spec: RFC9113:7:16
+// With prior knowledge there is no HTTP/1.1 to go to: the error names the
+// code, and the next request is HTTP/2 again.
+#[tokio::test(start_paused = true)]
+async fn prior_knowledge_reports_http_1_1_required() {
+    for away in [false, true] {
+        let w = world(1 << 16, move |_, _, s| async move {
+            let mut peer = Peer::accept(s, &[]).await;
+            while let Some(r) = peer.request().await {
+                if away {
+                    peer.send(&goaway(r.stream - 1, HTTP_1_1_REQUIRED)).await;
+                } else {
+                    peer.send(&rst(r.stream, HTTP_1_1_REQUIRED)).await;
+                }
+            }
+        });
+        let c = over(h2c(), &w);
+        for _ in 0..2 {
+            let post = Request::post(URL).unwrap().body(Bytes::from_static(b"abc"));
+            let e = c.send(post).await.map(drop).unwrap_err();
+            assert_connection_error(&e);
+            assert!(chain(&e).contains("HTTP_1_1_REQUIRED"), "{}", chain(&e));
+            settle().await;
+        }
+    }
+}
+
+/// The messages of an error and of its sources.
+fn chain(e: &Error) -> String {
+    let mut out = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(s) = source {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        source = s.source();
+    }
+    out
+}
+
+// plan: J5
+// spec: none
+// The mark outlives what the pool forgets of an origin, and the marks are
+// bounded: beyond the bound every origin is HTTP/1.1, none is forgotten.
+#[test]
+fn the_http1_mark_is_kept_and_bounded() {
+    let key = |i: usize| -> Arc<str> { format!("https://h{i}:443").into() };
+    let pool = Pool::new(1, None, true);
+    pool.origin(&key(0)).require_http1();
+    for i in 1..3000 {
+        pool.origin(&key(i));
+    }
+    assert!(pool.http1_required(&key(0)));
+    assert!(pool.origin(&key(0)).http1_required());
+    assert!(!pool.http1_required(&key(1)));
+    for i in 1..4096 {
+        pool.origin(&key(i)).require_http1();
+    }
+    assert!(!pool.http1_required("https://unseen:443"));
+    pool.origin(&key(4096)).require_http1();
+    assert!(pool.http1_required("https://unseen:443"));
+    assert!(pool.http1_required(&key(0)));
+
+    let pool = Pool::new(1, None, false);
+    pool.origin(&key(0)).require_http1();
+    assert!(!pool.http1_required(&key(0)));
+}
+
+// --- J6: the PING probe ------------------------------------------------------
+
+/// What one connection of a probed server does.
+#[derive(Clone, Copy, PartialEq)]
+enum Probed {
+    /// Acknowledge a PING, answer 30 s later.
+    Answer,
+    /// Swallow it and say nothing more.
+    Silent,
+    /// Swallow it, send a response head and a first part of the body.
+    HeadOnly,
+}
+
+/// The first connection answers its first request and then does `then`; the
+/// frames it gets afterwards are recorded by kind. Later ones echo.
+fn probed(then: Probed) -> (Arc<World>, Arc<Mutex<Vec<u8>>>) {
+    let kinds = Arc::new(Mutex::new(Vec::new()));
+    let log = kinds.clone();
+    let w = world(1 << 16, move |n, _, s| {
+        let log = log.clone();
+        async move {
+            if n > 0 {
+                return echoing(s, Vec::new()).await;
+            }
+            let mut peer = Peer::accept(s, &[]).await;
+            let first = peer.request().await.unwrap();
+            peer.ok(first.stream, b"ok").await;
+            while let Some(f) = peer.frames.recv().await {
+                if matches!(f.kind, SETTINGS | WINDOW_UPDATE) {
+                    continue;
+                }
+                log.lock().push(f.kind);
+                if f.kind == PING && then == Probed::Answer {
+                    peer.send(&frame(PING, ACK, 0, &f.payload)).await;
+                }
+                if f.kind == HEADERS {
+                    let stream = f.stream;
+                    peer.decode(&f);
+                    match then {
+                        Probed::Answer => {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            peer.ok(stream, b"ok").await;
+                        }
+                        Probed::Silent => {}
+                        Probed::HeadOnly => {
+                            peer.send(&head(stream, 200, &[], false)).await;
+                            peer.send(&frame(DATA, 0, stream, b"part")).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    (w, kinds)
+}
+
+fn pinging() -> HttpConfig {
+    HttpConfig {
+        http2_ping: true,
+        ..h2c()
+    }
+}
+
+// plan: J6
+// spec: RFC9113:8.7:7
+// RFC 9113, 8.7: PING tests a connection without sending a request. After
+// more than 10 s idle the next request brings a PING, ahead of its HEADERS;
+// unanswered for 10 s, the connection's streams fail and it is discarded.
+#[tokio::test(start_paused = true)]
+async fn a_dead_idle_connection_is_found_by_the_ping() {
+    let (w, kinds) = probed(Probed::Silent);
+    let c = over(pinging(), &w);
+    get(&c, URL).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let start = Instant::now();
+    let post = || Request::post(URL).unwrap().body(Bytes::from_static(b"abc"));
+    let (a, b) = tokio::join!(c.send(post()), c.send(post()));
+    assert_eq!(start.elapsed(), Duration::from_secs(10));
+    for out in [a, b] {
+        assert_connection_error(&out.map(drop).unwrap_err());
+    }
+    {
+        let kinds = kinds.lock();
+        assert_eq!(kinds[..2], [PING, HEADERS], "{kinds:?}");
+        assert_eq!(kinds.iter().filter(|k| **k == PING).count(), 1);
+    }
+    c.send(post()).await.unwrap();
+    assert_eq!(w.dialed.load(Ordering::SeqCst), 2);
+}
+
+// plan: J6
+// spec: none
+// Plan 7.9, row 7: a body cut off by the PING timeout is a lost connection.
+#[tokio::test(start_paused = true)]
+async fn a_body_cut_off_by_the_ping_timeout_is_a_lost_connection() {
+    let (w, _) = probed(Probed::HeadOnly);
+    let c = over(pinging(), &w);
+    get(&c, URL).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let start = Instant::now();
+    let mut response = send(&c, URL).await;
+    assert_eq!(read(&mut response, 4).await, b"part");
+    let e = response.chunk().await.unwrap_err();
+    assert_eq!(start.elapsed(), Duration::from_secs(10));
+    assert_eq!(e.kind(), ErrorKind::ConnectionFailed);
+    assert_eq!(
+        e.message(),
+        "connection lost while reading the response body"
+    );
+    assert!(chain(&e).contains("no answer to PING"), "{}", chain(&e));
+}
+
+// plan: J6
+// spec: none
+// An answered PING changes nothing: the response that takes 30 s arrives on
+// the same connection.
+#[tokio::test(start_paused = true)]
+async fn an_answered_ping_changes_nothing() {
+    let (w, kinds) = probed(Probed::Answer);
+    let c = over(pinging(), &w);
+    get(&c, URL).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert_eq!(get(&c, URL).await.unwrap(), "ok");
+    assert_eq!(w.dialed.load(Ordering::SeqCst), 1);
+    assert_eq!(kinds.lock()[..], [PING, HEADERS]);
+}
+
+// plan: J6
+// spec: none
+// Decision O5 and plan 7.12: no PING unless it is switched on, none after
+// 10 s or less, none while idle, and none while a stream is open.
+#[tokio::test(start_paused = true)]
+async fn no_ping_is_sent_without_the_option_or_the_pause() {
+    for (cfg, pause) in [(h2c(), 60), (pinging(), 10)] {
+        let (w, kinds) = probed(Probed::Answer);
+        let c = over(cfg, &w);
+        get(&c, URL).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(pause)).await;
+        assert_eq!(kinds.lock().len(), 0, "nothing while idle");
+        get(&c, URL).await.unwrap();
+        assert_eq!(kinds.lock()[..], [HEADERS]);
+    }
+    let (w, kinds) = probed(Probed::Answer);
+    let c = over(pinging(), &w);
+    get(&c, URL).await.unwrap();
+    let slow = spawn_get(&c, URL);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let other = spawn_get(&c, URL);
+    settle().await;
+    assert!(!kinds.lock().contains(&PING));
+    slow.abort();
+    other.abort();
 }

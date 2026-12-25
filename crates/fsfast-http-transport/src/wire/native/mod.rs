@@ -5,7 +5,8 @@
 //! It serves requests directly or through a proxy ([`proxy`]) and follows
 //! redirects ([`redirect`]), deciding the route anew for each. HTTP/2 is
 //! spoken where ALPN selects it, and by prior knowledge, which never falls
-//! back to HTTP/1.1.
+//! back to HTTP/1.1. A server that asks for HTTP/1.1 (`HTTP_1_1_REQUIRED`)
+//! otherwise gets it: the pool key is HTTP/1.1 from then on.
 
 pub(crate) mod connect;
 mod h1;
@@ -44,6 +45,7 @@ use fsfast_http_proto::h1::{
     encode_request_head, has_option,
 };
 use fsfast_http_proto::h2::conn::{ConnectionError, FailureKind, Request as H2Request, SendError};
+use fsfast_http_proto::h2::frame::ErrorCode;
 use fsfast_http_proto::header::{
     AUTHORIZATION, CONNECTION, CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue,
 };
@@ -73,6 +75,10 @@ const USER_AGENT: HeaderName = HeaderName::from_static("user-agent");
 
 /// How often a request the server refused is sent again (plan 7.9, J4).
 const MAX_REFUSALS: u32 = 2;
+
+/// After a connection beyond the first could not be opened, how long requests
+/// wait for a stream on the others before one more is tried.
+const GROWTH_PAUSE: Duration = Duration::from_secs(1);
 
 /// The stack of one client.
 pub(crate) struct Client {
@@ -255,12 +261,9 @@ impl Shared {
         if let Some(conn) = self.pool.checkout(key).await {
             return Ok(Lease::H1 { conn, reused: true });
         }
-        let Some(request) = request else {
-            let connected = self.connect(url, prepared.proxy.as_deref(), path).await?;
-            return Ok(Lease::H1 {
-                conn: Conn::new(connected.stream),
-                reused: false,
-            });
+        let http1_only = self.pool.http1_required(key);
+        let Some(request) = request.filter(|_| !http1_only) else {
+            return self.connect_http1(url, prepared, http1_only, path).await;
         };
         let origin = self.pool.origin(key);
         let failures = origin.failures.load(Ordering::SeqCst);
@@ -280,6 +283,14 @@ impl Shared {
         loop {
             let mut changed = pin!(origin.changed.notified());
             changed.as_mut().enable();
+            // Looked at after `enable`: a mark set from now on wakes us.
+            if origin.http1_required() {
+                drop(turn.take());
+                if let Some(conn) = self.pool.checkout(key).await {
+                    return Ok(Lease::H1 { conn, reused: true });
+                }
+                return self.connect_http1(url, prepared, true, path).await;
+            }
             let (connections, http1) = match self.open_on(&origin, request, activity, path)? {
                 Ok(stream) => {
                     return Ok(Lease::H2 {
@@ -289,10 +300,22 @@ impl Shared {
                 }
                 Err(state) => state,
             };
-            if connections >= self.h2.connections {
-                changed.await;
-                continue;
-            }
+            // One connection more only when the others have said how many
+            // streams they take, and all of them are in use.
+            let assumed = match connections {
+                0 => None,
+                n if n >= self.h2.connections => {
+                    changed.await;
+                    continue;
+                }
+                _ => match self.room_to_grow(&origin) {
+                    Some(limit) => Some(limit),
+                    None => {
+                        changed.await;
+                        continue;
+                    }
+                },
+            };
             // Nothing to wait for on a connection: connect. Not in the turn
             // if the others are not to wait for this handshake, because the
             // origin spoke HTTP/1.1 or an attempt they waited for failed.
@@ -303,20 +326,68 @@ impl Shared {
                 }
             }
             let connected = self
-                .connect(url, prepared.proxy.as_deref(), path)
-                .await
-                .inspect_err(|_| {
+                .connect(url, prepared.proxy.as_deref(), false, path)
+                .await;
+            let connected = match connected {
+                Ok(connected) => connected,
+                // The connections there are still serve the request.
+                Err(e) if connections > 0 => {
+                    tracing::debug!(%e, "cannot open one connection more");
+                    origin.known.lock().no_growth_until = Instant::now().checked_add(GROWTH_PAUSE);
+                    continue;
+                }
+                Err(e) => {
                     origin.failures.fetch_add(1, Ordering::SeqCst);
-                })?;
+                    return Err(e);
+                }
+            };
+            // Asked for HTTP/1.1 during the handshake.
+            if connected.protocol == Protocol::Http2 && origin.http1_required() {
+                continue;
+            }
             origin.known.lock().http1 = connected.protocol == Protocol::Http1;
             return match connected.protocol {
                 Protocol::Http1 => Ok(Lease::H1 {
                     conn: Conn::new(connected.stream),
                     reused: false,
                 }),
-                Protocol::Http2 => self.start_h2(connected, &origin, request, activity, path),
+                Protocol::Http2 => {
+                    self.start_h2(connected, &origin, assumed, request, activity, path)
+                }
             };
         }
+    }
+
+    /// A new connection to be spoken HTTP/1.1 on. `http1_only` offers nothing
+    /// else.
+    async fn connect_http1(
+        &self,
+        url: &Url,
+        prepared: &Prepared,
+        http1_only: bool,
+        path: &str,
+    ) -> Result<Lease> {
+        let connected = self
+            .connect(url, prepared.proxy.as_deref(), http1_only, path)
+            .await?;
+        Ok(Lease::H1 {
+            conn: Conn::new(connected.stream),
+            reused: false,
+        })
+    }
+
+    /// Whether one connection more may be opened now: the number of streams
+    /// it is to assume until its server's `SETTINGS`.
+    fn room_to_grow(&self, origin: &Origin) -> Option<u32> {
+        let known = origin.known.lock();
+        if known.no_growth_until.is_some_and(|at| Instant::now() < at) {
+            return None;
+        }
+        let mut least = u32::MAX;
+        for conn in &known.h2 {
+            least = least.min(conn.stream_limit()?);
+        }
+        Some(least.max(1))
     }
 
     /// A stream on one of the origin's connections, the least busy first; else
@@ -352,6 +423,7 @@ impl Shared {
         &self,
         connected: Connected,
         origin: &Arc<Origin>,
+        assumed_streams: Option<u32>,
         request: &H2Request<'_>,
         activity: &Activity,
         path: &str,
@@ -361,6 +433,7 @@ impl Shared {
             &self.h2,
             self.idle_timeout,
             Arc::downgrade(origin),
+            assumed_streams,
         );
         let stream = match conn.open(request, activity) {
             Ok(stream) => stream,
@@ -375,7 +448,7 @@ impl Shared {
         };
         let keep = !self.no_pool && self.idle_timeout != Some(Duration::ZERO) && {
             let mut known = origin.known.lock();
-            let room = known.h2.len() < self.h2.connections;
+            let room = known.h2.len() < self.h2.connections && !origin.http1_required();
             if room {
                 known.h2.push(conn.clone());
             }
@@ -392,12 +465,20 @@ impl Shared {
     }
 
     /// A new connection for `url`, by `proxy` if one applies.
-    async fn connect(&self, url: &Url, proxy: Option<&Proxy>, path: &str) -> Result<Connected> {
+    async fn connect(
+        &self,
+        url: &Url,
+        proxy: Option<&Proxy>,
+        http1_only: bool,
+        path: &str,
+    ) -> Result<Connected> {
         match proxy {
-            None => self.connector.connect(url, false, path).await,
+            None => self.connector.connect(url, http1_only, path).await,
             Some(proxy) => {
                 let agent = self.defaults.get(USER_AGENT);
-                self.connector.connect_via(url, proxy, agent, path).await
+                self.connector
+                    .connect_via(url, proxy, agent, http1_only, path)
+                    .await
             }
         }
     }
@@ -499,6 +580,20 @@ fn closed_under(failed: &StreamFailed) -> bool {
     })
 }
 
+/// Whether the server said it requires HTTP/1.1.
+fn asks_http1(failed: &StreamFailed) -> bool {
+    matches!(
+        failed.failure.kind,
+        FailureKind::GoAway(ErrorCode::HTTP_1_1_REQUIRED)
+            | FailureKind::Connection(ConnectionError::GoAway(ErrorCode::HTTP_1_1_REQUIRED))
+    ) || reset_for_http1(failed)
+}
+
+/// Whether the server reset this very stream to ask for HTTP/1.1.
+fn reset_for_http1(failed: &StreamFailed) -> bool {
+    failed.failure.kind == FailureKind::Reset(ErrorCode::HTTP_1_1_REQUIRED)
+}
+
 fn timed_out(path: &str) -> Error {
     Error::new(ErrorKind::Timeout, "request timed out").with_path(path)
 }
@@ -569,14 +664,22 @@ impl Client {
         Ok(Client {
             shared: Arc::new(Shared {
                 connector: Connector::new(cfg)?,
-                pool: Pool::new(cfg.pool_max_idle_per_host, cfg.pool_idle_timeout),
+                pool: Pool::new(
+                    cfg.pool_max_idle_per_host,
+                    cfg.pool_idle_timeout,
+                    !(cfg.http2 && cfg.http2_prior_knowledge),
+                ),
                 defaults: defaults(cfg)?,
                 proxy: ProxyRules::new(&cfg.proxy, env)?,
                 max_redirects: cfg.max_redirects,
                 total_timeout: cfg.total_timeout,
                 http2: cfg.http2,
                 prior_knowledge: cfg.http2 && cfg.http2_prior_knowledge,
-                h2: h2::Options::default(),
+                h2: h2::Options {
+                    connections: cfg.http2_connections,
+                    ping: cfg.http2_ping,
+                    ..h2::Options::default()
+                },
                 idle_timeout: cfg.pool_idle_timeout,
                 no_pool: cfg.pool_max_idle_per_host == 0,
             }),
@@ -794,19 +897,26 @@ impl Pending {
                         let upload = match &mut upload {
                             Some(upload) => upload,
                             none => {
-                                // A one-shot body taken for HTTP/2 is not
-                                // to be had again.
-                                if content.as_ref().is_some_and(Content::taken)
-                                    && matches!(body, RequestBody::Stream(..))
-                                {
-                                    return Err(connection_error(
-                                        io::Error::other("the request body was already taken"),
-                                        path,
-                                    ));
-                                }
+                                // A one-shot body that was made ready for
+                                // HTTP/2 goes on from there if no octet of it
+                                // was taken, and is not to be had again if
+                                // one was.
+                                let source = match content.take() {
+                                    Some(c) if matches!(body, RequestBody::Stream(..)) => {
+                                        c.into_source().ok_or_else(|| {
+                                            connection_error(
+                                                io::Error::other(
+                                                    "the request body was already taken",
+                                                ),
+                                                path,
+                                            )
+                                        })?
+                                    }
+                                    _ => new_content(),
+                                };
                                 none.insert(Upload::new(
                                     std::mem::take(&mut prepared.head),
-                                    new_content(),
+                                    source,
                                     chunked,
                                 ))
                             }
@@ -856,7 +966,7 @@ impl Pending {
                     Lease::H2 { stream, reused } => {
                         let content =
                             content.get_or_insert_with(|| Content::new(new_content(), declared));
-                        let (failed, unstarted) = match stream.exchange(content).await {
+                        let (failed, unstarted, answered) = match stream.exchange(content).await {
                             Ok((status, headers)) => {
                                 break (
                                     Head {
@@ -874,12 +984,27 @@ impl Pending {
                             Err(Ended::Content(e)) => {
                                 return Err(Failure::Content(e).into_error(path));
                             }
-                            Err(Ended::Stream { failed, unstarted }) => (failed, unstarted),
+                            Err(Ended::Stream {
+                                failed,
+                                unstarted,
+                                answered,
+                            }) => (failed, unstarted, answered),
                         };
                         let replayable = !matches!(body, RequestBody::Stream(..));
                         // The server has seen nothing of it (7.4), or says it
                         // has not acted on it (7.9, J4).
-                        if unstarted && reused && closed_under(&failed) {
+                        if asks_http1(&failed) && !shared.prior_knowledge {
+                            shared.pool.origin(&prepared.key).require_http1();
+                            // Again over HTTP/1.1 if the server cannot have
+                            // acted on it, and if all of its content can
+                            // still be had.
+                            let unseen = unstarted
+                                || failed.failure.unprocessed
+                                || (!answered && reset_for_http1(&failed));
+                            if !unseen || !(replayable || !content.taken()) {
+                                return Err(connection_error(failed, path));
+                            }
+                        } else if unstarted && reused && closed_under(&failed) {
                             if !replayable && !content.rewind() {
                                 return Err(connection_error(failed, path));
                             }
