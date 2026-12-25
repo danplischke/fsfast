@@ -89,6 +89,8 @@ rfc 1951 --indented-headings  # DEFLATE
 rfc 1952 --indented-headings  # gzip
 rfc 7143                      # CRC32C only: 13.1 (the polynomial) and A.4 (examples)
 rfc 8259                      # JSON
+rfc 3629                      # UTF-8 (the texts of JSON)
+rfc 3339                      # times in log lines
 rfc 3492                      # Punycode
 rfc 7617                      # Basic authentication (proxies)
 rfc 8305                      # Happy Eyeballs v2 (address fallback)

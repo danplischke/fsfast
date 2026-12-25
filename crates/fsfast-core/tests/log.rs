@@ -309,9 +309,15 @@ fn rendered(at: SystemTime, body: impl FnOnce()) -> String {
     text.clone()
 }
 
-// spec: none
-// The form tracing-subscriber writes. RFC 3339 is not in `specs/text`, so
-// this is not a check against it. The expected texts are from CPython's
+// spec: RFC3339:3:1 RFC3339:3:2 RFC3339:5.1:1 RFC3339:5.4:1 RFC3339:5.6:1
+// spec: RFC3339:5.6:2 RFC3339:5.6:3 RFC3339:5.6:4 RFC3339:5.6:5 RFC3339:5.6:6
+// spec: RFC3339:5.6:7 RFC3339:5.6:8 RFC3339:5.6:9 RFC3339:5.7:1 RFC3339:5.7:2
+// spec: RFC3339:5.7:3 RFC3339:5.8:1 RFC3339:5.8:2
+// RFC 3339, 5.6 "Internet Date/Time Format": a full date with a year of four
+// digits, "T", a time with its fraction, and "Z", in upper case; always six
+// digits of the fraction, so that lines sort as their times do (5.1). The
+// expected texts are the two UTC examples of 5.8 and, for the edges of
+// months, years and leap years, CPython's
 // `datetime(1970, 1, 1) + timedelta(microseconds=n)`, `isoformat()`.
 #[test]
 fn times_are_utc_with_microseconds() {
@@ -322,6 +328,12 @@ fn times_are_utc_with_microseconds() {
         (-2_203_891_200_000_000, "1900-03-01T00:00:00.000000Z"),
         (-1, "1969-12-31T23:59:59.999999Z"),
         (0, "1970-01-01T00:00:00.000000Z"),
+        (482_196_050_520_000, "1985-04-12T23:20:50.520000Z"),
+        // The leap second 1990-12-31T23:59:60Z of 5.8 is not a time of the
+        // system's clock: the second after :59 is that of the new year.
+        (662_687_999_000_000, "1990-12-31T23:59:59.000000Z"),
+        (662_688_000_000_000, "1991-01-01T00:00:00.000000Z"),
+        (851_042_397_000_000, "1996-12-20T00:39:57.000000Z"),
         (951_827_696_000_789, "2000-02-29T12:34:56.000789Z"),
         (1_704_067_199_999_999, "2023-12-31T23:59:59.999999Z"),
         (1_709_164_800_000_000, "2024-02-29T00:00:00.000000Z"),

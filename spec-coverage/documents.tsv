@@ -58,3 +58,5 @@ RFC8018	specs/text/RFC8018.txt	https://www.rfc-editor.org/rfc/rfc8018.txt (norma
 RFC1421	specs/text/RFC1421.txt	https://www.rfc-editor.org/rfc/rfc1421.txt (normalised by scripts/normalise-rfc.py: page headers and footers removed; registered for the Proc-Type and DEK-Info fields of legacy encrypted key files: sections 4.6.1.1 and 4.6.1.3)
 RFC1423	specs/text/RFC1423.txt	https://www.rfc-editor.org/rfc/rfc1423.txt (normalised by scripts/normalise-rfc.py: page headers and footers removed; registered for section 1.1, the padding and the parameter of DEK-Info)
 OPENSSH-CHACHA	specs/text/OPENSSH-CHACHA.txt	https://raw.githubusercontent.com/openssh/openssh-portable/V_10_0_P2/PROTOCOL.chacha20poly1305 (headings numbered 1 to 6 by scripts/fetch-specs.sh, as the file itself numbers none)
+RFC3629	specs/text/RFC3629.txt	https://www.rfc-editor.org/rfc/rfc3629.txt (normalised by scripts/normalise-rfc.py: page headers and footers removed)
+RFC3339	specs/text/RFC3339.txt	https://www.rfc-editor.org/rfc/rfc3339.txt (normalised by scripts/normalise-rfc.py: page headers and footers removed; for the times we write)

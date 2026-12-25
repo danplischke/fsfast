@@ -637,6 +637,89 @@ fn surrogates() {
     assert_eq!(string(r#""\uD7FF\uE000""#), "\u{D7FF}\u{E000}");
 }
 
+// spec: RFC3629:3:1 RFC3629:3:2 RFC3629:3:3 RFC3629:4:1 RFC3629:4:2 RFC3629:4:3
+// spec: RFC3629:4:4 RFC3629:4:5 RFC3629:4:6 RFC3629:4:7 RFC3629:7:1 RFC3629:7:2
+// spec: RFC3629:7:3 RFC3629:7:4 RFC3629:6:1
+// RFC 3629: the syntax of section 4 decides what is UTF-8, transcribed here
+// and compared with the reader over every sequence of one to four octets at
+// the edges of its ranges; the invalid sequences of sections 3 and 10 are
+// refused, and the examples of section 7 are read as their characters.
+#[test]
+fn utf8_is_that_of_rfc_3629() {
+    fn characters(s: &[u8]) -> bool {
+        const TAIL: std::ops::RangeInclusive<u8> = 0x80..=0xBF;
+        let tails = |t: &[u8]| t.iter().all(|b| TAIL.contains(b));
+        match s {
+            [] => true,
+            [0x00..=0x7F, rest @ ..] => characters(rest),
+            [0xC2..=0xDF, a, rest @ ..] if tails(&[*a]) => characters(rest),
+            [0xE0, 0xA0..=0xBF, b, rest @ ..]
+            | [0xED, 0x80..=0x9F, b, rest @ ..]
+            | [0xE1..=0xEC | 0xEE..=0xEF, 0x80..=0xBF, b, rest @ ..]
+                if tails(&[*b]) =>
+            {
+                characters(rest)
+            }
+            [0xF0, 0x90..=0xBF, b, c, rest @ ..]
+            | [0xF1..=0xF3, 0x80..=0xBF, b, c, rest @ ..]
+            | [0xF4, 0x80..=0x8F, b, c, rest @ ..]
+                if tails(&[*b, *c]) =>
+            {
+                characters(rest)
+            }
+            _ => false,
+        }
+    }
+    const EDGES: &[u8] = &[
+        0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xEC,
+        0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF3, 0xF4, 0xF5, 0xF8, 0xFC, 0xFE, 0xFF,
+    ];
+    let quoted = |s: &[u8]| [b"\"", s, b"\""].concat();
+    let n = EDGES.len();
+    for len in 1..=4 {
+        for mut i in 0..n.pow(len) {
+            let mut text = Vec::new();
+            for _ in 0..len {
+                text.push(EDGES[i % n]);
+                i /= n;
+            }
+            let got = from_slice(&quoted(&text));
+            assert_eq!(got.is_ok(), characters(&text), "{text:x?}");
+        }
+    }
+    for invalid in [
+        &b"\xC0\x80"[..],
+        b"\xED\xA1\x8C\xED\xBE\xB4",
+        b"\x2F\xC0\xAE\x2E\x2F",
+        // Five and six octets, and the first number above U+10FFFF.
+        b"\xF8\x88\x80\x80\x80",
+        b"\xFC\x84\x80\x80\x80\x80",
+        b"\xF4\x90\x80\x80",
+    ] {
+        let e = from_slice(&quoted(invalid)).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidUtf8, "{invalid:x?}");
+    }
+    for (octets, text) in [
+        (
+            &b"\x41\xE2\x89\xA2\xCE\x91\x2E"[..],
+            "\u{41}\u{2262}\u{391}\u{2E}",
+        ),
+        (
+            b"\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4",
+            "\u{D55C}\u{AD6D}\u{C5B4}",
+        ),
+        (
+            b"\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E",
+            "\u{65E5}\u{672C}\u{8A9E}",
+        ),
+        // Inside a string U+FEFF is a character like any other.
+        (b"\xEF\xBB\xBF\xF0\xA3\x8E\xB4", "\u{FEFF}\u{233B4}"),
+    ] {
+        assert_eq!(from_slice(&quoted(octets)).unwrap().as_str(), Some(text));
+        assert_eq!(to_vec(&Value::from(text)), quoted(octets));
+    }
+}
+
 // spec: RFC8259:8.1:1
 // RFC 8259, 8.1: UTF-8 only. The byte sequences of two to four bytes over
 // the values at the edges of the encoding are read exactly when they are

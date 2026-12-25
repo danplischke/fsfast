@@ -1375,6 +1375,7 @@ aarch64 was not measured, nor a listing from the real service.
 Reproduce ours against `serde_json`: `cargo test -p fsfast-text --release
 --test throughput -- --ignored --nocapture json`. The table comes from a
 throwaway program that is not in the tree.
+
 ## Link and ARN matchers (2026-12-25)
 
 The matchers for fsspec's link patterns and s3fs's ARN patterns against the
@@ -1401,6 +1402,7 @@ there is within what two versions of the surrounding code show.
 
 Reproduce: `cargo test --release -p fsfast-http --test link_patterns --
 --ignored --nocapture`, and `-p fsfast-s3 --test arn_patterns`.
+
 ## Stream combinators (2026-12-25)
 
 `fsfast_core::stream` against the `futures` crate 0.3.34, which it replaces
@@ -1446,6 +1448,7 @@ Allocations are in `docs/resource-ledger.tsv`, `core.buffered.*`.
 
 Reproduce: `cargo test -p fsfast-core --release --test stream_bench --
 --ignored --nocapture`.
+
 ## Python bridge (2026-12-25)
 
 Steps 1.8, 1.9 and 4.1 of `docs/phases/dependencies-plan.md`. Intel Xeon
