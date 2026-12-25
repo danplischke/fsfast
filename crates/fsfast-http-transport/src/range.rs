@@ -10,8 +10,10 @@
 use std::ops::Range;
 
 use fsfast_core::{ByteRange, Error, Result};
-use reqwest::StatusCode;
-use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap};
+use fsfast_http_proto::StatusCode;
+use fsfast_http_proto::header::{
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap,
+};
 
 /// A parsed `Content-Range` header (`bytes` unit only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,8 +267,8 @@ pub fn requested_window(requested: ByteRange, total: Option<u64>) -> Option<Rang
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fsfast_http_proto::header::HeaderValue;
     use proptest::prelude::*;
-    use reqwest::header::HeaderValue;
 
     // spec: RFC9110:14.4:1, RFC9110:14.4:2
     // RFC 9110, 14.4 "Content-Range": `bytes */N` in a 416 carries the

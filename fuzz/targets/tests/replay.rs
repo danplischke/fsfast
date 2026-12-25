@@ -117,6 +117,7 @@ replay_tests!(
     gcs_json,
     http_links,
     http_headers,
+    http_fields,
     ssh_config,
     known_hosts,
     sftp_url,

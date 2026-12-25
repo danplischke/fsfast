@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use fsfast_core::{Error, OptionReader, Result, Value};
 use fsfast_engine::tune::options::{AutotuneEnv, AutotuneOptions};
-use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue};
+use fsfast_http_proto::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue};
 
 /// Default TCP connect timeout (aiohttp's default `sock_connect`).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);

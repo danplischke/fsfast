@@ -6,6 +6,9 @@ members = [
     "crates/fsfast-testkit",
     "crates/fsfast-local",
     "crates/fsfast-memory",
+    # Our own HTTP types and protocol cores, without I/O
+    # (docs/phases/http-client-plan.md, 7.1).
+    "crates/fsfast-http-proto",
     "crates/fsfast-http-transport",
     "crates/fsfast-http",
     "crates/fsfast-s3",
@@ -47,6 +50,7 @@ fsfast-engine = { path = "crates/fsfast-engine" }
 fsfast-testkit = { path = "crates/fsfast-testkit" }
 fsfast-local = { path = "crates/fsfast-local" }
 fsfast-memory = { path = "crates/fsfast-memory" }
+fsfast-http-proto = { path = "crates/fsfast-http-proto" }
 fsfast-http-transport = { path = "crates/fsfast-http-transport" }
 fsfast-http = { path = "crates/fsfast-http" }
 fsfast-s3 = { path = "crates/fsfast-s3" }

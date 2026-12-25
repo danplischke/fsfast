@@ -9,11 +9,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use fsfast_core::{ByteRange, Error, ErrorKind, Result};
 use fsfast_engine::stats::{OpKind, PriceClass, Stats};
+use fsfast_http_proto::Method;
+use fsfast_http_proto::header::{HeaderMap, HeaderName, HeaderValue, RANGE};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE};
-use reqwest::{Method, Url};
+use url::Url;
 
 use crate::error::ErrorParser;
 use crate::idle::{self, Activity, Tracked};

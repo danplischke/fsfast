@@ -50,6 +50,17 @@
     ("Terrapin") is negotiated with a server without strict key exchange.
   - Memory: a reader that stops reading can have its queue plus one 64 MiB
     channel window buffered per connection.
+- **Breaking (Rust API only): `fsfast-http-transport` has its own HTTP
+  types.** `Method`, `StatusCode`, `Version` and everything in `header` are
+  re-exports of the new crate `fsfast-http-proto` instead of the `http`
+  crate's types. Names and behaviour are the same for what is there: names
+  and values are accepted by the same rules, fields keep the same order, and
+  sensitive values stay out of `Debug` output. Code that passes values of the
+  `http` crate into the transport, or implements `ErrorParser` with them,
+  changes its imports; parts of the `http` API that fsfast does not use are
+  missing. `Url` is still `url::Url`. One response is read differently: a
+  field that comes over HTTP/2 with a `"` in its name, which is no valid
+  name, is left out instead of delivered.
 - **`fsf` reads its command line with a parser of its own instead of
   clap.** What a command line means is unchanged (pinned by
   `crates/fsfast-cli/tests/args.rs`, which passed against clap first), and

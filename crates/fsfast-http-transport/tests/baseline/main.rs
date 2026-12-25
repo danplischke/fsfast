@@ -16,6 +16,7 @@ mod common;
 
 mod children;
 mod connections;
+mod fields;
 mod h2;
 mod interpretation;
 mod limits;

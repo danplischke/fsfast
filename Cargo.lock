@@ -1158,6 +1158,7 @@ dependencies = [
  "fsfast-deflate",
  "fsfast-gcs",
  "fsfast-http",
+ "fsfast-http-proto",
  "fsfast-http-transport",
  "fsfast-s3",
  "fsfast-sftp",
@@ -1165,6 +1166,7 @@ dependencies = [
  "fsfast-smb-proto",
  "fsfast-ssh",
  "fsfast-testkit",
+ "http",
  "serde_json",
 ]
 
@@ -1222,6 +1224,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fsfast-http-proto"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+]
+
+[[package]]
 name = "fsfast-http-transport"
 version = "0.1.0"
 dependencies = [
@@ -1229,6 +1239,7 @@ dependencies = [
  "bytes",
  "fsfast-core",
  "fsfast-engine",
+ "fsfast-http-proto",
  "futures",
  "httpdate",
  "parking_lot",
@@ -1240,6 +1251,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
+ "url",
 ]
 
 [[package]]
