@@ -13,16 +13,19 @@
 //! behaviour in the connector is unchanged.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+// The implementation is in `wire::legacy`; the trait is named here for the
+// tests, which call it.
+#[cfg(test)]
+use reqwest::dns::Resolve;
 
 /// Resolves through the system resolver (`getaddrinfo` on a blocking thread)
 /// and rotates the answer per lookup. Enable with
 /// [`HttpConfig::rotate_dns`](crate::HttpConfig::rotate_dns).
 #[derive(Debug, Default)]
 pub struct RotatingResolver {
-    lookups: AtomicUsize,
+    pub(crate) lookups: AtomicUsize,
 }
 
 impl RotatingResolver {
@@ -32,24 +35,8 @@ impl RotatingResolver {
     }
 }
 
-impl Resolve for RotatingResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let turn = self.lookups.fetch_add(1, Ordering::Relaxed);
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            // `lookup_host` runs getaddrinfo via spawn_blocking: the runtime
-            // is never blocked. Port 0: the connector sets the real port.
-            let addrs: Vec<SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            let addrs = rotate(dedup(addrs), turn);
-            tracing::trace!(%host, ?addrs, "resolved");
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
-    }
-}
-
 /// Drop repeated addresses, keeping the first occurrence.
-fn dedup(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+pub(crate) fn dedup(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     let mut out: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
     for a in addrs {
         if !out.contains(&a) {

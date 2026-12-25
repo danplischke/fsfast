@@ -118,6 +118,8 @@ replay_tests!(
     http_links,
     http_headers,
     http_fields,
+    h1_response,
+    h1_body,
     ssh_config,
     known_hosts,
     sftp_url,

@@ -1,0 +1,101 @@
+# The tests that do not run with FSFAST_HTTP_CLIENT=native
+# (scripts/http-native-tests.py; docs/phases/http-client-plan.md, section 8).
+#
+# One line per test: crate, test target (`lib` for the unit tests), test name,
+# or `*` for every test of the target; then the program the test needs, if it
+# skips itself without one. The script runs the listed tests too and
+# fails if one of them passes, or if a named test no longer exists (Linux), so
+# the list can only be kept or shrunk by hand; it grows only in a change that
+# says why.
+#
+# Step 3.3a: the native client is not built, so every test that builds an
+# HttpClient fails at once with "not built yet". That is the one reason for
+# every line below. Step 3.3d removes most of them; what is left then needs
+# redirects (3.3e), proxies (3.3f) or HTTP/2 (3.4d), and says so.
+
+fsfast-azure lib auth::token::tests::concurrent_callers_share_a_failed_fetch
+fsfast-azure lib auth::token::tests::refresh_does_not_block_while_the_token_is_valid
+fsfast-azure batch *
+fsfast-azure dead_server *
+fsfast-azure lost_response *
+fsfast-azure mock *
+fsfast-azure review ambiguous_conditional_commit_is_recognised
+fsfast-azure review append_position_conflict_is_not_mistaken_for_success
+fsfast-azure review close_after_failed_or_cancelled_close_fails
+fsfast-azure review debug_output_has_no_secrets
+fsfast-azure review failed_append_block_poisons_the_handle
+fsfast-azure review rm_files_deletes_markers_after_children
+fsfast-azure review signed_version_urls_name_the_version
+fsfast-azure tokens *
+fsfast-gcs lib auth::tests::failed_refresh_keeps_a_still_valid_token
+fsfast-gcs dead_server *
+fsfast-gcs lost_response *
+fsfast-gcs mock *
+fsfast-gcs vectors filesystem_signs_with_a_key_and_only_then
+fsfast-http lib tests::capabilities
+fsfast-http lib tests::options_follow_fsspec
+fsfast-http conformance *
+fsfast-http http *
+fsfast-http logging *
+fsfast-http lost_response *
+fsfast-http midpage aligned_on_the_wire
+fsfast-http midpage no_stall_against_model_server
+fsfast-http midpage no_stall_against_nginx nginx
+fsfast-http-transport autotune *
+fsfast-http-transport baseline children::a_socks_url_in_all_proxy
+fsfast-http-transport baseline children::ssl_cert_file_names_trusted_roots
+fsfast-http-transport baseline connections::a_cold_burst_over_tls_opens_a_connection_per_request_of_the_first_window
+fsfast-http-transport baseline connections::a_request_not_started_on_a_closed_connection_is_sent_again
+fsfast-http-transport baseline connections::a_wait_for_a_handshake_ends_with_the_read_timeout
+fsfast-http-transport baseline connections::a_wait_for_a_stream_slot_ends_with_the_read_timeout
+fsfast-http-transport baseline connections::an_idle_connection_that_received_tickets_and_a_key_update_is_reused
+fsfast-http-transport baseline connections::concurrent_http1_requests_open_as_many_connections_as_the_limit_allows
+fsfast-http-transport baseline connections::concurrent_http2_requests_use_one_connection_whatever_the_stream_limit
+fsfast-http-transport baseline connections::sequential_requests_use_one_connection
+fsfast-http-transport baseline connections::the_second_connection_of_a_client_resumes_the_tls_session
+fsfast-http-transport baseline fields::a_field_whose_name_is_no_token_is_left_out
+fsfast-http-transport baseline fields::a_response_over_http2_has_version_2_0
+fsfast-http-transport baseline interpretation::a_101_is_returned_and_other_1xx_are_skipped_without_a_limit
+fsfast-http-transport baseline interpretation::a_chunked_request_after_a_closing_http_1_0_response_is_sent_as_http_1_1
+fsfast-http-transport baseline interpretation::a_close_delimited_body_over_tls_needs_a_close_notify
+fsfast-http-transport baseline interpretation::a_redirect_loop_ends_after_the_limit
+fsfast-http-transport baseline interpretation::a_redirected_upload_whose_body_was_never_read_is_not_reported_as_done
+fsfast-http-transport baseline interpretation::an_explicit_socks_proxy_fails_with_the_first_request
+fsfast-http-transport baseline interpretation::an_http_1_0_response_that_ends_with_its_connection_blocks_no_upload
+fsfast-http-transport baseline interpretation::an_https_proxy_is_offered_alpn_for_http_origins_only
+fsfast-http-transport baseline interpretation::an_upload_of_unknown_length_after_a_kept_alive_http_1_0_response_is_refused
+fsfast-http-transport baseline interpretation::an_upload_that_waited_behind_the_http_1_0_response_is_refused
+fsfast-http-transport baseline interpretation::an_upload_whose_body_was_never_read_is_not_reported_as_done
+fsfast-http-transport baseline interpretation::head_lines_may_end_in_a_bare_lf
+fsfast-http-transport baseline interpretation::prior_knowledge_over_tls_never_falls_back_to_http1
+fsfast-http-transport baseline interpretation::redirects_that_cannot_be_followed
+fsfast-http-transport baseline interpretation::status_lines_that_are_not_http_1x_with_three_digits_are_refused
+fsfast-http-transport baseline interpretation::the_shapes_of_response_smuggling
+fsfast-http-transport baseline interpretation::transfer_codings_other_than_chunked_are_passed_through
+fsfast-http-transport baseline limits::a_connection_ends_with_the_1025th_stream_the_client_has_to_reset
+fsfast-http-transport baseline limits::a_connection_takes_100_empty_data_frames
+fsfast-http-transport baseline limits::a_field_block_has_at_most_six_continuation_frames
+fsfast-http-transport baseline limits::a_hundred_streams_are_opened_before_the_servers_settings
+fsfast-http-transport baseline limits::an_http1_head_has_at_most_100_fields
+fsfast-http-transport baseline limits::an_http1_head_of_408_kib_is_accepted_and_one_far_beyond_is_not
+fsfast-http-transport baseline limits::an_http2_header_list_is_limited_to_less_than_16_kib
+fsfast-http-transport baseline limits::chunk_extensions_and_trailers_are_limited
+fsfast-http-transport baseline limits::ten_thousand_window_updates_on_a_closed_stream_are_ignored
+fsfast-http-transport baseline limits::the_1025th_malformed_response_that_ends_its_stream_leaves_its_request_waiting
+fsfast-http-transport baseline transcripts::requests_are_written_as_recorded
+fsfast-http-transport baseline tunnel::a_407_to_a_plain_request_is_an_error_with_that_status
+fsfast-http-transport baseline tunnel::a_407_to_the_connect_is_an_error_that_names_the_proxy
+fsfast-http-transport baseline tunnel::a_cold_burst_opens_one_tunnel_per_request_of_the_first_window
+fsfast-http-transport baseline tunnel::alpn_offers_h2_first_and_the_servers_choice_is_spoken
+fsfast-http-transport baseline tunnel::an_https_origin_is_reached_through_a_connect_tunnel
+fsfast-http-transport baseline tunnel::concurrent_requests_share_one_http2_connection_in_one_tunnel
+fsfast-http-transport baseline tunnel::proxy_and_origin_credentials_stay_apart
+fsfast-http-transport baseline tunnel::the_certificate_in_a_tunnel_is_verified_against_the_origins_name
+fsfast-http-transport client *
+fsfast-http-transport env_proxy environment_proxies
+fsfast-http-transport faults *
+fsfast-http-transport tls *
+fsfast-s3 lib credentials::sts::tests::sts_endpoints
+fsfast-s3 budget *
+fsfast-s3 credentials *
+fsfast-s3 requests *

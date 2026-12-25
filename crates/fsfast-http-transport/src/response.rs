@@ -36,10 +36,9 @@ use futures::{Future, Stream, StreamExt};
 use tokio::time::{Instant, Sleep};
 use url::Url;
 
-use crate::error::from_reqwest;
 use crate::idle::Elapsed;
 use crate::range::{self, ContentRange, RangeReply};
-use crate::wire::legacy::Head;
+use crate::wire::{Body, Head};
 
 /// A request the host tuner has been told about and not yet heard the end
 /// of. Completing it consumes the guard; dropping it unfinished completes
@@ -167,7 +166,7 @@ impl Drop for TuneGuard {
 /// A response whose status was accepted (below 400, or explicitly allowed).
 pub struct Response {
     /// Read for its body and URL; the rest is in `head`.
-    inner: reqwest::Response,
+    inner: Body,
     head: Head,
     permit: Option<AimdPermit>,
     stats: Arc<Stats>,
@@ -227,7 +226,7 @@ pub struct RangeFill {
 
 impl Response {
     pub(crate) fn new(
-        inner: reqwest::Response,
+        inner: Body,
         head: Head,
         permit: AimdPermit,
         stats: Arc<Stats>,
@@ -347,8 +346,8 @@ impl Response {
     /// when no data arrives within the client's `read_timeout`.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>> {
         let next = match self.read_timeout {
-            None => self.inner.chunk().await,
-            Some(t) => match tokio::time::timeout(t, self.inner.chunk()).await {
+            None => self.inner.chunk(&self.path).await,
+            Some(t) => match tokio::time::timeout(t, self.inner.chunk(&self.path)).await {
                 Ok(next) => next,
                 Err(_) => {
                     let err = Elapsed(t).into_error("reading the response body", &self.path);
@@ -372,8 +371,7 @@ impl Response {
                 self.finish(None);
                 Ok(None)
             }
-            Err(e) => {
-                let err = from_reqwest(e, &self.path);
+            Err(err) => {
                 self.finish(Some(&err));
                 Err(err)
             }
@@ -714,7 +712,7 @@ impl Response {
             .read_timeout
             .map(|t| (t, Box::pin(tokio::time::sleep(t))));
         BodyStream {
-            inner: self.inner.bytes_stream().boxed(),
+            inner: self.inner.into_stream(path.clone()),
             stats,
             path,
             idle,
@@ -757,7 +755,7 @@ fn concat(parts: &[Bytes]) -> Bytes {
 
 /// A response body as a stream of chunks, see [`Response::into_stream`].
 pub struct BodyStream {
-    inner: BoxStream<'static, reqwest::Result<Bytes>>,
+    inner: BoxStream<'static, Result<Bytes>>,
     stats: Arc<Stats>,
     path: Arc<str>,
     /// The read timeout and the timer of the current wait.
@@ -818,8 +816,7 @@ impl Stream for BodyStream {
                 this.stats.add_bytes_read(c.len() as u64);
                 Poll::Ready(Some(Ok(c)))
             }
-            Poll::Ready(Some(Err(e))) => {
-                let err = from_reqwest(e, &this.path);
+            Poll::Ready(Some(Err(err))) => {
                 if let Some(g) = this.tuning.take() {
                     g.finish_body(Some(&err));
                 }

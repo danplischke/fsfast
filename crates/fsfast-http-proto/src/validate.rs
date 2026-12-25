@@ -4,27 +4,45 @@
 /// Whether `b` is a `tchar` (RFC 9110, 5.6.2): what names and methods are
 /// made of.
 #[must_use]
+// The index is one octet and the table has 256 entries.
+#[allow(clippy::indexing_slicing)]
 pub const fn is_tchar(b: u8) -> bool {
-    matches!(
-        b,
-        b'!' | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~'
-            | b'0'..=b'9'
-            | b'A'..=b'Z'
-            | b'a'..=b'z'
-    )
+    TCHAR[b as usize]
+}
+
+/// [`is_tchar`] of every octet: every name received is checked octet by
+/// octet, and a load is cheaper than the comparisons.
+const TCHAR: [bool; 256] = tchar_table();
+
+// Const: an out-of-range index would not compile.
+#[allow(clippy::indexing_slicing)]
+const fn tchar_table() -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = matches!(
+            i as u8,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+                | b'0'..=b'9'
+                | b'A'..=b'Z'
+                | b'a'..=b'z'
+        );
+        i += 1;
+    }
+    table
 }
 
 /// Whether `b` may stand in a field value: visible ASCII, `obs-text`

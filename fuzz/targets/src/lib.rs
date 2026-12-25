@@ -14,7 +14,8 @@
 //!   parsers against each other, the three ISO 8601 parsers against each
 //!   other, the ssh_config glob matcher against a reference matcher, the
 //!   DEFLATE decoders against flate2, the HTTP value types against the
-//!   `http` crate.
+//!   `http` crate, the HTTP/1.1 response head against `httparse` and the
+//!   chunked decoder against a second one.
 //!
 //! The same functions are driven by libFuzzer (`fuzz/fuzz_targets/*.rs`,
 //! nightly, `cargo fuzz`) and by a deterministic replay of the committed
@@ -28,6 +29,7 @@ pub use fsfast_testkit::install_measuring_allocator as install_counting_allocato
 pub mod alloc;
 pub mod config;
 pub mod deflate;
+pub mod h1;
 pub mod http;
 pub mod http_fields;
 mod naive;
@@ -62,6 +64,8 @@ pub const TARGETS: &[Target] = &[
     ("http_links", http::http_links),
     ("http_headers", http::http_headers),
     ("http_fields", http_fields::http_fields),
+    ("h1_response", h1::h1_response),
+    ("h1_body", h1::h1_body),
     ("ssh_config", sftp::ssh_config),
     ("known_hosts", sftp::known_hosts),
     ("sftp_url", sftp::sftp_url),
@@ -107,6 +111,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     out.extend(objstore::seeds());
     out.extend(http::seeds());
     out.extend(http_fields::seeds());
+    out.extend(h1::seeds());
     out.extend(config::seeds());
     out.extend(deflate::seeds());
     out.extend(ssh::seeds());
