@@ -514,7 +514,7 @@ async fn e2_rotate_dns_selects_the_rotating_resolver() {
 
 // ---- TLS helpers ----
 
-fn server_config(alpn: &[&[u8]]) -> Arc<ServerConfig> {
+pub(super) fn server_config(alpn: &[&[u8]]) -> Arc<ServerConfig> {
     let cert = CertificateDer::from_pem_slice(common::CERT.as_bytes()).unwrap();
     let key = PrivateKeyDer::from_pem_slice(common::KEY.as_bytes()).unwrap();
     let mut config = ServerConfig::builder_with_provider(Arc::new(
@@ -535,7 +535,7 @@ fn ca_file(dir: &tempfile::TempDir) -> std::path::PathBuf {
     path
 }
 
-fn trusting(dir: &tempfile::TempDir) -> HttpConfig {
+pub(super) fn trusting(dir: &tempfile::TempDir) -> HttpConfig {
     HttpConfig {
         ca_bundle: Some(ca_file(dir)),
         ..HttpConfig::default()

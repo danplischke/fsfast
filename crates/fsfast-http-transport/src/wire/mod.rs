@@ -13,13 +13,6 @@
 //! allocation and no indirect call.
 
 pub(crate) mod legacy;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the HTTP/1.1 driver (step 3.3d) calls the connector"
-    )
-)]
 mod native;
 
 use std::ffi::OsString;
@@ -28,12 +21,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use fsfast_core::{Error, ErrorKind, Result};
+use fsfast_core::{Error, Result};
 use fsfast_engine::stats::Stats;
 use fsfast_http_proto::header::HeaderMap;
 use fsfast_http_proto::{Method, StatusCode, Version};
+use futures::future::Either;
 use futures::stream::BoxStream;
 use url::Url;
+
+pub(crate) use self::native::proxy::ProxyVariables;
 
 use crate::config::HttpConfig;
 use crate::idle::Activity;
@@ -49,6 +45,11 @@ const ENV_HTTP_CLIENT: &str = "FSFAST_HTTP_CLIENT";
 pub(crate) struct Environment {
     /// `FSFAST_HTTP_CLIENT`.
     pub(crate) http_client: Option<OsString>,
+    /// The proxy variables, for the native stack (reqwest reads its own).
+    pub(crate) proxy: ProxyVariables,
+    /// What the native stack opens connections with, instead of TCP.
+    #[cfg(test)]
+    pub(crate) dialer: Option<Dialer>,
 }
 
 impl Environment {
@@ -57,7 +58,22 @@ impl Environment {
         Environment {
             // dst-allow(environment): read once per client; tests pass an Environment instead
             http_client: std::env::var_os(ENV_HTTP_CLIENT),
+            proxy: ProxyVariables::from_process(),
+            #[cfg(test)]
+            dialer: None,
         }
+    }
+}
+
+/// A dialer a test hands to the native stack.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct Dialer(pub(crate) Arc<dyn native::connect::Dial>);
+
+#[cfg(test)]
+impl std::fmt::Debug for Dialer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Dialer")
     }
 }
 
@@ -65,6 +81,8 @@ impl Environment {
 pub(crate) enum Stack {
     /// reqwest.
     Legacy(legacy::Client),
+    /// Our own.
+    Native(native::Client),
 }
 
 /// One attempt of a request, as the policy above hands it down.
@@ -88,6 +106,7 @@ pub(crate) struct WireRequest<'a> {
 /// A request that is built and not yet sent.
 pub(crate) enum Pending {
     Legacy(legacy::Pending),
+    Native(native::Pending),
 }
 
 /// A response: what stands before the body, and the body to be read.
@@ -107,6 +126,7 @@ pub(crate) struct Head {
 /// The body of a response, read chunk by chunk.
 pub(crate) enum Body {
     Legacy(legacy::Body),
+    Native(native::Body),
 }
 
 impl Stack {
@@ -116,10 +136,13 @@ impl Stack {
             None => {}
             Some(v) if v.is_empty() || v == "reqwest" => {}
             Some(v) if v == "native" => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    format!("{ENV_HTTP_CLIENT}=native: the native HTTP client is not built yet"),
-                ));
+                let client = native::Client::new(cfg, &env.proxy)?;
+                #[cfg(test)]
+                let client = match &env.dialer {
+                    Some(dialer) => client.with_dialer(dialer.0.clone()),
+                    None => client,
+                };
+                return Ok(Stack::Native(client));
             }
             Some(v) => {
                 return Err(Error::invalid_input(format!(
@@ -135,6 +158,7 @@ impl Stack {
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Stack::Legacy(_) => "reqwest",
+            Stack::Native(_) => "native",
         }
     }
 
@@ -142,6 +166,7 @@ impl Stack {
     pub(crate) fn send(&self, req: WireRequest<'_>) -> Result<Pending> {
         match self {
             Stack::Legacy(c) => c.request(req).map(Pending::Legacy),
+            Stack::Native(c) => c.request(req).map(Pending::Native),
         }
     }
 }
@@ -151,7 +176,8 @@ impl Pending {
     /// failure reports.
     pub(crate) fn response(self, path: &str) -> impl Future<Output = Result<WireResponse>> {
         match self {
-            Pending::Legacy(p) => p.response(path),
+            Pending::Legacy(p) => Either::Left(p.response(path)),
+            Pending::Native(p) => Either::Right(p.response(path)),
         }
     }
 }
@@ -161,6 +187,7 @@ impl Body {
     pub(crate) fn url(&self) -> &Url {
         match self {
             Body::Legacy(b) => b.url(),
+            Body::Native(b) => b.url(),
         }
     }
 
@@ -168,6 +195,7 @@ impl Body {
     pub(crate) async fn chunk(&mut self, path: &str) -> Result<Option<Bytes>> {
         match self {
             Body::Legacy(b) => b.chunk(path).await,
+            Body::Native(b) => b.chunk(path).await,
         }
     }
 
@@ -175,6 +203,7 @@ impl Body {
     pub(crate) fn into_stream(self, path: Arc<str>) -> BoxStream<'static, Result<Bytes>> {
         match self {
             Body::Legacy(b) => b.into_stream(path),
+            Body::Native(b) => b.into_stream(path),
         }
     }
 }
@@ -192,6 +221,7 @@ mod tests {
         HttpClient::builder(HttpConfig::default())
             .environment(Environment {
                 http_client: value.map(OsString::from),
+                ..Environment::default()
             })
             .build()
     }
@@ -210,14 +240,10 @@ mod tests {
 
     // plan: K3
     // spec: none
-    // Section 8, step 3.3a: selecting `native` is an error "not built", not a
-    // quiet fall back to reqwest.
+    // Section 8, step 3.3d: `native` selects our own stack.
     #[test]
-    fn k3_native_is_not_built_yet() {
-        let e = build(Some("native")).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Unsupported);
-        assert!(e.message().contains("FSFAST_HTTP_CLIENT=native"), "{e}");
-        assert!(e.message().contains("not built"), "{e}");
+    fn k3_native_selects_our_own_client() {
+        assert_eq!(build(Some("native")).unwrap().wire_name(), "native");
     }
 
     // plan: K3
@@ -246,9 +272,7 @@ mod tests {
             None | Some(Some("" | "reqwest")) => {
                 assert_eq!(built.unwrap().wire_name(), "reqwest");
             }
-            Some(Some("native")) => {
-                assert_eq!(built.unwrap_err().kind(), ErrorKind::Unsupported);
-            }
+            Some(Some("native")) => assert_eq!(built.unwrap().wire_name(), "native"),
             _ => assert_eq!(built.unwrap_err().kind(), ErrorKind::InvalidInput),
         }
     }

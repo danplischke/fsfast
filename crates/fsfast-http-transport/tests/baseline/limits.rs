@@ -422,6 +422,12 @@ async fn a_hundred_streams_are_opened_before_the_servers_settings() {
         let (c, url) = (c.clone(), format!("http://{addr}/x"));
         tokio::spawn(async move { get(&c, &url).await });
     }
-    assert_eq!(counts.recv().await, Some(100), "before the SETTINGS");
-    assert_eq!(counts.recv().await, Some(150), "after them");
+    // Bounded, so that a client which opens none fails rather than hangs.
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(60), counts.recv())
+            .await
+            .expect("no streams")
+    };
+    assert_eq!(next().await, Some(100), "before the SETTINGS");
+    assert_eq!(next().await, Some(150), "after them");
 }
