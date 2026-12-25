@@ -6,7 +6,7 @@
 //! [`RustFileSystem`] method that releases the interpreter and drives the
 //! Rust future directly on the calling thread (no `fsspec.asyn.sync()`, no
 //! event-loop hop), and every async `_method` awaits an asyncio future
-//! produced through `pyo3-async-runtimes`. File objects ([`RustReader`],
+//! resolved by the bridge in `runtime`. File objects ([`RustReader`],
 //! [`RustWriter`]) wrap the engine's readahead reader and a buffered write
 //! handle, so `read`/`readinto`/`write` never go through Python caches.
 //!
@@ -14,6 +14,8 @@
 //! * `runtime` — the process-wide tokio runtime, fork safety, the sync
 //!   (`block_on` with signal checks) and async bridges.
 //! * `gate` — the fork gate: `os.fork()` waits for backend code in progress.
+//! * `generations` — values that belong to one process and are made anew in
+//!   a forked child.
 //! * `registry` — compiled-in backends and `make_filesystem`.
 //! * `record` — workload trace recording (`fsfast.tuning.record`).
 //! * `ext` — backend-specific methods (`RustFileSystem.call`).
@@ -37,6 +39,7 @@ mod ext;
 mod file;
 mod filesystem;
 mod gate;
+mod generations;
 mod knobs;
 mod ops;
 mod out;

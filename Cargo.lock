@@ -91,15 +91,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
-name = "arc-swap"
-version = "1.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "argon2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1310,7 +1301,6 @@ dependencies = [
 name = "fsfast-py"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "bytes",
  "fsfast-azure",
  "fsfast-core",
@@ -1329,7 +1319,6 @@ dependencies = [
  "memchr",
  "parking_lot",
  "pyo3",
- "pyo3-async-runtimes",
  "tokio",
  "tracing",
 ]
@@ -2715,20 +2704,6 @@ dependencies = [
  "pyo3-build-config",
  "pyo3-ffi",
  "pyo3-macros",
-]
-
-[[package]]
-name = "pyo3-async-runtimes"
-version = "0.30.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b877331c7817ccb6379e9d19a06993160141f1d0a386e55276128717df85e3fc"
-dependencies = [
- "futures-channel",
- "futures-util",
- "once_cell",
- "pin-project-lite",
- "pyo3",
- "tokio",
 ]
 
 [[package]]

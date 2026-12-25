@@ -246,7 +246,7 @@ Key decisions:
   Phase 0 decides by measurement whether we drive the future on the calling
   thread with `Handle::block_on` or use a oneshot channel.
 - **Async API:** the `_cat_file`, `_cat_ranges`, `_info`, … coroutines
-  return asyncio futures through `pyo3-async-runtimes`. The class sets
+  return asyncio futures through a bridge of our own. The class sets
   `async_impl = True`, so zarr v3's `FsspecStore` uses it natively. We
   override every public sync method, so fsspec's `mirror_sync_methods`
   never wraps them.
@@ -355,6 +355,8 @@ concurrency below into online control loops.
 | HDFS | `hdfs-native` | Reused, not reimplemented |
 | Checksums | Our own CRC-32C (`fsfast-text`; the `crc32c` crate until 2026-12-25), `crc-fast` (CRC64NVME), `md-5`, `sha2` | |
 | Python | pyo3, pyo3-async-runtimes, maturin | abi3 (3.10+) plus separate free-threaded wheels |
+| Checksums | `crc32c`, `crc-fast` (CRC64NVME), `md-5`, `sha2` | |
+| Python | pyo3, maturin | abi3 (3.10+) plus separate free-threaded wheels |
 | Allocator | mimalloc (feature flag) | |
 | Testing | proptest, cargo-fuzz, criterion, testcontainers; pytest, hypothesis | |
 

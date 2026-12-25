@@ -438,6 +438,59 @@ def test_fork_that_bypasses_python_hooks_gets_a_fresh_runtime(tmp):
     assert fs.cat_file(f"{tmp}/child") == b"child"
 
 
+# spec: none
+# docs/phases/dependencies-plan.md, step 1.9: the first operations of a forked
+# child, on several threads, make its runtime and its backend instance, and a
+# fork at that very moment must find neither locked.
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_fork_while_threads_of_a_forked_child_make_its_runtime(tmp, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args) -> None:
+            pass
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}/x"
+    path = f"{tmp}/x"
+    local = fsfast.LocalFileSystem()
+    local.pipe_file(path, b"ok")
+    # A backend that is rebuilt in a child (connections do not survive).
+    http = fsfast.HTTPFileSystem(skip_instance_cache=True)
+    assert http.cat_file(url) == b"ok"
+
+    def use() -> bool:
+        ok = local.cat_file(path) == b"ok" and http.cat_file(url) == b"ok"
+        return ok and fsfast.runtime_info()["pid"] == os.getpid()
+
+    def child() -> bool:
+        results: list[bool] = []
+        threads = [threading.Thread(target=lambda: results.append(use())) for _ in range(4)]
+        for t in threads:
+            t.start()
+        grandchildren = [_fork_and_run(use, timeout=20) for _ in range(3)]
+        for t in threads:
+            t.join()
+        return grandchildren == [0, 0, 0] and results == [True] * 4
+
+    try:
+        for _ in range(8):
+            assert _fork_and_run(child, timeout=60) == 0
+        assert use()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def _gil_probe(blocking_call, release) -> int:
     """Count how often another Python thread runs while ``blocking_call``
     blocks in Rust; ``release`` unblocks it from outside the interpreter

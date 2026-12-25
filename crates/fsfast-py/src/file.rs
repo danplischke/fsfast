@@ -503,7 +503,7 @@ impl RustReader {
         if let Some(mut g) = self.state.try_lock() {
             let st = raise(py, self.state_at(&mut g, start))?;
             let mut fut = f(st);
-            if let Poll::Ready(r) = poll_inline(&slot, fut.as_mut()) {
+            if let Poll::Ready(r) = poll_inline(slot, fut.as_mut()) {
                 return raise(py, r);
             }
             // Pending: finish detached, still holding the state (other
@@ -512,7 +512,7 @@ impl RustReader {
             let r = py.detach(move || {
                 // Tier C (C1): the state lock is held, detached.
                 crate::failpoint("py.reader.run.locked");
-                drive(&slot, fut)
+                drive(slot, fut)
             });
             return raise(py, r?);
         }
@@ -521,7 +521,7 @@ impl RustReader {
             let mut g = self.state.lock();
             crate::failpoint("py.reader.run.locked");
             match self.state_at_gated(&mut g, start) {
-                Ok(st) => drive(&slot, f(st)),
+                Ok(st) => drive(slot, f(st)),
                 Err(e) => Ok(Err(e)),
             }
         });
@@ -562,7 +562,7 @@ impl RustReader {
             && let Some((reader, at)) = self.beside(start, dst.len())
         {
             let n = dst.len();
-            let r = drive(&slot, reader.read_into(at, dst));
+            let r = drive(slot, reader.read_into(at, dst));
             if !matches!(r, Ok(Ok(false))) {
                 self.moved_to(at, n, &r);
                 return Ok(r?.map(|_| n));
@@ -570,7 +570,7 @@ impl RustReader {
         }
         let mut g = free.unwrap_or_else(|| self.state.lock());
         match self.state_at_gated(&mut g, start) {
-            Ok(st) => drive(&slot, st.read_into(dst)),
+            Ok(st) => drive(slot, st.read_into(dst)),
             Err(e) => Ok(Err(e)),
         }
     }
@@ -823,7 +823,7 @@ impl RustReader {
                     std::mem::forget(st);
                     Ok(Ok(()))
                 }
-                Some(mut st) => drive(&slot, async move { st.reader.close().await }),
+                Some(mut st) => drive(slot, async move { st.reader.close().await }),
                 None => Ok(Ok(())),
             }
         });
@@ -1054,10 +1054,10 @@ impl RustWriter {
         if inline_first && let Some(mut g) = self.state.try_lock() {
             g.check_fork();
             let mut fut = f(&mut g);
-            if let Poll::Ready(r) = poll_inline(&slot, fut.as_mut()) {
+            if let Poll::Ready(r) = poll_inline(slot, fut.as_mut()) {
                 return raise(py, r);
             }
-            let r = py.detach(move || drive(&slot, fut));
+            let r = py.detach(move || drive(slot, fut));
             return raise(py, r?);
         }
         let r: PyResult<Result<T>> = py.detach(|| {
@@ -1069,7 +1069,7 @@ impl RustWriter {
                 g.check_fork();
             }
             crate::failpoint("py.writer.run.locked");
-            drive(&slot, f(&mut g))
+            drive(slot, f(&mut g))
         });
         raise(py, r?)
     }

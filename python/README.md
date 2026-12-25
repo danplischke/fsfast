@@ -68,8 +68,8 @@ Tuning and diagnostics:
   thread with a small executor (no thread hop of its own, no timer per call),
   waking every 100 ms to run Python's signal handlers so Ctrl-C works.
 * **Async methods** (`_cat_file`, `_cat_ranges`, `_info`, `_find`, `_rm`,
-  ...) return asyncio futures through `pyo3-async-runtimes` on the same
-  runtime; zarr v3's `FsspecStore` uses them directly. An operation that
+  ...) return asyncio futures resolved from the same runtime; zarr v3's
+  `FsspecStore` uses them directly. An operation that
   completes without waiting (memory, cached data) returns an
   already-resolved future without any thread hop.
 * **Bulk operations** (`cat`, `cat_ranges`, `pipe`, `rm`, `copy`, `put`,
@@ -117,7 +117,7 @@ Relative to fsspec's reference classes, best of several runs:
   tokio's blocking pool, a thread hop per call. Batched calls (`cat` of many
   paths, `find`) hide it with concurrency.
 * Async calls that complete without waiting (memory, cached data) take
-  about 2 µs; calls that must wait pay `pyo3-async-runtimes`' thread hops
+  about 2 µs; calls that must wait pay the wake-up of the event loop
   (about 100 µs per call on this machine). Batched async calls (`_cat_ranges`,
   `_cat`) cost about 1.5 µs per item.
 

@@ -278,6 +278,10 @@ core's traits, so tier 2 migrates them in the same steps.
 | 1.8 | `memchr` | a word-at-a-time byte search and a substring search (`memmem`) in `fsfast-py/src/file.rs` | Medium: `readline` speed; benchmark decides |
 | 1.9 | `arc-swap` | see below | Medium: fork safety, and it is on every call from Python |
 | 1.10 | `regex` | **Done 2026-12-25 (section 23).** Hand-written matchers: fsspec's two link patterns, four S3 ARN patterns | Medium: Unicode whitespace must match what fsspec's patterns accept |
+| 1.7 | `rustix` | `libc` calls (D9) | New `unsafe` at two sites |
+| 1.8 | `memchr` | **Built and measured 2026-12-25, not adopted: the owner decides (section 25).** a word-at-a-time byte search and a substring search (`memmem`) in `fsfast-py/src/file.rs` | Medium: `readline` speed; benchmark decides |
+| 1.9 | `arc-swap` | **Done 2026-12-25 (section 25)**, design (a); see below | Medium: fork safety, and it is on every call from Python |
+| 1.10 | `regex` | hand-written matchers: fsspec's two link patterns, four S3 ARN patterns | Medium: Unicode whitespace must match what fsspec's patterns accept |
 | 1.11 | `clap` | an argument parser in `fsfast-cli` | Low; help and error texts change. **Done on 2026-12-22: section 19** |
 | 1.12 | `crc32c` | **Done 2026-12-25 (section 24).** `fsfast-text`: hardware CRC through `std::arch` with runtime detection, a table fallback, and `combine` | Medium: GCS checksums every byte; one audited `unsafe` module (D9) |
 | 1.13 | `encoding_rs` | **Deferred** (D6, 2026-12-22): kept for now, staged for a later reimplementation | None while it is kept |
@@ -355,7 +359,7 @@ selection. Tier 3 starts by adding both tests against the current client.
 
 ### Tier 4: the Python async helper, and russh (D2)
 
-- 4.1 `pyo3-async-runtimes`: our own fallback for event loops without
+- 4.1 **Done 2026-12-25 (section 25).** `pyo3-async-runtimes`: our own fallback for event loops without
   `add_reader` (Windows' proactor loop) and our own lookup of the running
   loop. Five uses, all in `fsfast-py/src/runtime.rs`. Can run any time
   after tier 0.
@@ -1789,3 +1793,88 @@ that one needs the owner's word, or an exception for `join_all`.
 **Not run**: macOS and Windows, real backends, the simulator, Miri (no
 `unsafe`). `Shared` has thread tests but no loom model, because `OnceLock` is
 not in loom.
+## 25. Steps 1.9 and 4.1 done, step 1.8 measured: `fsfast-py` (2026-12-25)
+
+`arc-swap` and `pyo3-async-runtimes` are gone, from the lockfile too; no
+other package left with them. `memchr` stays a direct dependency until the
+owner decides. No new `unsafe` block and no ledger row changed.
+
+**1.9, design (a).** The runtime and a filesystem's backend instance are
+never swapped in a process, only made anew in a forked child. So they are
+kept by fork generation in a list (`src/generations.rs`): reading takes no
+lock at all, appending takes a flag for the moment of linking. The design
+differs from section 6 in who holds that lock over a fork: Python's hooks
+are not called for a `fork()` made by C code (documentation of
+`os.register_at_fork`), and the generation counter alone does **not** cover
+such a fork (without the lock the first test round hangs). The lock is
+therefore taken by a `pthread_atfork` prepare handler and released by the
+parent and child handlers, next to the one that counts forks. It is an atomic
+flag and not a mutex, because the child may only do what is
+async-signal-safe there.
+
+- Not covered, as before: a raw `clone` system call, which no handler sees.
+- Difference: a child keeps the inherited backend instance until the
+  filesystem is dropped; it used to drop it when it built its own. Each
+  inherited runtime adds one atomic load to a call.
+- Tests: children forked by plain `fork()` while three threads append
+  (500 forks, a hang fails after 10 s); in Python, grandchildren forked while
+  four threads of a child make its runtime and HTTP client. Broken on purpose
+  and caught: no lock taken before the fork, not released in the child, no
+  lock when appending.
+
+**4.1.** `future_into_py` in `src/runtime.rs`. What the old crate handled:
+
+| Case | Here |
+|---|---|
+| Looking up the running loop, `RuntimeError` without one | covered |
+| Cancelled asyncio future drops the Rust future | covered (the tokio task is aborted) |
+| No result on a cancelled future | covered; any future that is done is left alone |
+| Conversion without blocking a runtime worker | covered (blocking pool) |
+| Exceptions with their types | covered |
+| Panic becomes `RustPanic` | covered. The old crate always said "unknown error" (it inspected the box and not its content); ours has the message |
+| Loop closed before the result | covered: the `RuntimeError` is printed to stderr, as before |
+| Interpreter shutdown | covered (`try_attach`); with abi3 for 3.10 PyO3 cannot ask whether the interpreter is finalizing, as before |
+| Several loops and threads, uvloop | covered (the uvloop cases run only where it is installed; it is not among the test packages) |
+| Context variables | covered, and new: the old crate ran the resolving callback in an empty context |
+| Python awaitables as Rust futures, task-local loops, streams, `main` and test macros, async-std | not relevant: not used |
+
+Broken on purpose and caught: no abort on cancel, no check before
+`set_result`, panic not caught, context not passed, exception type lost.
+Tests run both bridges, and a loop whose `add_reader` raises
+`NotImplementedError` stands in for Windows' proactor loop.
+`FSFAST_ASYNC_COMPLETION=pyo3` keeps its name.
+
+**1.8.** A byte search and a substring search in safe code were written,
+linear on adversarial input and equal to `memchr` in differential tests. Safe
+code reaches only the baseline's vectors (SSE2); `memchr` uses AVX2. Through
+`readline`, lines up to 8 KiB showed no difference beyond the noise, but lines
+of 1 MiB took 12 to 13% longer (29% in memory), more than the 3% of
+section 11 (`docs/BENCHMARKS.md`, "Python bridge"). As this plan says that the
+benchmark decides, `memchr` was left in place. The package stays in the wheel
+either way, through `regex` and `futures-util`. The owner can (1) keep it as
+a named exception, (2) accept the slower long lines, or (3) allow one
+`unsafe` call of an AVX2 function under D9.
+
+**Checked against.** Python 3.13's documentation (`os`, `io`, `asyncio`
+event loop, future and platform pages) and PEP 567, from the CPython and PEP
+repositories; `Lib/asyncio` of 3.13.18; the source of `std::sync::OnceLock`
+1.95. POSIX (`fork`, `pthread_atfork`) was **not** checked: its publisher is
+not reachable from here. No rows: none of these is registered, the tests are
+tagged `spec: none` with their source. One contradiction, older than this
+step: Python's documentation of `os.fork` says it "has never been safe to mix
+threading with `os.fork`", and fsfast supports exactly that, as a promise of
+its own.
+
+**Found and fixed.** The descriptor bridge (the usual one) did not catch a
+panic: the asyncio future never completed, and other results of the same
+batch were lost. Both bridges raise `RustPanic` now, also for a panic in the
+first poll (test `a_panic_is_raised_where_the_result_is_awaited`).
+
+**Found, not changed.**
+
+- Closing a loop under pending calls keeps their share of the filesystem's
+  concurrency limit; 16 such calls on one `HTTPFileSystem` block every later
+  call on it.
+
+**Not run:** macOS, Windows (so the real proactor loop) and free-threaded
+builds; the SMB and SFTP tests, whose servers were down.

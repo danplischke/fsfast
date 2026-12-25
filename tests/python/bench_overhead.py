@@ -32,7 +32,8 @@ them side by side:
 
 * ``wave1``: ``FSFAST_SYNC_INLINE=0 FSFAST_ASYNC_COMPLETION=pyo3`` (sync
   calls hand blocking steps to the blocking pool; pending async calls go
-  through ``pyo3-async-runtimes``): the bridge as measured in wave 1;
+  through ``call_soon_threadsafe``, as loops without ``add_reader`` do; in
+  wave 1 the ``pyo3-async-runtimes`` crate did that);
 * ``nospin``: ``FSFAST_ASYNC_SPIN_US=0`` (inline sync steps, eventfd
   completion queue, no busy-wait);
 * ``default``: the shipped configuration.

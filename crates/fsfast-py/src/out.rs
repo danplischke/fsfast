@@ -4,7 +4,7 @@
 //! Every operation is written once as a future returning
 //! `Result<PyOut, fsfast_core::Error>`. The sync API drives it with
 //! [`crate::runtime::block_on`] and converts the result; the async API hands
-//! it to `pyo3-async-runtimes` wrapped in [`Converted`], whose
+//! it to [`crate::runtime::spawn_async`] wrapped in [`Converted`], whose
 //! `IntoPyObject` impl runs on completion (with the interpreter attached)
 //! and turns an `Err` into the matching Python exception.
 
@@ -121,7 +121,7 @@ pub(crate) fn convert<'py>(
 }
 
 /// An operation's outcome travelling back to asyncio; converted (or raised)
-/// when `pyo3-async-runtimes` resolves the Python future.
+/// when the asyncio future is resolved.
 pub(crate) struct Converted {
     pub out: Result<PyOut, Error>,
     pub backend: &'static Backend,
