@@ -1,5 +1,4 @@
-//! L5: squid as an http proxy with Basic authentication. It has no pinned
-//! image until the owner names one (decision O17), so these tests skip.
+//! L5: squid as an http proxy with Basic authentication.
 
 use fsfast_core::{Detail, ErrorKind};
 use fsfast_http_transport::{BasicAuth, HttpClient, HttpConfig, ProxyConfig, Request};

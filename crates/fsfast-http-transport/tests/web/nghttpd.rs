@@ -1,25 +1,22 @@
 //! L3: nghttpd (nghttp2), with small windows and few streams. It serves HTTP/2
-//! over TLS only and ignores `Range`. It has no pinned image until the owner
-//! names one (decision O17), so these tests skip.
+//! only and ignores `Range`. It comes from the system's package.
 
 use fsfast_http_transport::{Request, RequestBody};
 
 use crate::support::*;
 
-fn server(what: &str) -> Option<String> {
-    let [https, _] = gate(
-        "L3",
-        what,
-        ["FSFAST_TEST_WEB_NGHTTPD_HTTPS", "FSFAST_TEST_WEB_CA"],
-    )?;
-    Some(https)
+fn server(what: &str, variable: &'static str) -> Option<String> {
+    let [base, _] = gate("L3", what, [variable, "FSFAST_TEST_WEB_CA"])?;
+    Some(base)
 }
 
 // spec: none
 // plan: L3. GET, HEAD, and ranges cut out of a 200.
 #[tokio::test]
 async fn nghttpd_reads() {
-    let Some(base) = server("reads") else { return };
+    let Some(base) = server("reads", "FSFAST_TEST_WEB_NGHTTPD_HTTPS") else {
+        return;
+    };
     let c = client(H2_TLS);
     let hello = get(&c, &format!("{base}/hello.txt")).await;
     assert_eq!(hello.version, H2_TLS.version());
@@ -49,13 +46,15 @@ async fn nghttpd_reads() {
 }
 
 // spec: none
-// plan: L3. Uploads through windows of 16 KiB (H8), echoed back (H9).
+// plan: L3. Uploads through windows of 16 KiB (H8), echoed back (H9). In clear
+// text: over TLS nghttpd reads 8 KiB of a record per event and forgets the
+// rest, so an upload that ends in a longer record hangs, with any client.
 #[tokio::test]
 async fn nghttpd_uploads_through_small_windows() {
-    let Some(base) = server("uploads") else {
+    let Some(base) = server("uploads", "FSFAST_TEST_WEB_NGHTTPD_HTTP") else {
         return;
     };
-    let c = client(H2_TLS);
+    let c = client(H2C);
     let data = pattern(4 << 20, 7);
     let url = format!("{base}/echo");
     let uploads = (0..16).map(|_| {
