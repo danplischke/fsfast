@@ -31,6 +31,7 @@ pub mod alloc;
 pub mod config;
 pub mod deflate;
 pub mod h1;
+pub mod h2_conn;
 pub mod h2_frames;
 pub mod hpack;
 pub mod http;
@@ -70,6 +71,7 @@ pub const TARGETS: &[Target] = &[
     ("h1_response", h1::h1_response),
     ("h1_body", h1::h1_body),
     ("h2_frames", h2_frames::h2_frames),
+    ("h2_conn", h2_conn::h2_conn),
     ("hpack_decode", hpack::hpack_decode),
     ("hpack_roundtrip", hpack::hpack_roundtrip),
     ("ssh_config", sftp::ssh_config),
@@ -119,6 +121,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     out.extend(http_fields::seeds());
     out.extend(h1::seeds());
     out.extend(h2_frames::seeds());
+    out.extend(h2_conn::seeds());
     out.extend(hpack::seeds());
     out.extend(config::seeds());
     out.extend(deflate::seeds());

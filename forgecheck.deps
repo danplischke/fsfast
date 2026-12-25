@@ -97,8 +97,10 @@ direct fsfast-http normal futures@0.3.34 registry+https://github.com/rust-lang/c
 direct fsfast-http normal regex@1.13.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-proto dev h2@0.4.20 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-proto dev http@1.5.0 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-proto dev httparse@1.10.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-http-proto dev tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-proto normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport dev axum@0.8.9 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-http-transport dev proptest@1.12.0 registry+https://github.com/rust-lang/crates.io-index

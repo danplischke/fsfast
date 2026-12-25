@@ -42,6 +42,7 @@ regressions, so a crasher found once is checked on every pull request.
 | `h1_response` | `h1::ResponseParser`, then `BodyDecoder` on what follows | Bytes 0-1 = method and piece sizes, rest = server byte stream | Same result for every split; no more than the head limit buffered; a head written out again reads the same; errors are final; **differential** against `httparse` with the differences listed in `fuzz/targets/src/h1.rs` |
 | `h1_body` | `h1::BodyDecoder`: chunked, by length, until close | Byte 0 = framing, 1-2 = piece sizes, 3-4 = length | Same result for every split; never more content than input; errors are final; chunked: **differential** against a second decoder (`crates/fsfast-http-proto/tests/h1/reference.rs`) |
 | `h2_frames` | `h2::frame::FrameDecoder` and the writers | Bytes 0-1 = piece sizes, rest = server byte stream | Same frames and errors for every split; never more than one frame of the advertised size buffered; connection errors are final; what decodes is written again as the same octets apart from padding, priority fields, reserved bits and undefined flags (SETTINGS: the same values); the input as a field block written by us reads back whole |
+| `h2_conn` | `h2::conn::Connection` with the input as the server and the caller: server octets, opening, sending, reading, cancelling, the clock | Bytes 0-1 = piece sizes, rest = operations (described in `fuzz/targets/src/h2_conn.rs`) | A second account of the windows: no DATA beyond what was granted, no more credit given back than content received; never more streams than allowed; events of a stream in order; nothing but GOAWAY after a connection error; bounded tracking of closed streams; the same result however the server's octets are cut. H17 plays the corpus to `h2::client` too |
 | `hpack_decode` | `hpack::Decoder` over a sequence of blocks, with table and list limits and settings changes | Byte 0 = limits, then blocks: setting byte, 16-bit length, octets | Table never above its size; output below the header list limit; errors are final; **differential** against a second decoder in `fuzz/targets/src/hpack.rs` that takes both tables from the text of RFC 7541 and decodes Huffman bit by bit (independent in code, not in authorship) |
 | `hpack_roundtrip` | `hpack::Encoder` and `Decoder`, structure-aware | `Unstructured` drives fields, indexing, Huffman use and table size changes | `decode(encode(v)) == v` over many blocks; both tables equal; no sensitive name or marked value in the table |
 | `ssh_config` | `resolve_str` (with `Include` lines removed, so the target never reads files), token expansion, `host_matches` | Line 1 = host alias, rest = config | **Differential**: `wildcard_match` against a reference dynamic-programming glob matcher |
@@ -171,9 +172,11 @@ than aborting for anything under 256 MiB.
 
 * **Every pull request**: `cargo test --workspace` includes
   `fsfast-fuzz-targets`'s replay test (milliseconds per target).
-* **Nightly** (`.github/workflows/fuzz.yml`): seven groups (SMB; SFTP and
-  SSH configuration; object stores and HTTP; configuration and CLI;
-  DEFLATE; SSH keys and key exchange; the SSH protocol state machines) run
+* **Nightly** (`.github/workflows/fuzz.yml`): ten groups (SMB; SFTP and
+  SSH configuration; object stores and HTTP; the HTTP/1.1 parser; the
+  HTTP/2 and HPACK codecs and the HTTP/2 connection; HTTP field values;
+  configuration and CLI; DEFLATE; SSH keys and key exchange; the SSH
+  protocol state machines) run
   in parallel, `fuzz/run.sh -t 180 -p 2` each, 15 to 20 minutes of fuzzing
   per group after the build. A new target goes into a group in the
   workflow's matrix, or the nightly job does not run it. The grown corpus

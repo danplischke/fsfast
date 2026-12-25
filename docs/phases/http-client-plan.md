@@ -799,6 +799,15 @@ Rules: each step is one pull request or a short series, passes `scripts/gate.sh`
 - **Rows** of RFC 9113 sections 4, 6 and 7: the planned ones that the codec alone proves are `tested`; those that need stream or connection state stay `planned`, their notes now naming 3.4c.
 - Fuzz target `h2_frames` (new group `http-wire` of `fuzz.yml`). It ran as replay and under a random mutation loop on stable (6.8 million inputs in 60 s, debug build, Linux, 4 shared cores), not under libFuzzer. No benchmark and no ledger row: the codec is on no path yet.
 
+**Step 3.4c, done 2026-12-25.** `fsfast_http_proto::h2::conn`: `Connection`, the client's HTTP/2 connection without I/O (`receive`, `poll_event`, `open`, `send_data`, `consume`, `cancel`, `take_output`, `ping`, `handle_timeout`, `close`, `eof`; time is an argument), with the limits of 7.8 in `conn::limits`. Nothing is reachable from `HttpClient`.
+
+- **As today, not as the RFC says** (O16 line 12, compared with h2 in H17): a request's pseudo-header field in a response or in trailers is ignored, whitespace at the ends of a value is taken, a 101 head is skipped like any interim response. Deviation rows name each.
+- **Differs from h2** (`tests/h2_conn/h2-differences.txt` gives the row for each): stream errors where h2 ends the connection or hangs, `COMPRESSION_ERROR` for a bad block, and `PROTOCOL_ERROR` when the server's first frame is not `SETTINGS`, which is stricter than h2.
+- **Not in the core.** Rule 2 of 7.7 (512 read buffers) and stopping the read while 64 control frames are queued are the driver's to act on (`receive` returns `Ok(true)`). The server's `SETTINGS_MAX_HEADER_LIST_SIZE` is not enforced on requests. The advertised table size is never below 4,096. `GOAWAY` debug data is discarded, so an error cannot quote it. No `CONNECT`. No PING probe is started by itself (3.4e).
+- **For 3.4d.** ALPN, TLS, ports, one connection per origin, waiting for a stream slot, the idle close and `GOAWAY` after the last stream, `INTERNAL_ERROR` on a failed connection task, the retry after `HTTP_1_1_REQUIRED`, the URL to `:authority` and `:path` cases. Their rows of RFC 9113 stay `planned`.
+- **Tests** H4 to H17 and I1 to I13 in `tests/h2_conn/` and `tests/bounds/h2.rs`; `h2::server` over an in-memory stream decodes what we write (G7). I8 has no test of its own: the core buffers no request content, `send_data` returns one frame.
+- Fuzz target `h2_conn` (group `http-wire`, now four targets of 180 s), seed corpus, replayed also against `h2::client` (H17). It ran as replay and under a mutation loop on stable (2.4 million inputs in 100 s, debug build, Linux, 4 shared cores), not under libFuzzer. No service, socket or TLS test was run. No benchmark and no ledger row: the connection is on no path yet.
+
 Order inside 3.4: a, b, c can be written in parallel (they share only `validate`); d needs all three.
 
 ## 9. Performance
