@@ -25,7 +25,6 @@
 
 use std::fmt;
 
-use bitflags::bitflags;
 use hmac::{Hmac, KeyInit, Mac};
 use md4::Md4;
 use md5::{Digest, Md5};
@@ -35,6 +34,7 @@ use zeroize::Zeroizing;
 
 use super::{AuthStep, Authenticator, GssMechanism};
 use crate::error::{ProtoError, Result};
+use crate::flags::flag_set;
 use crate::fscc::FileTime;
 use crate::wire::{Reader, decode_utf16le, utf16le_vec};
 
@@ -47,9 +47,8 @@ const MSG_NEGOTIATE: u32 = 1;
 const MSG_CHALLENGE: u32 = 2;
 const MSG_AUTHENTICATE: u32 = 3;
 
-bitflags! {
+flag_set! {
     /// NTLM `NegotiateFlags` ([MS-NLMP] §2.2.2.5).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct NegotiateFlags: u32 {
         /// `NTLMSSP_NEGOTIATE_UNICODE`.
         const UNICODE = 0x0000_0001;
@@ -1083,7 +1082,9 @@ impl NtlmClient {
         }
 
         let fixed = self.fixed;
-        let mut flags = cf;
+        // The negotiated flags without the bits [MS-NLMP] §2.2.2.5 calls
+        // unused, which must be zero whatever the server sent.
+        let mut flags = NegotiateFlags::from_bits_retain(cf.bits() & NegotiateFlags::all().bits());
         flags.set(
             NegotiateFlags::VERSION,
             cf.contains(NegotiateFlags::VERSION) && self.config.version.is_some(),
@@ -1587,6 +1588,51 @@ mod tests {
         assert_eq!(a.mic, [0; 16]);
         assert_eq!(a.lm_response.len(), 24);
         assert_ne!(a.lm_response, vec![0; 24]);
+    }
+
+    // spec: MS-NLMP:2.2.2.5:23
+    // spec: MS-NLMP:2.2.2.5:24
+    // spec: MS-NLMP:2.2.2.5:25
+    // spec: MS-NLMP:2.2.2.5:26
+    // spec: MS-NLMP:2.2.2.5:27
+    // spec: MS-NLMP:2.2.2.5:28
+    // spec: MS-NLMP:2.2.2.5:29
+    // spec: MS-NLMP:2.2.2.5:30
+    // spec: MS-NLMP:2.2.2.5:31
+    // spec: MS-NLMP:2.2.2.5:32
+    // MS-NLMP, 2.2.2.5 "NEGOTIATE": the bits r1 to r10 are unused and must
+    // (r8: should) be zero. A server that sets them does not get them back.
+    #[test]
+    fn unused_bits_of_the_challenge_are_not_repeated() {
+        let unused = !NegotiateFlags::all().bits();
+        assert_eq!(unused.count_ones(), 10);
+        let mut ch = ChallengeMessage::decode(&challenge_with_timestamp()).unwrap();
+        let wanted = ch.flags;
+        ch.flags.insert(NegotiateFlags::from_bits_retain(unused));
+        let challenge = ch.encode().unwrap();
+        for creds in [
+            NtlmCredentials::new("DOM\\alice", "pw"),
+            NtlmCredentials::anonymous(),
+        ] {
+            let anonymous = creds.nt_hash().is_none();
+            let mut c = NtlmClient::new(creds);
+            let AuthStep::Continue(neg) = c.step(&[]).unwrap() else {
+                panic!()
+            };
+            let asked = NegotiateMessage::decode(&neg).unwrap().flags;
+            assert_eq!(asked.bits() & unused, 0, "{asked:?}");
+            let AuthStep::Done(Some(auth)) = c.step(&challenge).unwrap() else {
+                panic!()
+            };
+            let mut want = wanted;
+            want.set(NegotiateFlags::ANONYMOUS, anonymous);
+            assert_eq!(AuthenticateMessage::decode(&auth).unwrap().flags, want);
+            assert_eq!(c.negotiated_flags(), want);
+            if !anonymous {
+                // The MIC covers the challenge as the server sent it.
+                server_check(&neg, &challenge, &auth, "pw");
+            }
+        }
     }
 
     #[test]

@@ -54,6 +54,7 @@ pub mod auth;
 pub mod compound;
 pub mod crypto;
 pub mod error;
+mod flags;
 pub mod framing;
 pub mod fscc;
 pub mod header;

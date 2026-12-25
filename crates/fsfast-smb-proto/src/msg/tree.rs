@@ -1,18 +1,17 @@
 //! TREE_CONNECT and TREE_DISCONNECT ([MS-SMB2] §2.2.9–§2.2.12).
 
-use bitflags::bitflags;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use super::session::empty_message;
 use super::{Message, body_reader};
 use crate::error::Result;
+use crate::flags::flag_set;
 use crate::fscc::AccessMask;
 use crate::header::{Command, HEADER_LEN};
 use crate::wire::{decode_utf16le, len_u16, put_utf16le, slice_ref, utf16le_len};
 
-bitflags! {
+flag_set! {
     /// TREE_CONNECT request `Flags` (3.1.1).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct TreeConnectFlags: u16 {
         /// Cluster reconnect.
         const CLUSTER_RECONNECT = 0x0001;
@@ -38,9 +37,8 @@ impl ShareType {
     pub const PRINT: Self = Self(0x03);
 }
 
-bitflags! {
+flag_set! {
     /// TREE_CONNECT response `ShareFlags`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct ShareFlags: u32 {
         /// The share is in DFS.
         const DFS = 0x0000_0001;
@@ -79,9 +77,8 @@ bitflags! {
     }
 }
 
-bitflags! {
+flag_set! {
     /// TREE_CONNECT response `Capabilities`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct ShareCapabilities: u32 {
         /// DFS.
         const DFS = 0x0000_0008;

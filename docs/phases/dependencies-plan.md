@@ -271,8 +271,8 @@ core's traits, so tier 2 migrates them in the same steps.
 | 1.1 | `hex`, `base64` | **Done 2026-12-22 (section 21).** `fsfast-text`, RFC 4648 | Low |
 | 1.2 | `httpdate` | **Done 2026-12-22 (section 21).** `fsfast-text`, RFC 9110 5.6.7 (all three date forms) | Low |
 | 1.3 | `percent-encoding` | **Done 2026-12-22 (section 21).** `fsfast-text`, RFC 3986 2; S3 already has its own, which moves here | Low; signing depends on exact output |
-| 1.4 | `bitflags` | plain constants with hand-written impls | Low |
-| 1.5 | `fastrand` | a small seeded generator in `fsfast-core/src/entropy.rs`, seeded from `getrandom` | Low: its uses are retry jitter, tuning seeds and test names; secrets use `fill_secure` (checked by the review) |
+| 1.4 | `bitflags` | **Done 2026-12-25 (section 22).** plain constants with hand-written impls | Low |
+| 1.5 | `fastrand` | **Done 2026-12-25 (section 22).** a small seeded generator in `fsfast-core/src/entropy.rs`, seeded from `getrandom` | Low: its uses are retry jitter, tuning seeds and test names; secrets use `fill_secure` (checked by the review) |
 | 1.6 | `tokio-util` | one call (`ReaderStream`); a file-chunk stream of our own | Leaves with reqwest (step 3.5): its stream feeds `reqwest::Body` |
 | 1.7 | `rustix` | **Done 2026-12-25 (section 24).** `libc` calls (D9) | New `unsafe` at two sites |
 | 1.8 | `memchr` | a word-at-a-time byte search and a substring search (`memmem`) in `fsfast-py/src/file.rs` | Medium: `readline` speed; benchmark decides |
@@ -1442,3 +1442,93 @@ Measured: `docs/BENCHMARKS.md`, "Link and ARN matchers". Faster than `regex`
 in every case. No fuzz target was added: the `http_links` target covers the
 matcher, and the oracle would be one more dependency of the fuzz crate.
 Not run: macOS and Windows (the code has nothing specific to a system).
+## 22. Steps 1.4 and 1.5 done: `bitflags`, `fastrand` (2026-12-25)
+
+Both stay as dev-dependencies, as oracles (D4). `fastrand` is reached by
+tests only now (`fsfast-core`, `fsfast-engine`, and `tempfile`). `bitflags`
+stays in the wheel's graph: on Linux through `rustix` and `tower-http` (of
+`reqwest`), on other systems also through `security-framework` and
+`redox_syscall`. No package left the lockfile.
+
+**1.4.** One crate-private macro, `flag_set!`
+(`fsfast-smb-proto/src/flags.rs`), instead of 23 written-out copies. It
+gives the methods and operators in use and no others: `empty`, `all`,
+`is_empty`, `bits`, `from_bits_retain`, `contains`, `intersects`, `insert`,
+`remove`, `set`, `|`, `|=`, `-` (only tests use `-`). The definitions of the
+types are unedited. Every decoder used `from_bits_retain`, so every call
+site keeps unknown bits, as before; `Debug` prints the same text, the
+unknown rest in hexadecimal. In test builds the macro hands the same
+definition to `bitflags` and compares the two: all values of the 8- and
+16-bit types; for 32 bits all pairs of bits, their complements and 2,000
+pseudo-random values. A type left out of that test fails clippy as dead code.
+What callers outside this repository lose: the `bitflags::Flags` trait and
+the methods not listed.
+
+*Compared with the specifications:* MS-SMB2 (v20260928), MS-NLMP
+(v20261110) and MS-FSCC (v20251121), for the flag types only. **Every value
+and every width agrees.** The tables were extracted from the documents by a
+script and are pinned in `src/flags/spec_tests.rs`; 27 rows in MS-SMB2, 5 in
+MS-FSCC and 32 in MS-NLMP. MS-ERREF defines no flag of
+these types and was not used. What was found:
+
+- `RenameFlags` 0x4 had a wrong name, `SUPPRESS_PIDL_UPDATE`. MS-FSCC 2.4.43
+  calls it `FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE`. Renamed; nothing used
+  it.
+- **Violation, fixed:** MS-NLMP 2.2.2.5 says of ten bits "unused and MUST be
+  zero" (one of them: SHOULD). Our AUTHENTICATE message repeated the flags of
+  the challenge, so a server that set one got it back. They are masked now,
+  as pyspnego does (test `unused_bits_of_the_challenge_are_not_repeated`).
+- About undefined bits, MS-FSCC 2.5.1 (file system attributes) says any value
+  MUST be ignored, which keeping them satisfies; MS-SMB2 2.2.5 says SHOULD be
+  treated as reserved, and we send none there. Seven file system attributes
+  have a name in the document and none here.
+- `CACHING_MASK` (`ShareFlags`) is our own name for the two caching bits.
+
+`scripts/fetch-specs.sh` fetches the two new documents and repairs poppler's
+output (titles on a line of their own, prose that begins with a section
+number), so the older MS-SMB2 rows pass on Linux too. With PDFKit's text the
+new rows have not been checked. The three texts stay git-ignored.
+
+**1.5.** `fsfast_core::entropy::Rng` is wyrand (wyhash 4.2), the algorithm
+`fastrand` uses, with Lemire's unbiased ranges. The authority is the
+author's `wyhash.h`, opened at github.com/wangyi-fudan/wyhash: constants and
+step are the same, and a test holds outputs printed by that C code.
+**Seeds give the same
+benchmark data as before**, compared value for value with `fastrand`; the
+panic on an empty range has the same text. It has `with_seed`, `u64(range)`
+and `fill`, and is documented as not for secrets. Its users, all checked:
+retry jitter, a tuning seed, the test jitter of the engine, FTP's temporary
+name, `fsf`'s benchmark data and directory name, and names in tests. No key,
+nonce or challenge.
+
+- *Seed:* 8 bytes from `getrandom` on a thread's first draw; it was a hash
+  of the time and the thread id. If `getrandom` fails, that hash (with the
+  process id) is the fallback: no panic. By getrandom(2) (mirror of the Linux
+  man-pages) 8 bytes come complete and uninterrupted, and the call waits only
+  until the kernel's pool is initialised, early in the boot; the old seed
+  never waited. `fill_secure` still reports the error.
+- *Fork:* unchanged. The thread that called `fork` goes on with its parent's
+  sequence in the child, if it had drawn before; new threads seed themselves.
+  So two children of one parent can draw the same jitter, and the same
+  temporary name in `fsfast-ftp`, from that thread. A reseed in
+  `after_fork_child` would end it. Open.
+- `fsf`'s unique names now go through the entropy seam.
+
+Measured against `fastrand` 2.5.0: Xeon 2.10 GHz, 4 cores, load average 5 to
+6 from other builds, release build, one process, 31 alternating runs of each,
+the process started three times or more; range of the medians.
+
+| Operation | Ours | `fastrand` |
+|---|---|---|
+| `u64()` | 0.77 to 2.4 ns | 0.76 to 2.4 ns |
+| `u64_in(0..=10^8)` | 1.1 to 2.1 ns | 1.1 to 2.3 ns |
+| `fill`, 1 MiB | 80 to 93 us | 148 to 175 us |
+
+`u64()` compiles to the same instructions for both. In the benchmark loop
+one of the two took 2.4 ns and the other 0.8, and which one changed with
+unrelated code in the program, so that is code placement and not a
+difference. The first draw of a thread did not stand out from the cost of
+starting it (12.6 us against 12.2 us at best). The flag types were not timed.
+
+Not run: macOS and Windows, the Kani proofs, the nightly libFuzzer build (the
+corpus replay on stable passes), the live Samba tests (the service is down).

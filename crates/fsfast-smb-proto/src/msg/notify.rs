@@ -1,12 +1,12 @@
 //! CHANGE_NOTIFY ([MS-SMB2] §2.2.35, §2.2.36) and FILE_NOTIFY_INFORMATION
 //! ([MS-FSCC] §2.7.1).
 
-use bitflags::bitflags;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use super::query::{decode_buffer_response, encode_buffer_response};
 use super::{Message, body_reader};
 use crate::error::{ProtoError, Result};
+use crate::flags::flag_set;
 use crate::header::{Command, credit_charge_for};
 use crate::types::FileId;
 use crate::wire::{
@@ -16,9 +16,8 @@ use crate::wire::{
 /// `SMB2_WATCH_TREE`: watch the whole subtree.
 pub const WATCH_TREE: u16 = 0x0001;
 
-bitflags! {
+flag_set! {
     /// CHANGE_NOTIFY `CompletionFilter`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct CompletionFilter: u32 {
         /// File name changes.
         const FILE_NAME = 0x0000_0001;

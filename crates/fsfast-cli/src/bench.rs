@@ -734,7 +734,7 @@ fn not_measured(it: usize, warmup: usize) -> bool {
 }
 
 fn random_payload(len: usize, seed: u64) -> Bytes {
-    let mut rng = fastrand::Rng::with_seed(seed);
+    let mut rng = fsfast_core::entropy::Rng::with_seed(seed);
     let mut v = vec![0u8; len];
     rng.fill(&mut v);
     Bytes::from(v)
@@ -1136,7 +1136,8 @@ impl Ctx<'_> {
         let n = self.cfg.ranges;
         let mut rec = self.recorder();
         for it in 0..self.rounds() {
-            let mut rng = fastrand::Rng::with_seed(self.cfg.seed.wrapping_add(it as u64));
+            let mut rng =
+                fsfast_core::entropy::Rng::with_seed(self.cfg.seed.wrapping_add(it as u64));
             let offsets: Vec<u64> = (0..n).map(|_| rng.u64(0..=size - len)).collect();
             let b = rec.begin();
             // Opening the handle is part of the iteration time (it is a
@@ -1391,7 +1392,7 @@ pub fn unique_name() -> String {
     format!(
         "fsf-bench-{ms}-{}-{:08x}",
         std::process::id(),
-        fastrand::u32(..)
+        fsfast_core::entropy::u64() as u32
     )
 }
 

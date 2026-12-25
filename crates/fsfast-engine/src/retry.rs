@@ -96,8 +96,8 @@ impl RetryPolicy {
     /// `[0, backoff_cap(retry)]`.
     pub fn delay_for(&self, retry: u32) -> Duration {
         let cap = u64::try_from(self.backoff_cap(retry).as_nanos()).unwrap_or(u64::MAX);
-        // Through the entropy seam: fastrand's thread-local generator in
-        // production (as before), the world's seeded stream under simulation.
+        // Through the entropy seam: a thread-local generator in
+        // production, the world's seeded stream under simulation.
         Duration::from_nanos(fsfast_core::entropy::u64_in(0..=cap))
     }
 }

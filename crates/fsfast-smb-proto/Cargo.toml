@@ -11,7 +11,6 @@ repository.workspace = true
 fsfast-core.workspace = true
 bytes.workspace = true
 tracing.workspace = true
-bitflags = "2.6"
 # Crypto (RustCrypto; AES uses AES-NI / ARMv8 crypto extensions at runtime).
 aes = "0.9"
 aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
@@ -29,6 +28,9 @@ zeroize = "1.8"
 getrandom = "0.4"
 
 [dev-dependencies]
+# The oracle of the flag types (src/flags.rs), which used it until step 1.4 of
+# docs/phases/dependencies-plan.md. Never a normal dependency (D4).
+bitflags = "2.6"
 fsfast-text.workspace = true
 proptest = "1.5"
 tokio = { workspace = true }

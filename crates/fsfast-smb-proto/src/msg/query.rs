@@ -1,10 +1,10 @@
 //! QUERY_DIRECTORY, QUERY_INFO and SET_INFO ([MS-SMB2] §2.2.33–§2.2.40).
 
-use bitflags::bitflags;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use super::{Message, body_reader};
 use crate::error::Result;
+use crate::flags::flag_set;
 use crate::fscc::{DirectoryEntries, FileInfoClass, InfoClass, InfoType};
 use crate::header::{Command, HEADER_LEN, credit_charge_for};
 use crate::types::FileId;
@@ -12,9 +12,8 @@ use crate::wire::{
     decode_utf16le, len_u16, len_u32, put_utf16le, slice_bytes, slice_ref, utf16le_len,
 };
 
-bitflags! {
+flag_set! {
     /// QUERY_DIRECTORY `Flags`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct QueryDirectoryFlags: u8 {
         /// Restart the enumeration from the beginning.
         const RESTART_SCANS = 0x01;
