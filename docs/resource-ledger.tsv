@@ -46,9 +46,9 @@ http.retry.stale_connection.requests	1	requests	one GET that meets a connection 
 http.resend.unstarted.requests	1	requests	one POST that meets a kept connection which takes no octet: request heads the server reads (fsfast-http-transport src/wire/native/tests_h1.rs)
 http1.upload.8mib.body_copies	0	copies	whether any octet of an 8 MiB Bytes body was written from a buffer other than the caller's (fsfast-http-transport src/wire/native/tests_h1.rs)
 http1.read_range.8mib.wire_bytes_per_1000	1000	bytes per 1000 delivered	octets read from the socket for an 8 MiB response over HTTP/1.1 (fsfast-http-transport src/wire/native/tests_h1.rs)
-http1.request.small.allocs	29	allocations	one GET of 2 octets on a kept connection by the native client, request built and body collected, current-thread runtime, lowest of 5 (fsfast-http-transport tests/ledger_http1.rs)
 http2.concurrent_100.connects	1	connections	100 concurrent GETs on a cold HTTP/2 pool, server allows 100 streams (fsfast-http-transport src/wire/native/tests_h2.rs)
 http2.concurrent_100.limit_10.connects	1	connections	the same with MAX_CONCURRENT_STREAMS 10 and one connection per origin
 http2.download.64mib.window_updates	8	frames	WINDOW_UPDATE frames sent for one 64 MiB response read without pause, 16 MiB stream and 64 MiB connection window, counted by the scripted server (fsfast-http-transport src/wire/native/tests_h2.rs)
-http2.request.small.allocs	25	allocations	one GET of 2 octets on an established HTTP/2 connection by the native client, request built and body collected, current-thread runtime, lowest of 15, debug and release (fsfast-http-transport tests/ledger_http2.rs)
+http2.request.small.allocs	26	allocations	one GET of 2 octets on an established HTTP/2 connection by the native client, request built and body collected, current-thread runtime, lowest of 15, debug and release (fsfast-http-transport tests/ledger_http2.rs)
 http2.read_range.8mib.wire_bytes_per_1000	1001	octets	octets of HTTP/2 frames, both directions, per 1,000 delivered, for an 8 MiB response from a scripted server with frames of 16 KiB, rounded up (fsfast-http-transport src/wire/native/tests_h2.rs)
+http1.request.small.allocs	30	allocations	one GET of 2 octets on a kept connection by the native client, request built and body collected, current-thread runtime, lowest of 5 (fsfast-http-transport tests/ledger_http1.rs)

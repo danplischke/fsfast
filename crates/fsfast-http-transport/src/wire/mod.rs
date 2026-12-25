@@ -187,7 +187,10 @@ impl Pending {
     pub(crate) fn response(self, path: &str) -> impl Future<Output = Result<WireResponse>> {
         match self {
             Pending::Legacy(p) => Either::Left(p.response(path)),
-            Pending::Native(p) => Either::Right(p.response(path)),
+            // On the heap: it is several KiB, which every future that waits for
+            // a request would otherwise hold inline, with either client. In
+            // the S3 backend that overflowed the 2 MiB stack of a thread.
+            Pending::Native(p) => Either::Right(Box::pin(p.response(path))),
         }
     }
 }
@@ -234,6 +237,33 @@ mod tests {
                 ..Environment::default()
             })
             .build()
+    }
+
+    // spec: none
+    // Every future that waits for a request holds this one inline, and the S3
+    // backend nests many: at 4 KiB it overflowed a thread's 2 MiB stack.
+    #[tokio::test]
+    async fn the_future_of_a_request_is_small() {
+        for name in ["reqwest", "native"] {
+            let env = Environment {
+                http_client: Some(name.into()),
+                ..Environment::default()
+            };
+            let stack = Stack::new(&HttpConfig::default(), &env).unwrap();
+            let pending = stack
+                .send(WireRequest {
+                    method: &Method::GET,
+                    url: Url::parse("http://127.0.0.1:1/x").unwrap(),
+                    headers: &HeaderMap::new(),
+                    body: &RequestBody::Empty,
+                    timeout: None,
+                    stats: &Arc::new(Stats::new()),
+                    activity: &Activity::new(),
+                })
+                .unwrap();
+            let size = std::mem::size_of_val(&pending.response("x"));
+            assert!(size <= 1024, "{name}: {size} octets");
+        }
     }
 
     // plan: K3
