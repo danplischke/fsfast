@@ -21,8 +21,8 @@
 #          group L), all with one test CA made on the first start:
 #          nginx   http :18080, https :18443 (8 streams and 100 requests per
 #                  connection, WebDAV PUT and DELETE under /dav/)
-#          caddy   http :18081, https :18444
-#          nghttpd https :18445
+#          caddy   http :18081, https :18444 (2 s idle timeout, /echo-body)
+#          nghttpd https :18445 (small windows, 8 streams, echoes uploads)
 #          squid   http proxy :13128, Basic auth fsfast / fsfastpw
 #          envoy   https proxy speaking HTTP/2 :13129
 #          front   TLS with HTTP/2 in front of the emulators, which speak
@@ -256,6 +256,17 @@ http {
     keepalive_requests 100;
     client_max_body_size 0;
     root /web/www;
+    # Which connection served the request, and as its how manyth.
+    add_header X-Fsfast-Connection $connection always;
+    add_header X-Fsfast-Requests $connection_requests always;
+    # No length: chunked over HTTP/1.1. The text to replace is never there.
+    location /chunked/ {
+      alias /web/www/;
+      sub_filter_types *;
+      sub_filter "not-in-any-file-fsfast" "";
+    }
+    # What the origin was told of the proxy's credentials.
+    location = /echo-proxy-auth { return 200 "proxy-auth=$http_proxy_authorization\n"; }
     location /dav/ {
       root /tmp;
       dav_methods PUT DELETE;
@@ -373,10 +384,28 @@ CONF
 {
   admin off
   auto_https off
+  # Go gives an idle connection up with GOAWAY or a close; the tests wait it out.
+  servers {
+    timeouts {
+      idle 2s
+    }
+  }
 }
 (site) {
   root * /web/www
+  # Which connection served the request.
+  header X-Fsfast-Connection "{http.request.remote.port}"
   redir /redirect /hello.txt 302
+  # An upload's answer is what was read of it.
+  respond /echo-body "{http.request.body}" 200
+  # No length: chunked over HTTP/1.1.
+  handle_path /chunked/* {
+    header {
+      -Content-Length
+      defer
+    }
+    file_server
+  }
   file_server
 }
 http://:18081 {
@@ -500,7 +529,7 @@ start_web_envoy() {
 start_web_nghttpd() {
   pinned nghttpd FSFAST_NGHTTPD_IMAGE "$NGHTTPD_IMAGE" || return 1
   web_run nghttpd -p 127.0.0.1:18445:18445 --entrypoint nghttpd "$NGHTTPD_IMAGE" \
-    -d /web/www 18445 /web/tls/server.key /web/tls/server.pem
+    -d /web/www --echo-upload -w 14 -W 16 -m 8 18445 /web/tls/server.key /web/tls/server.pem
 }
 
 start_web_squid() {

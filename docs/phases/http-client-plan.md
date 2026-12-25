@@ -850,6 +850,14 @@ Rules: each step is one pull request or a short series, passes `scripts/gate.sh`
 - **`fsfast-http-proto`:** `Connection` gained `http1_required`, `settled` and `assume_max_streams`.
 - **Not run:** service-backed suites, L5, macOS, Windows, a real server that sends the code. Nothing was measured; the probe is one comparison per stream opened and is off.
 
+**Step 3.4g, foreign servers, done in part 2026-12-25.** Group L in `fsfast-http-transport/tests/web/` (and a line in `tests/live_https.rs`), gated on `FSFAST_TEST_WEB_*`; run log `docs/dev/http-web-servers-run.md`. The rest of 3.4g (group N, netem, real services, windows) is not part of this.
+
+- **Run, under `native` and reqwest:** L1 (nginx), L2 (Caddy), L5 with Envoy (`CONNECT` over HTTP/1.1 and forwarding), L6 (curl), L9. All pass under `native`; nothing in `src` changed.
+- **Not run, so X14 is not met:** L3 (nghttpd) and squid have no pinned image (O17). Their tests are written, skip, and have never run; nor have the new `nghttpd` options of the script. J11 and L5 over HTTP/2 wait for 3.6.
+- **Differences found.** reqwest against nginx's `keepalive_requests` (HTTP/2, 32 reads or 16 uploads at a time): 1 to 13 requests of a run fail as "connection closed" with `max_retries=0`, where ours sends them again; the tests print and accept exactly this for reqwest. A refused `CONNECT` names its status only in ours.
+- **Differs from the table.** Caddy takes no WebDAV PUT without a plugin: uploads are echoed back by it. Its "GOAWAY" is its idle timeout, set to 2 s. Only what a server says about the connection (added response fields) shows GOAWAY and stream limits; frames are not inspected.
+- **Script:** nginx names the connection and its request number, serves `/chunked/` and `/echo-proxy-auth`; Caddy has the idle timeout, the connection's port, `/echo-body` and `/chunked/`; nghttpd would get `--echo-upload -w 14 -W 16 -m 8`.
+
 Order inside 3.4: a, b, c can be written in parallel (they share only `validate`); d needs all three.
 
 ## 9. Performance

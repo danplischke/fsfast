@@ -9,12 +9,16 @@ use std::path::PathBuf;
 use fsfast_core::{ByteRange, ErrorKind};
 use fsfast_http_transport::{HttpClient, HttpConfig, Request};
 
+// spec: none
+// plan: L9. The environment's own proxy, which every machine here goes through.
 #[tokio::test]
 async fn real_https_through_the_environment() {
+    let client = std::env::var("FSFAST_HTTP_CLIENT").unwrap_or_else(|_| "reqwest".to_owned());
     let Ok(url) = std::env::var("FSFAST_TEST_HTTPS_URL") else {
-        eprintln!("skipping: FSFAST_TEST_HTTPS_URL is not set");
+        eprintln!("L9 skipped [{client}] live_https: FSFAST_TEST_HTTPS_URL is not set");
         return;
     };
+    eprintln!("L9 ran [{client}] live_https");
     let ca = std::env::var_os("FSFAST_TEST_CA_BUNDLE").map(PathBuf::from);
     let c = HttpClient::new(HttpConfig {
         ca_bundle: ca.clone(),
