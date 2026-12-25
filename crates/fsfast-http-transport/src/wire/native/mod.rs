@@ -27,6 +27,8 @@ mod tests_proxy;
 #[cfg(test)]
 mod tests_redirect;
 #[cfg(test)]
+mod tests_semantics;
+#[cfg(test)]
 mod tests_sim;
 
 use std::future::{Future, poll_fn};

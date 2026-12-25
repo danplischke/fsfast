@@ -26,7 +26,7 @@ use url::{Host, Url};
 use super::proxy::{self, Proxy, refused};
 use super::tls::Tls;
 use crate::config::HttpConfig;
-use crate::error::is_tls_error;
+use crate::error::{find_in_chain, is_tls_error};
 use crate::resolver::{RotatingResolver, dedup, rotate};
 use fsfast_http_proto::header::HeaderValue;
 
@@ -375,6 +375,7 @@ impl Connector {
             self.tls
                 .handshake(&host, tcp, http1_only)
                 .await
+                .inspect_err(|e| log_refused_certificate(url, e))
                 .map_err(|e| handshake_failed(path, e))?
         } else {
             (tcp, false)
@@ -414,6 +415,7 @@ impl Connector {
                 .tls
                 .handshake_proxy(&host, stream, https, http1_only)
                 .await
+                .inspect_err(|e| log_refused_certificate(address, e))
                 .map_err(|e| handshake_failed(path, e))?;
         }
         if https {
@@ -430,6 +432,7 @@ impl Connector {
                 .tls
                 .handshake(&host, tunnel, http1_only)
                 .await
+                .inspect_err(|e| log_refused_certificate(url, e))
                 .map_err(|e| handshake_failed(path, e))?;
         }
         let protocol = self.protocol(http1_only, selected_h2);
@@ -446,6 +449,20 @@ fn is_https(url: &Url) -> Option<bool> {
         "http" => Some(false),
         "https" => Some(true),
         _ => None,
+    }
+}
+
+/// Log that the certificate of the server at `url` was not accepted: RFC 9110,
+/// 4.3.4 asks automated clients for more than the returned error. Host and
+/// port only, for the rest of a URL may hold a secret.
+fn log_refused_certificate(url: &Url, e: &io::Error) {
+    if let Some(rustls::Error::InvalidCertificate(reason)) = find_in_chain(e) {
+        tracing::error!(
+            host = url.host_str().unwrap_or_default(),
+            port = url.port_or_known_default(),
+            ?reason,
+            "TLS certificate verification failed"
+        );
     }
 }
 

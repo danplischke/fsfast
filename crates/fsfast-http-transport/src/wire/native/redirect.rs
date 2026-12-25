@@ -9,6 +9,8 @@ use fsfast_http_proto::header::{HeaderMap, HeaderName, LOCATION};
 use fsfast_http_proto::{Method, StatusCode};
 use url::Url;
 
+use crate::request::names_no_host;
+
 /// The longest URL a redirect may lead to; beyond it the 3xx is returned, as
 /// today's client does (`http::Uri` holds no more).
 pub(super) const MAX_LOCATION: usize = 65_534;
@@ -73,7 +75,10 @@ pub(in crate::wire) fn follow(
     let Some(mut to) = headers
         .get(LOCATION)
         .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
-        .and_then(|v| url.join(v).ok())
+        .and_then(|v| Some((v, url.join(v).ok()?)))
+        // An http URI without a host is invalid (RFC 9110, 4.2.1, 4.2.2).
+        .filter(|(v, to)| !(matches!(to.scheme(), "http" | "https") && names_no_host(v)))
+        .map(|(_, to)| to)
         .filter(|to| to.as_str().len() <= MAX_LOCATION)
     else {
         return Ok(None);

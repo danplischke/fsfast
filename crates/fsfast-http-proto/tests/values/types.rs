@@ -196,3 +196,48 @@ fn b6_versions_print_as_before() {
     }
     assert!(Version::HTTP_10 < Version::HTTP_11 && Version::HTTP_11 < Version::HTTP_2);
 }
+
+/// The first cells of the table after `heading`, up to `end`.
+fn table<'a>(heading: &str, end: &str) -> Vec<(&'a str, &'a str)> {
+    let text = include_str!("../../../../specs/text/RFC9110.txt");
+    let (_, section) = text.rsplit_once(heading).unwrap();
+    let (section, _) = section.split_once(end).unwrap();
+    section
+        .lines()
+        .filter_map(|l| {
+            let mut cells = l.trim().strip_prefix('|')?.split('|').map(str::trim);
+            Some((cells.next()?, cells.next()?))
+        })
+        .collect()
+}
+
+// spec: RFC9110:18.3:1 RFC9110:18.4:1
+// RFC 9110, 18.3 and 18.4, the tables of the two registrations: each code is
+// a status with the phrase of the table (but for three spelt as before, see
+// above, and the two without a use), and each field name is a name, whatever
+// its case.
+#[test]
+fn the_registrations_of_rfc_9110_are_known() {
+    let mut codes = 0;
+    for (code, phrase) in table("\n18.3.  Status", "\n18.4.  Field") {
+        let Ok(n) = code.parse::<u16>() else { continue };
+        codes += 1;
+        let known = StatusCode::from_u16(n).unwrap().canonical_reason();
+        if ![203, 306, 413, 418, 422].contains(&n) {
+            assert_eq!(known, Some(phrase), "{n}");
+        }
+    }
+    assert_eq!(codes, 46);
+    let mut names = 0;
+    for (name, status) in table("\n18.4.  Field", "\n18.5.  Auth") {
+        if !["permanent", "deprecated", "obsoleted"].contains(&status) {
+            continue;
+        }
+        names += 1;
+        // "*" is reserved, and a token all the same.
+        let name = name.split(' ').next().unwrap();
+        let ours = fsfast_http_proto::header::HeaderName::from_bytes(name.as_bytes()).unwrap();
+        assert_eq!(ours.as_str(), name.to_ascii_lowercase());
+    }
+    assert!(names > 40, "{names}");
+}

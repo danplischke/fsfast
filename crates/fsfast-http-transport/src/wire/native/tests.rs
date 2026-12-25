@@ -427,7 +427,7 @@ async fn e1_no_ipv6_address_is_synthesised() {
 // ---- E2: the resolver hook ----
 
 // plan: E2
-// spec: none
+// spec: RFC9110:4.3.2:1 RFC9110:4.3.2:2 RFC9110:4.3.2:3
 // Plan E2: one lookup per connection, none for a literal; the URL's port is
 // dialed, and an IPv6 zone from the resolver is kept.
 #[tokio::test(start_paused = true)]
@@ -515,7 +515,12 @@ async fn e2_rotate_dns_selects_the_rotating_resolver() {
 // ---- TLS helpers ----
 
 pub(super) fn server_config(alpn: &[&[u8]]) -> Arc<ServerConfig> {
-    let cert = CertificateDer::from_pem_slice(common::CERT.as_bytes()).unwrap();
+    server_config_with(common::CERT, alpn)
+}
+
+/// As [`server_config`], with another certificate for the same key.
+fn server_config_with(pem: &str, alpn: &[&[u8]]) -> Arc<ServerConfig> {
+    let cert = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
     let key = PrivateKeyDer::from_pem_slice(common::KEY.as_bytes()).unwrap();
     let mut config = ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -555,9 +560,15 @@ impl Dial for Redirect {
 /// A TLS server that writes `x` on each connection, records how it was
 /// agreed and reads to the end.
 async fn tls_server(alpn: &[&[u8]]) -> (SocketAddr, Arc<Mutex<Vec<(HandshakeKind, Vec<u8>)>>>) {
+    serve_tls(server_config(alpn)).await
+}
+
+async fn serve_tls(
+    config: Arc<ServerConfig>,
+) -> (SocketAddr, Arc<Mutex<Vec<(HandshakeKind, Vec<u8>)>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(server_config(alpn));
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     tokio::spawn(async move {
@@ -599,6 +610,7 @@ fn assert_tls_failure(r: Result<Protocol, Error>, what: &str) {
 // ---- E3, E12: certificates and names ----
 
 // plan: E3, E12
+// spec: RFC9110:4.3.4:2 RFC9110:4.3.4:7 RFC9110:4.3.4:11 RFC9110:4.3.4:12 RFC9110:17.1:1 RFC9110:4.3.3:3
 // spec: RFC8305:10:1
 // The three cases of tests/tls.rs, and the name check: a certificate for
 // another name or address is refused whichever address answered, unless
@@ -642,6 +654,151 @@ async fn e3_certificates_and_names_are_verified() {
     for host in ["localhost", "other.test", "10.1.2.3", "[::1]"] {
         read_x(&c, &to(host), false).await.expect(host);
     }
+}
+
+// Certificates for the key of `common::KEY`, self-signed and valid from 2000
+// to 2100 like `common::CERT`: CN=cn.test and no subjectAltName; `*.wild.test`
+// and ::1; and the text "127.0.0.1" as a dNSName, with `named.test`.
+const ONLY_CN: &str = "-----BEGIN CERTIFICATE-----
+MIIBSTCB8KADAgECAgECMAoGCCqGSM49BAMCMBIxEDAOBgNVBAMMB2NuLnRlc3Qw
+IBcNMDAwMTAxMDAwMDAwWhgPMjEwMDAxMDEwMDAwMDBaMBIxEDAOBgNVBAMMB2Nu
+LnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQgc3M1epmt2pu1glIZLdiI
+o3P7fX4xNwngTraAk6jZXhFysSBagFjtkXt3hrn7R9ONGhiOSClyn2+JvjIGO64O
+ozUwMzAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggr
+BgEFBQcDATAKBggqhkjOPQQDAgNIADBFAiAN8SQPC8UB/EqihCVzmDYKwu2d93CD
+ckI/YlM41JsKYwIhAKmyTjK0pUK1I/Mlf3/k9D9so05KmzXN10/ryVO124bI
+-----END CERTIFICATE-----
+";
+const WILDCARD: &str = "-----BEGIN CERTIFICATE-----
+MIIBijCCATCgAwIBAgIBAzAKBggqhkjOPQQDAjAdMRswGQYDVQQDDBJmc2Zhc3Qg
+dGVzdCBzZXJ2ZXIwIBcNMDAwMTAxMDAwMDAwWhgPMjEwMDAxMDEwMDAwMDBaMB0x
+GzAZBgNVBAMMEmZzZmFzdCB0ZXN0IHNlcnZlcjBZMBMGByqGSM49AgEGCCqGSM49
+AwEHA0IABCBzczV6ma3am7WCUhkt2Iijc/t9fjE3CeBOtoCTqNleEXKxIFqAWO2R
+e3eGuftH040aGI5IKXKfb4m+MgY7rg6jXzBdMCgGA1UdEQQhMB+CCyoud2lsZC50
+ZXN0hxAAAAAAAAAAAAAAAAAAAAABMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQD
+AgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAoGCCqGSM49BAMCA0gAMEUCIQDia85P
+4/DsQFJa4EUGgK434bkE59qLla4G0rpCpkM2hAIgITV5MK7syxc9qrBEvaCfJlej
+Zk2UB4GGTGvNQoswa88=
+-----END CERTIFICATE-----
+";
+const ADDRESS_AS_NAME: &str = "-----BEGIN CERTIFICATE-----
+MIIBgzCCASigAwIBAgIBBDAKBggqhkjOPQQDAjAdMRswGQYDVQQDDBJmc2Zhc3Qg
+dGVzdCBzZXJ2ZXIwIBcNMDAwMTAxMDAwMDAwWhgPMjEwMDAxMDEwMDAwMDBaMB0x
+GzAZBgNVBAMMEmZzZmFzdCB0ZXN0IHNlcnZlcjBZMBMGByqGSM49AgEGCCqGSM49
+AwEHA0IABCBzczV6ma3am7WCUhkt2Iijc/t9fjE3CeBOtoCTqNleEXKxIFqAWO2R
+e3eGuftH040aGI5IKXKfb4m+MgY7rg6jVzBVMCAGA1UdEQQZMBeCCTEyNy4wLjAu
+MYIKbmFtZWQudGVzdDAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNV
+HSUEDDAKBggrBgEFBQcDATAKBggqhkjOPQQDAgNJADBGAiEA6O65vHeHmdDkgWrE
+E8oYXrj3BGokix41Gg2MEP4Ylf8CIQCTRqzxTznl00t4Jt/3/7v32OTPU8Rue+b0
+iXTvdLgXAA==
+-----END CERTIFICATE-----
+";
+
+// spec: RFC9110:4.3.4:3 RFC9110:4.3.4:4 RFC9110:4.3.4:5 RFC9110:4.3.5:1
+// spec: RFC9110:4.3.5:3 RFC9110:4.3.5:4 RFC9110:4.3.5:6
+// RFC 9110, 4.3.4 and 4.3.5: the reference identity is made from the host: an
+// IP-ID for an address, by its octets, which matches an iPAddress entry
+// alone; a DNS-ID for a name, which matches a dNSName entry, a wildcard
+// standing for one label; never a CN-ID. The connection is the same for all.
+#[tokio::test]
+async fn e3_the_reference_identity_is_made_from_the_host() {
+    for (cert, accepted, refused) in [
+        (
+            common::CERT,
+            &["localhost", "LOCALHOST", "127.0.0.1"][..],
+            &["localhost.test", "[::ffff:127.0.0.1]", "[::1]"][..],
+        ),
+        (ONLY_CN, &[], &["cn.test"]),
+        (
+            WILDCARD,
+            &["a.wild.test", "[::1]", "[0:0:0:0:0:0:0:1]"],
+            &["wild.test", "a.b.wild.test", "0.0.0.1", "[::2]"],
+        ),
+        (ADDRESS_AS_NAME, &["named.test"], &["127.0.0.1"]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, cert).unwrap();
+        let cfg = HttpConfig {
+            ca_bundle: Some(ca),
+            ..HttpConfig::default()
+        };
+        let (server, _) = serve_tls(server_config_with(cert, &[])).await;
+        let c = connector(&cfg)
+            .with_resolver(Arc::new(Names {
+                answer: vec!["127.0.0.1:0".parse().unwrap()],
+                ..Names::default()
+            }))
+            .with_dialer(Arc::new(Redirect(server)));
+        for host in accepted {
+            let got = read_x(&c, &format!("https://{host}/"), false).await;
+            got.unwrap_or_else(|e| panic!("{host}: {}", source_text(&e)));
+        }
+        for host in refused {
+            let got = read_x(&c, &format!("https://{host}/"), false).await;
+            assert_tls_failure(got, host);
+        }
+    }
+}
+
+// spec: RFC9110:4.3.4:8 RFC9110:4.3.4:9 RFC9110:4.3.4:10 RFC9110:3.5:1
+// spec: RFC9110:4.3.4:1
+// RFC 9110, 4.3.4: an automated client MUST log a certificate that is not
+// that of the origin server, and ends the connection with a bad certificate
+// error, which the caller gets too. The event names the host, the port and
+// the reason, once, and nothing of the path or the query.
+#[tokio::test]
+async fn e3_a_refused_certificate_is_logged_and_ends_the_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    let ended = tokio::spawn(async move {
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_config(&[]));
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = match acceptor.accept(tcp).await {
+            // TLS 1.3: the server is done before the client has looked.
+            Ok(tls) => tls,
+            Err(e) => return e.to_string(),
+        };
+        let mut got = Vec::new();
+        let e = tls.read_to_end(&mut got).await.unwrap_err();
+        assert!(got.is_empty(), "{got:?}");
+        e.to_string()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let c = connector(&trusting(&dir))
+        .with_resolver(Arc::new(Names {
+            answer: vec!["127.0.0.1:0".parse().unwrap()],
+            ..Names::default()
+        }))
+        .with_dialer(Arc::new(Redirect(server)));
+    let (log, capturing) = super::tests_semantics::capture();
+    let e = {
+        let _capturing = capturing;
+        let to = url("https://other.test:8443/path?sig=s3cret");
+        c.connect(&to, false, "p").await.unwrap_err()
+    };
+    assert_eq!(e.message(), "TLS handshake failed");
+    assert!(!e.is_retryable());
+    assert!(
+        source_text(&e).contains("certificate"),
+        "{}",
+        source_text(&e)
+    );
+    let alert = ended.await.unwrap().to_ascii_lowercase();
+    assert!(
+        alert.contains("alert") && alert.contains("certificate"),
+        "{alert}"
+    );
+    let log = log.lock();
+    let events: Vec<&str> = log.lines().filter(|l| l.starts_with("ERROR")).collect();
+    let [event] = events[..] else {
+        panic!("{log}");
+    };
+    assert!(event.contains("certificate verification failed"), "{event}");
+    for part in ["host=\"other.test\"", "port=8443", "reason="] {
+        assert!(event.contains(part), "{part}: {event}");
+    }
+    assert!(!log.contains("s3cret") && !log.contains("/path"), "{log}");
 }
 
 // plan: E3
@@ -1001,6 +1158,7 @@ impl Dial for Teed {
     }
 }
 
+// spec: RFC9110:4.2.2:5
 // spec: RFC9112:9.7:2
 // RFC 9112, 9.7: all HTTP data goes as TLS application data. What is written
 // to the returned stream arrives, and is nowhere in the socket's octets.
