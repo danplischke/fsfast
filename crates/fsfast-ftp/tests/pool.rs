@@ -198,7 +198,7 @@ async fn no_noop_where_none_belongs() {
 // spec: RFC959:5.3.1:7, RFC959:5.4:14
 // `close` says `QUIT` on every connection that owes nothing and waits for the
 // 221; parked downloads are ended first. A connection with a transfer under
-// way is left alone.
+// way is left alone, and says it when the transfer is over.
 #[tokio::test]
 async fn closing_says_goodbye() {
     let fake = Fake::start(tree()).await;
@@ -219,8 +219,7 @@ async fn closing_says_goodbye() {
     eventually(|| fake.sessions() == 1).await;
 
     writer.close().await.unwrap();
-    fs.close().await.unwrap();
-    assert_eq!(fake.goodbyes(), 2);
+    eventually(|| fake.goodbyes() == 2).await;
     eventually(|| fake.sessions() == 0).await;
 }
 

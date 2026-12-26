@@ -2,7 +2,7 @@
 //! on each, so concurrent operations need several.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -29,6 +29,8 @@ pub(crate) struct Pool {
     /// Logged in and unused, with the time of their last reply; the most
     /// recently used last.
     idle: Mutex<VecDeque<(Instant, Control)>>,
+    /// How often the pool was closed; changed while `idle` is locked.
+    closed: AtomicU64,
     /// Logged in connections that exist, used or not.
     live: Arc<AtomicUsize>,
     /// Permits taken away because the server refused more connections.
@@ -68,6 +70,7 @@ impl Pool {
             permits: Arc::new(Semaphore::new(config.connections)),
             server: Server::default(),
             idle: Mutex::default(),
+            closed: AtomicU64::new(0),
             live: Arc::default(),
             withheld: Arc::default(),
             writers: Arc::default(),
@@ -87,16 +90,17 @@ impl Pool {
     /// the pool smaller for a while: the caller then waits for one of those.
     pub(crate) async fn get(self: &Arc<Self>) -> Result<Lease> {
         self.runtime.get_or_init(Handle::current);
+        let closed = self.closed.load(Ordering::SeqCst);
         loop {
             let permit = match self.permits.clone().try_acquire_owned() {
                 Ok(permit) => permit,
                 Err(_) => self.wait_for_permit().await?,
             };
             if let Some(control) = self.take_idle() {
-                return Ok(self.lease(control, permit));
+                return Ok(self.lease(control, permit, closed));
             }
             match self.connect().await {
-                Ok(control) => return Ok(self.lease(control, permit)),
+                Ok(control) => return Ok(self.lease(control, permit, closed)),
                 Err((error, turned_away)) => {
                     if !turned_away || self.live.load(Ordering::SeqCst) == 0 {
                         return Err(error);
@@ -110,12 +114,13 @@ impl Pool {
     /// A second connection for a caller that holds one, if there is one to
     /// be had at once. Waiting for it could wait for the caller itself.
     pub(crate) async fn try_get(self: &Arc<Self>) -> Option<Lease> {
+        let closed = self.closed.load(Ordering::SeqCst);
         let permit = self.permits.clone().try_acquire_owned().ok()?;
         if let Some(control) = self.take_idle() {
-            return Some(self.lease(control, permit));
+            return Some(self.lease(control, permit, closed));
         }
         match self.connect().await {
-            Ok(control) => Some(self.lease(control, permit)),
+            Ok(control) => Some(self.lease(control, permit, closed)),
             Err((error, turned_away)) => {
                 if turned_away && self.live.load(Ordering::SeqCst) > 0 {
                     self.withhold(permit, &error);
@@ -266,9 +271,16 @@ impl Pool {
         }
     }
 
-    fn lease(self: &Arc<Self>, control: Control, permit: OwnedSemaphorePermit) -> Lease {
+    /// `closed` was read before the connection was looked for.
+    fn lease(
+        self: &Arc<Self>,
+        control: Control,
+        permit: OwnedSemaphorePermit,
+        closed: u64,
+    ) -> Lease {
         Lease {
             control,
+            closed,
             pool: self.clone(),
             _permit: permit,
         }
@@ -311,9 +323,16 @@ impl Pool {
         Err((last, false))
     }
 
-    /// Keep a connection that is fit for the next operation.
-    fn keep(self: &Arc<Self>, control: Control) {
+    /// Keep a connection that is fit for the next operation. If the pool was
+    /// closed while it was in use, say goodbye on it instead.
+    fn keep(self: &Arc<Self>, control: Control, closed: u64) {
         let mut idle = self.idle.lock();
+        if self.closed.load(Ordering::SeqCst) != closed {
+            if let Some(runtime) = self.runtime.get() {
+                runtime.spawn(control.quit());
+            }
+            return;
+        }
         idle.push_back((Instant::now(), control));
         let every = self.config.keepalive_interval;
         if every.is_zero() || self.pinging.swap(true, Ordering::SeqCst) {
@@ -329,6 +348,7 @@ impl Pool {
     /// (RFC 959, 4.1.3). One that does not answer it with a 2yz is dropped.
     async fn ping(self: &Arc<Self>, every: Duration) {
         loop {
+            let closed = self.closed.load(Ordering::SeqCst);
             // Never more connections at work than the pool allows.
             let Ok(permit) = self.permits.clone().try_acquire_owned() else {
                 return;
@@ -338,7 +358,7 @@ impl Pool {
                 idle.pop_front_if(|(since, _)| since.elapsed() >= every)
             };
             let Some((_, control)) = due else { return };
-            let mut lease = self.lease(control, permit);
+            let mut lease = self.lease(control, permit, closed);
             if !lease.control.is_alive() {
                 continue;
             }
@@ -350,14 +370,19 @@ impl Pool {
     }
 
     /// End the parked downloads and say goodbye on the idle connections.
-    /// Those in use stay.
-    pub(crate) async fn close_idle(&self) {
+    /// Those in use end with what they are used for.
+    pub(crate) async fn close(&self) {
         let parked = std::mem::take(&mut self.parked.lock().transfers);
         let ends = parked
             .into_iter()
             .map(|(_, _, transfer)| transfer.end(false));
         futures::future::join_all(ends).await;
-        let idle = std::mem::take(&mut *self.idle.lock());
+        // Only now, so that those just ended say goodbye as well.
+        let idle = {
+            let mut idle = self.idle.lock();
+            self.closed.fetch_add(1, Ordering::SeqCst);
+            std::mem::take(&mut *idle)
+        };
         let quits = idle.into_iter().map(|(_, control)| control.quit());
         futures::future::join_all(quits).await;
     }
@@ -418,6 +443,8 @@ impl Drop for Claim {
 pub(crate) struct Lease {
     pub(crate) control: Control,
     pub(crate) pool: Arc<Pool>,
+    /// `Pool::closed` when it was taken.
+    closed: u64,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -425,7 +452,7 @@ impl Lease {
     /// For the next operation, unless the connection is not fit for one.
     pub(crate) fn give_back(self) {
         if self.control.is_reusable() {
-            self.pool.keep(self.control);
+            self.pool.keep(self.control, self.closed);
         }
     }
 }

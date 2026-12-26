@@ -817,12 +817,19 @@ pub(crate) async fn receive<B: BufMut + Send>(
     }
 }
 
+/// The most that is handed to the system in one call. Windows takes a buffer
+/// of any size at once while its own has room, and a server that reads slowly
+/// or not at all would then go unnoticed until the end of the file, where the
+/// wait for its reply is limited.
+const AT_A_TIME: usize = 1 << 20;
+
 /// Send all of `bytes` on a data connection. `limit` bounds each wait for the
 /// server to take more, not the whole.
 pub(crate) async fn send_data(data: &mut Data, mut bytes: &[u8], limit: Duration) -> Result<()> {
     let stalled = |_| Error::timeout("the server stopped taking data");
     while !bytes.is_empty() {
-        let written = timeout(limit, data.0.write(bytes))
+        let some = bytes.get(..AT_A_TIME).unwrap_or(bytes);
+        let written = timeout(limit, data.0.write(some))
             .await
             .map_err(stalled)?
             .map_err(|e| io_error("sending a file", e))?;

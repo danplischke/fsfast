@@ -848,7 +848,7 @@ impl FileSystem for FtpFileSystem {
     }
 
     async fn close(&self) -> Result<()> {
-        self.pool.close_idle().await;
+        self.pool.close().await;
         Ok(())
     }
 }

@@ -107,6 +107,10 @@ impl Setup {
     /// `close()` leaves no connection of any kind.
     async fn closes_everything(&self, within: Duration) {
         self.fs.close().await.unwrap();
+        self.nothing_open(within).await;
+    }
+
+    async fn nothing_open(&self, within: Duration) {
         let settled = async {
             while self.fake.sessions() > 0 || self.others(0).is_some_and(|n| n > 0) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -172,6 +176,35 @@ fn dropping_the_handle_ends_its_parked_stream() {
         setup
             .no_data_connection("the handle was dropped", AT_ONCE)
             .await;
+        setup.closes_everything(AT_ONCE).await;
+    });
+}
+
+// spec: none
+// Plan, H27: what is still at work when `close()` is called does not put its
+// connection back afterwards: a download that is being ended, and an open
+// write handle.
+#[test]
+fn a_connection_in_use_at_close_is_not_kept() {
+    alone(|| async {
+        let setup = Setup::new(Behaviour::default()).await;
+        drop(setup.parked().await);
+        setup.closes_everything(AT_ONCE).await;
+
+        let setup = Setup::new(Behaviour::default()).await;
+        let mut writer = setup
+            .fs
+            .open_write("/new", &WriteOptions::default())
+            .await
+            .unwrap();
+        writer.write(Bytes::from(pattern(6, LARGE))).await.unwrap();
+        setup.fs.close().await.unwrap();
+        writer.close().await.unwrap();
+        setup.nothing_open(AT_ONCE).await;
+
+        // The filesystem is still good, and keeps connections again.
+        setup.fs.info("/f").await.unwrap();
+        assert_eq!(setup.fake.sessions(), 1);
         setup.closes_everything(AT_ONCE).await;
     });
 }
