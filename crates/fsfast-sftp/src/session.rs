@@ -1123,19 +1123,23 @@ fn io_sizes(limits: Option<&Limits>, opts: &SessionOptions) -> (usize, usize) {
             // A WRITE packet carries ~40 bytes plus the handle besides the
             // data: stay below the server's packet limit.
             if l.max_packet_len > 0 {
-                w = w.min((l.max_packet_len as usize).saturating_sub(1024).max(1024));
+                let packet = l.max_packet_len as usize;
+                // Half of a packet limit too small for that margin.
+                w = w.min(packet.saturating_sub(1024).max(packet / 2));
             }
             (r, w)
         }
         None => (FALLBACK_IO_SIZE, FALLBACK_IO_SIZE),
     };
+    // The floor of 1 KiB is for the options only: a limit of the server is
+    // never exceeded (OpenSSH's PROTOCOL, section 4.8).
     if let Some(o) = opts.read_chunk {
-        r = r.min(o);
+        r = r.min(o.max(1024));
     }
     if let Some(o) = opts.write_chunk {
-        w = w.min(o);
+        w = w.min(o.max(1024));
     }
-    (r.max(1024), w.max(1024))
+    (r.max(1), w.max(1))
 }
 
 /// Decode a reply expected to be ATTRS.
@@ -1778,6 +1782,240 @@ mod tests {
         drop((srx, stx));
     }
 
+    fn str_field(out: &mut Vec<u8>, value: &[u8]) {
+        out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        out.extend_from_slice(value);
+    }
+
+    /// `length, type, id, body` as the server sends it.
+    fn reply_packet(ty: u8, id: &[u8], body: &[u8]) -> Bytes {
+        let mut out = ((body.len() + 5) as u32).to_be_bytes().to_vec();
+        out.push(ty);
+        out.extend_from_slice(id);
+        out.extend_from_slice(body);
+        out.into()
+    }
+
+    fn u64s(values: &[u64]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_be_bytes()).collect()
+    }
+
+    // spec: OPENSSH-PROTOCOL:4.2:1 OPENSSH-PROTOCOL:4.2:2 OPENSSH-PROTOCOL:4.2:3 OPENSSH-PROTOCOL:4.3:1 OPENSSH-PROTOCOL:4.3:2 OPENSSH-PROTOCOL:4.4:1 OPENSSH-PROTOCOL:4.4:4 OPENSSH-PROTOCOL:4.4:5 OPENSSH-PROTOCOL:4.4:6 OPENSSH-PROTOCOL:4.4:7 OPENSSH-PROTOCOL:4.4:8 OPENSSH-PROTOCOL:4.4:9 OPENSSH-PROTOCOL:4.4:10 OPENSSH-PROTOCOL:4.4:11 OPENSSH-PROTOCOL:4.4:12 OPENSSH-PROTOCOL:4.4:13 OPENSSH-PROTOCOL:4.4:14 OPENSSH-PROTOCOL:4.4:15 OPENSSH-PROTOCOL:4.4:16 OPENSSH-PROTOCOL:4.4:17 OPENSSH-PROTOCOL:4.5:1 OPENSSH-PROTOCOL:4.5:2 OPENSSH-PROTOCOL:4.6:1 OPENSSH-PROTOCOL:4.6:2 OPENSSH-PROTOCOL:4.8:2 OPENSSH-PROTOCOL:4.8:3 OPENSSH-PROTOCOL:4.8:4 OPENSSH-PROTOCOL:4.8:5 OPENSSH-PROTOCOL:4.8:6 OPENSSH-PROTOCOL:4.8:7 OPENSSH-PROTOCOL:4.9:1 OPENSSH-PROTOCOL:4.9:2 OPENSSH-PROTOCOL:4.9:3 OPENSSH-PROTOCOL:4.10:1 OPENSSH-PROTOCOL:4.10:2 OPENSSH-PROTOCOL:4.10:3 OPENSSH-PROTOCOL:4.10:4 OPENSSH-PROTOCOL:4.10:5 OPENSSH-PROTOCOL:4.10:6 OPENSSH-PROTOCOL:4.10:7 OPENSSH-PROTOCOL:4.11:2 OPENSSH-PROTOCOL:4.8:15
+    // OpenSSH PROTOCOL, 4.2 to 4.11: every extended request we send and
+    // every reply we read, byte by byte as the text lists them. The server
+    // here builds and checks the bytes itself, so that a field in the wrong
+    // place cannot pass by being wrong the same way on both sides.
+    #[tokio::test]
+    async fn extension_messages_are_the_bytes_of_the_text() {
+        const EXTENDED: u8 = 200;
+        const STATUS: u8 = 101;
+        const NAME: u8 = 104;
+        const EXTENDED_REPLY: u8 = 201;
+        let (tx, rx, srx, stx) = pair();
+        let server = tokio::spawn(async move {
+            let mut rr = ReqReader {
+                rx: srx,
+                buf: BytesMut::new(),
+            };
+            // SSH_FXP_INIT, uint32 3.
+            assert_eq!(&rr.next().await.unwrap()[..], &[1, 0, 0, 0, 3]);
+            // SSH_FXP_VERSION, uint32 3, then name and version pairs.
+            let mut body = vec![2, 0, 0, 0, 3];
+            for (name, version) in [
+                ("posix-rename@openssh.com", "1"),
+                ("statvfs@openssh.com", "2"),
+                ("hardlink@openssh.com", "1"),
+                ("fsync@openssh.com", "1"),
+                ("limits@openssh.com", "1"),
+                ("expand-path@openssh.com", "1"),
+                ("copy-data", "1"),
+                ("home-directory", "1"),
+            ] {
+                str_field(&mut body, name.as_bytes());
+                str_field(&mut body, version.as_bytes());
+            }
+            let mut hello = (body.len() as u32).to_be_bytes().to_vec();
+            hello.extend_from_slice(&body);
+            stx.send(hello.into()).unwrap();
+
+            // One request: the fields after the id must be `expected`.
+            let mut expect = async |name: &str, fields: Vec<u8>| -> [u8; 4] {
+                let got = rr.next().await.unwrap();
+                assert_eq!(got[0], EXTENDED, "{name}");
+                let mut expected = Vec::new();
+                str_field(&mut expected, name.as_bytes());
+                expected.extend(fields);
+                assert_eq!(&got[5..], expected, "{name}");
+                got[1..5].try_into().unwrap()
+            };
+            let strings = |values: &[&str]| {
+                let mut out = Vec::new();
+                for v in values {
+                    str_field(&mut out, v.as_bytes());
+                }
+                out
+            };
+            // STATUS: code, message, language.
+            let ok = [0u8; 12];
+
+            let id = expect("limits@openssh.com", Vec::new()).await;
+            let body = u64s(&[200_000, 150_000, 100_000, 7]);
+            stx.send(reply_packet(EXTENDED_REPLY, &id, &body)).unwrap();
+
+            let id = expect("posix-rename@openssh.com", strings(&["/old", "/new"])).await;
+            stx.send(reply_packet(STATUS, &id, &ok)).unwrap();
+
+            let id = expect("statvfs@openssh.com", strings(&["/vol"])).await;
+            let body = u64s(&[11, 12, 13, 14, 15, 16, 17, 18, 19, 0x1 | 0x2, 20]);
+            stx.send(reply_packet(EXTENDED_REPLY, &id, &body)).unwrap();
+
+            let id = expect("hardlink@openssh.com", strings(&["/a", "/b"])).await;
+            stx.send(reply_packet(STATUS, &id, &ok)).unwrap();
+
+            let id = expect("fsync@openssh.com", strings(&["H1"])).await;
+            stx.send(reply_packet(STATUS, &id, &ok)).unwrap();
+
+            let mut fields = strings(&["R"]);
+            fields.extend(u64s(&[21, 22]));
+            str_field(&mut fields, b"W");
+            fields.extend(u64s(&[23]));
+            let id = expect("copy-data", fields).await;
+            stx.send(reply_packet(STATUS, &id, &ok)).unwrap();
+
+            // SSH_FXP_NAME with one entry: filename, longname, no attributes.
+            let mut name = 1u32.to_be_bytes().to_vec();
+            str_field(&mut name, b"/home/x");
+            str_field(&mut name, b"/home/x");
+            name.extend_from_slice(&[0; 4]);
+            for path in ["~", "~/d", "~user/d"] {
+                let id = expect("expand-path@openssh.com", strings(&[path])).await;
+                stx.send(reply_packet(NAME, &id, &name)).unwrap();
+            }
+            let id = expect("home-directory", strings(&["user"])).await;
+            stx.send(reply_packet(NAME, &id, &name)).unwrap();
+        });
+        let s = Session::start(tx, rx, SessionOptions::default(), "t".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(s.version().version, 3);
+        assert_eq!(
+            s.limits(),
+            Some(Limits {
+                max_packet_len: 200_000,
+                max_read_len: 150_000,
+                max_write_len: 100_000,
+                max_open_handles: 7,
+            })
+        );
+        s.rename("/old", "/new").await.unwrap();
+        let v = s.statvfs("/vol").await.unwrap();
+        assert_eq!(
+            [
+                v.bsize, v.frsize, v.blocks, v.bfree, v.bavail, v.files, v.ffree, v.favail, v.fsid,
+                v.flag, v.namemax
+            ],
+            [11, 12, 13, 14, 15, 16, 17, 18, 19, 3, 20]
+        );
+        s.hardlink("/a", "/b").await.unwrap();
+        let (h, r, w) = (
+            Bytes::from_static(b"H1"),
+            Bytes::from_static(b"R"),
+            Bytes::from_static(b"W"),
+        );
+        s.fsync(&h, "/a").await.unwrap();
+        s.copy_data(&r, 21, 22, &w, 23, "/a").await.unwrap();
+        for path in ["~", "~/d", "~user/d"] {
+            assert_eq!(s.expand_path(path).await.unwrap(), "/home/x");
+        }
+        assert_eq!(s.home_directory("user").await.unwrap(), "/home/x");
+        server.await.unwrap();
+    }
+
+    // spec: OPENSSH-PROTOCOL:4.3:2 OPENSSH-PROTOCOL:4.4:3 OPENSSH-PROTOCOL:4.5:2 OPENSSH-PROTOCOL:4.6:2 OPENSSH-PROTOCOL:4.10:7
+    // OpenSSH PROTOCOL, 4.3 to 4.10: these requests are answered with
+    // SSH_FXP_STATUS (statvfs: on failure). A status that is not OK is the
+    // operation's error, for each of them.
+    #[tokio::test]
+    async fn a_failure_status_is_the_error_of_each_extended_request() {
+        const PERMISSION_DENIED: u32 = 3;
+        let (tx, rx, srx, stx) = pair();
+        tokio::spawn(async move {
+            let mut rr = ReqReader {
+                rx: srx,
+                buf: BytesMut::new(),
+            };
+            rr.next().await.unwrap();
+            let mut body = vec![2, 0, 0, 0, 3];
+            for (name, version) in [
+                ("posix-rename@openssh.com", "1"),
+                ("statvfs@openssh.com", "2"),
+                ("hardlink@openssh.com", "1"),
+                ("fsync@openssh.com", "1"),
+                ("copy-data", "1"),
+            ] {
+                str_field(&mut body, name.as_bytes());
+                str_field(&mut body, version.as_bytes());
+            }
+            let mut hello = (body.len() as u32).to_be_bytes().to_vec();
+            hello.extend_from_slice(&body);
+            stx.send(hello.into()).unwrap();
+            while let Some(got) = rr.next().await {
+                let mut status = PERMISSION_DENIED.to_be_bytes().to_vec();
+                str_field(&mut status, b"no");
+                str_field(&mut status, b"");
+                stx.send(reply_packet(101, &got[1..5], &status)).unwrap();
+            }
+        });
+        let s = Session::start(tx, rx, SessionOptions::default(), "t".into(), None)
+            .await
+            .unwrap();
+        let h = Bytes::from_static(b"H");
+        let errors = [
+            s.rename("/a", "/b").await.unwrap_err(),
+            s.statvfs("/a").await.map(|_| ()).unwrap_err(),
+            s.hardlink("/a", "/b").await.unwrap_err(),
+            s.fsync(&h, "/a").await.unwrap_err(),
+            s.copy_data(&h, 0, 1, &h, 0, "/a").await.unwrap_err(),
+        ];
+        for e in errors {
+            assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+        }
+    }
+
+    // spec: OPENSSH-PROTOCOL:4.8:1 OPENSSH-PROTOCOL:4.8:8 OPENSSH-PROTOCOL:4.8:10 OPENSSH-PROTOCOL:4.8:13
+    // OpenSSH PROTOCOL, 4.8: "Clients should not attempt to exceed these
+    // limits as the server might sever the connection immediately." Also a
+    // limit smaller than any size we would choose ourselves.
+    #[test]
+    fn small_server_limits_are_not_exceeded() {
+        let none = SessionOptions::default();
+        for (read, write) in [(1u64, 1u64), (100, 200), (1000, 1023)] {
+            let l = Limits {
+                max_packet_len: 0,
+                max_read_len: read,
+                max_write_len: write,
+                max_open_handles: 0,
+            };
+            let (r, w) = io_sizes(Some(&l), &none);
+            assert_eq!((r as u64, w as u64), (read, write));
+        }
+        // A WRITE packet of the chosen size, with room for its header and a
+        // handle, stays within max-packet-length.
+        for packet in [600u64, 1024, 1500, 2048, 4096, 34_000] {
+            let l = Limits {
+                max_packet_len: packet,
+                max_read_len: 0,
+                max_write_len: 0,
+                max_open_handles: 0,
+            };
+            let (_, w) = io_sizes(Some(&l), &none);
+            assert!(w as u64 + 25 + 256 <= packet, "{w} in {packet}");
+        }
+    }
+
+    // spec: OPENSSH-PROTOCOL:4.8:18 OPENSSH-PROTOCOL:4.8:19
+    // OpenSSH PROTOCOL, 4.8: a limit of 0 is "no specific limit"; we then take
+    // 32 KiB, not more.
     #[test]
     fn io_size_rules() {
         let o = SessionOptions::default();

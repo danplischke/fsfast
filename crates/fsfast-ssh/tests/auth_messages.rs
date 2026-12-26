@@ -109,7 +109,7 @@ fn the_none_request_is_the_head_and_nothing_more() {
     assert_eq!(auth.requests_sent(), 1);
 }
 
-// spec: RFC4252:4:6 RFC4252:5.1:2 RFC4252:5.1:3 RFC4252:5.1:4 RFC4252:6:6 RFC4252:5:27
+// spec: RFC4252:4:6 RFC4252:5.1:2 RFC4252:5.1:3 RFC4252:5.1:4 RFC4252:6:6 RFC4252:5:27 RFC4252:5.1:7
 // RFC 4252, 5.1: "byte SSH_MSG_USERAUTH_FAILURE, name-list authentications
 // that can continue, boolean partial success". The list replaces the
 // previous one; names we do not implement are kept; an empty list is valid;
@@ -796,7 +796,7 @@ fn a_password_change_request_ends_the_password_attempt() {
     }
 }
 
-// spec: RFC4252:1:3 RFC4252:8:11 RFC4252:8:12 RFC4256:6:1
+// spec: RFC4252:1:3 RFC4252:8:11 RFC4252:8:12 RFC4256:6:1 RFC4251:9.4.1:1
 // RFC 4252, 8: "Both the server and the client should check whether the
 // underlying transport layer provides confidentiality"; "If no
 // confidentiality is provided ("none" cipher), password authentication
@@ -1409,4 +1409,34 @@ fn debug_output_of_a_secret_payload_does_not_show_the_password() {
             assert!(!shows(&text, &password[..4]), "{text}");
         }
     }
+}
+
+// spec: RFC4251:4.5:3 RFC4252:8:7 RFC4252:4:1 RFC4251:5:16
+// RFC 4251, 4.5: user names "MUST be encoded using ISO 10646 UTF-8"; RFC
+// 4252, 8 asks the same of the password. Both go out as the UTF-8 bytes
+// they came as, neither case folded nor normalised (the decomposed "e"
+// with its accent stays two code points). And RFC 4252, 4: "The client has
+// the freedom to try the methods listed by the server in any order": the
+// last one listed is tried first.
+#[test]
+fn user_name_and_password_are_the_utf8_bytes_given() {
+    let user = "Jose\u{301} \u{df}\u{4e16}";
+    let password = "p\u{e4}ss\u{1f511}";
+    let mut auth = Authenticator::new(user, &[7; 32], true).unwrap();
+    auth.service_request().unwrap();
+    auth.receive(&cat(&[&[6], &string(b"ssh-userauth")]))
+        .unwrap();
+    auth.request_none().unwrap();
+    auth.receive(&failure("publickey,keyboard-interactive,password", false))
+        .unwrap();
+    let request = auth.request_password(password.as_bytes()).unwrap();
+    let expected = cat(&[
+        &[50],
+        &string(user.as_bytes()),
+        &string(b"ssh-connection"),
+        &string(b"password"),
+        &[0],
+        &string(password.as_bytes()),
+    ]);
+    assert_eq!(request.as_slice(), expected);
 }

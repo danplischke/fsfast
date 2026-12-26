@@ -868,7 +868,7 @@ async fn keepalives_are_sent_and_answered() {
     .await;
 }
 
-// spec: none
+// spec: RFC4251:4.1:11
 // `ssh-keygen -l` prints a key's SHA-256 fingerprint (base64 without
 // padding); ours must be the same text, because it is what a user
 // compares with the server's when a host key is unknown.

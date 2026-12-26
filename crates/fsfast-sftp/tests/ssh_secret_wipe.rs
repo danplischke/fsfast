@@ -11,7 +11,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use fsfast_ssh::kex::ecdh::EcdhClient;
@@ -25,6 +25,10 @@ use fsfast_ssh::transport::{
 /// never in a heap block of the test itself.
 const MARKER: [u8; 32] = *b"fsfast/secret-marker/0123456789!";
 
+/// While [`WATCH_K`]: the last 32 bytes of the shared secret K of the key
+/// exchange under test, looked for besides the marker.
+static K: [AtomicU8; 32] = [const { AtomicU8::new(0) }; 32];
+static WATCH_K: AtomicBool = AtomicBool::new(false);
 /// Freed blocks that still held the marker, while [`ARMED`].
 static LEAKED: AtomicUsize = AtomicUsize::new(0);
 /// Blocks looked at, to know that the allocator is in use at all.
@@ -125,7 +129,13 @@ impl Scanning {
         // has no other way to look at what a freed block still holds.
         // Miri would report it; the scan is not a pattern for other code.
         let block = unsafe { std::slice::from_raw_parts(ptr, len) };
-        if block.windows(MARKER.len()).any(|w| w == MARKER) {
+        let k = WATCH_K
+            .load(Ordering::SeqCst)
+            .then(|| std::array::from_fn::<u8, 32, _>(|i| K[i].load(Ordering::SeqCst)));
+        if block
+            .windows(MARKER.len())
+            .any(|w| w == MARKER || k.is_some_and(|k| w == k))
+        {
             LEAKED.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -199,6 +209,7 @@ fn secret<const N: usize>() -> [u8; N] {
 fn leaks(scenario: impl FnOnce()) -> usize {
     LEAKED.store(0, Ordering::SeqCst);
     FREED.store(0, Ordering::SeqCst);
+    WATCH_K.store(false, Ordering::SeqCst);
     ARMED.store(true, Ordering::SeqCst);
     scenario();
     ARMED.store(false, Ordering::SeqCst);
@@ -375,6 +386,13 @@ fn complete_key_exchange(transport: &mut Transport) {
     put_string(&mut reply, &blob);
     put_string(&mut reply, &q_s);
     put_string(&mut reply, &signature);
+    // From here on the client computes K; the test's own copy goes first
+    // (`SharedSecret` wipes itself).
+    for (slot, byte) in K.iter().zip(&k.encoded()[k.encoded().len() - 32..]) {
+        slot.store(*byte, Ordering::SeqCst);
+    }
+    drop(k);
+    WATCH_K.store(ARMED.load(Ordering::SeqCst), Ordering::SeqCst);
     let mut bytes = clear_packet(&reply);
     // SSH_MSG_NEWKEYS, still without encryption.
     bytes.extend_from_slice(&clear_packet(&[21]));
@@ -712,4 +730,31 @@ fn sending_allocates_nothing_once_the_buffer_has_grown() {
         }
     });
     assert_eq!(allocated, 0, "600 packets of 32 KiB took allocations");
+}
+
+// spec: RFC5656:9:11
+// RFC 5656, 9: ephemeral values "and any keys derived from shared secrets"
+// are "erased from memory when no longer needed": after the key exchange,
+// and after the connection is gone, no block that was given back holds the
+// shared secret K (curve25519-sha256; the ephemeral private key is held
+// inside aws-lc-rs and is not seen by this allocator).
+#[test]
+fn the_shared_secret_is_wiped_before_its_memory_is_freed() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let leaked = leaks(|| {
+        let mut transport = Transport::new(Config::default(), Instant::now()).unwrap();
+        complete_key_exchange(&mut transport);
+        assert!(transport.session_id().is_some());
+        drop(transport);
+    });
+    assert!(WATCH_K.load(Ordering::SeqCst), "K was not looked for");
+    assert_eq!(leaked, 0);
+    // The control: a copy of K that is freed as it is, is found.
+    let control = leaks(|| {
+        WATCH_K.store(true, Ordering::SeqCst);
+        let copy: Vec<u8> = K.iter().map(|b| b.load(Ordering::SeqCst)).collect();
+        drop(copy);
+    });
+    WATCH_K.store(false, Ordering::SeqCst);
+    assert_eq!(control, 1);
 }

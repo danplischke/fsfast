@@ -877,7 +877,7 @@ async fn a_password_change_request_is_reported_and_not_answered() {
     .await;
 }
 
-// spec: RFC4252:11:1 RFC4251:9.4.1:3
+// spec: RFC4252:11:1 RFC4251:9.4.1:3 RFC4251:9.4.5:1
 // RFC 4252, 11: authentication runs over a transport "which has already
 // authenticated the server machine": no service request after a refused
 // host key.
@@ -2499,6 +2499,118 @@ async fn the_advertised_packet_size_is_one_the_transport_accepts() {
         assert_eq!(sha256(&got), sha256(&data));
         assert_eq!(sha256(&stderr), sha256(&data));
         assert_eq!(channel.handle.error(), None);
+    })
+    .await;
+}
+
+// spec: OPENSSH-PROTOCOL:2.1:4 OPENSSH-PROTOCOL:2.1:6
+// OpenSSH PROTOCOL, 2.1: "On receiving this message, the peer SHOULD cease
+// sending data of the channel", and "the channel does remain open ... and
+// more data may still be sent in the other direction". After
+// eow@openssh.com the client sends its EOF, refuses further data, puts no
+// SSH_MSG_CHANNEL_DATA on the wire and still delivers what the server
+// sends.
+#[tokio::test]
+async fn after_eow_no_more_data_is_sent_and_data_still_arrives() {
+    within(async {
+        let (mut channel, mut peer) = session(1 << 16, Config::new("u"), 1 << 20, 32_768).await;
+        channel
+            .writer
+            .send(Bytes::from_static(b"request"))
+            .await
+            .unwrap();
+        assert_eq!(peer.expect_data().await, b"request");
+        let mut eow = Vec::new();
+        put_string(&mut eow, b"eow@openssh.com");
+        eow.push(0);
+        peer.channel_message(CHANNEL_REQUEST, &eow).await;
+        let eof = peer.expect(CHANNEL_EOF).await;
+        assert_eq!(u32_at(&eof, 1), SERVER_CHANNEL);
+        let e = channel
+            .writer
+            .send(Bytes::from_static(b"more"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ClientErrorKind::Usage);
+        assert_eq!(peer.recv_soon().await, None);
+
+        peer.data(b"reply").await;
+        peer.channel_message(CHANNEL_EOF, &[]).await;
+        peer.channel_message(CHANNEL_CLOSE, &[]).await;
+        peer.expect(CHANNEL_CLOSE).await;
+        let (data, eof, end) = drain(&mut channel).await;
+        assert_eq!(data, b"reply");
+        assert!(eof);
+        assert_eq!(end, Ok(()));
+    })
+    .await;
+}
+
+// spec: RFC4250:4.1.1:5 RFC4250:4.1.1:8 RFC4250:4.1.1:9 RFC4250:4.1.1:10 RFC4251:7:5 RFC4251:7:8 RFC4251:7:9 RFC4251:7:10
+// RFC 4250, 4.1.1 and RFC 4251, 7: the ranges of message numbers. After
+// authentication a late message of the authentication range (50 to 59) is
+// ignored; the undefined numbers of the channel range (101 to 127), the
+// reserved range (128 to 191) and the local extensions (192 to 255, but
+// for the two of OpenSSH) are each answered with SSH_MSG_UNIMPLEMENTED,
+// and the channel goes on.
+#[tokio::test]
+async fn message_numbers_of_every_range_after_authentication() {
+    within(async {
+        let (mut channel, mut peer) = session(1 << 16, Config::new("u"), 1 << 20, 32_768).await;
+        // A late failure and a late success of the authentication.
+        peer.auth_failure("password").await;
+        peer.send(&[USERAUTH_SUCCESS]).await;
+        assert_eq!(peer.recv_soon().await, None);
+        let mut last = None;
+        for number in [101u8, 127, 128, 160, 191, 194, 255] {
+            peer.send(&[number, 0]).await;
+            let answer = peer.expect(3).await;
+            let sequence = u32_at(&answer, 1);
+            if let Some(last) = last {
+                assert_eq!(sequence, last + 1, "message {number}");
+            }
+            last = Some(sequence);
+        }
+        peer.data(b"still").await;
+        match channel.reader.recv().await {
+            Ok(Some(Incoming::Data(data))) => assert_eq!(data, b"still".as_slice()),
+            other => panic!("{other:?}"),
+        }
+    })
+    .await;
+}
+
+// spec: RFC4254:4:13
+// RFC 4254, 4: "For channel requests, replies that relate to the same
+// channel MUST also be replied to in the right order." Requests of the
+// server with and without "want reply", with a global request between
+// them: one reply each, in the order of the requests.
+#[tokio::test]
+async fn replies_to_requests_come_in_the_order_of_the_requests() {
+    within(async {
+        let (_channel, mut peer) = session(1 << 16, Config::new("u"), 1 << 20, 32_768).await;
+        let request = |name: &[u8], want_reply: u8| {
+            let mut p = Vec::new();
+            put_string(&mut p, name);
+            p.push(want_reply);
+            p
+        };
+        let mut global = vec![GLOBAL_REQUEST];
+        global.extend(request(b"one@example.com", 1));
+        peer.channel_message(CHANNEL_REQUEST, &request(b"shell", 1))
+            .await;
+        peer.send(&global).await;
+        peer.channel_message(CHANNEL_REQUEST, &request(b"env", 0))
+            .await;
+        peer.channel_message(CHANNEL_REQUEST, &request(b"signal", 1))
+            .await;
+        peer.send(&global).await;
+        let mut replies = Vec::new();
+        while let Some(p) = peer.recv_soon().await {
+            replies.push(p[0]);
+        }
+        // CHANNEL_FAILURE, REQUEST_FAILURE.
+        assert_eq!(replies, [100, REQUEST_FAILURE, 100, REQUEST_FAILURE]);
     })
     .await;
 }
