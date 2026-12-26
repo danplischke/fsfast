@@ -1796,7 +1796,9 @@ class FtpTool(Native):
     """curl, lftp or aria2c, with the connections the Python clients get.
 
     A figure includes the process start and the login, as a command-line
-    tool's does. ftplib sets a workload up and removes it, untimed."""
+    tool's does. ftplib sets a workload up and removes it, untimed. The tools
+    read their settings from standard input: the password in them is neither
+    in a file nor in the process list."""
 
     def __init__(self, impl: str, target: Target, p: Params, scratch: Path) -> None:
         super().__init__(target, p, scratch, None)
@@ -1810,13 +1812,6 @@ class FtpTool(Native):
         self.ca = ca
         self.setup = FtplibFS({**o, "ca": ca}, self.mlsd)
         self.root = f"/home/{self.user}/{target.unique}-{impl}"
-        self.config = scratch / f"{impl}.conf"
-
-    def private(self, text: str) -> str:
-        """A file only we can read: it holds the password."""
-        self.config.touch(mode=0o600)
-        self.config.write_text(text)
-        return str(self.config)
 
     def curl(self, *lines: str) -> float:
         head = [f'user = "{self.user}:{self.password}"', "silent", "show-error", "fail"]
@@ -1825,7 +1820,7 @@ class FtpTool(Native):
         head += ["retry = 5", "retry-all-errors", "retry-delay = 1"]
         if self.ca:
             head += ["ssl-reqd", f'cacert = "{self.ca}"', "tls-max = 1.2"]
-        return timed(["curl", "-K", self.private("\n".join([*head, *lines]) + "\n")])
+        return timed(["curl", "-K", "-"], stdin="\n".join([*head, *lines]) + "\n")
 
     def lftp(self, *commands: str) -> float:
         settings = [
@@ -1843,19 +1838,21 @@ class FtpTool(Native):
                 f"set ssl:ca-file {self.ca}",
             ]
         login = f"open -u {self.user},{self.password} {self.address}"
-        script = self.private("\n".join([*settings, login, *commands]) + "\n")
-        return timed(["lftp", "-f", script])
+        script = "\n".join([*settings, login, *commands]) + "\n"
+        return timed(["lftp", "-f", "/dev/stdin"], stdin=script)
 
-    def aria2c(self, *args: str, entries: str | None = None) -> float:
-        lines = [f"ftp-user={self.user}", f"ftp-passwd={self.password}"]
-        lines += ["quiet=true", "allow-overwrite=true", "auto-file-renaming=false"]
-        lines += ["max-tries=5", "retry-wait=1"]
-        cmd = ["aria2c", f"--conf-path={self.private(chr(10).join(lines) + chr(10))}"]
-        if entries is not None:
-            listed = self.scratch / "aria2c.urls"
-            listed.write_text(entries)
-            cmd += ["-i", str(listed)]
-        return timed([*cmd, *args])
+    def aria2c(self, *args: str, entries: str) -> float:
+        """``entries`` as in aria2c's input file: addresses, and below each
+        its options, indented. The login is one of them."""
+        login = f"  ftp-user={self.user}\n  ftp-passwd={self.password}\n"
+        listed = "".join(
+            line + ("\n" if line[0].isspace() else f"\n{login}")
+            for line in entries.splitlines()
+        )
+        cmd = ["aria2c", "--no-conf=true", "-i", "-", "--quiet=true"]
+        cmd += ["--allow-overwrite=true", "--auto-file-renaming=false"]
+        cmd += ["--max-tries=5", "--retry-wait=1"]
+        return timed([*cmd, *args], stdin=listed)
 
     def run(self, workloads: list[str]) -> dict[str, Any]:
         doc: dict[str, Any] = {
@@ -1875,7 +1872,6 @@ class FtpTool(Native):
                 self.setup.rm(self.root, recursive=True)
             except Exception as e:  # noqa: BLE001
                 log(f"cleanup of {self.root} failed: {type(e).__name__}: {e}")
-            self.config.unlink(missing_ok=True)
         doc["wall_s"] = round(time.monotonic() - t0, 3)
         return doc
 
@@ -1907,8 +1903,8 @@ class FtpTool(Native):
                 "curl": lambda: self.curl(f'url = "{url}/{root}/large.bin"', f'output = "{self.dst}"'),
                 "lftp": lambda: self.lftp(f"pget -n 4 {large} -o {self.dst}"),
                 "aria2c": lambda: self.aria2c(
-                    "-x4", "-s4", "-k1M", "-d", str(self.dst.parent), "-o", self.dst.name,
-                    f"{url}%2F{root}/large.bin",
+                    "-x4", "-s4", "-k1M", "-d", str(self.dst.parent),
+                    entries=f"{url}%2F{root}/large.bin\n  out={self.dst.name}",
                 ),
             }
             measure("W1", "seq-get", lambda _: downloaded(bodies[self.impl](), p.size), p.size, 1)
