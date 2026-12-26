@@ -117,7 +117,7 @@ fn names_are_compared_whole_and_exactly() {
     }
 }
 
-// spec: RFC4253:8:9 RFC8731:3:16 RFC5656:6.3:2 SSH-MLKEM:2.3.3:7
+// spec: RFC4253:8:9 RFC8731:3:16 RFC5656:6.3:2 SSH-MLKEM:2.3.3:7 RFC4253:6.5:1
 // RFC 4253, 8: the hash is defined by the method name. RFC 8731, 3:
 // SHA-256 for curve25519-sha256. RFC 5656, 6.3 with the table of 6.2.1:
 // SHA-256, SHA-384, SHA-512 by curve size. The hybrid draft, 2.3.3:
@@ -153,9 +153,10 @@ fn every_method_has_the_hash_of_its_specification() {
 // RFC 9142, 4 gives recommendations, not an order. The order is russh
 // 0.65.4's default (`SAFE_KEX_ORDER` in its negotiation.rs, read on
 // 2026-12-22) without its two marker names, so that replacing russh does
-// not change what a connection negotiates.
+// not change what a connection negotiates. The NIST curves, which russh does
+// not offer, come last: only a server with none of the others uses them.
 #[test]
-fn the_default_order_is_the_one_of_russh() {
+fn the_default_order_is_the_one_of_russh_then_the_nist_curves() {
     let names: Vec<&str> = Method::DEFAULT_ORDER.iter().map(|m| m.name()).collect();
     assert_eq!(
         names,
@@ -169,10 +170,13 @@ fn the_default_order_is_the_one_of_russh() {
             "diffie-hellman-group16-sha512",
             "diffie-hellman-group15-sha512",
             "diffie-hellman-group14-sha256",
+            "ecdh-sha2-nistp256",
+            "ecdh-sha2-nistp384",
+            "ecdh-sha2-nistp521",
         ]
     );
     // Every default method is a method, and `ALL` begins with them.
-    assert_eq!(Method::ALL[..9], Method::DEFAULT_ORDER);
+    assert_eq!(Method::ALL[..12], Method::DEFAULT_ORDER);
 }
 
 // spec: RFC5656:4:16 RFC5656:4:17 RFC5656:7:1 RFC5656:7.1:1 RFC8731:3:1 SSH-MLKEM:2.1:1 SSH-MLKEM:2.1:2 SSH-MLKEM:2.1:3 SSH-MLKEM:2.2:1 SSH-MLKEM:2.2:2
@@ -191,7 +195,7 @@ fn the_init_message_is_byte_30_and_one_string() {
     assert_eq!(&message[5..], client.public_key());
 }
 
-// spec: RFC5656:4:18 RFC5656:4:19 RFC5656:4:20 RFC5656:4:21 RFC5656:7.1:2 SSH-MLKEM:2.1:7 SSH-MLKEM:2.1:8 SSH-MLKEM:2.1:9 SSH-MLKEM:2.2:3
+// spec: RFC5656:4:18 RFC5656:4:19 RFC5656:4:20 RFC5656:4:21 RFC5656:7.1:2 SSH-MLKEM:2.1:7 SSH-MLKEM:2.1:8 SSH-MLKEM:2.1:9 SSH-MLKEM:2.2:3 RFC5656:2:2
 // RFC 5656, 4 and 7.1: byte SSH_MSG_KEX_ECDH_REPLY (31), string K_S,
 // string Q_S, string signature. The hybrid draft, 2.1 and 2.2: byte
 // SSH_MSG_KEX_HYBRID_REPLY (31), string K_S, string S_REPLY, string
@@ -382,7 +386,7 @@ fn the_exchange_hash_takes_the_eight_inputs_in_order() {
     assert_eq!(err.kind(), ErrorKind::Unsupported);
 }
 
-// spec: none
+// spec: RFC5656:9:7 RFC5656:9:9
 // Our own rule (CLAUDE.md of the plan: secrets are never logged), and RFC
 // 4253, 8, "The exchange hash SHOULD be kept secret": the types that hold
 // K, H and derived keys print their length, not their bytes.

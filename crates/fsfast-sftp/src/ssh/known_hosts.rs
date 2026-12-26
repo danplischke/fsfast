@@ -951,6 +951,28 @@ mod tests {
         )
     }
 
+    // spec: RFC4251:4.1:2 RFC4251:4.1:3 RFC4253:7.1:29
+    // RFC 4251, 4.1: "Hosts MAY have multiple host keys using multiple
+    // different algorithms. Multiple hosts MAY share the same host key."
+    #[test]
+    fn a_host_may_have_several_keys_and_hosts_may_share_one() {
+        let kh = KnownHosts::parse(
+            &format!(
+                "a.test ssh-ed25519 {K1}\na.test ecdsa-sha2-nistp256 {EC}\nb.test,c.test ssh-ed25519 {K1}\nd.test ssh-ed25519 {K1}\n"
+            ),
+            "kh",
+        );
+        assert_eq!(kh.check("a.test", 22, &key(K1)), HostKeyMatch::Known);
+        assert_eq!(kh.check("a.test", 22, &key(EC)), HostKeyMatch::Known);
+        assert_eq!(kh.algorithms_for("a.test", 22).len(), 2);
+        for host in ["b.test", "c.test", "d.test"] {
+            assert_eq!(kh.check(host, 22, &key(K1)), HostKeyMatch::Known, "{host}");
+        }
+    }
+
+    // spec: RFC4251:4.1:5 RFC4251:4.1:6
+    // RFC 4251, 4.1: "The client has a local database that associates each host
+    // name (as typed by the user) with the corresponding public host key."
     #[test]
     fn plain_and_hashed_entries_with_ports() {
         let text = format!(
@@ -991,6 +1013,9 @@ mod tests {
         );
     }
 
+    // spec: OPENSSH-PROTOCOL:5.1:1
+    // OpenSSH PROTOCOL, 5.1: algorithm name, then the base64 blob; a line whose
+    // name is not the one in the blob is no entry (the ssh-rsa line here).
     #[test]
     fn wildcards_negation_markers_and_garbage() {
         let text = format!(
@@ -1008,6 +1033,10 @@ mod tests {
         ));
     }
 
+    // spec: RFC4251:4.1:9 RFC4251:4.1:10 RFC4251:4.1:12 RFC5656:4:14 RFC5656:4:15 RFC4251:9.3.4:1
+    // RFC 4251, 4.1: check the host key; the "accept the first time, remember,
+    // compare" strategy (auto_add) and an option that accepts no unverifiable key
+    // (reject). RFC 4251, 9.3.4: a mismatch is reported.
     #[test]
     fn policy_matrix() {
         let _guard = LEARNED_TESTS.lock();
@@ -1053,6 +1082,21 @@ mod tests {
             vec![Algorithm::Ed25519]
         );
         forget_learned_keys();
+    }
+
+    // spec: RFC4251:9.3.4:3
+    // RFC 4251, 9.3.4: "the warning provide sufficient information to the
+    // user": the host and port, the type and fingerprint of the key that
+    // came, the types on record and the file and line of the first.
+    #[test]
+    fn a_mismatch_says_what_was_presented_and_what_is_on_record() {
+        let kh = KnownHosts::parse(&format!("# c\n[h.test]:2200 ssh-ed25519 {K1}\n"), "kh");
+        let v = HostKeyVerifier::new(HostKeyPolicy::Reject, kh, "h.test", 2200);
+        let text = v.verify(&key(K2)).unwrap_err().to_string();
+        let fp = key(K2).fingerprint().to_string();
+        for part in ["[h.test]:2200", &fp, "ssh-ed25519", "kh:2"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
     }
 
     /// The tests that use the process-wide learned keys run one at a

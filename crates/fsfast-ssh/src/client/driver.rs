@@ -504,6 +504,7 @@ enum After {
     Unimplemented(u32),
     KexDone,
     HostKeyChanged,
+    PeerStoppedReading,
     /// The server refused the channel or the subsystem: we leave.
     Refused(ClientError),
     /// The server broke the connection protocol.
@@ -777,6 +778,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Driver<S> {
                                 }
                                 channel::Event::ExitStatus(status) => After::ExitStatus(status),
                                 channel::Event::Unimplemented(_) => After::Unimplemented(sequence),
+                                channel::Event::Eow => After::PeerStoppedReading,
                                 // Window adjustments, the close (its
                                 // reply is ours to send), requests the
                                 // state machine has answered, keepalive
@@ -817,6 +819,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Driver<S> {
                     let mut state = self.shared.lock();
                     state.negotiated = negotiated;
                     state.kex_count += 1;
+                }
+                // OpenSSH's PROTOCOL, section 2.1: stop sending data;
+                // the other direction goes on.
+                After::PeerStoppedReading => {
+                    self.shared.write_ended.store(true, Ordering::Release);
+                    self.sending = None;
+                    if self.conn.is_open() && !self.eof_sent {
+                        let eof = self.conn.eof()?;
+                        self.answer(&eof)?;
+                        self.eof_sent = true;
+                    }
                 }
                 After::HostKeyChanged => {
                     return Err(self

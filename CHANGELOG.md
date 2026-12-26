@@ -49,6 +49,9 @@
 
 - **SFTP runs on our own SSH client (`fsfast-ssh`) instead of russh.**
   Option names are unchanged. What a user can notice:
+  - The key exchange methods on the NIST curves (`ecdh-sha2-nistp256`,
+    `-nistp384`, `-nistp521`) are offered by default, behind all others:
+    servers that allow nothing else can be reached.
   - **Breaking: SHA-1 `ssh-rsa` is off by default**, for the server's host
     key signature and for signing with an RSA user key. A server that
     offers nothing else needs the new storage option

@@ -40,7 +40,7 @@ fn check_against_ssh_keygen(name: &str, algorithm: KeyAlgorithm) {
     assert_eq!(public_key_from_openssh_file(&data(name)).unwrap(), public);
 }
 
-// spec: OPENSSH-KEY:1:1 OPENSSH-KEY:1:2 OPENSSH-KEY:1:3 OPENSSH-KEY:1:7 OPENSSH-KEY:1:8 OPENSSH-KEY:3:2 OPENSSH-KEY:3:3 OPENSSH-KEY:3:4 OPENSSH-KEY:3:8 OPENSSH-KEY:5:1 OPENSSH-KEY:5:3 SSH-AGENT:3.2.3:1 SSH-AGENT:3.2.3:2 SSH-AGENT:3.2.3:3 RFC8709:4:1 RFC8709:4:2 RFC8709:4:3
+// spec: OPENSSH-KEY:1:1 OPENSSH-KEY:1:2 OPENSSH-KEY:1:3 OPENSSH-KEY:1:7 OPENSSH-KEY:1:8 OPENSSH-KEY:3:2 OPENSSH-KEY:3:3 OPENSSH-KEY:3:4 OPENSSH-KEY:3:8 OPENSSH-KEY:5:1 OPENSSH-KEY:5:3 SSH-AGENT:3.2.3:1 SSH-AGENT:3.2.3:2 SSH-AGENT:3.2.3:3 RFC8709:4:1 RFC8709:4:2 RFC8709:4:3 OPENSSH-PROTOCOL:5.2:1 RFC8709:2:1
 // OpenSSH PROTOCOL.key, 1 "Overall format" and 3 "Unencrypted list of N
 // private keys"; draft-ietf-sshm-ssh-agent, 3.2.3 (the Ed25519 private
 // encoding); RFC 8709, 4 (the public key blob): an unencrypted Ed25519 key
@@ -149,7 +149,7 @@ fn every_cipher_ssh_keygen_writes_is_decrypted() {
     }
 }
 
-// spec: OPENSSH-KEY:4:2
+// spec: OPENSSH-KEY:4:2 RFC4251:9.4.4:1
 // OpenSSH PROTOCOL.key, 4: encrypted keys of the other types (the default
 // cipher aes256-ctr), and one with ssh-keygen's former default of 16
 // rounds.
@@ -673,7 +673,7 @@ fn the_public_key_is_read_without_the_passphrase() {
     assert_eq!(err.kind(), ErrorKind::Unsupported);
 }
 
-// spec: RFC8709:4:3 RFC5656:3.1:3 RFC5656:3.1:6 RFC4253:6.6:9 RFC4253:6.6:10
+// spec: RFC8709:4:3 RFC5656:3.1:3 RFC5656:3.1:6 RFC4253:6.6:9 RFC4253:6.6:10 OPENSSH-PROTOCOL:5.1:2
 // RFC 8709, 4; RFC 5656, 3.1; RFC 4253, 6.6: a public key blob is the
 // format identifier and the key data, with nothing after it. An Ed25519
 // key that is not 32 bytes, a point of the wrong length or in compressed
@@ -731,4 +731,49 @@ fn debug_prints_no_key_material() {
     let text = format!("{key:?} {:?}", key.public_key());
     assert!(text.contains("ssh-ed25519") && text.contains("ed25519 comment"));
     assert!(text.len() < 160, "{text}");
+}
+
+// spec: RFC5656:6.1:1 RFC5656:6.1:2 OPENSSH-PROTOCOL:1.4:2 RFC5656:9:4
+// RFC 5656, 6.1: the identifiers are "nistp256", "nistp384", and
+// "nistp521", compared as they are; a curve identified by its OID is not
+// implemented. OpenSSH PROTOCOL, 1.4: only these three curves. A key blob
+// that names another curve (nistp192 is smaller than any we take, RFC
+// 5656, 9 asks for at least 160 bits), another spelling or an OID is no
+// key. Deviation from RFC 5656, 10.2: the RECOMMENDED curves (nistp192,
+// nistp224 and the binary curves) are not implemented; OpenSSH has none.
+#[test]
+fn only_the_three_nist_identifiers_name_a_curve() {
+    let blob = |curve: &str, point: usize| {
+        let mut out = Vec::new();
+        let algorithm = format!("ecdsa-sha2-{curve}");
+        wire::put_string(&mut out, algorithm.as_bytes()).unwrap();
+        wire::put_string(&mut out, curve.as_bytes()).unwrap();
+        let mut q = vec![4; point];
+        q[0] = 4;
+        wire::put_string(&mut out, &q).unwrap();
+        out
+    };
+    for (curve, point) in [("nistp256", 65), ("nistp384", 97), ("nistp521", 133)] {
+        assert!(PublicKey::from_blob(&blob(curve, point)).is_ok(), "{curve}");
+    }
+    for (curve, point) in [
+        ("NISTP256", 65),
+        ("Nistp384", 97),
+        ("nistp192", 49),
+        ("nistp224", 57),
+        ("secp256r1", 65),
+        ("1.2.840.10045.3.1.7", 65),
+        ("1.3.132.0.34", 97),
+        ("curve25519", 33),
+        ("nistk163", 43),
+        ("nistk233", 61),
+        ("nistb233", 61),
+        ("nistk283", 73),
+        ("nistk409", 105),
+        ("nistb409", 105),
+        ("nistt571", 145),
+    ] {
+        let e = PublicKey::from_blob(&blob(curve, point)).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unsupported, "{curve}: {e}");
+    }
 }

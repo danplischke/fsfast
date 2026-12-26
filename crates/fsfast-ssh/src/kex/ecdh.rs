@@ -996,7 +996,7 @@ mod tests {
         ),
     ];
 
-    // spec: RFC5656:4:1 RFC5656:4:2 RFC5656:4:3 RFC5656:4:7 RFC5656:4:9 RFC5656:4:10 RFC5656:4:11 RFC5656:4:22 RFC5656:4:30 RFC5656:6.2.1:1 RFC5656:6.2.1:2 RFC5656:6.2.1:3 RFC5656:6.3:2 RFC9142:3:3
+    // spec: RFC5656:4:1 RFC5656:4:2 RFC5656:4:3 RFC5656:4:7 RFC5656:4:9 RFC5656:4:10 RFC5656:4:11 RFC5656:4:22 RFC5656:4:30 RFC5656:6.2.1:1 RFC5656:6.2.1:2 RFC5656:6.2.1:3 RFC5656:6.3:2 RFC9142:3:3 RFC5656:10.1:1 RFC5656:10.1:3 RFC5656:10.1:4 RFC5656:10.1:5 RFC5656:10.1:6
     // RFC 5656, 4: ECDH on the curve of the method name; public keys are
     // uncompressed octet strings; the shared key is the x coordinate of
     // the shared point as an integer, an mpint in the exchange hash.
@@ -1086,7 +1086,7 @@ mod tests {
         }
     }
 
-    // spec: RFC5656:4:8
+    // spec: RFC5656:4:8 OPENSSH-PROTOCOL:1.4:3
     // RFC 5656, 4: keys are octet strings of SEC 1, 2.3.3; "point
     // compression MAY be used". We send uncompressed points and, as
     // OpenSSH does (sshbuf_get_ec), refuse everything else: the compressed

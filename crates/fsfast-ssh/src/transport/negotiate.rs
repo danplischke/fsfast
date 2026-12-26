@@ -510,3 +510,62 @@ pub(crate) fn build_disconnect(reason: u32, description: &str) -> Vec<u8> {
     out.extend_from_slice(&[0; 4]);
     out
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use super::*;
+
+    fn written(list: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_names(&mut out, list.iter().copied());
+        out
+    }
+
+    fn read(wire: &[u8]) -> Vec<&[u8]> {
+        let mut r = Reader::new(wire);
+        NameList::parse(r.string().unwrap())
+            .unwrap()
+            .names()
+            .collect()
+    }
+
+    // spec: RFC4251:5:29 RFC4251:5:30 RFC4251:5:36 RFC4251:5:37 RFC4251:5:38 RFC4251:5:39
+    // RFC 4251, 5: a name-list is a uint32 length and "a comma-separated
+    // list of zero or more names", with no terminating NUL; the three
+    // examples.
+    #[test]
+    fn the_name_list_examples_of_the_specification() {
+        let cases: [(&[&str], &[u8]); 3] = [
+            (&[], &[0, 0, 0, 0]),
+            (&["zlib"], &[0, 0, 0, 4, 0x7a, 0x6c, 0x69, 0x62]),
+            (
+                &["zlib", "none"],
+                &[
+                    0, 0, 0, 9, 0x7a, 0x6c, 0x69, 0x62, 0x2c, 0x6e, 0x6f, 0x6e, 0x65,
+                ],
+            ),
+        ];
+        for (list, wire) in cases {
+            assert_eq!(written(list), wire);
+            let names: Vec<&[u8]> = list.iter().map(|n| n.as_bytes()).collect();
+            assert_eq!(read(wire), names);
+        }
+        // A NUL is a byte of the name like any other: it matches nothing.
+        let list = NameList::parse(b"zlib\0").unwrap();
+        assert!(!list.contains("zlib"));
+    }
+
+    // spec: RFC4251:5:31 RFC4251:5:32
+    // RFC 4251, 5: "A name MUST have a non-zero length, and it MUST NOT
+    // contain a comma": a comma always separates, and a list with an empty
+    // name is refused.
+    #[test]
+    fn an_empty_name_is_refused() {
+        for bad in [&b","[..], b"zlib,", b",zlib", b"zlib,,none"] {
+            assert!(NameList::parse(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(NameList::parse(b"a,b").unwrap().names().count(), 2);
+    }
+}

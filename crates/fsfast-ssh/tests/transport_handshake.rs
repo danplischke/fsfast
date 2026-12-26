@@ -227,7 +227,7 @@ fn other_protocol_versions_and_malformed_identification_are_refused() {
 
 // ----- SSH_MSG_KEXINIT ------------------------------------------------------
 
-// spec: RFC4253:6:9 RFC4253:6.2:7 RFC4253:6.2:8 RFC4253:6.2:9 RFC4253:6.3:4 RFC4253:6.3:7 RFC4253:6.3:23 RFC4253:6.3:27 RFC4253:6.3:28 RFC4253:6.4:14 RFC4253:6.4:19 RFC4253:6.4:20 RFC4253:6.4:21 RFC4253:6.4:23 RFC4253:6.4:24 RFC4253:6.6:1 RFC4253:6.6:5 RFC4253:6.6:6 RFC4253:7:2 RFC4253:7:10 RFC4253:7.1:1 RFC4253:7.1:2 RFC4253:7.1:4 RFC4253:7.1:5 RFC4253:7.1:6 RFC4253:7.1:7 RFC4253:7.1:8 RFC4253:7.1:9 RFC4253:7.1:10 RFC4253:7.1:11 RFC4253:7.1:12 RFC4253:7.1:13 RFC4253:7.1:14 RFC4253:7.1:16 RFC4253:7.1:17 RFC4253:7.1:19 RFC4253:7.1:28 RFC4253:7.1:41 RFC4253:7.1:43 RFC4253:7.1:44 RFC4253:7.1:45 RFC4253:7.1:46 RFC4253:6.3:9 RFC4253:6.3:10 RFC4253:6.3:11 RFC4253:6.3:12 RFC4253:6.3:13 RFC4253:6.3:14 RFC4253:6.3:15 RFC4253:6.3:17 RFC4253:6.3:18 RFC4253:6.3:19 RFC4253:6.3:20 RFC4253:6.3:21 RFC4253:6.3:22 RFC4344:3.2:4 RFC4344:4:8 RFC4344:4:9 RFC4344:4:10 RFC4344:4:11 RFC4344:4:12 RFC4344:4:13 RFC4344:4:14 RFC4344:4:15 RFC4344:4:16 RFC4344:4:28 RFC4344:4:32 RFC4344:4:33 RFC4344:4:34 RFC4344:4:35 RFC4344:4:36 RFC4344:4:37 RFC4344:4:38 RFC4344:4:39 RFC4344:4:40 RFC6668:2:2 RFC6668:2:5 RFC8308:2.1:1 RFC8308:2.1:2 RFC8308:2.1:3 RFC8308:2.1:4 RFC8308:2.2:2 RFC8308:2.2:4 RFC8308:2.2:5 OPENSSH-PROTOCOL:1.2:1 OPENSSH-PROTOCOL:1.5:1 OPENSSH-PROTOCOL:1.6:2 OPENSSH-PROTOCOL:1.6:3 OPENSSH-PROTOCOL:1.10:1 OPENSSH-PROTOCOL:1.10:2 RFC4251:4.3:3 RFC4251:6:2 RFC4251:8:3 RFC4251:9.3.1:1 RFC4251:9.3.1:4 RFC4251:9.3.4:5 RFC4250:4.11.4:1 RFC9142:3:9 RFC9142:3.1.1:2 RFC9142:3.1.1:4 RFC9142:3.1.2:1 RFC9142:3.1.2:2 RFC9142:3.1.2:3 RFC9142:3.1.2:4 RFC9142:3.1.3:3 RFC9142:3.1.3:6 RFC9142:3.1.3:8 RFC9142:3.1.3:10 RFC9142:3.1.3:12 RFC9142:3.1.3:13 RFC9142:3.2.2:3 RFC9142:3.2.2:5 RFC9142:3.2.2:7 RFC9142:3.2.2:9 RFC9142:3.2.2:11 RFC9142:3.3:1 RFC9142:3.3:2 RFC9142:3.3:3 RFC9142:3.3:4 RFC9142:3.4:2 RFC9142:3.4:5 RFC9142:3.5:1 RFC9142:4:3 RFC9142:4:13 RFC9142:4:17 RFC9142:4:18 RFC9142:4:20 RFC9142:4:21 RFC9142:4:22 RFC9142:4:23 RFC9142:4:24 RFC9142:4:25 RFC9142:4:26 RFC9142:4:27 RFC9142:4:28 RFC9142:4:29 RFC9142:4:30 RFC9142:4:31 RFC9142:4:32 RFC9142:4:33 RFC9142:4:34 RFC9142:4:35 RFC9142:5:3 RFC8332:3.1:1
+// spec: RFC4253:6:9 RFC4253:6.2:7 RFC4253:6.2:8 RFC4253:6.2:9 RFC4253:6.3:4 RFC4253:6.3:7 RFC4253:6.3:23 RFC4253:6.3:27 RFC4253:6.3:28 RFC4253:6.4:14 RFC4253:6.4:19 RFC4253:6.4:20 RFC4253:6.4:21 RFC4253:6.4:23 RFC4253:6.4:24 RFC4253:6.6:1 RFC4253:6.6:5 RFC4253:6.6:6 RFC4253:7:2 RFC4253:7:10 RFC4253:7.1:1 RFC4253:7.1:2 RFC4253:7.1:4 RFC4253:7.1:5 RFC4253:7.1:6 RFC4253:7.1:7 RFC4253:7.1:8 RFC4253:7.1:9 RFC4253:7.1:10 RFC4253:7.1:11 RFC4253:7.1:12 RFC4253:7.1:13 RFC4253:7.1:14 RFC4253:7.1:16 RFC4253:7.1:17 RFC4253:7.1:19 RFC4253:7.1:28 RFC4253:7.1:41 RFC4253:7.1:43 RFC4253:7.1:44 RFC4253:7.1:45 RFC4253:7.1:46 RFC4253:6.3:9 RFC4253:6.3:10 RFC4253:6.3:11 RFC4253:6.3:12 RFC4253:6.3:13 RFC4253:6.3:14 RFC4253:6.3:15 RFC4253:6.3:17 RFC4253:6.3:18 RFC4253:6.3:19 RFC4253:6.3:20 RFC4253:6.3:21 RFC4253:6.3:22 RFC4344:3.2:4 RFC4344:4:8 RFC4344:4:9 RFC4344:4:10 RFC4344:4:11 RFC4344:4:12 RFC4344:4:13 RFC4344:4:14 RFC4344:4:15 RFC4344:4:16 RFC4344:4:28 RFC4344:4:32 RFC4344:4:33 RFC4344:4:34 RFC4344:4:35 RFC4344:4:36 RFC4344:4:37 RFC4344:4:38 RFC4344:4:39 RFC4344:4:40 RFC6668:2:2 RFC6668:2:5 RFC8308:2.1:1 RFC8308:2.1:2 RFC8308:2.1:3 RFC8308:2.1:4 RFC8308:2.2:2 RFC8308:2.2:4 RFC8308:2.2:5 OPENSSH-PROTOCOL:1.2:1 OPENSSH-PROTOCOL:1.5:1 OPENSSH-PROTOCOL:1.6:2 OPENSSH-PROTOCOL:1.6:3 OPENSSH-PROTOCOL:1.10:1 OPENSSH-PROTOCOL:1.10:2 RFC4251:4.3:3 RFC4251:6:2 RFC4251:8:3 RFC4251:9.3.1:1 RFC4251:9.3.1:4 RFC4251:9.3.4:5 RFC4250:4.11.4:1 RFC9142:3:9 RFC9142:3.1.1:2 RFC9142:3.1.1:4 RFC9142:3.1.2:1 RFC9142:3.1.2:2 RFC9142:3.1.2:3 RFC9142:3.1.2:4 RFC9142:3.1.3:3 RFC9142:3.1.3:6 RFC9142:3.1.3:8 RFC9142:3.1.3:10 RFC9142:3.1.3:12 RFC9142:3.1.3:13 RFC9142:3.2.2:3 RFC9142:3.2.2:5 RFC9142:3.2.2:7 RFC9142:3.2.2:9 RFC9142:3.2.2:11 RFC9142:3.3:1 RFC9142:3.3:2 RFC9142:3.3:3 RFC9142:3.3:4 RFC9142:3.4:2 RFC9142:3.4:5 RFC9142:3.5:1 RFC9142:4:3 RFC9142:4:13 RFC9142:4:17 RFC9142:4:18 RFC9142:4:20 RFC9142:4:21 RFC9142:4:22 RFC9142:4:23 RFC9142:4:24 RFC9142:4:25 RFC9142:4:26 RFC9142:4:27 RFC9142:4:28 RFC9142:4:29 RFC9142:4:30 RFC9142:4:31 RFC9142:4:32 RFC9142:4:33 RFC9142:4:34 RFC9142:4:35 RFC9142:5:3 RFC8332:3.1:1 RFC4253:7.1:3 RFC4253:7.1:20
 // RFC 4253, 7.1: the fields of our SSH_MSG_KEXINIT. The lists are the
 // configured ones in order, the same for both directions; "none" is never
 // a cipher or a MAC and always a compression; no AEAD name is a MAC; the
@@ -622,7 +622,7 @@ fn raw_kexinit(kex: &[u8], tail: &[u8]) -> Vec<u8> {
     out
 }
 
-// spec: RFC4253:7.1:12 RFC4253:7.1:14 RFC4253:7.1:15 RFC4253:7.1:42 RFC4251:6:7
+// spec: RFC4253:7.1:12 RFC4253:7.1:14 RFC4253:7.1:15 RFC4253:7.1:42 RFC4251:6:7 RFC5656:6.1:3
 // RFC 4253, 7.1: "Each of the algorithm name-lists MUST be a
 // comma-separated list of algorithm names". A list with an empty name is
 // refused, and so is a name above the 64 bytes of RFC 4251, section 6; a
@@ -795,7 +795,7 @@ fn a_rejected_host_key_ends_the_connection() {
     assert_eq!(p.client.reject_host_key("again"), e);
 }
 
-// spec: RFC4253:6.6:1 RFC4253:6.6:8 RFC4253:6.6:13 RFC4253:7:9 RFC4253:8:1 RFC4253:8:7 RFC4253:8:10 RFC4253:8:24 RFC5656:4:13 RFC4419:3:14
+// spec: RFC4253:6.6:1 RFC4253:6.6:8 RFC4253:6.6:13 RFC4253:7:9 RFC4253:8:1 RFC4253:8:7 RFC4253:8:10 RFC4253:8:24 RFC5656:4:13 RFC4419:3:14 RFC5656:4:12
 // RFC 4253, 8: C "verifies the signature s on H". A signature that does
 // not verify, a host key of another type than the negotiated algorithm
 // needs, a certificate or unknown key type and a malformed reply all end
@@ -888,14 +888,15 @@ fn a_bad_signature_or_host_key_fails_the_key_exchange() {
     assert!(e.message().contains("bytes after the signature"), "{e}");
 }
 
-// spec: RFC9142:3.1.3:14
+// spec: RFC9142:3.1.3:14 RFC5656:10.1:2 RFC9142:3.1.3:2
 // RFC 9142, 3.1.3: "It is advisable to match the Elliptic Curve Digital
 // Signature Algorithm (ECDSA) and ECDH algorithm to use the same curve".
 // We do not enforce the advice: the key exchange method and the host key
-// algorithm are negotiated each from its own list, so (with an
-// `ecdh-sha2-nistp*` method configured) a server whose
+// algorithm are negotiated each from its own list, so a server whose
 // ECDSA host key is on another curve than its ECDH method is taken, with
 // either one the larger, as is one where the two match.
+// RFC 5656, 10.1 and RFC 9142, 3.1.3: the three curves SHOULD always be
+// enabled: our default configuration offers them.
 #[test]
 fn the_curves_of_ecdh_and_of_an_ecdsa_host_key_are_negotiated_independently() {
     use fsfast_ssh::kex::Method;
@@ -918,11 +919,9 @@ fn the_curves_of_ecdh_and_of_an_ecdsa_host_key_are_negotiated_independently() {
     ] {
         let what = format!("{} with {host_key_algorithm}", method.name());
         let mut p = Pipe::new(
-            // The `ecdh-sha2-nistp*` methods are not in our default list.
-            Config {
-                kex: names(&[method.name()]),
-                ..Config::default()
-            },
+            // The methods are offered by default, for a server like this one
+            // that has nothing else.
+            Config::default(),
             ServerLists {
                 kex: format!("{},kex-strict-s-v00@openssh.com", method.name()),
                 host_key: host_key_algorithm.into(),
@@ -1168,7 +1167,7 @@ fn a_changed_host_key_in_a_later_exchange_is_asked_about_again() {
     assert_eq!(p.client.session_id().unwrap(), session_id);
 }
 
-// spec: RFC4251:6:2 RFC4251:6:3 RFC4251:6:6 RFC4251:6:7 RFC4251:6:8 RFC4251:6:9 RFC4251:6:10 RFC4251:6:11 RFC4251:6:13 RFC4250:4.6.1:1 RFC4250:4.6.1:2 RFC4250:4.6.1:3 RFC4250:4.6.1:4 RFC4250:4.6.1:5 RFC4250:4.6.1:6 RFC4250:4.6.1:8 RFC9142:3:9 RFC9142:3.4:2 RFC9142:5:3
+// spec: RFC4251:6:2 RFC4251:6:3 RFC4251:6:6 RFC4251:6:7 RFC4251:6:8 RFC4251:6:9 RFC4251:6:10 RFC4251:6:11 RFC4251:6:13 RFC4250:4.6.1:1 RFC4250:4.6.1:2 RFC4250:4.6.1:3 RFC4250:4.6.1:4 RFC4250:4.6.1:5 RFC4250:4.6.1:6 RFC4250:4.6.1:8 RFC9142:3:9 RFC9142:3.4:2 RFC9142:5:3 RFC4251:4.5:2 RFC4251:5:15 RFC4251:5:33 RFC5656:6.1:3
 // RFC 4251, section 6, and RFC 4250, 4.6.1, for the tables of this
 // module: every algorithm name we can put in an SSH_MSG_KEXINIT is
 // non-empty printable US-ASCII of at most 64 characters without comma or
@@ -1216,7 +1215,7 @@ fn every_name_we_send_is_a_valid_algorithm_name() {
     );
 }
 
-// spec: SSH-MLKEM:2.1:18 SSH-MLKEM:2.1:21
+// spec: SSH-MLKEM:2.1:18 SSH-MLKEM:2.1:21 RFC8731:3:11 RFC8731:3:12
 // RFC 8731, section 3, and the ML-KEM hybrid draft, 2.1: a reply whose
 // values the method refuses (an X25519 public key that gives the all-zero
 // shared secret; a hybrid reply of the wrong length) aborts the key
@@ -1264,4 +1263,101 @@ fn a_reply_the_method_refuses_aborts_with_key_exchange_failed() {
         assert!(!e.message().contains("signature"), "{e}");
         assert_eq!(disconnect_reason(&mut p), Some(3));
     }
+}
+
+// spec: RFC5656:6.1:2 RFC5656:6.1:5 RFC5656:10.1:6
+// RFC 5656, 6.1: "implementations MUST use the string identifiers for the
+// three REQUIRED NIST curves, even when an OID exists for that curve". A
+// server that names the three curves, and two of the RECOMMENDED ones of
+// 10.2, by their object identifiers has no key exchange method and no host
+// key algorithm in common with us, although ours include all of
+// ecdh-sha2-nistp256, 384 and 521.
+#[test]
+fn a_curve_named_by_its_oid_is_not_the_nist_curve() {
+    let oids = [
+        "1.2.840.10045.3.1.7",
+        "1.3.132.0.34",
+        "1.3.132.0.35",
+        "1.3.132.0.1",
+        "1.3.132.0.36",
+    ];
+    let config = Config {
+        kex: names(&[
+            "ecdh-sha2-nistp256",
+            "ecdh-sha2-nistp384",
+            "ecdh-sha2-nistp521",
+        ]),
+        ..Config::default()
+    };
+    let spelled = |prefix: &str| {
+        oids.iter()
+            .map(|oid| format!("{prefix}{oid}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    for lists in [
+        ServerLists {
+            kex: spelled("ecdh-sha2-"),
+            ..ServerLists::default()
+        },
+        ServerLists {
+            kex: "ecdh-sha2-nistp256".into(),
+            host_key: spelled("ecdsa-sha2-"),
+            ..ServerLists::default()
+        },
+    ] {
+        let mut p = Pipe::new(config.clone(), lists);
+        let e = p.exchange_kexinit().unwrap_err();
+        assert_eq!(e.kind(), TransportErrorKind::NoCommonAlgorithm, "{e}");
+    }
+}
+
+// spec: none
+// RFC 8709, 3: "Standard implementations of SSH SHOULD implement these
+// signature algorithms" (ssh-ed25519 and ssh-ed448). Deviation: ssh-ed448
+// is not implemented. It is not offered, and a server that has only an
+// ed448 host key shares no host key algorithm with us.
+#[test]
+fn ssh_ed448_is_not_offered() {
+    let mut p = Pipe::new(
+        Config::default(),
+        ServerLists {
+            host_key: "ssh-ed448".into(),
+            ..ServerLists::default()
+        },
+    );
+    let e = p.exchange_kexinit().unwrap_err();
+    assert_eq!(e.kind(), TransportErrorKind::NoCommonAlgorithm, "{e}");
+    let first = Pipe::new(Config::default(), ServerLists::default())
+        .client_sent()
+        .remove(0);
+    let offered = &kexinit_lists(&first)[1];
+    assert!(offered.contains(&"ssh-ed25519".to_owned()));
+    assert!(!offered.contains(&"ssh-ed448".to_owned()));
+}
+
+// spec: RFC5656:9:10 OPENSSH-PROTOCOL:1.4:3
+// RFC 5656, 9: ephemeral private keys "are not reused outside of the
+// context of the protocol in this document": each key exchange of one
+// connection sends another public value.
+#[test]
+fn every_key_exchange_of_a_connection_has_its_own_ephemeral_key() {
+    let mut p = Pipe::new(
+        Config {
+            kex: names(&["ecdh-sha2-nistp256"]),
+            ..Config::default()
+        },
+        ServerLists {
+            kex: "ecdh-sha2-nistp256".into(),
+            ..ServerLists::default()
+        },
+    );
+    p.server.method = fsfast_ssh::kex::Method::EcdhSha2Nistp256;
+    let first = p.exchange_kexinit().unwrap();
+    p.finish_kex(&first).unwrap();
+    p.client.rekey().unwrap();
+    let second = p.kexinit_only().unwrap();
+    assert_eq!(first.len(), second.len());
+    assert_ne!(first, second);
+    p.finish_kex(&second).unwrap();
 }
