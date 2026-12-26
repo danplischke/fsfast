@@ -200,6 +200,15 @@ class BlockCache(MMapCache):
     def _look(self) -> Record | None:
         """The entry's record now, and what it has for this handle."""
         record = self._store.record(self._entry)
+        recorded = self._generation is not None and self._unrecorded is None
+        if recorded and (record is None or record.generation != self._generation):
+            # It was replaced or dropped, and must not come back. Its file is
+            # gone, except on Windows, which removes no open file: there it goes
+            # when this handle is closed.
+            self._unrecorded = self._store.block_path(
+                self._entry.name, self._generation
+            )
+            self._record = False
         file = self._store.open_blocks(self._entry, record)
         if file is None:
             return None

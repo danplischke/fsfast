@@ -312,7 +312,8 @@ def test_t18_block_fills_are_counted(tmp_path):
     age(cache, "d/a", 3600)
     with cache.open("d/b", "rb", block_size=2**16) as f:
         f.read(2**16)
-        assert has(cache, "d/a")
+        # Windows has no sparse block file: each takes its full size at once.
+        assert has(cache, "d/a") is (sys.platform != "win32")
         f.read(size)
     assert not has(cache, "d/a") and has(cache, "d/b")
     assert listed(tmp_path / "c", "blocks") != []

@@ -17,6 +17,7 @@ import stat
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -254,9 +255,8 @@ def fill_everything(root: str, log: str, seed: int) -> None:
 
     def fetch(path):
         def run(temp):
-            fd = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            os.write(fd, f"{path}\n".encode())
-            os.close(fd)
+            # A file for each fetch: appending to one is not atomic on Windows.
+            Path(log, f"{path[2:]}-{uuid.uuid4().hex}").touch(exist_ok=False)
             return writer(content(path))(temp)
 
         return run
@@ -277,7 +277,7 @@ def fill_everything(root: str, log: str, seed: int) -> None:
 
 
 def _assert_one_fetch_each(tmp_path):
-    fetched = (tmp_path / "log").read_text().split()
+    fetched = [f"d/{name.partition('-')[0]}" for name in os.listdir(tmp_path / "log")]
     assert sorted(fetched) == FILES, "every file is fetched exactly once"
     store = Store(tmp_path / "c")
     for path in FILES:
@@ -293,6 +293,7 @@ def _assert_one_fetch_each(tmp_path):
 # docs/phases/cache-plan.md, T8 and R7.
 def test_t8_eight_processes_fetch_each_file_once(method, tmp_path):
     context = multiprocessing.get_context(method)
+    (tmp_path / "log").mkdir()
     args = (str(tmp_path / "c"), str(tmp_path / "log"))
     workers = [
         context.Process(target=fill_everything, args=(*args, seed)) for seed in range(8)
@@ -326,6 +327,7 @@ def run_threads(count, call):
 # spec: none
 # docs/phases/cache-plan.md, T8: the same between the threads of one process.
 def test_t8_eight_threads_fetch_each_file_once(tmp_path):
+    (tmp_path / "log").mkdir()
     args = (str(tmp_path / "c"), str(tmp_path / "log"))
     run_threads(8, lambda seed: fill_everything(*args, seed))
     _assert_one_fetch_each(tmp_path)

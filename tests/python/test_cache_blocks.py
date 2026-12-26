@@ -600,23 +600,40 @@ def test_t6_a_handle_keeps_off_a_newer_generation(tmp_path):
     assert read(cache) == NEW
 
 
+@pytest.mark.parametrize("removable", [True, False])
+@pytest.mark.parametrize("dropped", [False, True])
 # spec: none
 # docs/phases/cache-plan.md, R5: a newer generation of the same version is not
 # replaced by an earlier handle of it.
-def test_an_expired_handle_leaves_the_new_generation(tmp_path, monkeypatch):
+def test_an_expired_handle_leaves_the_new_generation(
+    dropped, removable, tmp_path, monkeypatch
+):
     clock = Clock(monkeypatch)
+    if not removable:
+        # Windows removes no file that is open, everywhere.
+        discard, handles = store_mod._discard, []
+
+        def refused(path):
+            if not (handles and "blocks" in Path(path).parts):
+                discard(path)
+
+        monkeypatch.setattr(store_mod, "_discard", refused)
     cache = make(filled(), tmp_path / "c", expiry_time=500)
     with cache.open("d/a", "rb", block_size=BS) as old:
         old.read(1)
+        if not removable:
+            handles.append(old)
         clock.advance(1000)
-        read(cache, 100, 1)
-        newer = record(cache)
+        if dropped:
+            cache.pop_from_cache("d/a")
+        else:
+            read(cache, 100, 1)
+        newer = cache._store.record(cache._entry("d/a"))
         old.seek(300)
         assert old.read(1) == OLD[300:301]
-    assert record(cache) == newer
-    assert block_files(tmp_path / "c") == [
-        f"{cache._entry('d/a').name}.{newer.generation}"
-    ]
+    assert cache._store.record(cache._entry("d/a")) == newer
+    left = [] if dropped else [f"{cache._entry('d/a').name}.{newer.generation}"]
+    assert block_files(tmp_path / "c") == left
 
 
 # spec: none
