@@ -175,7 +175,12 @@ CLIENT_CELLS: list[tuple[str, str, str]] = [
 ]
 
 #: Every named target (``bench/run.py --targets``).
+#: The two FTP servers of scripts/ftp-services/run.sh: ProFTPD (``MLSD``) and
+#: vsftpd (``LIST`` only), each without and with TLS.
+FTP_TARGETS = ["ftp", "ftp-list", "ftp-tls", "ftp-list-tls"]
+
 TARGETS = ["local", "memory", "s3", "gcs", "azure", "smb", "smb-enc", "sftp", "http"]
+TARGETS += FTP_TARGETS
 
 #: The same services over TLS, through the servers of ``scripts/test-services.sh
 #: start web front bench``: ``-h2`` lets fsfast negotiate HTTP/2, ``-h1`` is
@@ -290,6 +295,13 @@ def real_options(target: str) -> dict[str, Any]:
     return opts
 
 
+def ftp_variable(target: str, what: str) -> str:
+    """``FSFAST_TEST_FTP_*``: the ``list`` targets are the first server, the
+    others the ``MLSD`` one."""
+    server = "" if target.startswith("ftp-list") else "MLSD_"
+    return f"FSFAST_TEST_FTP_{server}{what}"
+
+
 #: Environment variables a target needs (from ``scripts/test-services.sh env``).
 TARGET_ENV: dict[str, list[str]] = {
     "local": [],
@@ -310,6 +322,19 @@ TARGET_ENV: dict[str, list[str]] = {
         "FSFAST_TEST_SFTP_PASSWORD",
     ],
 }
+
+TARGET_ENV.update(
+    {
+        t: [
+            "FSFAST_TEST_FTP_HOST",
+            "FSFAST_TEST_FTP_USER",
+            "FSFAST_TEST_FTP_PASSWORD",
+            ftp_variable(t, "PORT"),
+            *([ftp_variable(t, "TLS_CA")] if t.endswith("-tls") else []),
+        ]
+        for t in FTP_TARGETS
+    }
+)
 
 TARGET_ENV.update(
     {
@@ -379,6 +404,20 @@ PY_IMPLS: dict[str, dict[str, str]] = {
         "sshfs": "sshfs.SSHFileSystem (asyncssh)",
     },
 }
+PY_IMPLS.update(
+    {
+        t: {
+            "fsfast": "fsfast.FTPFileSystem",
+            "reference": "fsspec FTPFileSystem (ftplib)",
+            "ftplib": "ftplib, 4 connections",
+            "pycurl": "pycurl (libcurl), 4 connections",
+            "aioftp": "aioftp, 4 connections",
+            "opendal": "Apache OpenDAL (Python binding)",
+        }
+        for t in FTP_TARGETS
+    }
+)
+
 for _name in PUBLIC:
     # OpenDAL is measured on the buckets we own only.
     PY_IMPLS[_name] = {
@@ -439,6 +478,16 @@ def storage_options(target: str) -> dict[str, Any]:
             "username": e["FSFAST_TEST_SMB_USER"],
             "password": e["FSFAST_TEST_SMB_PASSWORD"],
         }
+    if target in FTP_TARGETS:
+        opts = {
+            "host": e["FSFAST_TEST_FTP_HOST"],
+            "port": int(e[ftp_variable(target, "PORT")]),
+            "username": e["FSFAST_TEST_FTP_USER"],
+            "password": e["FSFAST_TEST_FTP_PASSWORD"],
+        }
+        if target.endswith("-tls"):
+            opts["tls"] = True
+        return opts
     if target == "sftp":
         return {
             "host": e["FSFAST_TEST_SFTP_HOST"],
@@ -452,6 +501,8 @@ def storage_options(target: str) -> dict[str, Any]:
 def fsfast_options(target: str) -> dict[str, Any]:
     """Options that only fsfast gets: the protocol a target over TLS stands
     for, and the test CA (the others find it through ``tls_env``)."""
+    if target in FTP_TARGETS and target.endswith("-tls"):
+        return {"ca_bundle": os.environ[ftp_variable(target, "TLS_CA")]}
     if target not in TLS_TARGETS:
         return {}
     opts: dict[str, Any] = {"http2": target.endswith("-h2")}
@@ -463,6 +514,9 @@ def fsfast_options(target: str) -> dict[str, Any]:
 def tls_env(target: str) -> dict[str, str]:
     """Environment that makes OpenSSL (aiohttp), requests and rustls trust
     the test CA."""
+    if target in FTP_TARGETS and target.endswith("-tls"):
+        # OpenDAL takes no CA option.
+        return {"SSL_CERT_FILE": os.environ[ftp_variable(target, "TLS_CA")]}
     if target not in TLS_TARGETS or real_root(target):
         return {}
     ca = os.environ["FSFAST_TEST_WEB_CA"]

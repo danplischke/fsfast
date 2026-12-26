@@ -2,9 +2,8 @@
 
 use bytes::{Buf, BytesMut};
 use fsfast_core::{Error, FileInfo, ListPage, Result};
-use tokio::net::TcpStream;
 
-use crate::control::{Control, Server, receive};
+use crate::control::{Control, Data, Server, receive};
 use crate::error::{code, is_refusal, reply_error};
 use crate::info::{Listed, from_list, from_mlsd};
 use crate::pool::Lease;
@@ -41,7 +40,7 @@ pub(crate) enum Step {
 #[derive(Debug)]
 pub(crate) struct Lister {
     lease: Lease,
-    data: TcpStream,
+    data: Data,
     buf: BytesMut,
     directory: String,
     encoding: Encoding,
@@ -195,7 +194,7 @@ async fn start(
     verb: &str,
     directory: &str,
     argument: &[u8],
-) -> Result<TcpStream> {
+) -> Result<Data> {
     let pattern = is_pattern(directory);
     if pattern {
         let reply = control.command("CWD", Some(argument)).await?;

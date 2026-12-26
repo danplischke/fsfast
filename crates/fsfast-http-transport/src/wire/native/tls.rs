@@ -6,6 +6,7 @@
 //! `tls_verify` is off.
 
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use fsfast_core::{Error, Result};
@@ -40,9 +41,27 @@ fn build_failed(e: impl std::fmt::Display) -> Error {
     Error::invalid_input(format!("cannot build HTTP client: {e}"))
 }
 
+/// The certificate and name checks of the HTTP client, for a protocol that
+/// does TLS itself (FTP): the system's verifier with the certificates of the
+/// `ca_bundle` file trusted as well, names taken from subjectAltName alone.
+/// Without `verify`, anything is accepted. Reads `ca_bundle`, if given.
+pub fn certificate_verifier(
+    ca_bundle: Option<&Path>,
+    verify: bool,
+    provider: Arc<CryptoProvider>,
+) -> Result<Arc<dyn ServerCertVerifier>> {
+    let roots = extra_roots(ca_bundle)?;
+    if verify {
+        system_verifier(roots, provider)
+    } else {
+        tracing::warn!("TLS certificate verification is disabled");
+        Ok(Arc::new(AcceptAny))
+    }
+}
+
 /// The certificates of the `ca_bundle` file, none without one.
-fn extra_roots(cfg: &HttpConfig) -> Result<Vec<CertificateDer<'static>>> {
-    let Some(path) = &cfg.ca_bundle else {
+fn extra_roots(ca_bundle: Option<&Path>) -> Result<Vec<CertificateDer<'static>>> {
+    let Some(path) = ca_bundle else {
         return Ok(Vec::new());
     };
     // Construction-time only and small: read synchronously.
@@ -144,21 +163,14 @@ impl Tls {
     /// Set up for `cfg`. Reads the `ca_bundle` file, if configured.
     pub(crate) fn new(cfg: &HttpConfig) -> Result<Self> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let roots = extra_roots(cfg)?;
-        let builder = ClientConfig::builder_with_provider(provider.clone())
+        let verifier =
+            certificate_verifier(cfg.ca_bundle.as_deref(), cfg.tls_verify, provider.clone())?;
+        let mut config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(build_failed)?
-            .dangerous();
-        let mut config = if cfg.tls_verify {
-            builder
-                .with_custom_certificate_verifier(system_verifier(roots, provider)?)
-                .with_no_client_auth()
-        } else {
-            tracing::warn!("TLS certificate verification is disabled");
-            builder
-                .with_custom_certificate_verifier(Arc::new(AcceptAny))
-                .with_no_client_auth()
-        };
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
         config.alpn_protocols = match (cfg.http2, cfg.http2_prior_knowledge) {
             (false, _) => vec![HTTP11.to_vec()],
             (true, true) => vec![H2.to_vec()],

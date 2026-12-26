@@ -40,7 +40,7 @@ RFC3659:3.3:2	This MAY be sent in upper or lower case or a mixture of both (it i
 RFC3659:3.3:3	The one-space indentation of the feature lines is mandatory [6].	tested	FEAT parser, with the RFC 2389 rows.
 RFC3659:4:1	This is the exact number of octets (8 bit bytes) that would be transmitted over the data connection should that file be transmitted.	tested	SIZE is taken as the byte count of a TYPE I transfer.
 RFC3659:4:2	the result of the SIZE command is dependent on the currently established STRU, MODE, and TYPE parameters	tested	SIZE is only sent on a connection in TYPE I (never between the TYPE A and TYPE I of a LIST).
-RFC3659:4:3	Estimates of the file transfer size MUST NOT be returned; only precise information is acceptable.	planned	step 5: server requirement the lost-226 check (`SIZE` equals bytes sent, plan 6.6) relies on.
+RFC3659:4:3	Estimates of the file transfer size MUST NOT be returned; only precise information is acceptable.	tested	Server requirement the check after a lost 226 relies on: SIZE equals the bytes sent.
 RFC3659:4.1:1	size = "Size" SP pathname CRLF	tested	Command encoder.
 RFC3659:4.1:2	size-response = "213" SP 1*DIGIT CRLF / error-response	tested	213 parser, value as u64.
 RFC3659:4.1:3	when there is no error, the format MUST be exactly as specified	tested	A 213 whose text is not digits is a Protocol error.
@@ -62,11 +62,11 @@ RFC3659:5.3:3	A value of zero effectively disables restart, causing the entire f
 RFC3659:5.3:4	The server-PI will respond to the REST command with a 350 reply, indicating that the REST parameter has been saved	tested	350 is the success reply to REST.
 RFC3659:5.3:5	another command, which should be either RETR or STOR, should then follow to complete the restart	tested	REST is followed by RETR only.
 RFC3659:5.3:6	rest-response = "350" SP *TCHAR CRLF / error-response	tested	Reply handling for REST.
-RFC3659:5.3:7	Server-FTP processes may permit transfer commands other than RETR and STOR, such as APPE and STOU, to complete a restart; however, this is not recommended.	planned	step 5: REST is never sent before APPE, STOR or STOU.
+RFC3659:5.3:7	Server-FTP processes may permit transfer commands other than RETR and STOR, such as APPE and STOU, to complete a restart; however, this is not recommended.	tested	REST is never sent before APPE or STOR; the fake fails a test that does.
 RFC3659:5.3:8	If APPE (append) is permitted, it MUST act identically to STOR when a restart marker has been set.	not-applicable	Server only, and the client never sends REST before APPE.
 RFC3659:5.3:9	Use with RETR is comparatively well defined in all cases, as the client bears the responsibility of merging the retrieved data with the partially retrieved file.	tested	Ranged reads are REST + RETR.
 RFC3659:5.3:10	It may choose to use the data obtained other than to complete an earlier transfer, or to re-retrieve data that had been retrieved before.	tested	The sentence that allows REST + RETR for random access.
-RFC3659:5.3:11	The results are undefined if a client uses REST to do other than restart to complete a transfer of a file that had previously failed to completely transfer.	planned	step 5: read with the two sentences before it: about STOR; no write path sends REST.
+RFC3659:5.3:11	The results are undefined if a client uses REST to do other than restart to complete a transfer of a file that had previously failed to completely transfer.	tested	No write path sends REST.
 RFC3659:5.3:12	The REST command must be the last command issued before the data transfer command that is to cause a restarted, rather than a complete, file transfer.	tested	Order is `EPSV`/`PASV`, `REST`, `RETR`: nothing between REST and RETR.
 RFC3659:5.3:13	The effect of issuing a REST command at any other time is undefined.	tested	REST is only ever sent directly before RETR.
 RFC3659:5.3:14	it may save the restart value and apply it to the next data transfer command	tested	A connection whose RETR did not follow its REST is not used again.

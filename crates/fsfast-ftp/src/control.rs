@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 
 use crate::error::reply_error;
 use crate::proto::{Features, Listing, Reply, ReplyDecoder, encode, parse_epsv, parse_pasv};
+use crate::tls::{Tls, TlsSession, Wire, handshake_error, wants_another_version};
 
 /// How to log in.
 #[derive(Clone)]
@@ -78,6 +79,11 @@ pub struct Server {
     no_restart: AtomicBool,
     /// `REST` was seen to work.
     restart_proven: AtomicBool,
+    /// The server turned down a hello that offered TLS 1.2 alone.
+    tls13: AtomicBool,
+    /// The server did not close a data connection after an upload, and is
+    /// not waited for again.
+    keeps_data_open: AtomicBool,
 }
 
 impl Server {
@@ -113,7 +119,9 @@ impl Server {
 /// A logged-in control connection in `TYPE I`.
 #[derive(Debug)]
 pub struct Control {
-    stream: TcpStream,
+    stream: Wire,
+    /// What the data connections handshake with, on a connection in TLS.
+    tls: Option<TlsSession>,
     peer: SocketAddr,
     buf: BytesMut,
     decoder: ReplyDecoder,
@@ -125,14 +133,69 @@ pub struct Control {
     timeout: Duration,
     features: Features,
     listing: Listing,
+    /// Counts this connection among the pool's while it lives.
+    pub(crate) counted: Option<crate::pool::Counted>,
 }
 
 impl Control {
     /// Connect to `address`, log in and learn what the server can do.
     pub async fn connect(address: SocketAddr, login: &Login, limit: Duration) -> Result<Control> {
         let stream = open(address, limit).await?;
+        Control::log_on(stream, address, login, limit, None).await
+    }
+
+    /// [`Control::connect`] with explicit TLS (RFC 4217); `server` is what
+    /// is known about this server.
+    pub async fn connect_tls(
+        address: SocketAddr,
+        login: &Login,
+        limit: Duration,
+        tls: &Tls,
+        server: &Server,
+    ) -> Result<Control> {
+        let stream = open(address, limit).await?;
+        Control::log_on(stream, address, login, limit, Some((tls, server))).await
+    }
+
+    /// [`Control::connect`] after the TCP connection to `address` is open,
+    /// with explicit TLS if `tls` says how. A server that turns down TLS
+    /// 1.2 alone is connected to again, once, with TLS 1.3 offered too, and
+    /// `server` remembers that.
+    pub(crate) async fn log_on(
+        stream: TcpStream,
+        address: SocketAddr,
+        login: &Login,
+        limit: Duration,
+        tls: Option<(&Tls, &Server)>,
+    ) -> Result<Control> {
+        let tls13 = tls.is_some_and(|(tls, server)| {
+            tls.offers_tls13() || server.tls13.load(Ordering::Relaxed)
+        });
+        match Control::log_on_once(stream, address, login, limit, tls, tls13).await {
+            Err(LogOn::Version(_)) if !tls13 => {
+                if let Some((_, server)) = tls {
+                    server.tls13.store(true, Ordering::Relaxed);
+                }
+                let stream = open(address, limit).await?;
+                Control::log_on_once(stream, address, login, limit, tls, true)
+                    .await
+                    .map_err(LogOn::error)
+            }
+            result => result.map_err(LogOn::error),
+        }
+    }
+
+    async fn log_on_once(
+        stream: TcpStream,
+        address: SocketAddr,
+        login: &Login,
+        limit: Duration,
+        tls: Option<(&Tls, &Server)>,
+        tls13: bool,
+    ) -> std::result::Result<Control, LogOn> {
         let mut control = Control {
-            stream,
+            stream: Wire::Clear(stream),
+            tls: None,
             peer: address,
             buf: BytesMut::with_capacity(4096),
             decoder: ReplyDecoder::default(),
@@ -141,6 +204,7 @@ impl Control {
             timeout: limit,
             features: Features::default(),
             listing: Listing::List,
+            counted: None,
         };
         let mut greeting = control.read_reply().await?;
         if greeting.code() == 120 {
@@ -148,9 +212,12 @@ impl Control {
             greeting = control.read_reply().await?;
         }
         if greeting.class() != 2 {
-            return Err(reply_error("connecting", &greeting));
+            return Err(reply_error("connecting", &greeting).into());
         }
         control.in_step = true;
+        if let Some((tls, _)) = tls {
+            control = control.secure(tls.session(tls13)?).await?;
+        }
         control.log_in(login).await?;
         let feat = control.command("FEAT", None).await?;
         control.features = Features::from_reply(&feat);
@@ -170,6 +237,54 @@ impl Control {
             };
         }
         Ok(control)
+    }
+
+    /// `AUTH TLS`, the handshake, `PBSZ 0` and `PROT P` (RFC 4217, 4, 9).
+    /// Nothing else is sent in the clear, and nothing that names the user
+    /// before the server's certificate was accepted. A refusal ends the
+    /// connection: there is no going on without TLS.
+    async fn secure(mut self, tls: TlsSession) -> std::result::Result<Control, LogOn> {
+        let reply = self.command("AUTH", Some(b"TLS")).await?;
+        if reply.code() != 234 {
+            // 334 asks for `ADAT`, which TLS does not use (RFC 4217, 4.2).
+            let error = reply_error("AUTH TLS", &reply);
+            let error = match reply.code() {
+                // The server does not do TLS, or not as asked.
+                500 | 334 => error.with_kind(ErrorKind::Unsupported),
+                200..300 => error.with_kind(ErrorKind::Protocol),
+                _ => error,
+            };
+            self.quit().await;
+            return Err(error.into());
+        }
+        // Text that came with the 234 was not protected, and would be taken
+        // for the server's first words under TLS.
+        if !self.buf.is_empty() {
+            return Err(Error::protocol("the server sent more after its 234 to AUTH TLS").into());
+        }
+        let Wire::Clear(stream) = self.stream else {
+            return Err(Error::protocol("AUTH on a connection in TLS").into());
+        };
+        let stream = match timeout(self.timeout, tls.handshake(stream)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) if wants_another_version(&e) => {
+                return Err(LogOn::Version(handshake_error("TLS handshake", e)));
+            }
+            // The connection is dropped; no more is said on it.
+            Ok(Err(e)) => return Err(handshake_error("TLS handshake", e).into()),
+            Err(_) => return Err(Error::timeout("the TLS handshake timed out").into()),
+        };
+        self.stream = Wire::Tls(Box::new(stream));
+        self.tls = Some(tls);
+        for (what, verb, argument) in [("PBSZ 0", "PBSZ", b"0"), ("PROT P", "PROT", b"P")] {
+            let reply = self.command(verb, Some(argument)).await?;
+            if reply.code() != 200 {
+                let error = reply_error(what, &reply);
+                self.quit().await;
+                return Err(error.into());
+            }
+        }
+        Ok(self)
     }
 
     /// Whether `MLST` works and gives types: asked about the root, which
@@ -275,7 +390,7 @@ impl Control {
         verb: &str,
         argument: Option<&[u8]>,
         offset: u64,
-    ) -> Result<TcpStream> {
+    ) -> Result<Data> {
         let to = self.passive(server).await?;
         self.transfer_to(to, server, verb, argument, offset).await
     }
@@ -289,7 +404,7 @@ impl Control {
         verb: &str,
         argument: Option<&[u8]>,
         offset: u64,
-    ) -> Result<TcpStream> {
+    ) -> Result<Data> {
         let limit = self.timeout;
         let data = async {
             open(address, limit).await.inspect_err(|_| {
@@ -300,7 +415,24 @@ impl Control {
         };
         let started = self.start(server, verb, argument, offset);
         let (data, ()) = tokio::try_join!(data, started)?;
-        Ok(data)
+        let Some(tls) = self.tls.clone() else {
+            return Ok(Data(Wire::Clear(data)));
+        };
+        // The handshake of a data connection starts once the server has
+        // said it will use it.
+        let failed = match timeout(limit, tls.handshake(data)).await {
+            Ok(Ok(data)) => return Ok(Data(Wire::Tls(Box::new(data)))),
+            Ok(Err(e)) => handshake_error("TLS handshake of the data connection", e),
+            Err(_) => Error::timeout("the TLS handshake of the data connection timed out"),
+        };
+        // The server's reply says why, if it has one: 522, for one, or 425.
+        match self.read_reply().await {
+            Ok(reply) if matches!(reply.class(), 4 | 5) => {
+                self.in_step = true;
+                Err(self.transfer_error(verb, &reply))
+            }
+            _ => Err(failed),
+        }
     }
 
     async fn start(
@@ -340,14 +472,31 @@ impl Control {
     ///
     /// The order matters: vsftpd and ProFTPD send the final reply only once
     /// both ends are closed, or after some ten seconds.
-    pub async fn finish(&mut self, verb: &str, data: TcpStream) -> Result<Reply> {
+    pub async fn finish(&mut self, verb: &str, data: Data) -> Result<Reply> {
+        let mut data = data.0;
+        if data.is_tls() {
+            // Our `close_notify`, which a server may wait for. It may also
+            // be gone already.
+            let _ = timeout(self.timeout, data.shutdown()).await;
+        }
         drop(data);
         let reply = self.read_reply().await?;
         self.in_step = matches!(reply.class(), 2 | 4 | 5);
         match reply.class() {
             2 => Ok(reply),
-            _ => Err(reply_error(verb, &reply)),
+            _ => Err(self.transfer_error(verb, &reply)),
         }
+    }
+
+    /// The error for a refused transfer.
+    fn transfer_error(&self, verb: &str, reply: &Reply) -> Error {
+        // What a server says when it wanted the session to be resumed.
+        if self.tls.is_some() && matches!(reply.code(), 425 | 522) {
+            let what =
+                format!("{verb} (does the server require TLS session reuse? see tls_max_version)");
+            return reply_error(&what, reply);
+        }
+        reply_error(verb, reply)
     }
 
     /// End a transfer before all of the data: `ABOR`, close `data`, and read
@@ -357,7 +506,7 @@ impl Control {
     /// but a server on a home router was seen to send nothing and to drop
     /// the connection later. With `ABOR` all three send exactly two replies.
     /// Their codes do not matter, and neither does their order.
-    pub async fn abort(&mut self, data: TcpStream) -> Result<()> {
+    pub async fn abort(&mut self, data: Data) -> Result<()> {
         let sent = self.write("ABOR", &encode("ABOR", None)?).await;
         drop(data);
         sent?;
@@ -422,10 +571,22 @@ impl Control {
         }
     }
 
-    /// Say goodbye. The reply is not waited for: the connection is closed
-    /// either way.
+    /// Say goodbye on a connection that owes nothing, and wait a moment for
+    /// the 221 so that the server is the one to close. It is closed whatever
+    /// the reply.
     pub async fn quit(mut self) {
-        let _ = self.send("QUIT", None).await;
+        self.timeout = self.timeout.min(Duration::from_secs(2));
+        let _ = self.command("QUIT", None).await;
+    }
+
+    /// Whether the server has said something that nobody asked for yet.
+    pub(crate) fn has_unasked(&mut self) -> bool {
+        if self.buf.is_empty() {
+            // Nothing to read, the end of the stream and an error all leave
+            // the buffer empty.
+            let _ = self.stream.try_read_some(&mut self.buf);
+        }
+        !self.buf.is_empty()
     }
 
     /// Where the next data connection goes, and whether `EPSV` said so. The
@@ -481,7 +642,7 @@ impl Control {
     /// reply by one.
     fn check_silence(&mut self, verb: &str) -> Result<()> {
         if self.buf.is_empty() {
-            match self.stream.try_read_buf(&mut self.buf) {
+            match self.stream.try_read_some(&mut self.buf) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
                 // End of stream or an error: the buffer stays empty.
                 _ => {}
@@ -498,7 +659,11 @@ impl Control {
 
     async fn write(&mut self, verb: &str, line: &[u8]) -> Result<()> {
         tracing::trace!(peer = %self.peer, verb, "ftp command");
-        match timeout(self.timeout, self.stream.write_all(line)).await {
+        let written = async {
+            self.stream.write_all(line).await?;
+            self.stream.flush().await
+        };
+        match timeout(self.timeout, written).await {
             Ok(written) => written.map_err(|e| io_error(&format!("sending {verb}"), e)),
             Err(_) => Err(Error::timeout(format!("sending {verb} timed out"))),
         }
@@ -516,7 +681,7 @@ impl Control {
         self.in_step = matches!(reply.class(), 4 | 5);
         match reply.class() {
             1 => Ok(()),
-            _ => Err(reply_error(verb, &reply)),
+            _ => Err(self.transfer_error(verb, &reply)),
         }
     }
 
@@ -546,8 +711,69 @@ impl Control {
     }
 }
 
+/// How long a server that does not close its end is still given.
+const NOT_CLOSING: Duration = Duration::from_secs(1);
+
+/// A data connection with its transfer command accepted.
+#[derive(Debug)]
+pub struct Data(Wire);
+
+impl tokio::io::AsyncRead for Data {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Data {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// Why logging in failed: [`LogOn::Version`] is worth another connection.
+enum LogOn {
+    Failed(Error),
+    Version(Error),
+}
+
+impl LogOn {
+    fn error(self) -> Error {
+        match self {
+            LogOn::Failed(error) | LogOn::Version(error) => error,
+        }
+    }
+}
+
+impl From<Error> for LogOn {
+    fn from(error: Error) -> LogOn {
+        LogOn::Failed(error)
+    }
+}
+
 /// Open a TCP connection.
-async fn open(address: SocketAddr, limit: Duration) -> Result<TcpStream> {
+pub(crate) async fn open(address: SocketAddr, limit: Duration) -> Result<TcpStream> {
     let connect = async {
         let socket = if address.is_ipv4() {
             TcpSocket::new_v4()?
@@ -581,13 +807,67 @@ fn sends_type(reply: &Reply) -> bool {
 /// is being transferred.
 pub(crate) async fn receive<B: BufMut + Send>(
     what: &str,
-    data: &mut TcpStream,
+    data: &mut Data,
     into: &mut B,
     limit: Duration,
 ) -> Result<usize> {
-    match timeout(limit, data.read_buf(into)).await {
+    match timeout(limit, data.0.read_buf(into)).await {
         Ok(read) => read.map_err(|e| io_error(&format!("reading {what}"), e)),
         Err(_) => Err(Error::timeout(format!("{what} stopped arriving"))),
+    }
+}
+
+/// The most that is handed to the system in one call. Windows takes a buffer
+/// of any size at once while its own has room, and a server that reads slowly
+/// or not at all would then go unnoticed until the end of the file, where the
+/// wait for its reply is limited.
+const AT_A_TIME: usize = 1 << 20;
+
+/// Send all of `bytes` on a data connection. `limit` bounds each wait for the
+/// server to take more, not the whole.
+pub(crate) async fn send_data(data: &mut Data, mut bytes: &[u8], limit: Duration) -> Result<()> {
+    let stalled = |_| Error::timeout("the server stopped taking data");
+    while !bytes.is_empty() {
+        let some = bytes.get(..AT_A_TIME).unwrap_or(bytes);
+        let written = timeout(limit, data.0.write(some))
+            .await
+            .map_err(stalled)?
+            .map_err(|e| io_error("sending a file", e))?;
+        if written == 0 {
+            return Err(Error::connection("the data connection takes no more data"));
+        }
+        bytes = bytes.get(written..).unwrap_or_default();
+    }
+    // TLS may still hold some of it.
+    timeout(limit, data.0.flush())
+        .await
+        .map_err(stalled)?
+        .map_err(|e| io_error("sending a file", e))
+}
+
+/// Say on a data connection that the file is complete, and wait for the
+/// server to close its end. A server that closed before it had read
+/// everything resets the connection, which shows here and not in its reply.
+/// Under TLS 1.3 reading to the end also takes in the tickets the next data
+/// connections resume with.
+pub(crate) async fn end_data(data: &mut Data, server: &Server, limit: Duration) -> Result<()> {
+    let limit = match server.keeps_data_open.load(Ordering::Relaxed) {
+        true => limit.min(NOT_CLOSING),
+        false => limit,
+    };
+    let ended = async {
+        data.0.shutdown().await?;
+        let mut unwanted = [0; 64];
+        while data.0.read(&mut unwanted).await? > 0 {}
+        std::io::Result::Ok(())
+    };
+    // A server that keeps its end open still has to send its reply.
+    match timeout(limit, ended).await {
+        Ok(ended) => ended.map_err(|e| io_error("ending a file", e)),
+        Err(_) => {
+            server.keeps_data_open.store(true, Ordering::Relaxed);
+            Ok(())
+        }
     }
 }
 

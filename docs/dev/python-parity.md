@@ -179,6 +179,56 @@ Each item below is either a reference bug or a limitation that fsfast does not c
 - **get_client** (an aiohttp session factory) raises `NotImplementedError`.
 - **du()** asks `info()` for every file in one concurrent batch, as fsspec's async `du` does one by one.
 
+### ftp
+
+`fsfast.FTPFileSystem` against `fsspec.implementations.ftp.FTPFileSystem`
+(fsspec 2026.9.0). The crate is `fsfast-ftp`; the design and the reasons are
+in [ftp-plan.md](../phases/ftp-plan.md).
+
+| option | default | meaning |
+|---|---|---|
+| `host` | required | |
+| `port` | 21 | |
+| `username`, `password`, `acct` | none | no user name is `anonymous`, as in ftplib |
+| `block_size` | 65536 | read size of Python files |
+| `tempdir` | `/tmp` | where a transaction's uncommitted files go |
+| `timeout` | 30 | seconds, for a connect, a reply, an idle data connection and waiting for a free connection |
+| `encoding` | `utf-8` | or `latin-1` |
+| `tls` | `False` | `True` is explicit TLS (`AUTH TLS`) |
+| `connections` | 4 | ours: control connections at most |
+| `atomic_writes` | `False` | ours: store beside the file, then rename |
+| `info_expiry_time` | 1 | ours: seconds for which `info` answers from a parent listing, on servers without `MLST` only; 0 asks every time, also the default with `use_listings_cache=False` |
+| `keepalive_interval` | 30 | ours: seconds between `NOOP`s on idle connections; 0 sends none |
+| `tls_verify` | `True` | ours: check the certificate and name |
+| `ca_bundle` | the system's store | ours: a PEM file |
+| `tls_max_version` | `"1.2"` | ours: `"1.3"` to offer TLS 1.3, which ProFTPD with session reuse required refuses |
+
+Known differences:
+
+- **Certificates are verified**; the reference verifies none. Data connections
+  resume the TLS session, which vsftpd and ProFTPD require and ftplib does not
+  do. TLS 1.2 is offered unless `tls_max_version="1.3"`.
+- **Not supported:** implicit TLS (a string as `tls`), `ssl_context`, active
+  mode, proxies, DOS-style `LIST` output. An unknown option is an error.
+- **Passive mode:** `EPSV` first on IPv4, then `PASV`.
+- **Missing paths** raise `FileNotFoundError` on servers that answer a listing
+  with nothing; error classes are more precise than `ftplib.error_perm`.
+  `info(path)["name"]` is canonical, `ls(detail=False)` returns full paths.
+- **No `dircache`.** The reference keeps every listing until
+  `invalidate_cache()` and can answer with what is no longer true. Here `ls`
+  always asks the server, and so does `info` where the server has `MLST`. On
+  the others `info` has to list the parent, and answers from that listing for
+  `info_expiry_time` seconds: somebody else's change to a file, or its
+  deletion, may show late by that much. New files and own changes show at
+  once.
+- **Writing:** `xb` is a check followed by a store, `ab` appends (the
+  reference's starts the file again), and a file exists from `open` on.
+- **More than the reference:** `cp_file`/`copy` (through the client),
+  `cat_file` with a negative `start`, `ls` of a file on a `LIST`-only server.
+- `makedirs(path, exist_ok=True)` on a file raises `FileExistsError`.
+- **ProFTPD:** `info` of a symbolic link tells of its target (`MLST`), `ls`
+  of its parent tells of the link; a dangling link is not listed.
+
 ## Fixes made in backend crates
 
 - **fsfast-http** (`crates/fsfast-http/src/info.rs`, `requote`): `info()["url"]` left a `%` that does not start an escape unescaped. yarl, and so fsspec, writes it as `%25`. This showed for names containing `%`. A unit test (`requote_escapes_a_lone_percent_like_yarl`) checks yarl's outputs.

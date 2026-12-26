@@ -61,6 +61,7 @@ pub use range::{ContentRange, RangeReply, classify_range_response, parse_content
 pub use request::{BodyLengthMismatch, Request, RequestBody, redact_url};
 pub use resolver::RotatingResolver;
 pub use response::{BodyStream, RangeBody, RangeFill, Response};
+pub use wire::native::tls::certificate_verifier;
 
 /// The seams of our own client for a simulated world
 /// (`fsfast-sim`), and what a world may look at. Test-only.

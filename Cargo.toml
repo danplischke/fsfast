@@ -60,6 +60,7 @@ fsfast-s3 = { path = "crates/fsfast-s3" }
 fsfast-smb-proto = { path = "crates/fsfast-smb-proto" }
 fsfast-smb = { path = "crates/fsfast-smb" }
 fsfast-sftp = { path = "crates/fsfast-sftp" }
+fsfast-ftp = { path = "crates/fsfast-ftp" }
 fsfast-gcs = { path = "crates/fsfast-gcs" }
 fsfast-azure = { path = "crates/fsfast-azure" }
 

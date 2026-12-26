@@ -301,6 +301,13 @@ fn build_sftp(opts: Options, _: &TuneContext) -> Result<Built> {
     Ok(Built::tuned(fs).with_wire(wire))
 }
 
+#[cfg(feature = "ftp")]
+fn build_ftp(opts: Options, _: &TuneContext) -> Result<Built> {
+    Ok(Built::new(fsfast_ftp::FtpFileSystem::from_options(
+        strip_autotune(opts),
+    )?))
+}
+
 #[cfg(feature = "gcs")]
 fn build_gcs(opts: Options, ctx: &TuneContext) -> Result<Built> {
     let fs = fsfast_gcs::GCSFileSystem::from_options_in(opts, ctx)?;
@@ -458,6 +465,10 @@ static SFTP: Backend = Backend::new(
 )
 .with_ext(crate::ext::sftp);
 
+#[cfg(feature = "ftp")]
+static FTP: Backend =
+    Backend::new(&["ftp"], build_ftp, true, &[fsfast_ftp::INFO_KEYS]).with_ext(crate::ext::ftp);
+
 /// gcsfs dict layouts. Object entries carry the JSON resource's fields in
 /// the order the server sends them; fsfast cannot observe that order, so it
 /// uses the order of Google's JSON API (`kind, id, selfLink, mediaLink,
@@ -602,6 +613,8 @@ pub(crate) static BACKENDS: &[&Backend] = &[
     &SMB,
     #[cfg(feature = "sftp")]
     &SFTP,
+    #[cfg(feature = "ftp")]
+    &FTP,
     #[cfg(feature = "gcs")]
     &GCS,
     #[cfg(feature = "azure")]
@@ -668,7 +681,7 @@ mod tests {
         // The table's protocol names must be the ones each backend reports.
         for b in BACKENDS {
             let mut o = Options::new();
-            if b.name() == "smb" || b.name() == "sftp" {
+            if b.name() == "smb" || b.name() == "sftp" || b.name() == "ftp" {
                 o.insert("host".into(), fsfast_core::Value::Str("127.0.0.1".into()));
             }
             if b.name() == "abfs" {

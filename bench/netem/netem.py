@@ -153,10 +153,18 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Config:
             if v is not None and v <= 0:
                 raise ValueError(f"profile {name}: {k} must be > 0")
         profiles[name] = p
-    services = [
-        Service(name, int(ports[0]), int(ports[1]))
-        for name, ports in raw.get("services", {}).items()
-    ]
+    # [upstream, listener], or [upstream, listener, count] for a range of
+    # ports (FTP's passive ones), each a service of its own.
+    services = []
+    for name, ports in raw.get("services", {}).items():
+        upstream, listen = int(ports[0]), int(ports[1])
+        if len(ports) == 2:
+            services.append(Service(name, upstream, listen))
+            continue
+        services += [
+            Service(f"{name}-{i}", upstream + i, listen + i)
+            for i in range(int(ports[2]))
+        ]
     path_cfg = raw.get("path", {})
     return Config(
         profiles=profiles,

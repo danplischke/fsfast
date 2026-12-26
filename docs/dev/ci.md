@@ -8,7 +8,8 @@ Workflows live in `.github/workflows/`:
 
 Helper files:
 
-* `.github/scripts/ci-services.sh` starts the test services on a runner.
+* `.github/scripts/ci-services.sh` starts the test services on a runner,
+  the FTP servers of `scripts/ftp-services/run.sh` among them.
 * `.github/requirements-test.txt` pins the Python test dependencies.
 * `bench/` holds the benchmark harness (see `bench/README.md`).
 

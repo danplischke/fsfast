@@ -34,7 +34,7 @@ fn filesystem(fake: &Fake, more: &[(&str, Value)]) -> FtpFileSystem {
 async fn start(mut behaviour: Behaviour) -> (Fake, FtpFileSystem) {
     let once = std::mem::take(&mut behaviour.once);
     let fake = Fake::start(behaviour).await;
-    let fs = filesystem(&fake, &[("connections", Value::Int(1))]);
+    let fs = filesystem(&fake, &[]);
     // Fails on some of the servers; only the connection is wanted.
     let _ = fs.mkdir("/connect/ed", false).await;
     fake.take_commands();
@@ -611,6 +611,28 @@ async fn mkdir_is_one_command() {
     }
 }
 
+// spec: none
+// fsspec's `put` makes a tree's directories concurrently, so another of our
+// own `MKD`s may make a parent between our two looks at it. vsftpd refuses
+// with a 550 that does not say why.
+#[tokio::test]
+async fn mkdir_of_parents_that_appear_meanwhile() {
+    for unix in [false, true] {
+        for raced in [vec!["/p"], vec!["/p", "/p/q"], vec!["/p/q"]] {
+            let behaviour = Behaviour {
+                unix,
+                raced: raced.clone(),
+                ..Behaviour::default()
+            };
+            let (fake, fs) = start(behaviour).await;
+            fs.mkdir("/p/q/r", true)
+                .await
+                .unwrap_or_else(|e| panic!("unix={unix} {raced:?}: {e}"));
+            assert!(fake.paths().iter().any(|p| p == "/p/q/r/"), "{raced:?}");
+        }
+    }
+}
+
 // spec: RFC959:8:7, RFC959:4.2.2:36
 // RFC 959, appendix II: an existing directory is an error, with a code that
 // differs between servers and says nothing on most.
@@ -795,6 +817,9 @@ fn options_are_those_of_the_reference() {
     assert_eq!(config.connections, 4);
     assert_eq!(config.login.user, b"anonymous");
 
+    let secured = options(&[host.clone(), ("tls", Value::Bool(true))]);
+    assert!(FtpConfig::from_options(secured).unwrap().tls.is_some());
+
     let all = options(&[
         host.clone(),
         ("port", Value::Int(2121)),
@@ -821,7 +846,6 @@ fn options_are_those_of_the_reference() {
         ("connections", Value::Int(0), InvalidInput),
         ("encoding", Value::from("utf-16"), Unsupported),
         ("tls", Value::from("tls"), Unsupported),
-        ("tls", Value::Bool(true), Unsupported),
         ("ssl_context", Value::from("x"), Unsupported),
     ] {
         let got = FtpConfig::from_options(options(&[host.clone(), (name, value)]));

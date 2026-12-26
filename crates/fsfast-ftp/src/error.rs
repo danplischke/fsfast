@@ -14,8 +14,13 @@ pub(crate) fn reply_error(verb: &str, reply: &Reply) -> Error {
         452 | 552 => (ErrorKind::Io, false),
         // 332 outside login: the command needs an account.
         332 | 530 | 532 => (ErrorKind::PermissionDenied, false),
+        // Refused for the protection level or by policy (RFC 2228, 5;
+        // RFC 4217, 10.2).
+        521 | 533 | 534 | 535 => (ErrorKind::PermissionDenied, false),
+        // The server would not have our TLS on the data connection.
+        522 => (ErrorKind::ConnectionFailed, false),
         // 334 and 336 ask for a security mechanism we do not have.
-        334 | 336 | 502 | 504 | 555 => (ErrorKind::Unsupported, false),
+        334 | 336 | 502 | 504 | 536 | 537 | 555 => (ErrorKind::Unsupported, false),
         500 | 501 | 503 => (ErrorKind::Protocol, false),
         553 | 554 => (ErrorKind::InvalidInput, false),
         400..500 => (ErrorKind::Io, true),

@@ -15,12 +15,12 @@ RFC1123:4.1.2.11:1	A Server-FTP MUST send only correctly formatted replies on th
 RFC1123:4.1.2.11:2	contains no provision for a "spontaneous" reply message	tested	Reply accounting: every reply after the greeting is owed to a command; an unexpected one discards the connection.
 RFC1123:4.1.2.11:3	A Server-FTP SHOULD use the reply codes defined in RFC-959 whenever they apply.	not-applicable	Server requirement.
 RFC1123:4.1.2.11:4	a server-FTP MAY use a different reply code when needed, as long as the general rules of Section 4.2 are followed	tested	A code the error table does not know is classified by its first digit.
-RFC1123:4.1.2.11:5	a Server-FTP SHOULD send a 4xx (temporary failure) code when there is any reasonable possibility that a failed FTP will succeed a few hours later	planned	step 6: retry classification: 4yz is transient, 5yz is not.
+RFC1123:4.1.2.11:5	a Server-FTP SHOULD send a 4xx (temporary failure) code when there is any reasonable possibility that a failed FTP will succeed a few hours later	tested	Server requirement the client relies on: 4yz is retried, 5yz is not.
 RFC1123:4.1.2.11:6	A User-FTP SHOULD generally use only the highest-order digit of a 3-digit reply code for making a procedural decision	tested	The command state machine decides on the first digit; the full code only selects the ErrorKind.
 RFC1123:4.1.2.11:7	A User-FTP MUST be able to handle multi-line replies.	tested	Reply decoder.
 RFC1123:4.1.2.11:8	if this limit is exceeded, the User-FTP MUST recover, e.g., by ignoring the excess lines until the end of the multi-line reply is reached	tested	The plan (5.2, reply parser) makes an over-long reply a bounded error; this row asks for recovery instead. To be settled in the plan before the test is written.
-RFC1123:4.1.2.11:9	A User-FTP SHOULD NOT interpret a 421 reply code ("Service not available, closing control connection") specially	planned	step 6: the plan (6.8) maps 421 to ConnectionFailed and lowers the pool ceiling at login; to be settled as a deviation or a changed design.
-RFC1123:4.1.2.11:10	SHOULD detect closing of the control connection by the server	planned	step 6: end of stream on the control connection marks it dead; the pool replaces it.
+RFC1123:4.1.2.11:9	A User-FTP SHOULD NOT interpret a 421 reply code ("Service not available, closing control connection") specially	tested	421 is classified and retried like any other 4yz.
+RFC1123:4.1.2.11:10	SHOULD detect closing of the control connection by the server	tested	End of stream or unasked words mark the connection dead and it is replaced.
 RFC1123:4.1.2.12:1	The words "and the port used" in the second paragraph of this section of RFC-959 are erroneous (historical), and they should be ignored.	not-applicable	Corrects the RFC 959 5.2 sentence on server-initiated (active) data connections, which are out of scope.
 RFC1123:4.1.2.12:2	the default data transfer port (L-1) MUST be associated with the same local IP address as the corresponding control connection to port L	not-applicable	Server requirement on the default data port (active mode).
 RFC1123:4.1.2.12:3	A user-FTP MUST NOT send any Telnet controls other than SYNCH and IP on an FTP control connection.	tested	The command encoder never emits an IAC sequence. Doubling of 0xFF in latin-1 names is the open item of plan 5.2 (Paths).
@@ -39,9 +39,9 @@ RFC1123:4.1.2.13:10	HELP, NOOP, QUIT	tested	(QUIT), step 6 (idle NOOP). HELP is 
 RFC1123:4.1.2.13:11	*Record structure is REQUIRED only for hosts whose file systems support record structure.	not-applicable	No record structure in the fsspec model.
 RFC1123:4.1.3.1:1	All FTP implementations SHOULD recognize both forms of these commands, by simply equating them with extra entries in the command lookup table.	not-applicable	A command lookup table is a server matter; the client side is the next row.
 RFC1123:4.1.3.1:2	if the RFC-959 form of one of the above commands is rejected with a 500 or 502 response code, then try the experimental form	not-applicable	Optional ("can") and not in the plan: no step sends XMKD/XRMD. Reported for a plan decision.
-RFC1123:4.1.3.2:1	A Server-FTP process SHOULD have an idle timeout	planned	step 6: the reason for the idle NOOP and for replacing a pooled connection the server has closed.
+RFC1123:4.1.3.2:1	A Server-FTP process SHOULD have an idle timeout	tested	Server side; the reason for the idle NOOP and for replacing connections the server closed.
 RFC1123:4.1.3.2:2	The idle timeout time SHOULD be configurable, and the default should be at least 5 minutes.	not-applicable	Server requirement; the default keepalive interval is chosen below it.
-RFC1123:4.1.3.2:3	will need timeouts on responses only if it is invoked from a program	planned	step 6: reply timeout (fsfast is always invoked from a program).
+RFC1123:4.1.3.2:3	will need timeouts on responses only if it is invoked from a program	tested	Every reply, data transfer and wait for a connection is bounded by timeout.
 RFC1123:4.1.3.3:1	an ABOR command should be possible at any time during a data transfer	tested	ABOR as a measured fallback for ending a transfer early (plan 6.2).
 RFC1123:4.1.3.3:2	some FTP implementations do not allow concurrent use of the data and control connections	tested	The early-close design awaits the one owed reply first and assumes no reply order (plan 6.2).
 RFC1123:4.1.3.3:3	Even such a minimal server must be prepared to accept and defer a STAT or ABOR command that arrives during data transfer.	not-applicable	Server requirement.

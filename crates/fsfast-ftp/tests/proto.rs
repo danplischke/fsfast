@@ -142,6 +142,45 @@ proptest! {
         }
     }
 
+    // spec: RFC3659:7.2:7, RFC3659:7.2:9, RFC3659:7.2:18
+    // RFC 3659, 7.2: facts, one space, then the name, which may hold spaces,
+    // `;` and `=`; a value may hold `=`.
+    #[test]
+    fn mlsx_entries_give_back_their_parts(
+        facts in proptest::collection::vec(("[a-zA-Z.]{1,12}", "[!-:<-~]{0,20}"), 0..8),
+        name in "[ -~]{1,40}",
+    ) {
+        let written: String = facts.iter().map(|(k, v)| format!("{k}={v};")).collect();
+        let line = format!("{written} {name}");
+        let entry = MlsxEntry::parse(line.as_bytes()).unwrap();
+        prop_assert_eq!(entry.name, name.as_bytes());
+        let read: Vec<_> = entry.facts().collect();
+        let expected: Vec<_> = facts.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect();
+        prop_assert_eq!(read, expected);
+    }
+
+    // spec: none
+    // `ls -l` lines as fsspec reads them: any run of blanks between the
+    // fields, one space before a name that may itself start or end with one.
+    #[test]
+    fn list_lines_give_back_their_fields(
+        kind in "[-d]",
+        owner in "[a-z0-9]{1,10}",
+        group in "[a-z0-9]{1,10}",
+        size in any::<u64>(),
+        blanks in " {1,5}",
+        name in "[ -~]{1,40}",
+    ) {
+        let mode = format!("{kind}rw-r--r--");
+        let line = format!("{mode}{blanks}1{blanks}{owner}{blanks}{group}{blanks}{size} Dec{blanks}5 12:00 {name}");
+        let entry = ListEntry::parse(line.as_bytes()).unwrap();
+        prop_assert_eq!(entry.mode, mode.as_bytes());
+        prop_assert_eq!(entry.owner, owner.as_bytes());
+        prop_assert_eq!(entry.group, group.as_bytes());
+        prop_assert_eq!(entry.size, size);
+        prop_assert_eq!(entry.name, name.as_bytes());
+    }
+
     // spec: RFC2428:3:7, RFC959:5.3.2:11
     // RFC 2428, 3 and RFC 959, 5.3.2: every port survives both notations.
     #[test]
