@@ -317,7 +317,7 @@ def test_a_child_closing_the_inherited_loop():
     # so the parent's `call_soon_threadsafe`, which the other bridge uses, no
     # longer wakes it, with or without fsfast. uvloop does not support it.
     code = """
-import gc, os, warnings
+import gc, os, sys, traceback, warnings
 warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
 loop = new_loop()
 async def begin():
@@ -327,10 +327,20 @@ pid = os.fork()
 if pid == 0:
     ok = False
     try:
-        loop.close()
+        try:
+            loop.close()
+        except ValueError as e:
+            # macOS: a child does not inherit a kqueue, and Python closes the
+            # object after the fork, so asyncio cannot close the loop there,
+            # with or without fsfast.
+            if "closed kqueue" not in str(e):
+                raise
         gc.collect()
         ok = fs.cat_file(f"{URL}/child") == b"/child"
+    except BaseException:
+        traceback.print_exc()
     finally:
+        sys.stderr.flush()
         os._exit(0 if ok else 1)
 assert os.waitpid(pid, 0)[1] == 0
 assert loop.run_until_complete(pending) == [f"/late{i}".encode() for i in range(5)]
