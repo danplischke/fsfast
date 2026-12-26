@@ -42,6 +42,24 @@
   twice, and a large read a little ahead of a download waits for it instead
   of starting a second one. `find` of a symbolic link to a directory on a
   server with only `LIST` now lists the directory, as fsspec does.
+- **Reference filesystem (`fsfast.ReferenceFileSystem`, what `install()`
+  registers for `reference`):**
+  - `cat` takes time linear in the number of keys.
+  - `cat_ranges` asks each target once for all its ranges (on S3, neighbouring
+    ranges are then one `GET`).
+  - A target that gives fewer bytes than a reference states is now a
+    `ReferenceNotReachable` instead of short data.
+  - `start` and `end` select from the reference as slicing does, and never
+    reach the target's other bytes (on fsspec before its own fix, and where
+    they cross, they did).
+  - A negative offset or size, or a sum past 2^63 - 1, is a `ValueError`.
+  - A template is `{{name}}`; anything else in double braces is an error.
+    A set with `gen` needs `simple_templates=False`, and jinja2 then runs in
+    its sandbox. A template expands to at most 64 KiB; `gen` makes at most
+    20 million references.
+  - `info`, `size` and `du` give the decoded length of a `base64:` value.
+  - With a `fs=` mapping, a reference without a protocol needs the `None`
+    entry (before: fsspec's local filesystem was assumed).
 
 ### Fixed
 

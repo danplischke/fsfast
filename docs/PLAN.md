@@ -1408,6 +1408,10 @@ and its maintainers accept upstream work, we contribute upstream instead.
 - **Reference FS:** loads references lazily from Parquet (Rust `parquet`),
   groups chunk reads by target URL, coalesces them and hands them to the
   Rust backend in one call. No Python runs per chunk.
+  (Today it is a Python subclass of fsspec's: `cat_ranges` of 10,000 adjacent
+  references on S3 takes four times as long as obstore's `get_ranges`,
+  docs/BENCHMARKS.md, "Reference sets". Closing that needs the per-reference
+  work in Rust and no `HeadObject` before a path's ranges.)
 - **Zip/Tar:** zip uses the end-of-central-directory search, Zip64, and
   stored/deflate/zstd entries. Tar builds an index in one pass and can
   cache it next to the archive.

@@ -2016,6 +2016,52 @@ these caches costs more than reading without one, since it fetches whole
 
 So these results support no "fastest" claim.
 
+## Reference sets
+
+`fsfast.ReferenceFileSystem`, measured 2026-12-26 with
+`bench/reference_bench.py`.
+
+**Machine and method.** 4 cores, 15 GB, Linux, CPython 3.13.18, fsspec
+2026.9.0, s3fs 2026.9.0, obstore 0.12.1, release build of the extension;
+load average up to 4 during the local runs. The sides alternate; figures are
+medians (min to max). S3 is RustFS on loopback, so these are client and
+request costs, not a network's: no run under `bench/netem` or against a real
+service was made.
+
+**`cat` of keys 16 KiB apart, one local file, `max_gap=0`** (per key, 5 runs).
+
+| Keys | fsfast | fsspec | fsspec's class over fsfast |
+|---|---|---|---|
+| 1,000 | 10.4 us (9.9 to 15.3) | 80.1 us | 73.6 us |
+| 8,000 | 13.5 us (12.1 to 18.3) | 772 us | 941 us |
+
+**`cat_ranges` of 10,000 adjacent 1 KiB references into one S3 object**
+(requests counted by a forwarding proxy; 5 runs without it).
+
+| Side | Requests | Time |
+|---|---|---|
+| fsfast | 2 (`HEAD`, `GET`) | 75 ms (64 to 90) |
+| obstore `get_ranges` | 1 | 20 ms (17 to 24) |
+| fsspec's class over fsfast | 10,000 | 3.8 s |
+| fsspec (s3fs) | 10,000 | 15.0 s |
+
+obstore is nearly four times as fast: our call resolves each reference in
+Python and asks for the object's size first (`docs/PLAN.md`, 6.7).
+
+**Local references, against the class before these changes** (10,000 chunks of
+4 KiB and 2,000 of 39 KB, one file, 9 runs).
+
+| Call | 4 KiB: now / before / fsspec | 39 KB: now / before / fsspec |
+|---|---|---|
+| `_cat_file`, 10 at a time | 456 / 424 / 4,018 ms | 104 / 101 / 859 ms |
+| `cat_file`, one by one | 98 / 91 / 4,552 ms | 69 / 67 / 1,090 ms |
+| `cat` | 77 / 75 / 84 ms | 95 / 94 / 112 ms |
+| `cat_ranges` | 65 / 522 / 6,213 ms | 58 / 136 / 1,378 ms |
+
+Reads of single small keys take up to 8% longer than before (the length and
+range checks); the ranges of the two builds overlap. A comparison with VirtualiZarr
+and icechunk through zarr was not made.
+
 ## Network emulation profiles (`bench/netem`)
 
 Every number above was measured on loopback. `bench/netem/` adds network

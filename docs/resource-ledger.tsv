@@ -84,3 +84,10 @@ cache.block.miss_unpinned.requests	3	requests	a miss on a target whose open file
 cache.block.random_4k.bytes_fetched	65536	bytes	one 4 KiB read at a random offset with 64 KiB blocks: one block; test_cache_blocks.py test_t16_bytes_of_a_random_read
 cache.block.close_after_fill.fsyncs	1	fsyncs	open, one miss, close, with durable on; test_cache_blocks.py test_t2_blocks_are_flushed_before_the_record
 cache.whole.miss.files_written_with_max_size	3	files	files written by one miss with max_size, within the bound: data, record and usage; test_cache_evict.py test_files_written_by_a_miss_with_max_size
+reference.cat_file.ranged.requests	1	requests	cat_file of one byte range: one read of the target, no metadata request (tests/python/test_reference_requests.py)
+reference.cat_file.inline.requests	0	requests	cat_file of an inline value (tests/python/test_reference_requests.py)
+reference.cat.1000_adjacent.requests	1	requests	ranges asked of the target by cat of 1000 adjacent 1 KiB references (tests/python/test_reference_requests.py)
+reference.cat.1000_spaced.requests	1000	requests	the same with 100 000 bytes between their starts, more than max_gap (tests/python/test_reference_requests.py)
+reference.cat_ranges.1000_adjacent.requests	2	requests	wire requests of cat_ranges of 1000 adjacent 1 KiB references over fsfast's S3: one HeadObject and one GetObject (tests/python/test_reference_requests.py)
+reference.cat_ranges.sftp.requests	2	requests	the same over fsfast's SFTP, as its stats() counts them; one cat_file per reference makes 1000 (tests/python/test_reference_requests.py)
+reference.zarr.load_100_compressed_chunks.requests	100	requests	reads of the target while zarr 3 loads an array of 100 zlib chunks (tests/python/test_reference_requests.py)

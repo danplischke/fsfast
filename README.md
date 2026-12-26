@@ -133,6 +133,28 @@ with fsspec.open("memory://c/x.csv.gz", "wt", compression="infer") as f:
 `install()` also registers fsfast's own `simplecache`, `filecache` and
 `blockcache` classes: see [docs/CACHING.md](docs/CACHING.md).
 
+It registers `fsfast.ReferenceFileSystem` for `reference` too (kerchunk and
+VirtualiZarr reference sets). It is fsspec's class with these differences:
+
+- It takes fsfast targets whatever their `asynchronous` flag.
+- `cat_ranges` hands each target all its ranges in one call.
+- A target that gives fewer bytes than a reference states is a
+  `ReferenceNotReachable`. (A file opened on a reference raises it too; an
+  error of the target itself comes through an open file as it is.)
+- `start` and `end` select from the reference as slicing does, on every
+  fsspec release.
+- A negative offset or size, or a sum past 2^63 - 1, is a `ValueError`.
+- A template is `{{name}}`; anything else in double braces is an error. `gen`
+  needs `simple_templates=False`, which renders with jinja2's sandbox. A
+  template expands to at most 64 KiB, and `gen` makes at most 20 million
+  references.
+- `info` (and so `size` and `du`) gives the decoded length of a `base64:`
+  value; `ls` and `find` give the encoded one, as fsspec does.
+- With a `fs=` mapping, a reference without a protocol needs its `None` entry.
+
+A reference file chooses the URLs that are read, with the credentials of
+`remote_options`. For a set from others, pass `fs=` or `remote_protocol`.
+
 Two more module functions: `fsfast.stats(fs)` reports request counters and
 latency quantiles (wire requests for network backends), and `fsfast.runtime_info()`
 describes the Rust runtime.
