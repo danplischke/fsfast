@@ -179,6 +179,13 @@ Each item below is either a reference bug or a limitation that fsfast does not c
 - **get_client** (an aiohttp session factory) raises `NotImplementedError`.
 - **du()** asks `info()` for every file in one concurrent batch, as fsspec's async `du` does one by one.
 
+### simplecache, filecache, blockcache
+These are subclasses of fsspec's caches, so `isinstance` against fsspec's
+classes holds. Where they differ on purpose is listed in
+[CACHING.md](../CACHING.md#what-differs-from-fsspec).
+`tests/python/test_cache_contract.py` compares their reads and writes with
+those of an uncached target.
+
 ### ftp
 
 `fsfast.FTPFileSystem` against `fsspec.implementations.ftp.FTPFileSystem`

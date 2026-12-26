@@ -291,20 +291,42 @@ concurrency below into online control loops.
 | **Batching** | Native batch deletes (S3 DeleteObjects with 1000 keys), concurrent HEADs for `info_many`, SMB compound chains. |
 | **Parallel listing** | Splits a listing by delimiter-discovered prefixes, or by key-range sharding with `start-after` for flat buckets. Results are merged into stable, sorted order and streamed to Python. |
 
-### 4.6 Caching (`simplecache`, `filecache` and `blockcache`, implemented natively)
+### 4.6 Caching (`simplecache`, `filecache` and `blockcache`)
+
+The three disk caches are Python subclasses of fsspec's over a store of their
+own, not a native one: measured, native code has almost nothing left to win
+(owner's decision of 2026-12-25; [`phases/cache-plan.md`](phases/cache-plan.md),
+built as [`CACHING.md`](CACHING.md) describes). A later native store needs a
+plan of its own and must beat the figures recorded for this one.
 
 - **Memory block cache:** a sharded LRU shared by all open files, within the
-  global memory budget.
-- **Disk block cache:** sparse block files keyed by (canonical URL,
-  version). It is safe to share across processes (atomic renames, lock
-  files), which suits several Dask workers on one node, unlike fsspec's JSON
-  metadata file.
-- **Whole-file cache:** `simplecache` semantics. Entries are validated by
-  ETag/generation/mtime, with a configurable time-to-live.
-- **Metadata cache:** directory listings and file info, matching fsspec
-  `dircache` semantics (`use_listings_cache`, `listings_expiry_time`,
-  `invalidate_cache`). It is invalidated on our own writes.
-- All of these are reachable through fsspec's chained-URL syntax.
+  global memory budget. Not built; it is not part of the cache phase.
+- **Disk store** (`python/fsfast/_cache_store.py`): one record per entry, named
+  by a hash of the target's identity and the path. A block record names the
+  version (size and token) and the blocks present. Atomic renames and lock
+  files make a directory safe to share between processes on one machine, which
+  suits several Dask workers, unlike fsspec's JSON index.
+- **Freshness:** as fsspec: `simplecache` never validates; `filecache` and
+  `blockcache` use `expiry_time` and, with `check_files`, the target's version.
+- **Metadata cache:** directory listings and file info stay the target's
+  `dircache` (`use_listings_cache`, `listings_expiry_time`,
+  `invalidate_cache`), invalidated on our own writes.
+- All of these are reachable through fsspec's chained-URL syntax once
+  `install()` has registered the classes.
+
+Where the caches are slower than a competitor (BENCHMARKS.md, "Disk caches"),
+and what would close each gap:
+
+- Warm hit, most for a complete `blockcache` entry, and against diskcache:
+  each open reads the record and checks the store's directories. Keeping a
+  record in memory with a cheap way to see that it changed, or a native store.
+- Many small new files and batch `cat`, against fsspec and diskcache, and a
+  large miss (1.7x fsspec's with the default): one
+  flush per file, in turn. Flush the files of a batch together; `durable=False`
+  is what a user can do now. What is left without the flush (records, locks,
+  path checks) needs a native store.
+- Filling `blockcache`: the blocks are flushed before the read returns. Flush
+  and record after returning the data.
 
 ### 4.7 Errors, configuration, observability, security
 

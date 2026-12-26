@@ -20,11 +20,12 @@ from __future__ import annotations
 import io
 import os
 import tempfile
+from contextvars import ContextVar
 from errno import ESPIPE
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-from fsspec.spec import reopen
+from fsspec.spec import AbstractBufferedFile, reopen
 from fsspec.utils import tokenize
 
 from ._core import PreconditionFailed
@@ -35,6 +36,14 @@ if TYPE_CHECKING:  # pragma: no cover
 __all__ = ["FsfastFile"]
 
 _WRITE_MODES = frozenset({"wb", "ab", "xb"})
+
+#: ``(filesystem, path, info or None, size, version token)`` of the file that
+#: is being opened, when a cache knows them: the open then needs no request on
+#: a backend that pins reads to the token.
+KNOWN: ContextVar[tuple[Any, ...] | None] = ContextVar("fsfast-known", default=None)
+
+#: What one step of a line search reads through an installed cache.
+_LINE_STEP = 2**16
 
 
 class _WritePickleError(ValueError, RuntimeError):
@@ -93,6 +102,7 @@ class FsfastFile(io.RawIOBase):
     #: ``blockcache::`` sets ``f.cache = MMapCache(..., f._fetch_range,
     #: ...)``); when set, ``read``/``readinto`` are served through it.
     _py_cache: Any = None
+    _told = False
     _reader: Any = None
     _writer: Any = None
 
@@ -164,7 +174,10 @@ class FsfastFile(io.RawIOBase):
         rfs = fs._rfs if rust_fs is None else rust_fs
         if mode == "rb":
             # A version of this call's own: ask the server.
-            known = fs._known_details(path) if version is None else None
+            told = KNOWN.get()
+            if told is not None and (told[0] is not fs or told[1] != path):
+                told = None
+            known = fs._known_details(path) if version is None and told is None else None
             asked = fs._asking()
             self._reader = rfs.open_read(
                 path,
@@ -182,10 +195,18 @@ class FsfastFile(io.RawIOBase):
                     "request_size": fallback_opts.get("request_size"),
                     "concurrency": fallback_opts.get("concurrency"),
                 },
-                known=None if known is None else (known["size"], fs._version_key, known[fs._version_key]),
+                known=(told[3], getattr(fs, "_version_key", "ETag"), told[4])
+                if told is not None
+                else None
+                if known is None
+                else (known["size"], fs._version_key, known[fs._version_key]),
             )
             self.size = self._reader.size
-            if known is not None:
+            if told is not None:
+                # What the open reports then is only what it was told.
+                self._details = told[2]
+                self._told = True
+            elif known is not None:
                 self._details = known
             elif version is None:
                 fs._opened(asked, path, self._reader)
@@ -238,7 +259,7 @@ class FsfastFile(io.RawIOBase):
     def details(self) -> dict[str, Any]:
         """The file's info dict (observed at open in read mode)."""
         if self._details is None:
-            if self._reader is not None:
+            if self._reader is not None and not self._told:
                 self._details = self.fs._fix(self._reader.info())
             else:
                 self._details = self.fs.info(self.path)
@@ -390,6 +411,13 @@ class FsfastFile(io.RawIOBase):
         size = -1 if size is None else int(size)
         if size == 0:
             return b""
+        if self._py_cache is not None:
+            start = reader.tell()
+            line = self.readuntil()
+            if 0 < size < len(line):
+                reader.seek(start + size)
+                return line[:size]
+            return line
         try:
             return reader.readline(size if size > 0 else None)
         except PreconditionFailed:
@@ -398,12 +426,15 @@ class FsfastFile(io.RawIOBase):
 
     def readuntil(self, char: bytes = b"\n", blocks: int | None = None) -> bytes:
         """Read up to and including the first occurrence of ``char``."""
-        return self._check_read().readuntil(char)
+        reader = self._check_read()
+        if self._py_cache is not None:
+            return AbstractBufferedFile.readuntil(self, char, blocks or _LINE_STEP)
+        return reader.readuntil(char)
 
     def readlines(self, hint: int | None = -1) -> list[bytes]:  # type: ignore[override]
         reader = self._check_read()
         if hint is None or hint <= 0:
-            data = reader.read(None)
+            data = reader.read(None) if self._py_cache is None else self.read()
             if not data:
                 # Like Python's file objects (the reference for local and
                 # memory files): no lines at EOF, not ``[b""]``.
@@ -419,7 +450,7 @@ class FsfastFile(io.RawIOBase):
         # reaches it.
         stop_at = hint if self.fs._readlines_bytesio else hint + 1
         while total < stop_at:
-            line = reader.readline(None)
+            line = reader.readline(None) if self._py_cache is None else self.readline()
             if not line:
                 break
             out.append(line)
@@ -429,10 +460,14 @@ class FsfastFile(io.RawIOBase):
     def __iter__(self) -> Any:
         # A Rust iterator sharing this file's position: no Python frame per
         # line (``next(f)`` on the file itself works too).
-        return self._check_read().lines()
+        reader = self._check_read()
+        if self._py_cache is not None:
+            return iter(self.readline, b"")
+        return reader.lines()
 
     def __next__(self) -> bytes:
-        line = self._check_read().readline(None)
+        reader = self._check_read()
+        line = reader.readline(None) if self._py_cache is None else self.readline()
         if line:
             return line
         raise StopIteration
@@ -440,7 +475,10 @@ class FsfastFile(io.RawIOBase):
     def read_ranges(self, ranges: list[tuple[int, int]]) -> list[bytes]:
         """Read several ``(start, end)`` ranges without moving the position
         (coalesced and fetched concurrently)."""
-        return self._check_read().read_ranges(ranges)
+        reader = self._check_read()
+        if self._py_cache is not None:
+            return [self._py_cache._fetch(start, end) for start, end in ranges]
+        return reader.read_ranges(ranges)
 
     def seek(self, loc: int, whence: int = 0) -> int:
         """Set the position (``whence`` 0: start, 1: current, 2: end)."""
@@ -498,6 +536,9 @@ class FsfastFile(io.RawIOBase):
         reentrant = False
         try:
             if self._reader is not None:
+                closing = getattr(self._py_cache, "close", None)
+                if closing is not None:
+                    closing()
                 self._reader.close()
             elif self._spool is not None:
                 pass  # uploaded by commit()

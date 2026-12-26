@@ -289,7 +289,7 @@ ksmbd, Azure Files, macOS, NAS appliances, Kerberos-only, DFS and netem.
 | item | status | evidence |
 |---|---|---|
 | engine: retry/backoff, adaptive concurrency, memory budget, parallel ranged reads, readahead, part uploader, stats | done | `crates/fsfast-engine` (unit, `tests/stress.rs`, `tests/local_file.rs`, criterion benches `benches/`) |
-| caching (§4.6) | partial | in-file cache modes in Rust (`readahead`, `blockcache`, `background`, `mmap`; `crates/fsfast-py/src/file.rs`). fsspec's `simplecache::`/`filecache::`/`blockcache::` work on top of fsfast, but are not native |
+| caching (§4.6) | partial | in-file cache modes in Rust (`readahead`, `blockcache`, `background`, `mmap`; `crates/fsfast-py/src/file.rs`). Disk caches (2026-12-26): `fsfast.SimpleCacheFileSystem`, `WholeFileCacheFileSystem`, `CachingFileSystem` ([CACHING.md](CACHING.md); `tests/python/test_cache_*.py`), Python subclasses of fsspec's, registered by `install()` ([phases/cache-plan.md](phases/cache-plan.md), D13). Tests run on Linux, macOS and Windows; benchmarks on Linux only. No memory block cache |
 | URL chaining | done (fsspec) | checked 2026-11-26 with `simplecache::memory://` and `blockcache::memory://` |
 | `compression=` codecs | done through fsspec's Python codecs; native codecs not done | checked with `compression="infer"` |
 | free-threaded Python | partial | the module declares `gil_used = false`; no 3.13t/3.14t wheels are built |

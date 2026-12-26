@@ -22,6 +22,10 @@ Installing any of them also registers :class:`ReferenceFileSystem` for
 ``reference``, so fsspec's reference filesystem accepts fsfast targets in both
 its sync and async modes.
 
+:func:`install` also registers the caches :class:`SimpleCacheFileSystem`
+(``simplecache``), :class:`WholeFileCacheFileSystem` (``filecache``) and
+:class:`CachingFileSystem` (``blockcache``/``cached``); see docs/CACHING.md.
+
 Protocols: ``file``/``local``, ``memory``, ``http``/``https``
 (fsspec's HTTPFileSystem), ``s3``/``s3a`` (s3fs), ``smb`` and
 ``sftp``/``ssh`` and ``ftp`` (fsspec's), ``gs``/``gcs`` (gcsfs) and
@@ -39,6 +43,11 @@ import fsspec
 
 from . import _core
 from ._base import FsfastFileSystem
+from ._cached import (
+    CachingFileSystem,
+    SimpleCacheFileSystem,
+    WholeFileCacheFileSystem,
+)
 from ._core import PreconditionFailed, available_protocols, runtime_info
 from ._exit import wait_for_arrow
 from ._file import FsfastFile
@@ -59,6 +68,7 @@ atexit.register(wait_for_arrow)
 
 __all__ = [
     "AzureBlobFileSystem",
+    "CachingFileSystem",
     "FTPFileSystem",
     "FsfastFile",
     "FsfastFileSystem",
@@ -68,7 +78,9 @@ __all__ = [
     "MemoryFileSystem",
     "S3FileSystem",
     "SFTPFileSystem",
+    "SimpleCacheFileSystem",
     "SMBFileSystem",
+    "WholeFileCacheFileSystem",
     "PreconditionFailed",
     "ReferenceFileSystem",
     "__version__",
@@ -106,6 +118,15 @@ CLASSES: dict[str, type[FsfastFileSystem]] = {
 # extension are left out, so install() never registers a broken class.
 CLASSES = {k: v for k, v in CLASSES.items() if v._rust_protocol in _core.available_protocols()}
 
+#: fsspec protocol name -> fsfast's cache class. Not in ``CLASSES``: a cache
+#: has no Rust backend.
+_CACHES: dict[str, type] = {
+    "simplecache": SimpleCacheFileSystem,
+    "filecache": WholeFileCacheFileSystem,
+    "blockcache": CachingFileSystem,
+    "cached": CachingFileSystem,
+}
+
 #: Not a protocol of ours (it has no Rust backend, so it is not in
 #: ``CLASSES``): fsspec's reference filesystem, registered beside them.
 _REFERENCE = "reference"
@@ -114,12 +135,14 @@ _previous: dict[str, Any] = {}
 
 
 def _class_of(name: str) -> type:
-    return ReferenceFileSystem if name == _REFERENCE else CLASSES[name]
+    if name == _REFERENCE:
+        return ReferenceFileSystem
+    return _CACHES[name] if name in _CACHES else CLASSES[name]
 
 
 def _resolve(protocols: str | list[str] | tuple[str, ...] | None) -> list[str]:
     if protocols is None:
-        return list(CLASSES)
+        return [*CLASSES, *_CACHES]
     if isinstance(protocols, str):
         protocols = [protocols]
     out = []
@@ -127,9 +150,9 @@ def _resolve(protocols: str | list[str] | tuple[str, ...] | None) -> list[str]:
         p = p.strip().lower()
         if not p:
             continue
-        if p not in CLASSES and p != _REFERENCE:
+        if p not in CLASSES and p not in _CACHES and p != _REFERENCE:
             raise ValueError(
-                f"fsfast does not implement protocol {p!r} (available: {', '.join(CLASSES)})"
+                f"fsfast does not implement protocol {p!r} (available: {', '.join([*CLASSES, *_CACHES])})"
             )
         out.append(p)
     return out
@@ -138,7 +161,8 @@ def _resolve(protocols: str | list[str] | tuple[str, ...] | None) -> list[str]:
 def install(protocols: str | list[str] | tuple[str, ...] | None = None) -> list[str]:
     """Register fsfast's classes in fsspec's registry (``clobber=True``), so
     ``fsspec.filesystem(...)``, ``fsspec.open(...)``, pandas, xarray, dask,
-    ... use them. ``None`` installs every protocol fsfast implements.
+    ... use them. ``None`` installs every protocol fsfast implements, the
+    caches included.
 
     Installing anything also registers :class:`ReferenceFileSystem` for
     ``reference``.
@@ -188,7 +212,8 @@ def installed() -> list[str]:
     """Protocols whose fsspec registry entry is currently an fsfast class."""
     from fsspec.registry import _registry
 
-    return [n for n in (*CLASSES, _REFERENCE) if _registry.get(n) is _class_of(n)]
+    names = (*CLASSES, *_CACHES, _REFERENCE)
+    return [n for n in names if _registry.get(n) is _class_of(n)]
 
 
 def stats(fs: FsfastFileSystem) -> dict[str, Any]:
@@ -209,7 +234,7 @@ def _install_from_env() -> None:
         install()
         return
     wanted = [p for p in value.replace(";", ",").split(",") if p.strip()]
-    known = {*CLASSES, _REFERENCE}
+    known = {*CLASSES, *_CACHES, _REFERENCE}
     unknown = [p for p in wanted if p.strip().lower() not in known]
     if unknown:
         warnings.warn(
