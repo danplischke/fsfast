@@ -24,6 +24,7 @@ use fsfast_core::{
     read_range_via_handle,
 };
 use fsfast_engine::budget::MemoryBudget;
+use fsfast_engine::download::LocalDownload;
 use fsfast_engine::parallel::{read_parallel, read_parallel_into};
 use fsfast_engine::ranged::{
     Assembly, RangeSource, first_window, read_at_into_retrying, read_into_split,
@@ -815,84 +816,76 @@ impl S3FileSystem {
         } else {
             first
         };
-        let res = async {
-            let total = match (first.body.ranged, first.body.total) {
-                (true, Some(t)) => t,
-                _ => first.body.data.len() as u64,
+        let total = match (first.body.ranged, first.body.total) {
+            (true, Some(t)) => t,
+            _ => first.body.data.len() as u64,
+        };
+        let first_data = first.body.data.clone();
+        let path = local.to_owned();
+        let download = blocking(move || {
+            let download = LocalDownload::create(&path)?;
+            // The parts arrive in any order.
+            download.file().set_len(total)?;
+            write_all_at(download.file(), 0, &first_data)?;
+            Ok(download)
+        })
+        .await?;
+        let done = first.body.data.len() as u64;
+        if done < total {
+            let pin = match (&sp.version_id, &first.etag) {
+                (Some(v), _) => Pin::Version(v.clone()),
+                (None, Some(e)) if self.inner.opts.local_expiry_check => Pin::Local(e.clone()),
+                (None, Some(e)) => Pin::IfMatch(e.clone()),
+                _ => Pin::None,
             };
-            let file = Arc::new(tokio::fs::File::create(local).await?.into_std().await);
-            let first_data = first.body.data.clone();
-            {
-                let f = file.clone();
-                blocking(move || {
-                    // Preallocate (sparse) like s3fs, then write the first
-                    // part.
-                    f.set_len(total)?;
-                    write_all_at(&f, 0, &first_data)
+            let reader = RangeReader {
+                st: st.clone(),
+                bucket: sp.bucket.clone(),
+                key: sp.key.clone(),
+                path: name.clone(),
+                info: FileInfo::file(name.clone(), total),
+                pin,
+                extra: None,
+                hints: HintsView::new(self.inner.hints.clone(), HintOverrides::default()),
+            };
+            let reader = &reader;
+            // Parts are fetched concurrently and written at their offsets
+            // as they arrive (positional writes on a blocking thread, the
+            // network buffer moved, not copied): no part waits for a
+            // slower one before it, and memory stays bounded by
+            // concurrency x request_size.
+            let futs: Vec<_> = fsfast_core::split_range(done..total, part)
+                .into_iter()
+                .map(|r| {
+                    let f = download.file().clone();
+                    let budget = &st.budget;
+                    async move {
+                        // Each in-flight part holds a request_size
+                        // buffer until it is written: count it against
+                        // the global budget like every other bulk read.
+                        let len = (r.end - r.start) as usize;
+                        let guard = budget.acquire(len).await;
+                        let data = reader.read_at(r.start, len).await?;
+                        blocking(move || write_all_at(&f, r.start, &data)).await?;
+                        drop(guard);
+                        Ok::<_, Error>(())
+                    }
                 })
-                .await?;
+                .collect();
+            let mut s = stream::iter(futs).buffer_unordered(hints.max_concurrency.max(1));
+            while let Some(r) = s.next().await {
+                r?;
             }
-            let done = first.body.data.len() as u64;
-            if done < total {
-                let pin = match (&sp.version_id, &first.etag) {
-                    (Some(v), _) => Pin::Version(v.clone()),
-                    (None, Some(e)) if self.inner.opts.local_expiry_check => Pin::Local(e.clone()),
-                    (None, Some(e)) => Pin::IfMatch(e.clone()),
-                    _ => Pin::None,
-                };
-                let reader = RangeReader {
-                    st: st.clone(),
-                    bucket: sp.bucket.clone(),
-                    key: sp.key.clone(),
-                    path: name.clone(),
-                    info: FileInfo::file(name.clone(), total),
-                    pin,
-                    extra: None,
-                    hints: HintsView::new(self.inner.hints.clone(), HintOverrides::default()),
-                };
-                let reader = &reader;
-                // Parts are fetched concurrently and written at their offsets
-                // as they arrive (positional writes on a blocking thread, the
-                // network buffer moved, not copied): no part waits for a
-                // slower one before it, and memory stays bounded by
-                // concurrency x request_size.
-                let futs: Vec<_> = fsfast_core::split_range(done..total, part)
-                    .into_iter()
-                    .map(|r| {
-                        let f = file.clone();
-                        let budget = &st.budget;
-                        async move {
-                            // Each in-flight part holds a request_size
-                            // buffer until it is written: count it against
-                            // the global budget like every other bulk read.
-                            let len = (r.end - r.start) as usize;
-                            let guard = budget.acquire(len).await;
-                            let data = reader.read_at(r.start, len).await?;
-                            blocking(move || write_all_at(&f, r.start, &data)).await?;
-                            drop(guard);
-                            Ok::<_, Error>(())
-                        }
-                    })
-                    .collect();
-                let mut s = stream::iter(futs).buffer_unordered(hints.max_concurrency.max(1));
-                while let Some(r) = s.next().await {
-                    r?;
-                }
-            }
-            Ok::<_, Error>(())
         }
-        .await;
-        if res.is_err() {
-            let _ = tokio::fs::remove_file(local).await;
-        }
-        res
+        blocking(move || download.commit()).await
     }
 }
 
 /// Run blocking file I/O on tokio's blocking pool.
-async fn blocking<F>(f: F) -> Result<()>
+async fn blocking<T, F>(f: F) -> Result<T>
 where
-    F: FnOnce() -> std::io::Result<()> + Send + 'static,
+    T: Send + 'static,
+    F: FnOnce() -> std::io::Result<T> + Send + 'static,
 {
     tokio::task::spawn_blocking(f)
         .await

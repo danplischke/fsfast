@@ -1540,6 +1540,11 @@ async fn whole_downloads_are_crc32c_checked() {
     let local2 = dir.path().join("out2.bin");
     assert!(fs.get_file("bkt/bad", &local2).await.is_err());
     assert!(!local2.exists());
+    // Nor does it touch the file that was there.
+    assert!(fs.get_file("bkt/bad", &local).await.is_err());
+    assert_eq!(std::fs::read(&local).unwrap(), b"hello world");
+    let count = |d: &std::path::Path| std::fs::read_dir(d).unwrap().count();
+    assert_eq!((count(dir.path()), count(&dir.path().join("sub"))), (1, 1));
 }
 
 #[tokio::test]

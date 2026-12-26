@@ -70,6 +70,7 @@
 pub mod aimd;
 pub mod budget;
 pub mod concurrency;
+pub mod download;
 mod elastic;
 pub mod parallel;
 pub mod ranged;
@@ -96,6 +97,7 @@ pub(crate) fn proptest_cases(default: u32) -> u32 {
 pub use aimd::{AimdConfig, AimdLimiter, AimdPermit, Outcome};
 pub use budget::{BudgetGuard, MemoryBudget};
 pub use concurrency::{AbortOnDrop, map_ordered, try_map_ordered};
+pub use download::LocalDownload;
 pub use parallel::{PartsInto, read_parallel, read_parallel_into};
 pub use reader::{BesideReader, BlockCacheConfig, CacheMode, FileReader, ReaderConfig};
 pub use retry::{

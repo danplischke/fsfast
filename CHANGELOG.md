@@ -25,6 +25,15 @@
 
 ### Fixed
 
+- **S3 and GCS: a download that is cut short no longer looks complete.**
+  `get_file` and `get` gave the local file its full size at once, so a killed
+  or cancelled process left a file of the right size with zeros in it, and a
+  failed download removed the file that had been there. The content now goes
+  to a temporary file beside the target (`.fsfast-*.part`), which is renamed
+  when it is complete. Symbolic links and permissions stay as they are.
+  Written in place as before: files with several hard links or of another
+  owner, and those in a directory that takes no new files.
+
 - **Closing an event loop ends the fsfast calls that were pending on it.**
   They kept their concurrency permits before, and after enough of them every
   later call on the same filesystem waited for ever.

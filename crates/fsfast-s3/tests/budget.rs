@@ -66,12 +66,23 @@ async fn get_file_parts_wait_for_the_memory_budget() {
     // The whole budget is taken: the parallel parts after the first GET
     // must wait for it.
     let held = budget.acquire(4 << 20).await;
-    let blocked =
-        tokio::time::timeout(Duration::from_millis(500), fs.get_file("b/k", &local)).await;
-    assert!(
-        blocked.is_err(),
-        "get_file read its parts without budget: {blocked:?}"
-    );
+    for before in [None, Some(&b"an older file"[..])] {
+        if let Some(before) = before {
+            std::fs::write(&local, before).unwrap();
+        }
+        let blocked =
+            tokio::time::timeout(Duration::from_millis(500), fs.get_file("b/k", &local)).await;
+        assert!(
+            blocked.is_err(),
+            "get_file read its parts without budget: {blocked:?}"
+        );
+        // Cancelled with its first part written: an older file is as it
+        // was, and there is no file that looks complete and is not.
+        let after = std::fs::read(&local).ok();
+        assert!(after.as_deref() == before, "{:?}", after.map(|f| f.len()));
+        let files = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(files, usize::from(before.is_some()), "a part was left");
+    }
     drop(held);
     tokio::time::timeout(Duration::from_secs(30), fs.get_file("b/k", &local))
         .await
