@@ -138,12 +138,14 @@ class FTPFileSystem(FsfastFileSystem):
     ) -> None:
         from fsspec.callbacks import DEFAULT_CALLBACK
 
-        if outfile is None and isinstance(lpath, (str, os.PathLike)) and self.isdir(rpath):
+        try:
+            super().get_file(
+                rpath, lpath, callback=callback or DEFAULT_CALLBACK, outfile=outfile, **kwargs
+            )
+        except IsADirectoryError:
+            if outfile is not None or not self.isdir(rpath):
+                raise
             os.makedirs(lpath, exist_ok=True)
-            return
-        super().get_file(
-            rpath, lpath, callback=callback or DEFAULT_CALLBACK, outfile=outfile, **kwargs
-        )
 
     def put_file(self, lpath: Any, rpath: Any, callback: Any = None, **kwargs: Any) -> None:
         from fsspec.callbacks import DEFAULT_CALLBACK

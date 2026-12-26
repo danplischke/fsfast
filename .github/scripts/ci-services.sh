@@ -69,6 +69,18 @@ wait_http() { # name url timeout_seconds: any HTTP status means the server is up
   return 1
 }
 
+# Docker Hub counts the pulls of all runners behind one address together, and
+# answers 429 for a while when there were too many.
+pull() { # image
+  local wait
+  for wait in 15 30 60 120 0; do
+    if $SUDO docker pull -q "$1" >/dev/null; then return 0; fi
+    if [ "$wait" != 0 ]; then sleep "$wait"; fi
+  done
+  echo "::error::docker pull $1 failed five times" >&2
+  return 1
+}
+
 if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   export DEBIAN_FRONTEND=noninteractive
   $SUDO apt-get update -qq
@@ -85,7 +97,7 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   # hiccup is reported as such.
   for img in rustfs/rustfs:latest fsouza/fake-gcs-server:latest \
              mcr.microsoft.com/azure-storage/azurite:latest; do
-    $SUDO docker pull -q "$img" >/dev/null
+    pull "$img"
   done
 fi
 

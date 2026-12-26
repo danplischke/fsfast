@@ -186,6 +186,11 @@ pub struct Behaviour {
     /// was accepted, goes through TLS, and a data connection must resume the
     /// control connection's session.
     pub tls: Option<Secured>,
+    /// On a protected data connection, the 150 is not sent before the client
+    /// has begun its handshake.
+    pub hello_first: bool,
+    /// The data of a download ends without TLS's `close_notify`.
+    pub no_close_notify: bool,
     /// The data connection of an upload is never closed by the server.
     pub keeps_data_open: bool,
     /// Directories that another client makes just before an `MKD` of them
@@ -241,6 +246,8 @@ impl Default for Behaviour {
             max_sessions: None,
             drop_after: None,
             tls: None,
+            hello_first: false,
+            no_close_notify: false,
             keeps_data_open: false,
             raced: Vec::new(),
         }
@@ -930,6 +937,7 @@ impl Session {
         self.counters
             .data_connections
             .fetch_add(1, Ordering::SeqCst);
+        await_hello(self.b.hello_first && self.protected, &stream).await?;
         self.say(b"150 here it comes\r\n").await?;
         let Some(stream) = self.protect(stream).await? else {
             return Ok(());
@@ -979,6 +987,7 @@ impl Session {
             }
         }
         let preliminary = self.b.store_preliminary;
+        await_hello(self.b.hello_first && self.protected, &stream).await?;
         match fault {
             Some(Fault::Early) => {
                 let both = format!("{preliminary}226 done already\r\n");
@@ -1070,6 +1079,7 @@ impl Session {
             .data_connections
             .fetch_add(1, Ordering::SeqCst);
         let before = self.b.before_preliminary.clone();
+        await_hello(self.b.hello_first && self.protected, &stream).await?;
         self.say(&before).await?;
         self.say(self.b.preliminary.as_bytes()).await?;
         let Some(stream) = self.protect(stream).await? else {
@@ -1079,7 +1089,10 @@ impl Session {
         if let Some((len, _)) = cut {
             rest = &rest[..len];
         }
-        let sent = send(stream, rest, &counters.data_bytes).await;
+        let sent = match self.b.no_close_notify {
+            true => send_all(stream, rest, &counters.data_bytes).await.map(drop),
+            false => send(stream, rest, &counters.data_bytes).await,
+        };
         if let Some((_, last)) = cut {
             return self.say(last.as_bytes()).await;
         }
@@ -1113,8 +1126,20 @@ impl Session {
     }
 }
 
+/// Wait for the first bytes of the client's handshake.
+async fn await_hello(wanted: bool, stream: &TcpStream) -> std::io::Result<()> {
+    if wanted {
+        stream.peek(&mut [0]).await?;
+    }
+    Ok(())
+}
+
 /// Send in pieces of uneven size, as networks deliver them.
-async fn send(mut stream: Box<dyn Io>, mut data: &[u8], sent: &AtomicU64) -> std::io::Result<()> {
+async fn send_all(
+    mut stream: Box<dyn Io>,
+    mut data: &[u8],
+    sent: &AtomicU64,
+) -> std::io::Result<Box<dyn Io>> {
     for size in [1, 1461, 65536].into_iter().cycle() {
         if data.is_empty() {
             break;
@@ -1124,6 +1149,13 @@ async fn send(mut stream: Box<dyn Io>, mut data: &[u8], sent: &AtomicU64) -> std
         sent.fetch_add(piece.len() as u64, Ordering::SeqCst);
         data = rest;
     }
+    stream.flush().await?;
+    Ok(stream)
+}
+
+/// [`send_all`], and the end of the data.
+async fn send(stream: Box<dyn Io>, data: &[u8], sent: &AtomicU64) -> std::io::Result<()> {
+    let mut stream = send_all(stream, data, sent).await?;
     stream.shutdown().await?;
     // Like vsftpd and ProFTPD: the final reply waits for the client's end.
     stream.read(&mut [0]).await.map(drop)

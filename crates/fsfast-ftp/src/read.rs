@@ -26,6 +26,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
@@ -47,6 +48,25 @@ const PARTS: usize = 4;
 /// the parts of one read find the same stream in whatever order they come.
 /// It is also about what three round trips of 10 ms are worth at 100 MB/s.
 const REACH: u64 = 2 * PART as u64;
+
+/// The longest stretch ahead of a download at work that a large read waits
+/// for. A caller that reads on in the file asks for its next block while the
+/// last parts of this one are still to be asked for, so the gap closes; a
+/// second download would cost a connection, `REST` and `RETR`.
+const AHEAD: u64 = 8 * PART as u64;
+
+/// How far before a read of `start..end` a download at work may be.
+fn reach_of(reach: u64, start: u64, end: u64) -> u64 {
+    match end - start >= PART as u64 {
+        true => reach.max(AHEAD),
+        false => reach,
+    }
+}
+
+/// How long a large read that would skip part of a parked download waits
+/// first. The parts of one block are asked for on two threads, in any order,
+/// and the first to arrive must not throw away what the others want.
+const GATHER: Duration = Duration::from_millis(1);
 
 /// The longest start of a file that is discarded where `REST` does not work.
 const REACH_WITHOUT_RESTART: u64 = 16 << 20;
@@ -128,6 +148,10 @@ impl Stream {
             (Some((_, previous)), _) => start.checked_sub(previous.end)?,
             (None, At::Busy(at) | At::Parked(at, _)) => start.checked_sub(*at)?,
             (None, At::Open) => next?.checked_sub(end)?,
+        };
+        let reach = match self.at {
+            At::Parked(..) => reach,
+            At::Open | At::Busy(_) => reach_of(reach, start, end),
         };
         (gap <= reach).then_some(gap)
     }
@@ -225,7 +249,8 @@ impl Shared {
 
     /// Find a stream for a read of `start..end`. The turn comes through the
     /// receiver; if none comes, the read has to look again. With a `Turn` in
-    /// the result the stream is new and the caller has to start it.
+    /// the result the stream is new and the caller has to start it, or, if it
+    /// has a transfer, to drop it after [`GATHER`].
     fn find(
         self: &Arc<Self>,
         start: u64,
@@ -252,6 +277,12 @@ impl Shared {
                 state.streams.remove(&id);
                 continue;
             };
+            if end - start >= PART as u64 && start > transfer.position {
+                stream.at = At::Busy(transfer.position);
+                stream.waiting.insert(start, waiter);
+                drop(state);
+                return (Some(self.turn(id, Some(transfer))), receiver);
+            }
             stream.at = At::Busy(end);
             drop(state);
             let _ = waiter.turn.send(Ok(self.turn(id, Some(transfer))));
@@ -300,6 +331,7 @@ impl Shared {
         if !server.restart_is_proven() && server.can_restart() {
             self.test_restart(control).await?;
         }
+        control.set_image(true).await?;
         let to = control.passive(server).await?;
         // Now it has to be known where: the reads that came during the
         // round trip are counted in.
@@ -384,6 +416,7 @@ impl Shared {
         let reach = self.reach();
         while let Some((start, waiter)) = stream.waiting.pop_first() {
             let gap = start.checked_sub(transfer.position);
+            let reach = reach_of(reach, start, waiter.end);
             if gap.is_some_and(|gap| gap <= reach) && !waiter.turn.is_closed() {
                 stream.at = At::Busy(waiter.end);
                 drop(state);
@@ -435,9 +468,12 @@ impl Shared {
         let mut turn = loop {
             let (new, receiver) = self.find(start, end);
             if let Some(mut turn) = new {
-                match self.start(turn.stream).await {
-                    Ok(transfer) => turn.transfer = Some(transfer),
-                    Err(e) => self.fail(turn.stream, &e),
+                match turn.transfer {
+                    Some(_) => tokio::time::sleep(GATHER).await,
+                    None => match self.start(turn.stream).await {
+                        Ok(transfer) => turn.transfer = Some(transfer),
+                        Err(e) => self.fail(turn.stream, &e),
+                    },
                 }
                 // Dropped here, it goes to the first read of the stream,
                 // which need not be this one.

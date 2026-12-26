@@ -134,6 +134,30 @@ impl Wire {
         matches!(self, Wire::Tls(_))
     }
 
+    /// Whether the session of this connection can be resumed any number of
+    /// times, as that of TLS 1.2 can.
+    pub(crate) fn resumes_again(&self) -> bool {
+        match self {
+            Wire::Clear(_) => false,
+            Wire::Tls(stream) => {
+                stream.get_ref().1.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2)
+            }
+        }
+    }
+
+    /// At the end of what the other side sent: whether it came
+    /// without a `close_notify`.
+    pub(crate) fn ended_without_notice(&mut self) -> bool {
+        match self {
+            Wire::Clear(_) => false,
+            Wire::Tls(stream) => !stream
+                .get_mut()
+                .1
+                .process_new_packets()
+                .is_ok_and(|state| state.peer_has_closed()),
+        }
+    }
+
     /// Read what is there without waiting.
     pub(crate) fn try_read_some(&mut self, buf: &mut bytes::BytesMut) -> io::Result<usize> {
         match self {

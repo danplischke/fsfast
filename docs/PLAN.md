@@ -1895,3 +1895,33 @@ gap (none of it built, the causes marked "likely" not profiled):
   reads; to be profiled.
 - **Large single files against `lftp pget` and `aria2c`** were expected to be
   slower (no segmented transfer); on loopback they are not.
+
+### At 20 ms RTT (2026-12-26)
+
+Figures in `docs/BENCHMARKS.md`, "FTP at 20 ms RTT"; measured with an
+emulated delay, so the CI netem run has to confirm them.
+
+- **`open().read()` on `LIST`-only servers, 0.86 to 0.88.** Before the first
+  byte: [`TYPE A`], `EPSV`, `LIST`, `TYPE I`, `SIZE`, `EPSV`, `RETR`, against
+  `PASV`, `RETR`. The listing is what says the file is there; the `SIZE` is
+  plan decision D2. Sending `RETR` at open, before the size is known, would
+  close most of it and changes what `open` promises; not tried.
+- **Small writes over TLS on ProFTPD (0.81 in CI).** The hello of a data
+  connection now goes out with `STOR` under TLS 1.2, which saves one round
+  trip per file; the emulated link did not show the CI's gap before the
+  change, so only a CI run can say whether it is closed. Under TLS 1.3 the
+  round trip stays.
+- **`info` on an `MLSD` server: 0.05 of fsspec's client**, which answers 100
+  calls about one directory from one listing; ftplib, pycurl and the others
+  are level with fsfast at one round trip per call over 4 connections.
+  Unchanged: it is a decision (plan 6.5, H17). Options, costs estimated
+  except the first:
+
+  | Option | 100 `info` of siblings | A single `info` | Price |
+  |---|---|---|---|
+  | `MLST` per call (now) | 2.1 s (measured) | 1 round trip | none; always current |
+  | keep parent listings on `MLSD` servers too (`info_expiry_time`) | one listing, about 0.1 s | a listing instead of a command; large directories are expensive | answers up to 1 s old for changes by others; would also match the reference for symbolic links (H17) |
+  | list the parent only from the second `info` in a directory on | the first call and one listing | 1 round trip | the same staleness, and state to decide by |
+  | more connections | scales with the number; 4 times as many is still short of 0.95 | unchanged | logins, and servers limit connections per address |
+  | several `MLST` without waiting for replies | few round trips | unchanged | against RFC 959 5.4's command-reply sequence; a deviation that servers need not tolerate |
+

@@ -724,9 +724,10 @@ pub(crate) async fn cat_file_start(
         }
         _ => return small(fs, b, path).await,
     };
-    if fs.backend.name() == "memory" {
+    if matches!(fs.backend.name(), "memory" | "ftp") {
         // The memory store's `cat_file` is a zero-copy slice, so the plain
         // path already makes one (parallel) copy into the result.
+        // FTP's is one transfer, before which a handle would ask for the size.
         return small(fs, b, path).await;
     }
     if fs.wire_stats().is_none() {

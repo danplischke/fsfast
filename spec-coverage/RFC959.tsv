@@ -112,7 +112,7 @@ RFC959:4.1.3:33	If the pathname specifies a directory or other group of files, t
 RFC959:4.1.3:34	If the pathname specifies a file then the server should send current information on the file.	tested	A LIST that returns the one line of a file is an ls of a file.
 RFC959:4.1.3:35	A null argument implies the user's current working or default directory.	not-applicable	LIST is always sent with an absolute path.
 RFC959:4.1.3:36	The data transfer is over the data connection in type ASCII or type EBCDIC.	tested	
-RFC959:4.1.3:37	The user must ensure that the TYPE is appropriately ASCII or EBCDIC	tested	TYPE A before LIST, TYPE I after (plan 6.5).
+RFC959:4.1.3:37	The user must ensure that the TYPE is appropriately ASCII or EBCDIC	tested	TYPE A before LIST; TYPE I before the next file or size, not after each listing (plan 6.5).
 RFC959:4.1.3:38	this information may be hard to use automatically in a program	tested	Only the Unix format is parsed, as in the reference; lines with fewer than nine fields are skipped.
 RFC959:4.1.3:39	This command causes a directory listing to be sent from server to user site.	not-applicable	NLST is never sent: names without types are of no use to ls.
 RFC959:4.1.3:40	This command is used by the server to provide services specific to his system	not-applicable	SITE is never sent (SITE CPFR/CPTO are out of scope, plan section 2).
