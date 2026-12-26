@@ -58,7 +58,7 @@ use fsfast_engine::tune::hints::{HintOverrides, HintsView, TunedHints};
 use fsfast_engine::tune::pins::{Knob, KnobReport, PinRule};
 use fsfast_engine::tune::registry::TuneContext;
 use fsfast_http_transport::config::DEFAULT_MAX_CONNECTIONS_PER_HOST;
-use fsfast_http_transport::header::CONTENT_TYPE;
+use fsfast_http_transport::header::{CONTENT_TYPE, HeaderValue, IF_MATCH};
 use fsfast_http_transport::{
     BodyStream, HttpClient, HttpConfig, Method, Request, RequestBody, log_display, redact_url,
 };
@@ -564,7 +564,7 @@ impl HttpFileSystem {
         let hints = self.inner.hints.snapshot();
         let part = hints.request_size.max(1) as u64;
         let (start, want_end) = match range {
-            ByteRange::Suffix(_) => return self.fetch_single(url, range).await,
+            ByteRange::Suffix(_) => return self.fetch_single(url, range, None).await,
             ByteRange::Full => (0, None),
             ByteRange::From(s) => (s, None),
             ByteRange::Bounded { start, end } => (start, Some(end)),
@@ -603,7 +603,7 @@ impl HttpFileSystem {
             .await?;
         let (data, offset, total, etag) = match got {
             First::Done(d) => return Ok(d),
-            First::Retry => return self.fetch_single(url, range).await,
+            First::Retry => return self.fetch_single(url, range, None).await,
             First::Part {
                 data,
                 offset,
@@ -625,7 +625,8 @@ impl HttpFileSystem {
                 },
                 None => ByteRange::From(got_end),
             };
-            let rest = self.fetch_single(url, rest).await?;
+            let pin = etag.as_deref().and_then(handle::pin_to);
+            let rest = self.fetch_single(url, rest, pin).await?;
             return Ok(concat(&[data, rest]));
         };
         let end = want_end.map_or(total, |e| e.min(total));
@@ -666,17 +667,29 @@ impl HttpFileSystem {
         Ok(Bytes::from(buf))
     }
 
-    /// One ranged GET (continued while a server sends short parts).
-    async fn fetch_single(&self, url: &str, range: ByteRange) -> Result<Bytes> {
+    /// One ranged GET (continued while a server sends short parts). Every part
+    /// after the first is pinned to its strong ETag, the first to `pin`.
+    async fn fetch_single(
+        &self,
+        url: &str,
+        range: ByteRange,
+        mut pin: Option<HeaderValue>,
+    ) -> Result<Bytes> {
         let mut parts: Vec<Bytes> = Vec::new();
         let mut next = range;
         loop {
-            let body = self
+            let mut request = self.get(url)?.range(next);
+            if let Some(pin) = &pin {
+                request = request.header(IF_MATCH, pin.clone());
+            }
+            let (body, etag) = self
                 .client()
-                .send_with(self.get(url)?.range(next), |resp| async move {
-                    resp.range_bytes(next).await
+                .send_with(request, |resp| async move {
+                    let etag = resp.etag().and_then(handle::pin_to);
+                    Ok((resp.range_bytes(next).await?, etag))
                 })
                 .await?;
+            pin = pin.or(etag);
             if let ByteRange::Suffix(n) = next
                 && n > 0
                 && body.ranged
