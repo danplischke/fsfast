@@ -899,6 +899,8 @@ mod tests {
         assert_eq!(prefix_truncation_warning("u@old:22", Some(&gcm)), None);
     }
 
+    // spec: SSH-AGENT:4:5 SSH-AGENT:4:6
+    // draft-ietf-sshm-ssh-agent, 4: the endpoint is named by SSH_AUTH_SOCK.
     #[test]
     fn identity_agent_env_vars() {
         let expand = |v: &str| PathBuf::from(v.replace('~', "/home/u"));
@@ -934,6 +936,87 @@ mod tests {
         cfg.username = Some("u".into());
         cfg.ssh_config = SshConfigSource::Files(vec![cfgf]);
         Target::resolve(&cfg).unwrap()
+    }
+
+    fn without_ssh_config() -> SftpConfig {
+        let mut cfg = SftpConfig::new("example.test");
+        cfg.username = Some("u".into());
+        cfg.ssh_config = SshConfigSource::Disabled;
+        cfg
+    }
+
+    // spec: RFC4253:4.1:1
+    // RFC 4253, 4.1: "the server normally listens for connections on port
+    // 22", which is where we connect when no port is given.
+    #[test]
+    fn the_default_port_is_22() {
+        assert_eq!(Target::resolve(&without_ssh_config()).unwrap().port, 22);
+    }
+
+    // spec: none
+    // RFC 4251, 4.1: "Implementations SHOULD NOT normally allow such
+    // connections by default". Deviation: without an ssh_config setting an
+    // unknown host key is accepted and remembered, as with paramiko's
+    // AutoAddPolicy, which the reference fsspec implementation sets.
+    #[test]
+    fn unknown_host_keys_are_accepted_by_default() {
+        let target = Target::resolve(&without_ssh_config()).unwrap();
+        assert_eq!(target.policy, HostKeyPolicy::AutoAdd);
+    }
+
+    // spec: RFC4251:4.3:2 RFC4251:4.3:4 RFC5656:8.1:2
+    // RFC 4251, 4.3: the configuration mechanism covers the encryption, MAC
+    // and compression algorithms and the public key and key exchange
+    // methods; RFC 5656, 8.1: an administrator can disable a curve. Each
+    // entry of `disabled_algorithms` (and `compress`) changes what we offer.
+    #[test]
+    fn every_kind_of_algorithm_can_be_configured() {
+        let mut cfg = without_ssh_config();
+        let all = Target::resolve(&cfg).unwrap().transport_config(&[]);
+        let pairs = [
+            ("kex", "curve25519-sha256"),
+            ("keys", "ecdsa-sha2-nistp256"),
+            ("ciphers", "aes128-ctr"),
+            ("macs", "hmac-sha2-256"),
+        ];
+        cfg.disabled_algorithms = pairs
+            .iter()
+            .map(|(kind, name)| ((*kind).to_owned(), vec![(*name).to_owned()]))
+            .collect();
+        let some = Target::resolve(&cfg).unwrap().transport_config(&[]);
+        for (before, after, name) in [
+            (&all.kex, &some.kex, pairs[0].1),
+            (&all.host_key, &some.host_key, pairs[1].1),
+            (&all.ciphers, &some.ciphers, pairs[2].1),
+            (&all.macs, &some.macs, pairs[3].1),
+        ] {
+            assert!(before.iter().any(|n| n == name), "{name} is offered");
+            let rest: Vec<&String> = before.iter().filter(|n| *n != name).collect();
+            assert_eq!(after.iter().collect::<Vec<_>>(), rest);
+        }
+        assert_eq!(all.compression, ["none"]);
+        cfg.compress = true;
+        let compressed = Target::resolve(&cfg).unwrap().transport_config(&[]);
+        assert_ne!(compressed.compression, ["none"]);
+    }
+
+    // spec: none
+    // RFC 4251, 9.3.8: "It is RECOMMENDED that the algorithms be sorted by
+    // cryptographic strength, strongest first." Deviation: the ciphers
+    // lead with AES-128-GCM, before AES-256-GCM and ChaCha20-Poly1305.
+    #[test]
+    fn the_cipher_order_is_not_strongest_first() {
+        let config = Target::resolve(&without_ssh_config())
+            .unwrap()
+            .transport_config(&[]);
+        assert_eq!(
+            config.ciphers[..3],
+            [
+                "aes128-gcm@openssh.com",
+                "aes256-gcm@openssh.com",
+                "chacha20-poly1305@openssh.com"
+            ]
+        );
     }
 
     // spec: none
@@ -1170,7 +1253,7 @@ mod tests {
         assert_eq!(identification(&"é".repeat(room + 5)).len() + 2, 255);
     }
 
-    // spec: RFC4253:4.2:1
+    // spec: RFC4253:4.2:1 RFC4253:4:2
     // RFC 4253, 4.2: "both sides MUST send an identification string";
     // "SSH-protoversion-softwareversion SP comments CR LF"; "MUST be
     // terminated by a single Carriage Return (CR) and a single Line Feed
@@ -1235,7 +1318,7 @@ mod tests {
             .with_reason(reason)
     }
 
-    // spec: none
+    // spec: RFC4251:4.5:5
     // Code review 2026-12-22, item L; CLAUDE.md, "attach the native code
     // as a Detail". The codes of RFC 4253, section 11.1, by what they
     // mean for a retry: a login that the server ended is a refusal and

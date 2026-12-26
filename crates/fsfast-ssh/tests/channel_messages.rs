@@ -112,7 +112,7 @@ fn the_message_numbers() {
     );
 }
 
-// spec: none
+// spec: RFC4250:4.1.1:7 RFC4251:7:7
 // RFC 4250, 4.1.1 gives the connection protocol the ranges 80 to 89 and 90
 // to 127 (the rows of that table belong to the transport's dispatch). The
 // numbers in them that RFC 4254 does not define (83 to 89, 101 to 127) are
@@ -1017,7 +1017,7 @@ fn exit_status_and_exit_signal_are_reported() {
     }
 }
 
-// spec: RFC4254:4:1 RFC4254:4:2 RFC4254:4:3 RFC4254:4:4 RFC4254:4:5 RFC4254:4:6 RFC4254:4:7 RFC4254:4:8 RFC4254:4:10 RFC4254:4:11 RFC4254:7.1:2 RFC4254:7.1:5 OPENSSH-PROTOCOL:2.5:1 OPENSSH-PROTOCOL:2.5:2 OPENSSH-PROTOCOL:2.5:4 OPENSSH-PROTOCOL:2.5:5
+// spec: RFC4254:4:1 RFC4254:4:2 RFC4254:4:3 RFC4254:4:4 RFC4254:4:5 RFC4254:4:6 RFC4254:4:7 RFC4254:4:8 RFC4254:4:10 RFC4254:4:11 RFC4254:7.1:2 RFC4254:7.1:5 OPENSSH-PROTOCOL:2.5:1 OPENSSH-PROTOCOL:2.5:2 OPENSSH-PROTOCOL:2.5:4 OPENSSH-PROTOCOL:2.5:5 RFC4250:4.9.2:1
 // RFC 4254, 4: "byte SSH_MSG_GLOBAL_REQUEST, string request name, boolean
 // want reply, .... request-specific data"; "If the recipient does not
 // recognize or support the request, it simply responds with
@@ -1130,7 +1130,7 @@ fn our_keepalive_and_its_replies() {
     assert_eq!(conn.pending_keepalives(), MAX_PENDING_KEEPALIVES);
 }
 
-// spec: RFC4254:5.1:5 RFC4254:5.1:19 RFC4254:6.1:6 RFC4254:6.3.2:1 RFC4254:6.3.2:2 RFC4254:7.2:1 RFC4254:7.2:2 RFC4254:7.2:5 RFC4250:4.3.1:1 RFC4250:4.1.2:18 SSH-AGENT:5.3:3 SSH-AGENT:5.3:4 SSH-AGENT:5.3:5 OPENSSH-PROTOCOL:2.4:2
+// spec: RFC4254:5.1:5 RFC4254:5.1:19 RFC4254:6.1:6 RFC4254:6.3.2:1 RFC4254:6.3.2:2 RFC4254:7.2:1 RFC4254:7.2:2 RFC4254:7.2:5 RFC4250:4.3.1:1 RFC4250:4.1.2:18 SSH-AGENT:5.3:3 SSH-AGENT:5.3:4 SSH-AGENT:5.3:5 OPENSSH-PROTOCOL:2.4:2 RFC4251:4.3:8 SSH-AGENT:8:3 RFC4254:11:2
 // RFC 4254, 6.1: "Client implementations SHOULD reject any session channel
 // open requests"; 6.3.2: "Implementations MUST reject any X11 channel open
 // requests if they have not requested X11 forwarding"; 7.2:
@@ -1300,7 +1300,7 @@ fn nothing_is_sent_after_a_protocol_error() {
     assert_eq!(opened.open().unwrap_err(), error);
 }
 
-// spec: RFC4254:5.2:15
+// spec: RFC4254:5.2:15 RFC4254:5.2:14
 // RFC 4254, 5.2: an implementation "MUST NOT advertise a maximum packet
 // size that would result in transport packets larger than its transport
 // layer is willing to receive". The largest data message under the size we
@@ -1461,5 +1461,46 @@ proptest! {
             prop_assert!(conn.recv_window() <= INITIAL_WINDOW);
             let _ = conn.sendable();
         }
+    }
+}
+
+// spec: RFC4251:5:3 RFC4251:5:4 RFC4251:5:5 RFC4251:5:6
+// RFC 4251, 5: a boolean is one byte, 0 is FALSE and 1 is TRUE; "All
+// non-zero values MUST be interpreted as TRUE; however, applications MUST
+// NOT store values other than 0 and 1." Read: every value of "want reply"
+// of a request of the server. Written: the "want reply" of our two
+// requests.
+#[test]
+fn every_non_zero_byte_is_true_and_we_write_one() {
+    for value in 0..=255u8 {
+        let mut payload = global_request(b"x@example.com", false, b"");
+        *payload.last_mut().unwrap() = value;
+        let reply = running().receive(&payload).unwrap().reply.is_some();
+        assert_eq!(reply, value != 0, "global request, {value}");
+        let mut payload = channel_request(b"shell", false, b"");
+        *payload.last_mut().unwrap() = value;
+        let reply = running().receive(&payload).unwrap().reply.is_some();
+        assert_eq!(reply, value != 0, "channel request, {value}");
+    }
+    let mut conn = open();
+    let subsystem = conn.request_subsystem("sftp").unwrap();
+    // 98, uint32, string "subsystem", boolean, string "sftp".
+    assert_eq!(subsystem[1 + 4 + 4 + 9], 1);
+    let keepalive = conn.keepalive().unwrap();
+    assert_eq!(*keepalive.last().unwrap(), 1);
+}
+
+// spec: RFC8308:3.4:6
+// RFC 8308, 3.4: the "elevation" global request, with "want reply = false"
+// and one more boolean. We never send the extension that asks for it; a
+// server that sends it all the same is not answered and nothing changes.
+#[test]
+fn an_elevation_notice_is_ignored() {
+    for performed in [0u8, 1] {
+        let mut conn = running();
+        let payload = global_request(b"elevation", false, &[performed]);
+        let received = conn.receive(&payload).unwrap();
+        assert!(received.reply.is_none());
+        assert!(conn.is_open());
     }
 }

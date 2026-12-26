@@ -123,7 +123,7 @@ fn every_cipher_and_mac_carries_packets_both_ways_against_openssh() {
     }
 }
 
-// spec: RFC4253:6.6:7 RFC4253:6.6:20 RFC4253:6.6:21 RFC4253:7:9 RFC4253:8:1 RFC4253:8:10 RFC4253:8:19 RFC4253:8:24 RFC8332:3:3 RFC8332:3.1:2 RFC8332:3.1:3 RFC8709:7:1 RFC5656:4:13
+// spec: RFC4253:6.6:7 RFC4253:6.6:20 RFC4253:6.6:21 RFC4253:7:9 RFC4253:8:1 RFC4253:8:10 RFC4253:8:19 RFC4253:8:24 RFC8332:3:3 RFC8332:3.1:2 RFC8332:3.1:3 RFC8709:7:1 RFC5656:4:13 OPENSSH-PROTOCOL:1.4:1 RFC5656:3:1 RFC5656:6.2:1
 // RFC 4253, 6.6 and 8: for every host key type and every signature
 // algorithm of it, the signature OpenSSH makes on the exchange hash
 // verifies, and the key blob reported to the caller is the server's host

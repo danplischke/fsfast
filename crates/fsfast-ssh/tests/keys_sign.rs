@@ -28,7 +28,7 @@ fn with_sshsig(algorithm: fn(KeyAlgorithm) -> bool) -> Vec<&'static str> {
     names
 }
 
-// spec: RFC8709:6:1 RFC8709:6:2 RFC8709:6:3 RFC8709:3:1 RFC4253:6.6:12
+// spec: RFC8709:6:1 RFC8709:6:2 RFC8709:6:3 RFC8709:3:1 RFC4253:6.6:12 RFC8709:5:1
 // RFC 8709, 6 "Signature Format": string "ssh-ed25519", string signature
 // (64 bytes). Ed25519 is deterministic, so our signature blob over the data
 // `ssh-keygen -Y sign` signed must equal the one in its signature file, for

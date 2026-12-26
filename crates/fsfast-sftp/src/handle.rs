@@ -1651,6 +1651,9 @@ mod tests {
         assert!(peak >= 2, "the reads were not pipelined at all: {peak}");
     }
 
+    // spec: OPENSSH-PROTOCOL:4.8:11
+    // OpenSSH PROTOCOL, 4.8: a server may answer a READ with fewer bytes than
+    // asked; the rest of the range is asked for again.
     #[tokio::test]
     async fn out_of_order_short_and_overlong_reads_reassemble() {
         for seed in 1..40 {

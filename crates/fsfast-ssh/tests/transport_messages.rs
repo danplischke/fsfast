@@ -112,7 +112,7 @@ fn ignore_debug_and_unimplemented_are_handled_by_the_transport() {
     assert_eq!(sent[0][0], msg::DISCONNECT);
 }
 
-// spec: RFC4253:7.1:57 RFC4253:11.4:1 RFC4253:11.4:2 RFC4253:11.4:4 RFC4253:12:9 RFC8308:3.2:10 RFC4251:7:1 RFC4251:7:2 RFC4251:7:3 RFC4251:7:4 RFC4250:4.1:1 RFC4250:4.1.1:1 RFC4250:4.1.1:2 RFC4250:4.1.1:3 RFC4250:4.1.2:3
+// spec: RFC4253:7.1:57 RFC4253:11.4:1 RFC4253:11.4:2 RFC4253:11.4:4 RFC4253:12:9 RFC8308:3.2:10 RFC4251:7:1 RFC4251:7:2 RFC4251:7:3 RFC4251:7:4 RFC4250:4.1:1 RFC4250:4.1.1:1 RFC4250:4.1.1:2 RFC4250:4.1.1:3 RFC4250:4.1.2:3 RFC4250:4.1.1:4
 // RFC 4253, 11.4: "An implementation MUST respond to all unrecognized
 // messages with an SSH_MSG_UNIMPLEMENTED message in the order in which
 // the messages were received", naming the packet's sequence number, and
@@ -673,7 +673,7 @@ fn padding_lengths_at_the_limits() {
     }
 }
 
-// spec: RFC4253:6:14 RFC4253:6:16 RFC4253:6:18 RFC4253:6.4:1 RFC4253:6.4:5 RFC4253:11.1:14 RFC5647:4.2:1 RFC5647:7.2:4 RFC5647:7.2:8 RFC5647:7.3:1 OPENSSH-PROTOCOL:1.5:4 RFC4251:9.3.3:3 RFC4251:9.3.5:1 OPENSSH-CHACHA:4:3 OPENSSH-CHACHA:4:4
+// spec: RFC4253:6:14 RFC4253:6:16 RFC4253:6:18 RFC4253:6.4:1 RFC4253:6.4:5 RFC4253:11.1:14 RFC5647:4.2:1 RFC5647:7.2:4 RFC5647:7.2:8 RFC5647:7.3:1 OPENSSH-PROTOCOL:1.5:4 RFC4251:9.3.3:3 RFC4251:9.3.5:1 OPENSSH-CHACHA:4:3 OPENSSH-CHACHA:4:4 RFC4253:4:1
 // RFC 4253, 6.4: the MAC covers the sequence number and the whole
 // packet. With every cipher and MAC, a packet with one bit changed
 // anywhere (length, padding length, payload, padding, MAC or tag), a

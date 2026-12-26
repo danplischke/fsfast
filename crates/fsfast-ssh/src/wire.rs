@@ -171,7 +171,7 @@ mod tests {
         assert_eq!(Reader::new(&out).u32().unwrap(), 699_921_578);
     }
 
-    // spec: RFC4251:5:24
+    // spec: RFC4251:5:22 RFC4251:5:24
     // RFC 4251, 5: the mpint examples; zero is the empty string.
     #[test]
     fn mpint_zero_is_the_empty_string() {
@@ -190,7 +190,7 @@ mod tests {
         assert_eq!(Reader::new(&wire).mpint().unwrap(), magnitude);
     }
 
-    // spec: RFC4251:5:26
+    // spec: RFC4251:5:18 RFC4251:5:20 RFC4251:5:26
     // RFC 4251, 5: the mpint examples; 0x80 gets a leading zero byte.
     #[test]
     fn mpint_with_a_set_top_bit_gets_a_zero_byte() {
@@ -213,7 +213,7 @@ mod tests {
         }
     }
 
-    // spec: none
+    // spec: RFC4251:5:21
     // RFC 4251, 5 says unnecessary leading bytes "MUST NOT be included";
     // that binds the writer. Refusing them when reading is our choice (one
     // encoding per number), as OpenSSH's sshbuf_get_bignum2 does.
@@ -236,5 +236,43 @@ mod tests {
         assert_eq!(r.u8().unwrap(), 9);
         assert!(r.is_empty());
         assert!(r.u8().is_err());
+    }
+
+    // spec: RFC4251:5:1 RFC4251:5:2 RFC4251:5:7 RFC4251:5:8
+    // RFC 4251, 5: "byte" is one octet and "byte[n]" n of them; a uint32 is
+    // "Stored as four bytes in the order of decreasing significance". A
+    // value that is not all there is an error.
+    #[test]
+    fn bytes_and_uint32() {
+        let mut r = Reader::new(&[0xfe, 1, 2, 3, 0x0a, 0x0b, 0x0c, 0x0d]);
+        assert_eq!(r.u8().unwrap(), 0xfe);
+        assert_eq!(r.take(3).unwrap(), [1, 2, 3]);
+        assert_eq!(r.u32().unwrap(), 0x0a0b_0c0d);
+        assert!(r.u8().is_err());
+        assert!(Reader::new(&[1, 2]).take(3).is_err());
+        let mut out = Vec::new();
+        put_u32(&mut out, u32::MAX - 1);
+        assert_eq!(out, [0xff, 0xff, 0xff, 0xfe]);
+    }
+
+    // spec: RFC4251:5:12 RFC4251:5:13 RFC4251:5:14 RFC4251:5:17
+    // RFC 4251, 5: a string holds arbitrary binary data, "stored as a
+    // uint32 containing its length ... and zero (= empty string) or more
+    // bytes", "Terminating null characters are not used"; the example
+    // "testing".
+    #[test]
+    fn strings() {
+        let mut out = Vec::new();
+        put_string(&mut out, b"testing").unwrap();
+        assert_eq!(out, b"\x00\x00\x00\x07testing");
+        let all: Vec<u8> = (0..=255).chain([0]).collect();
+        for value in [&all[..], &[], &[0]] {
+            let mut out = Vec::new();
+            put_string(&mut out, value).unwrap();
+            assert_eq!(out.len(), 4 + value.len());
+            let mut r = Reader::new(&out);
+            assert_eq!(r.string().unwrap(), value);
+            assert!(r.is_empty());
+        }
     }
 }

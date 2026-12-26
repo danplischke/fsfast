@@ -81,7 +81,7 @@ RFC8308:3.4:2	string choice of: "y" | "n" | "d"	not-applicable	Extension not imp
 RFC8308:3.4:3	The server MAY disconnect if it receives a different extension value.	not-applicable	Server option.
 RFC8308:3.4:4	the server SHOULD act as if "d" was sent	not-applicable	Server requirement; it is the case that applies to our connections.
 RFC8308:3.4:5	SHOULD indicate to the client whether elevation was done by sending the following global request	not-applicable	Server requirement, conditional on the client having sent the extension, which we never do.
-RFC8308:3.4:6	byte SSH_MSG_GLOBAL_REQUEST	planned	step 4.2: an "elevation" global request that arrives nevertheless is handled like any unknown global request under the rows of RFC 4254: ignored when 'want reply' is false, answered with SSH_MSG_REQUEST_FAILURE when it is true.
+RFC8308:3.4:6	byte SSH_MSG_GLOBAL_REQUEST	tested	
 RFC8308:4.1:1	7 SSH_MSG_EXT_INFO RFC 8308	not-applicable	IANA registration; the constant is RFC8308:2.3:2.
 RFC8308:4.1:2	8 SSH_MSG_NEWCOMPRESS RFC 8308	not-applicable	IANA registration; the constant is RFC8308:3.2:10.
 RFC8308:4.2.1:1	MUST follow the conventions for names defined in [RFC4250], Section 4.6.1	not-applicable	IANA; requirement on those who register extension names.

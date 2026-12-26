@@ -9,8 +9,8 @@
 //! # Methods
 //!
 //! [`METHODS`] lists the finite-field methods of [`super::Method`]. The
-//! default order of the crate (`Method::DEFAULT_ORDER`) is what today's
-//! russh-based client offers (`russh-0.65.4/src/negotiation.rs`,
+//! default order of the crate (`Method::DEFAULT_ORDER`) has them as the old
+//! russh-based client offered them (`russh-0.65.4/src/negotiation.rs`,
 //! `SAFE_KEX_ORDER`): `diffie-hellman-group-exchange-sha256`, then groups
 //! 18, 17, 16 and 15 with SHA-512, then `diffie-hellman-group14-sha256`.
 //! `diffie-hellman-group14-sha1` is implemented and not offered by default
