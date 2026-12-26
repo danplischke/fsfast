@@ -17,6 +17,15 @@
 
 ### Fixed
 
+- **`fsfast.install()` broke fsspec's reference filesystem in async use**
+  (`asynchronous=True`, which zarr uses for `reference://`): references to
+  `file` or `memory` raised "must have same value of asynchronous".
+  `install()` of any protocol (and `FSFAST_OVERRIDE`) now also registers
+  `fsfast.ReferenceFileSystem` for `reference`, which takes fsfast targets in
+  either mode and leaves the flag of the instance you pass as it was; it is
+  then used through an equal view that shares its state. `installed()` lists
+  `reference`, and uninstalling the last protocol restores fsspec's class.
+
 - **HTTP: an upload of unknown length could lose its data and be reported
   as successful.** After an HTTP/1.0 server or proxy had kept a connection
   open, a streamed upload on it was sent without its content. It now fails
