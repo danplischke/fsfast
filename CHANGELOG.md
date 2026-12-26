@@ -17,6 +17,9 @@
 
 ### Fixed
 
+- **Closing an event loop ends the fsfast calls that were pending on it.**
+  They kept their concurrency permits before, and after enough of them every
+  later call on the same filesystem waited for ever.
 - **`fsfast.install()` broke fsspec's reference filesystem in async use**
   (`asynchronous=True`, which zarr uses for `reference://`): references to
   `file` or `memory` raised "must have same value of asynchronous".
