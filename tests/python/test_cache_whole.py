@@ -18,6 +18,7 @@ import multiprocessing
 import os
 import pickle
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -1492,3 +1493,54 @@ def test_the_classes_are_exported_by_name(tmp_path):
         fs=filled({"d/a": OLD}), cache_storage=str(tmp_path), skip_instance_cache=True
     )
     assert cache.cat_file("d/a") == OLD
+
+
+# spec: none
+# docs/phases/cache-plan.md, 5 and D13: install() registers the caches, also
+# for chained URLs, and uninstall() gives fsspec's back.
+def test_install_registers_the_caches(tmp_path, monkeypatch):
+    import fsfast
+    from fsspec.registry import _registry
+
+    monkeypatch.setitem(_registry, "cachetest", TargetFS)
+    names = ["simplecache", "filecache", "blockcache", "cached"]
+    fsfast.uninstall()
+    TargetFS().store.files["d/a"] = OLD
+    try:
+        assert fsfast.install(names) == names
+        assert set(names) <= set(fsfast.installed())
+        assert fsspec.get_filesystem_class("cached") is _cached.CachingFileSystem
+        for name in names:
+            options = {"cache_storage": str(tmp_path / name)}
+            url = f"{name}::cachetest://d/a"
+            kwargs = {"cachetest": {}, name: options}
+            with fsspec.open(url, "rb", **kwargs) as f:
+                assert f.read() == OLD
+            fs, _ = fsspec.core.url_to_fs(url, **kwargs)
+            assert type(fs).__module__ == "fsfast._cached"
+    finally:
+        fsfast.uninstall()
+    for name in names:
+        got = fsspec.get_filesystem_class(name)
+        assert got.__module__ == "fsspec.implementations.cached"
+    assert set(names) <= set(fsfast.install())
+    fsfast.uninstall()
+
+
+@pytest.mark.parametrize(
+    ("value", "ours"), [("all", True), ("simplecache", True), ("s3", False)]
+)
+# spec: none
+# docs/phases/cache-plan.md, D13: FSFAST_OVERRIDE=all includes the caches.
+def test_fsfast_override_and_the_caches(value, ours):
+    code = "import fsspec, fsfast; print(fsspec.get_filesystem_class('simplecache').__module__)"
+    env = dict(os.environ, FSFAST_OVERRIDE=value)
+    out = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    want = "fsfast._cached" if ours else "fsspec.implementations.cached"
+    assert out.stdout.strip() == want

@@ -14,7 +14,7 @@ writes go to the target and drop the entry.
 ``max_size`` bounds the writable directory, and of a list of cache directories
 all but the last are read-only layers that are asked first.
 
-Nothing is registered with fsspec.
+:func:`fsfast.install` registers the classes with fsspec.
 """
 
 from __future__ import annotations

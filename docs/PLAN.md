@@ -311,8 +311,8 @@ plan of its own and must beat the figures recorded for this one.
 - **Metadata cache:** directory listings and file info stay the target's
   `dircache` (`use_listings_cache`, `listings_expiry_time`,
   `invalidate_cache`), invalidated on our own writes.
-- All of these are reachable through fsspec's chained-URL syntax once the
-  classes are registered.
+- All of these are reachable through fsspec's chained-URL syntax once
+  `install()` has registered the classes.
 
 Where the caches are slower than a competitor (BENCHMARKS.md, "Disk caches"),
 and what would close each gap:

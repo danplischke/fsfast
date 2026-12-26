@@ -11,9 +11,10 @@ others. The design and the reasons are in
 | `filecache` | `fsfast.WholeFileCacheFileSystem` | the same, and entries expire or can be checked against the target |
 | `blockcache`, `cached` | `fsfast.CachingFileSystem` | downloads the blocks that are read, into a sparse local file |
 
-**Use them by their class.** `fsfast.install()` and `FSFAST_OVERRIDE` do not
-register them yet, so `fsspec.filesystem("simplecache", ...)` and URLs like
-`simplecache::s3://...` still give fsspec's classes.
+`fsfast.install()` and `FSFAST_OVERRIDE=all` register them (by name:
+`FSFAST_OVERRIDE=simplecache`), so `fsspec.filesystem("simplecache", ...)` and
+URLs like `simplecache::s3://...` then give these classes. They can also be used
+by their class without that.
 
 ```python
 import fsfast
@@ -183,5 +184,5 @@ slower than with fsspec's `simplecache`. Figures and what was compared:
   are not sparse: a `blockcache` entry takes the file's full size on disk, and
   making it writes that much. Shared locks are exclusive there, so processes
   take turns more.
-- Tested on Linux, with fsspec 2026.9.0 and 2024.12.0. macOS and Windows runs in
-  CI are still to come.
+- Tested on Linux with fsspec 2026.9.0 and 2024.12.0, and by CI on macOS and
+  Windows with the current fsspec.
