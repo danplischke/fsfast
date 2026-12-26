@@ -70,6 +70,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+          # All of rust-toolchain.toml: pip's `rustc --version` would install the rest.
+          components: rustfmt, clippy
       - name: Cache Kani
         id: cache-kani
         uses: actions/cache@v4

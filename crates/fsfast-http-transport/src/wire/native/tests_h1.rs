@@ -238,7 +238,11 @@ async fn the_most_recently_used_idle_connection_is_taken_first() {
 // spec: RFC9112:9.5:2
 // RFC 9112, 9.5 "Failures and Timeouts": an idle connection is closed in
 // order once it has been idle too long, and no more are kept than allowed.
-#[tokio::test(start_paused = true)]
+//
+// The sockets are real, so the clock is stopped only to move it: with a
+// stopped clock, a connect that takes a moment (macOS) would find its timeout
+// passed at once.
+#[tokio::test]
 async fn idle_connections_are_bounded_and_expire() {
     let closed = Arc::new(AtomicUsize::new(0));
     let c2 = closed.clone();
@@ -260,14 +264,28 @@ async fn idle_connections_are_bounded_and_expire() {
         ..config()
     });
     let url = format!("http://{addr}/x");
+    let later = async |secs| {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(secs)).await;
+        tokio::time::resume();
+    };
+    let closes = async |n| {
+        let wait = async {
+            while closed.load(Ordering::SeqCst) < n {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), wait).await
+    };
     concurrently(&c, &url, 3).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(accepted.load(Ordering::SeqCst), 3);
-    assert_eq!(closed.load(Ordering::SeqCst), 1, "one above the maximum");
-    tokio::time::sleep(Duration::from_secs(88)).await;
+    closes(1).await.expect("one above the maximum");
+    later(85).await;
+    // Time for the server to see a close that should not be.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(closed.load(Ordering::SeqCst), 1, "not yet expired");
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(closed.load(Ordering::SeqCst), 3, "expired");
+    later(10).await;
+    closes(3).await.expect("expired");
     get(&c, &url).await.unwrap();
     assert_eq!(accepted.load(Ordering::SeqCst), 4);
 }

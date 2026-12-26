@@ -16,3 +16,5 @@ pytest-asyncio==1.5.0
 # tests/compliance/run.sh passes --timeout.
 pytest-timeout==2.4.0
 hypothesis==6.170.17
+# tests/python/test_reference.py reads a reference set through zarr.
+zarr==3.5.0

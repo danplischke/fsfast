@@ -207,6 +207,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+          # All of rust-toolchain.toml: pip's `rustc --version` would install the rest.
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: os-tests-${{ matrix.os }}
@@ -262,6 +264,14 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      # Before anything runs pip: pip asks `rustc --version` and kills it after
+      # half a second. With rust-toolchain.toml that call installs what is missing
+      # of the toolchain, and what is left of it breaks every later call.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          # All of rust-toolchain.toml: pip's `rustc --version` would install the rest.
+          components: rustfmt, clippy
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -278,9 +288,6 @@ jobs:
             # S3 tests against moto_server from the venv.
             echo "FSFAST_TEST_MOTO=1"
           } >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: services
