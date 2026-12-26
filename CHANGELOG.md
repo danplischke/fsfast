@@ -20,6 +20,14 @@
 - **Closing an event loop ends the fsfast calls that were pending on it.**
   They kept their concurrency permits before, and after enough of them every
   later call on the same filesystem waited for ever.
+- **`fsfast.install()` broke fsspec's reference filesystem in async use**
+  (`asynchronous=True`, which zarr uses for `reference://`): references to
+  `file` or `memory` raised "must have same value of asynchronous".
+  `install()` of any protocol (and `FSFAST_OVERRIDE`) now also registers
+  `fsfast.ReferenceFileSystem` for `reference`, which takes fsfast targets in
+  either mode and leaves the flag of the instance you pass as it was; it is
+  then used through an equal view that shares its state. `installed()` lists
+  `reference`, and uninstalling the last protocol restores fsspec's class.
 
 - **HTTP: an upload of unknown length could lose its data and be reported
   as successful.** After an HTTP/1.0 server or proxy had kept a connection
