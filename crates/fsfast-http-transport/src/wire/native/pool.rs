@@ -7,9 +7,9 @@
 //! cannot leave one here in an unknown state.
 //!
 //! An HTTP/2 connection is here for as long as it takes new streams; its own
-//! task closes it. [`Origin`] is what requests to one key agree on: who
-//! connects while the protocol is not known, and who gets the next free
-//! stream.
+//! task closes it. [`Origin`] is what requests to one key agree on: how many
+//! connect, going by what the last handshake chose, and who gets the next
+//! free stream.
 
 use std::collections::HashSet;
 use std::future::poll_fn;
@@ -26,6 +26,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::OrderedByHistory;
+use super::connect::Protocol;
 use super::h1::Conn;
 use super::h2::H2Conn;
 
@@ -89,7 +90,9 @@ pub(crate) struct Origin {
     key: Arc<str>,
     marks: Arc<Http1Marks>,
     /// Held by one request at a time while it looks for a stream, connects or
-    /// waits: the lock is fair, so the longest waiter gets what frees.
+    /// waits: the lock is fair, so the longest waiter gets what frees. It is
+    /// not held while connecting to an origin that is not known to speak
+    /// HTTP/2.
     pub(super) turn: tokio::sync::Mutex<()>,
     /// Something changed that the holder of `turn` may be waiting for.
     pub(super) changed: Notify,
@@ -115,9 +118,9 @@ pub(crate) struct Known {
     pub(super) h2: Vec<Arc<H2Conn>>,
     /// An attempt to open one connection more failed: none before this.
     pub(super) no_growth_until: Option<Instant>,
-    /// The last handshake chose HTTP/1.1: a hint for how many connections to
+    /// What the last handshake chose: a hint for how many connections to
     /// open, never for which protocol to speak (RFC 9113, 3.3).
-    pub(super) http1: bool,
+    pub(super) last: Option<Protocol>,
 }
 
 impl Origin {
@@ -152,6 +155,11 @@ impl Origin {
         for conn in conns {
             conn.retire();
         }
+    }
+
+    /// Whether there is an HTTP/2 connection to share.
+    pub(super) fn has_h2(&self) -> bool {
+        !self.known.lock().h2.is_empty()
     }
 
     /// Whether no request is ahead of a newcomer.

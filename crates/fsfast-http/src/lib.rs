@@ -57,6 +57,7 @@ use fsfast_engine::stats::OpKind;
 use fsfast_engine::tune::hints::{HintOverrides, HintsView, TunedHints};
 use fsfast_engine::tune::pins::{Knob, KnobReport, PinRule};
 use fsfast_engine::tune::registry::TuneContext;
+use fsfast_http_transport::config::DEFAULT_MAX_CONNECTIONS_PER_HOST;
 use fsfast_http_transport::header::CONTENT_TYPE;
 use fsfast_http_transport::{
     BodyStream, HttpClient, HttpConfig, Method, Request, RequestBody, log_display, redact_url,
@@ -188,7 +189,15 @@ impl HttpFileSystem {
         let cache_options = r.map("cache_options")?;
         let encoded = r.bool("encoded")?.unwrap_or(false);
         r.accept_ignored(IGNORED_OPTIONS);
-        let cfg = HttpConfig::from_options(&mut r)?;
+        let mut cfg = HttpConfig::from_options(&mut r)?;
+        // Start the per-host limit at its ceiling, as the S3, GCS and Azure
+        // backends do: from the transport's 16, a new filesystem that reads
+        // 64 small files at once needed about three round trips more than
+        // aiohttp, fsspec's client, which sends 100 at once. Throttling and
+        // timeouts still shrink the limit; `limit_per_host` caps both.
+        cfg.initial_connections_per_host = cfg
+            .max_connections_per_host
+            .min(DEFAULT_MAX_CONNECTIONS_PER_HOST);
         let sources = r.finish_with_sources()?;
         let client = HttpClient::builder(Self::http_defaults(cfg)?)
             .tune(tune.clone())

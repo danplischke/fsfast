@@ -140,14 +140,18 @@ async fn concurrent_http2_requests_use_one_connection_whatever_the_stream_limit(
 // Today's client (reqwest 0.13.5), recorded 2026-12-22, plan A6: when ALPN
 // decides, a cold burst opens a connection for every request of the first
 // window (16, the default start of the limiter), whatever the server allows.
+// No handshake is answered before all 16 have arrived: our own client gives up
+// attempts that are still connecting once there is a connection to share.
 // plan: A6
 #[tokio::test]
 async fn a_cold_burst_over_tls_opens_a_connection_per_request_of_the_first_window() {
     for streams in [100, 10] {
         let hellos = Hellos::default();
+        let burst = Arc::new(tokio::sync::Barrier::new(16));
         let (addr, accepted) = serve(move |_, sock| {
-            let hellos = hellos.clone();
+            let (hellos, burst) = (hellos.clone(), burst.clone());
             async move {
+                burst.wait().await;
                 let settings = [(h2::MAX_CONCURRENT_STREAMS, streams)];
                 if let Some(tls) = accept_tls(sock, tls_config(&[b"h2"]), &hellos).await
                     && let Some(c) = h2::Conn::accept(tls, &settings).await

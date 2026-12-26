@@ -157,12 +157,14 @@ process of its own:
   cold start), and so is an `-h1` cell in which the server saw HTTP/2. A log
   line is written when nginx is done with a request, so the last one of an
   iteration can be missing from the protocol column.
-* **Not verified: OpenDAL and obstore.** Neither was installed where this
-  harness was written; their code paths are tested with stub libraries only.
-  It is suspected that OpenDAL shares one HTTP client per process (its C1
-  would then not be cold) and that it may negotiate HTTP/2 on `-h1` targets.
-  The flags above show either one on a counted target. On the plain `s3`
-  target there is no server count, so a warm C1 would not be seen.
+* OpenDAL (0.48.0) keeps its connections for the whole process: measured on
+  `s3`, the first operator opened 64 connections for 64 reads and five later
+  ones none. Its C1 therefore runs every iteration in a new process, which
+  times the same two steps itself. Unlike the others' iterations after the
+  warm-up, that includes the start of its runtime. C1 figures of OpenDAL from
+  before 2026-12-25 are warm and must not be compared.
+* On the plain `s3` target there is no server count, so a warm C1 of another
+  client would not be seen there.
 * The tasks are not all alike:
   * C3 is one GET for obstore (OpenDAL: one reader; the requests column says
     how many GETs that made). fsfast has no download that streams one GET to

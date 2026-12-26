@@ -284,10 +284,12 @@ def test_kill_switch_reported_and_slow_start_zero(server):
     ep = _threshold(off, url)
     assert ep["slow_start_threshold"] == 0
     assert ep["in_slow_start"] is False
-    # Unset keeps today's slow start (owner flag 1).
+    # Unset keeps the slow start threshold (owner flag 1). The HTTP backend
+    # starts its limit there, so it has no slow start left to do; the slow
+    # start itself is tested in fsfast-engine (tune/registry.rs).
     ep = _threshold(_http(), url)
     assert ep["slow_start_threshold"] == 64
-    assert ep["in_slow_start"] is True
+    assert ep["in_slow_start"] is False
     # With the online tuner attached (A1a-5) STARTUP owns early growth, so
     # the limiter's own slow start is off (D-7).
     for kw in ({"autotune": True}, {"autotune": "online"}):

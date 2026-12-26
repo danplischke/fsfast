@@ -285,11 +285,14 @@ impl Shared {
                 reused: true,
             });
         }
-        // One at a time, in the order of arrival, until the protocol is
-        // known and while streams are short.
+        // One at a time, in the order of arrival, while streams are short and
+        // to connect where one HTTP/2 connection is expected.
         let _queued = origin.queue();
-        let mut turn = Some(origin.turn.lock().await);
+        let mut turn = None;
         loop {
+            if turn.is_none() {
+                turn = Some(origin.turn.lock().await);
+            }
             let mut changed = pin!(origin.changed.notified());
             changed.as_mut().enable();
             // Looked at after `enable`: a mark set from now on wakes us.
@@ -300,7 +303,7 @@ impl Shared {
                 }
                 return self.connect_http1(url, prepared, true, path).await;
             }
-            let (connections, http1) = match self.open_on(&origin, request, activity, path)? {
+            let (connections, last) = match self.open_on(&origin, request, activity, path)? {
                 Ok(stream) => {
                     return Ok(Lease::H2 {
                         stream,
@@ -325,24 +328,40 @@ impl Shared {
                     }
                 },
             };
-            // Nothing to wait for on a connection: connect. Not in the turn
-            // if the others are not to wait for this handshake, because the
-            // origin spoke HTTP/1.1 or an attempt they waited for failed.
-            if connections == 0 && (http1 || origin.failures.load(Ordering::SeqCst) != failures) {
+            // Nothing to wait for on a connection: connect. Not in the turn,
+            // so that no request waits for another's handshake, unless the
+            // origin is expected to speak HTTP/2: it did last time, or the
+            // client has prior knowledge. After an attempt they waited for
+            // failed, the others do not wait for one another either.
+            let alone = connections == 0
+                && (!(self.prior_knowledge || last == Some(Protocol::Http2))
+                    || origin.failures.load(Ordering::SeqCst) != failures);
+            if alone {
                 drop(turn.take());
                 if let Some(conn) = self.pool.checkout(key).await {
                     return Ok(Lease::H1 { conn, reused: true });
                 }
             }
-            let connected = self
-                .connect(url, prepared.proxy.as_deref(), false, path)
-                .await;
+            let connect = self.connect(url, prepared.proxy.as_deref(), false, path);
+            let connected = if alone {
+                unless_shared(&origin, connect).await
+            } else {
+                Some(connect.await)
+            };
+            // Another request's connection speaks HTTP/2: a stream on it.
+            let Some(connected) = connected else {
+                continue;
+            };
             let connected = match connected {
                 Ok(connected) => connected,
                 // The connections there are still serve the request.
                 Err(e) if connections > 0 => {
                     tracing::debug!(%e, "cannot open one connection more");
                     origin.known.lock().no_growth_until = Instant::now().checked_add(GROWTH_PAUSE);
+                    continue;
+                }
+                Err(e) if alone && origin.has_h2() => {
+                    tracing::debug!(%e, "cannot connect; there is a connection to share");
                     continue;
                 }
                 Err(e) => {
@@ -354,16 +373,22 @@ impl Shared {
             if connected.protocol == Protocol::Http2 && origin.http1_required() {
                 continue;
             }
-            origin.known.lock().http1 = connected.protocol == Protocol::Http1;
-            return match connected.protocol {
-                Protocol::Http1 => Ok(Lease::H1 {
-                    conn: Conn::new(connected.stream),
-                    reused: false,
-                }),
-                Protocol::Http2 => {
-                    self.start_h2(connected, &origin, assumed, request, activity, path)
+            origin.known.lock().last = Some(connected.protocol);
+            match connected.protocol {
+                Protocol::Http1 => {
+                    return Ok(Lease::H1 {
+                        conn: Conn::new(connected.stream),
+                        reused: false,
+                    });
                 }
-            };
+                Protocol::Http2 => {
+                    if let Some(lease) =
+                        self.start_h2(connected, &origin, assumed, request, activity, path)?
+                    {
+                        return Ok(lease);
+                    }
+                }
+            }
         }
     }
 
@@ -400,14 +425,14 @@ impl Shared {
     }
 
     /// A stream on one of the origin's connections, the least busy first; else
-    /// how many connections there are and the hint of the last handshake.
+    /// how many connections there are and what the last handshake chose.
     fn open_on(
         &self,
         origin: &Origin,
         request: &H2Request<'_>,
         activity: &Activity,
         path: &str,
-    ) -> Result<std::result::Result<StreamHandle, (usize, bool)>> {
+    ) -> Result<std::result::Result<StreamHandle, (usize, Option<Protocol>)>> {
         let mut known = origin.known.lock();
         if known.h2.len() > 1 {
             known.h2.sort_by_cached_key(|c| c.active_streams());
@@ -424,10 +449,12 @@ impl Shared {
                 Err(Unopened::Invalid(e)) => return Err(invalid_h2(e, path)),
             }
         }
-        Ok(Err((known.h2.len(), known.http1)))
+        Ok(Err((known.h2.len(), known.last)))
     }
 
     /// Start the driver of a new HTTP/2 connection and open the first stream.
+    /// `None` if the origin has all the connections it may keep: this one is
+    /// closed, and the request is to use one of those.
     fn start_h2(
         &self,
         connected: Connected,
@@ -436,7 +463,7 @@ impl Shared {
         request: &H2Request<'_>,
         activity: &Activity,
         path: &str,
-    ) -> Result<Lease> {
+    ) -> Result<Option<Lease>> {
         let (conn, task) = H2Conn::start(
             connected.stream,
             &self.h2,
@@ -444,33 +471,46 @@ impl Shared {
             Arc::downgrade(origin),
             assumed_streams,
         );
-        let stream = match conn.open(request, activity) {
-            Ok(stream) => stream,
-            Err(Unopened::Invalid(e)) => return Err(invalid_h2(e, path)),
-            // A new connection takes a stream.
-            Err(Unopened::Full | Unopened::Gone) => {
-                return Err(connection_error(
-                    io::Error::other("the new connection takes no stream"),
-                    path,
-                ));
-            }
-        };
-        let keep = !self.no_pool && self.idle_timeout != Some(Duration::ZERO) && {
+        let keeps = !self.no_pool && self.idle_timeout != Some(Duration::ZERO);
+        let (stream, kept) = {
+            // Held from the count to the push: of handshakes that finish
+            // together, no more than may be are kept.
             let mut known = origin.known.lock();
-            let room = known.h2.len() < self.h2.connections && !origin.http1_required();
-            if room {
+            if keeps && known.h2.len() >= self.h2.connections {
+                drop(known);
+                // With no stream, its task says `GOAWAY` and closes.
+                conn.retire();
+                drop(fsfast_core::task::spawn(task));
+                return Ok(None);
+            }
+            let stream = match conn.open(request, activity) {
+                Ok(stream) => stream,
+                Err(Unopened::Invalid(e)) => return Err(invalid_h2(e, path)),
+                // A new connection takes a stream.
+                Err(Unopened::Full | Unopened::Gone) => {
+                    return Err(connection_error(
+                        io::Error::other("the new connection takes no stream"),
+                        path,
+                    ));
+                }
+            };
+            let kept = keeps && !origin.http1_required();
+            if kept {
                 known.h2.push(conn.clone());
             }
-            room
+            (stream, kept)
         };
-        if !keep {
+        if kept {
+            // Those still connecting give up and share it.
+            origin.changed.notify_waiters();
+        } else {
             conn.retire();
         }
         drop(fsfast_core::task::spawn(task));
-        Ok(Lease::H2 {
+        Ok(Some(Lease::H2 {
             stream,
             reused: false,
-        })
+        }))
     }
 
     /// A new connection for `url`, by `proxy` if one applies.
@@ -489,6 +529,28 @@ impl Shared {
                     .connect_via(url, proxy, agent, http1_only, path)
                     .await
             }
+        }
+    }
+}
+
+/// The outcome of `connect`, or `None` once another request has brought
+/// `origin` an HTTP/2 connection: the attempt is then dropped, which closes
+/// it.
+async fn unless_shared<F: Future>(origin: &Origin, connect: F) -> Option<F::Output> {
+    let mut connect = pin!(connect);
+    loop {
+        let mut changed = pin!(origin.changed.notified());
+        changed.as_mut().enable();
+        // Looked at after `enable`: a connection added from now on wakes us.
+        if origin.has_h2() {
+            return None;
+        }
+        tokio::select! {
+            // A handshake that is done is not thrown away: its connection is
+            // kept, used or closed cleanly.
+            biased;
+            connected = &mut connect => return Some(connected),
+            () = changed => {}
         }
     }
 }

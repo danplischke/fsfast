@@ -53,7 +53,7 @@ pub const DEFAULT_INITIAL_CONNECTIONS_PER_HOST: usize = 16;
 /// ([`HttpConfig::aimd_slow_start_threshold`]): 64, the starting limit the
 /// S3, GCS and Azure backends were measured to sustain (small-file `cat`
 /// at 20 and 80 ms RTT, `bench/results/small-file/`). A client starting
-/// below it (HTTP: 16) doubles up to it within a few round trips; above it
+/// below it (this crate's default: 16) doubles up to it within a few round trips; above it
 /// growth stays additive, because the limiter sees no loss or queueing
 /// signal (only throttles and timeouts; `latency_aimd` is off): slow start
 /// from S3's 64 towards its 256 overran a 100 Mbit/s link and cost 29% at

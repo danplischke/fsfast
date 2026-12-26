@@ -520,16 +520,22 @@ pub(super) fn server_config(alpn: &[&[u8]]) -> Arc<ServerConfig> {
 
 /// As [`server_config`], with another certificate for the same key.
 fn server_config_with(pem: &str, alpn: &[&[u8]]) -> Arc<ServerConfig> {
+    server_config_from(rustls::crypto::aws_lc_rs::default_provider(), pem, alpn)
+}
+
+fn server_config_from(
+    provider: rustls::crypto::CryptoProvider,
+    pem: &str,
+    alpn: &[&[u8]],
+) -> Arc<ServerConfig> {
     let cert = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
     let key = PrivateKeyDer::from_pem_slice(common::KEY.as_bytes()).unwrap();
-    let mut config = ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert], key)
-    .unwrap();
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     Arc::new(config)
 }
@@ -1062,6 +1068,31 @@ async fn tls_offers_what_http2_requires() {
                 "group {g:#06x}"
             );
         }
+    }
+}
+
+// spec: none
+// The first ClientHello carries a key share for X25519MLKEM768, which servers
+// on OpenSSL 3.5 and later prefer, and one for X25519, which all others take:
+// a server that finds none it wants asks again, at the cost of a round trip
+// on every new connection.
+#[tokio::test]
+async fn e3_no_common_server_asks_for_another_key_share() {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    let dir = tempfile::tempdir().unwrap();
+    for (name, groups) in [
+        ("hybrid", vec![kx_group::X25519MLKEM768]),
+        ("x25519", vec![kx_group::X25519]),
+    ] {
+        let mut provider = default_provider();
+        provider.kx_groups = groups;
+        let config = server_config_from(provider, common::CERT, &[]);
+        let (server, seen) = serve_tls(config).await;
+        let c = connector(&trusting(&dir));
+        let to = format!("https://127.0.0.1:{}/", server.port());
+        read_x(&c, &to, false).await.expect(name);
+        let kinds: Vec<_> = seen.lock().iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(kinds, [HandshakeKind::Full], "{name}");
     }
 }
 

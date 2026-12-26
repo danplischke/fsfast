@@ -37,6 +37,14 @@
 
 ### Changed
 
+- **HTTP: a new filesystem sends up to 64 requests at once** (before: 16,
+  growing from there), as the S3, GCS and Azure backends do.
+  `limit_per_host` still caps it. A new TLS connection to a server that
+  prefers the X25519MLKEM768 key share needs one round trip less.
+
+- **GCS: `put_file` of a file that fills whole upload chunks** sends one
+  request less.
+
 - **HTTP: fsfast follows redirects itself** instead of leaving them to the
   HTTP library. Fields that belong to one origin (credentials, cookies, a
   `Host` set by the caller) are not sent to another one, nor on any later

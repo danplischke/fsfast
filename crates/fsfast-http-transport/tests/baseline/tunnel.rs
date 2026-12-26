@@ -298,12 +298,18 @@ async fn alpn_offers_h2_first_and_the_servers_choice_is_spoken() {
     assert_eq!(negotiate(http1(), &[]).await, (h1, ok1));
 }
 
-/// An HTTPS origin that selects h2 (see [`h2::serve_batches`]).
-async fn h2_origin(batch: usize) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+/// An HTTPS origin that selects h2 (see [`h2::serve_batches`]). It answers no
+/// handshake before `burst` connections have arrived.
+async fn h2_origin(
+    burst: usize,
+    batch: usize,
+) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
     let hellos = Hellos::default();
+    let burst = Arc::new(tokio::sync::Barrier::new(burst));
     serve(move |_, sock| {
-        let hellos = hellos.clone();
+        let (hellos, burst) = (hellos.clone(), burst.clone());
         async move {
+            burst.wait().await;
             if let Some(tls) = accept_tls(sock, tls_config(&[b"h2"]), &hellos).await
                 && let Some(c) = h2::Conn::accept(tls, &[]).await
             {
@@ -321,7 +327,7 @@ async fn h2_origin(batch: usize) -> (SocketAddr, Arc<std::sync::atomic::AtomicUs
 // plan: A10
 #[tokio::test]
 async fn concurrent_requests_share_one_http2_connection_in_one_tunnel() {
-    let (origin, accepted) = h2_origin(100).await;
+    let (origin, accepted) = h2_origin(1, 100).await;
     let proxy = tunnel_proxy(origin).await;
     let c = client(HttpConfig {
         initial_connections_per_host: 100,
@@ -344,11 +350,13 @@ async fn concurrent_requests_share_one_http2_connection_in_one_tunnel() {
 // expected one tunnel here as well. Before the first handshake the client
 // does not know that the origin speaks HTTP/2, so every request of the first
 // burst opens a tunnel of its own: 16, the default start of the limiter.
-// Which of them is used is a race; that all are opened is not.
+// Which of them is used is a race; that all are opened is not, since none is
+// answered before all have arrived (our own client gives up attempts that are
+// still connecting once there is a connection to share).
 // plan: A10
 #[tokio::test]
 async fn a_cold_burst_opens_one_tunnel_per_request_of_the_first_window() {
-    let (origin, accepted) = h2_origin(1).await;
+    let (origin, accepted) = h2_origin(16, 1).await;
     let proxy = tunnel_proxy(origin).await;
     let c = client(proxied(trusting(), format!("http://{}", proxy.addr), None));
     let url = format!("https://localhost:{}/x", origin.port());

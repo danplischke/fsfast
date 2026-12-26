@@ -25,8 +25,8 @@ use super::connect::{Dial, Stream};
 use super::h2::Options;
 use super::pool::Pool;
 use super::tests::{server_config, trusting};
-use super::tests_h1::{build, config, request, since};
-use super::tests_sim::{Shape, World, dropped_everywhere, over, world};
+use super::tests_h1::{build, config, ok, request, since};
+use super::tests_sim::{Shape, World, dropped_everywhere, over, poll_times, world};
 use crate::wire::{Dialer, Environment};
 use crate::{HttpClient, HttpConfig, ProxyConfig, Request, RequestBody, Response, Version};
 
@@ -416,15 +416,23 @@ async fn a_hundred_concurrent_requests_on_a_cold_pool_open_one_connection() {
         w.dialed.load(Ordering::SeqCst) as u64,
     );
 
-    let handshakes = Arc::new(AtomicUsize::new(0));
-    let h = handshakes.clone();
-    let w = world(1 << 16, move |_, _, s| {
-        let handshakes = h.clone();
+    // Over TLS the protocol is not known before the first handshake: the
+    // cold burst may connect for each, and all but one are given up or closed
+    // before a request goes out on them (decision O3 (b)).
+    let serving = Arc::new(Mutex::new(Vec::new()));
+    let log = serving.clone();
+    let w = world(1 << 16, move |n, _, s| {
+        let log = log.clone();
         async move {
             let acceptor = tokio_rustls::TlsAcceptor::from(server_config(&[b"h2", b"http/1.1"]));
-            let tls = acceptor.accept(s).await.unwrap();
-            handshakes.fetch_add(1, Ordering::SeqCst);
-            echoing(tls, Vec::new()).await;
+            let Ok(tls) = acceptor.accept(s).await else {
+                return;
+            };
+            let mut peer = Peer::accept(tls, &[]).await;
+            while let Some(r) = peer.request().await {
+                log.lock().push(n);
+                peer.ok(r.stream, r.path.as_bytes()).await;
+            }
         }
     });
     let dir = tempfile::tempdir().unwrap();
@@ -438,8 +446,18 @@ async fn a_hundred_concurrent_requests_on_a_cold_pool_open_one_connection() {
         &w,
     );
     hundred(&c, "https://localhost:1").await;
-    assert_eq!(handshakes.load(Ordering::SeqCst), 1);
-    assert_eq!(w.dialed.load(Ordering::SeqCst), 1);
+    settle().await;
+    let first = serving.lock()[0];
+    assert_eq!(
+        serving.lock()[..],
+        [first; 100],
+        "one connection serves all"
+    );
+    assert_eq!(w.live.load(Ordering::SeqCst), 1, "the others are closed");
+    assert_eq!(w.dialed.load(Ordering::SeqCst), 100);
+    // Known to be h2 and connected: not one connection more.
+    hundred(&c, "https://localhost:1").await;
+    assert_eq!(w.dialed.load(Ordering::SeqCst), 100);
 }
 
 // plan: J2
@@ -512,33 +530,44 @@ async fn a_hundred_streams_are_opened_before_any_settings() {
     assert_eq!(w.dialed.load(Ordering::SeqCst), 1);
 }
 
+/// What a proxy saw: what each `CONNECT` asked for, and the connection of
+/// every request that went through a tunnel.
+#[derive(Default)]
+struct Tunnels {
+    asked: Vec<String>,
+    served: Vec<usize>,
+}
+
 /// Forward proxy on port 3128 that opens tunnels to TLS origins that speak
-/// HTTP/2 and answer with authority and path. What each CONNECT asked for.
-fn tunnelling() -> (Arc<World>, Arc<Mutex<Vec<String>>>) {
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let a = asked.clone();
-    let w = world(1 << 16, move |_, addr: SocketAddr, mut s| {
-        let asked = a.clone();
+/// HTTP/2 and answer with authority and path.
+fn tunnelling() -> (Arc<World>, Arc<Mutex<Tunnels>>) {
+    let seen = Arc::new(Mutex::new(Tunnels::default()));
+    let a = seen.clone();
+    let w = world(1 << 16, move |n, addr: SocketAddr, mut s| {
+        let seen = a.clone();
         async move {
             assert_eq!(addr.port(), 3128, "everything goes to the proxy");
             let Some(connect) = request(&mut s).await else {
                 return;
             };
-            asked
-                .lock()
-                .push(connect.lines().next().unwrap().to_owned());
+            let line = connect.lines().next().unwrap().to_owned();
+            seen.lock().asked.push(line);
             let established = b"HTTP/1.1 200 Connection established\r\n\r\n";
             s.write_all(established).await.unwrap();
             let acceptor = tokio_rustls::TlsAcceptor::from(server_config(&[b"h2"]));
-            let tls = acceptor.accept(s).await.unwrap();
+            // A tunnel that is given up ends before or in the handshake.
+            let Ok(tls) = acceptor.accept(s).await else {
+                return;
+            };
             let mut peer = Peer::accept(tls, &[]).await;
             while let Some(r) = peer.request().await {
+                seen.lock().served.push(n);
                 let body = format!("{}{}", r.authority, r.path);
                 peer.ok(r.stream, body.as_bytes()).await;
             }
         }
     });
-    (w, asked)
+    (w, seen)
 }
 
 // plan: J13
@@ -546,10 +575,11 @@ fn tunnelling() -> (Arc<World>, Arc<Mutex<Vec<String>>>) {
 // spec: RFC9113:9.1:5
 // HTTP/2 to the origin inside one CONNECT tunnel: a hundred requests share
 // one tunnel and one connection, and another origin gets a tunnel of its own
-// (the pool key is the origin with its proxy route).
+// (the pool key is the origin with its proxy route). The cold burst may ask
+// for a tunnel each, of which one is kept and used (decision O3 (b)).
 #[tokio::test(start_paused = true)]
 async fn requests_share_one_tunnel_and_another_origin_has_its_own() {
-    let (w, asked) = tunnelling();
+    let (w, seen) = tunnelling();
     let dir = tempfile::tempdir().unwrap();
     let c = over(
         HttpConfig {
@@ -569,7 +599,19 @@ async fn requests_share_one_tunnel_and_another_origin_has_its_own() {
     for (i, one) in all.into_iter().enumerate() {
         assert_eq!(one.await.unwrap().unwrap(), format!("localhost/{i}"));
     }
-    assert_eq!(asked.lock()[..], ["CONNECT localhost:443 HTTP/1.1"]);
+    settle().await;
+    let tunnels = seen.lock().asked.len();
+    assert_eq!(tunnels, 100);
+    let first = seen.lock().served[0];
+    assert_eq!(
+        seen.lock().served[..],
+        [first; 100],
+        "one tunnel serves all"
+    );
+    assert_eq!(w.live.load(Ordering::SeqCst), 1, "the others are closed");
+    for line in &seen.lock().asked {
+        assert_eq!(line, "CONNECT localhost:443 HTTP/1.1");
+    }
     // Another port is another origin, with its own tunnel and connection.
     assert_eq!(
         get(&c, "https://localhost:444/y").await.unwrap(),
@@ -577,11 +619,8 @@ async fn requests_share_one_tunnel_and_another_origin_has_its_own() {
     );
     assert_eq!(get(&c, "https://localhost/z").await.unwrap(), "localhost/z");
     assert_eq!(
-        asked.lock()[..],
-        [
-            "CONNECT localhost:443 HTTP/1.1",
-            "CONNECT localhost:444 HTTP/1.1"
-        ]
+        seen.lock().asked[tunnels..],
+        ["CONNECT localhost:444 HTTP/1.1"]
     );
 }
 
@@ -2464,6 +2503,369 @@ async fn a_connection_more_that_cannot_be_opened_fails_no_request() {
         (2..=4).contains(&tried),
         "not one attempt a request: {tried}"
     );
+}
+
+// --- O3 (b): the cold burst over TLS -----------------------------------------
+
+/// How long a distant server takes over a handshake and over an answer.
+const RTT: Duration = Duration::from_millis(100);
+const BURST: usize = 64;
+
+#[derive(Debug, Default)]
+struct Burst {
+    /// Connections whose handshake was completed.
+    shaken: Vec<usize>,
+    /// Every request: its connection and its path.
+    got: Vec<(usize, String)>,
+    /// The `GOAWAY` codes the client sent, by connection.
+    goaways: Vec<(usize, u32)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Distant {
+    alpn: &'static [&'static [u8]],
+    /// How long the server takes over a handshake and over an answer.
+    rtt: Duration,
+    /// The first connection's handshake is never answered.
+    stall_first: bool,
+    /// Each connection's handshake is this much slower than the one before.
+    stagger: Duration,
+}
+
+const H2_ONLY: Distant = Distant {
+    alpn: &[b"h2"],
+    rtt: RTT,
+    stall_first: false,
+    stagger: Duration::ZERO,
+};
+const HTTP1_ONLY: Distant = Distant {
+    alpn: &[b"http/1.1"],
+    ..H2_ONLY
+};
+
+/// A TLS server `how.rtt` away.
+fn distant(how: Distant) -> (Arc<World>, Arc<Mutex<Burst>>) {
+    let seen = Arc::new(Mutex::new(Burst::default()));
+    let log = seen.clone();
+    let config = server_config(how.alpn);
+    let w = world(1 << 16, move |n, _, mut s| {
+        let (log, config) = (log.clone(), config.clone());
+        async move {
+            if how.stall_first && n == 0 {
+                let _ = s.read_to_end(&mut Vec::new()).await;
+                return;
+            }
+            tokio::time::sleep(how.rtt + how.stagger * u32::try_from(n).unwrap()).await;
+            let acceptor = tokio_rustls::TlsAcceptor::from(config);
+            let Ok(mut tls) = acceptor.accept(s).await else {
+                return;
+            };
+            log.lock().shaken.push(n);
+            if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
+                while let Some(head) = request(&mut tls).await {
+                    let path = head.split(' ').nth(1).unwrap().to_owned();
+                    log.lock().got.push((n, path.clone()));
+                    tokio::time::sleep(how.rtt).await;
+                    if tls.write_all(ok(&path).as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+                return;
+            }
+            let mut peer = Peer::accept(tls, &[]).await;
+            let mut open: Vec<Got> = Vec::new();
+            loop {
+                let next = tokio::time::timeout(Duration::from_millis(1), peer.event()).await;
+                match next {
+                    Ok(Some(f)) if f.kind == HEADERS => {
+                        let r = peer.decode(&f);
+                        log.lock().got.push((n, r.path.clone()));
+                        open.push(r);
+                    }
+                    Ok(Some(f)) if f.kind == GOAWAY => log.lock().goaways.push((n, f.code())),
+                    Ok(Some(_)) => {}
+                    Ok(None) => return,
+                    Err(_) if open.is_empty() => {}
+                    Err(_) => {
+                        tokio::time::sleep(how.rtt).await;
+                        for r in open.drain(..) {
+                            peer.ok(r.stream, r.path.as_bytes()).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    (w, seen)
+}
+
+fn bursting(dir: &tempfile::TempDir, connections: usize) -> HttpConfig {
+    HttpConfig {
+        initial_connections_per_host: BURST,
+        max_connections_per_host: BURST,
+        connect_timeout: Some(Duration::from_secs(10)),
+        http2_connections: connections,
+        ..trusted(dir)
+    }
+}
+
+/// GET `/i` for `i` below `n` at once. For each: how long it took and whether
+/// its own path came back.
+async fn burst(c: &HttpClient, n: usize) -> Vec<(Duration, Result<(), Error>)> {
+    let start = Instant::now();
+    let all: Vec<_> = (0..n)
+        .map(|i| {
+            let c = c.clone();
+            tokio::spawn(async move {
+                let url = format!("https://localhost/{i}");
+                let out = async {
+                    let body = c.send(Request::get(&url)?).await?.bytes().await?;
+                    assert_eq!(body, format!("/{i}"));
+                    Ok(())
+                }
+                .await;
+                (since(start), out)
+            })
+        })
+        .collect();
+    let mut out = Vec::new();
+    for one in all {
+        out.push(one.await.unwrap());
+    }
+    out
+}
+
+fn slowest(all: Vec<(Duration, Result<(), Error>)>) -> Duration {
+    all.into_iter()
+        .map(|(took, out)| {
+            out.unwrap();
+            took
+        })
+        .max()
+        .unwrap()
+}
+
+/// How long one request alone takes on a cold pool.
+async fn one_alone(how: Distant) -> Duration {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, _) = distant(how);
+    slowest(burst(&over(bursting(&dir, 1), &w), 1).await)
+}
+
+/// Every path `/0..n` was asked for exactly once.
+fn each_once(got: &[(usize, String)], n: usize) {
+    let mut paths: Vec<usize> = got.iter().map(|(_, p)| p[1..].parse().unwrap()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, (0..n).collect::<Vec<_>>());
+}
+
+// plan: O3
+// spec: none
+// Decision O3 (b): 64 requests on a cold pool to an HTTPS server that speaks
+// HTTP/1.1 alone take as many round trips as one request: none waits for
+// another's handshake to learn the protocol.
+#[tokio::test(start_paused = true)]
+async fn a_cold_burst_over_http1_takes_the_round_trips_of_one_request() {
+    let alone = one_alone(HTTP1_ONLY).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (w, seen) = distant(HTTP1_ONLY);
+    let c = over(bursting(&dir, 1), &w);
+    assert_eq!(slowest(burst(&c, BURST).await), alone);
+    assert_eq!(w.dialed.load(Ordering::SeqCst), BURST);
+    each_once(&seen.lock().got, BURST);
+    // The next burst finds them kept.
+    slowest(burst(&c, BURST).await);
+    assert_eq!(w.dialed.load(Ordering::SeqCst), BURST);
+}
+
+// plan: O3
+// plan: J1
+// spec: RFC9113:9.1:5
+// Decision O3 (b) on a server that selects h2: the burst ends up on at most
+// `http2_connections` connections; a connection more is closed with GOAWAY,
+// before a request went out on it; every request is sent exactly once. With
+// handshakes that finish together and one after the other.
+#[tokio::test(start_paused = true)]
+async fn a_cold_burst_over_http2_ends_on_no_more_connections_than_allowed() {
+    let alone = one_alone(H2_ONLY).await;
+    for cap in [1, 4] {
+        for stagger in [Duration::ZERO, Duration::from_millis(1)] {
+            let what = format!("cap {cap}, stagger {stagger:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let (w, seen) = distant(Distant { stagger, ..H2_ONLY });
+            let c = over(bursting(&dir, cap), &w);
+            assert_eq!(slowest(burst(&c, BURST).await), alone, "{what}");
+            settle().await;
+            let seen = seen.lock();
+            each_once(&seen.got, BURST);
+            assert_eq!(c.stats().snapshot().retries, 0, "{what}");
+            let used: std::collections::BTreeSet<usize> =
+                seen.got.iter().map(|(n, _)| *n).collect();
+            assert!(used.len() <= cap, "{what}: {used:?}");
+            let kept = w.live.load(Ordering::SeqCst);
+            assert!((used.len()..=cap).contains(&kept), "{what}: {kept} kept");
+            // Every connection that was shaken and not kept was told.
+            assert_eq!(seen.goaways.len(), seen.shaken.len() - kept, "{what}");
+            for (n, code) in &seen.goaways {
+                assert!(!used.contains(n), "{what}");
+                assert_eq!(*code, NO_ERROR, "{what}");
+            }
+            // Together they all finish, and there is a surplus to close;
+            // apart, the slower ones are given up in their handshakes.
+            let shaken = if stagger.is_zero() { BURST } else { 1 };
+            assert_eq!(seen.shaken.len(), shaken, "{what}");
+            assert_eq!(w.dialed.load(Ordering::SeqCst), BURST, "{what}");
+            if cap == 1 && stagger.is_zero() {
+                gate(
+                    "http2.tls.cold_burst_64.connects",
+                    w.dialed.load(Ordering::SeqCst) as u64,
+                );
+            }
+        }
+    }
+}
+
+// plan: O3
+// spec: none
+// A handshake that stalls holds up its own request only; where another one
+// selects h2, not even that.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_first_handshake_holds_up_no_other_request() {
+    for (how, stuck) in [(HTTP1_ONLY, 1), (H2_ONLY, 0)] {
+        let alone = one_alone(how).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (w, _) = distant(Distant {
+            stall_first: true,
+            ..how
+        });
+        let c = over(bursting(&dir, 1), &w);
+        let out = burst(&c, BURST).await;
+        let (done, failed): (Vec<_>, Vec<_>) = out.into_iter().partition(|(_, r)| r.is_ok());
+        assert_eq!(failed.len(), stuck, "{:?}", how.alpn);
+        for (took, e) in failed {
+            let e = e.unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Timeout, "{e}");
+            assert!(took >= Duration::from_secs(10), "{took:?}");
+        }
+        assert_eq!(slowest(done), alone, "{:?}", how.alpn);
+    }
+}
+
+// plan: O3
+// plan: F6
+// spec: none
+// Any one request of a cold burst dropped at any await point: the others are
+// answered, the permits come back and no stream is left.
+#[tokio::test(start_paused = true)]
+async fn a_cold_burst_with_a_request_dropped_anywhere_serves_the_others() {
+    const N: usize = 3;
+    let dir = tempfile::tempdir().unwrap();
+    let get = |c: HttpClient, i: usize| async move {
+        let url = format!("https://localhost/{i}");
+        let body = c.send(Request::get(&url)?).await?.bytes().await?;
+        assert_eq!(body, format!("/{i}"));
+        Ok::<_, Error>(())
+    };
+    for how in [HTTP1_ONLY, H2_ONLY] {
+        for stagger in [Duration::ZERO, Duration::from_millis(3)] {
+            for victim in 0..N {
+                let mut points = 0;
+                loop {
+                    let what = format!("{:?} {stagger:?} {victim} {points}", how.alpn);
+                    let rtt = Duration::from_millis(5);
+                    let (w, _) = distant(Distant {
+                        rtt,
+                        stagger,
+                        ..how
+                    });
+                    let c = over(
+                        HttpConfig {
+                            initial_connections_per_host: N,
+                            max_connections_per_host: N,
+                            read_timeout: Some(Duration::from_secs(5)),
+                            ..bursting(&dir, 1)
+                        },
+                        &w,
+                    );
+                    let mut others = Vec::new();
+                    for i in 0..victim {
+                        others.push(tokio::spawn(get(c.clone(), i)));
+                    }
+                    tokio::task::yield_now().await;
+                    let dropped = {
+                        let c = c.clone();
+                        tokio::spawn(async move {
+                            poll_times(get(c, victim), points).await.map(Result::unwrap)
+                        })
+                    };
+                    tokio::task::yield_now().await;
+                    for i in victim + 1..N {
+                        others.push(tokio::spawn(get(c.clone(), i)));
+                    }
+                    let done = dropped.await.unwrap().is_some();
+                    for other in others {
+                        other
+                            .await
+                            .unwrap()
+                            .unwrap_or_else(|e| panic!("{what}: {e}"));
+                    }
+                    // All permits are free again.
+                    let next: Vec<_> = (0..N).map(|i| tokio::spawn(get(c.clone(), i))).collect();
+                    for one in next {
+                        one.await.unwrap().unwrap_or_else(|e| panic!("{what}: {e}"));
+                    }
+                    drop(c);
+                    settle().await;
+                    assert_eq!(w.live.load(Ordering::SeqCst), 0, "{what}");
+                    if done {
+                        break;
+                    }
+                    points += 1;
+                    assert!(points < 1000, "{what}");
+                }
+                assert!(points > 10, "{points}");
+            }
+        }
+    }
+}
+
+// plan: O3
+// spec: RFC9113:3.3:4
+// The origin is remembered to have spoken h2, as a hint for how many
+// connections to open: after the connection was closed, idle or by GOAWAY, a
+// burst opens one.
+#[tokio::test(start_paused = true)]
+async fn a_burst_after_a_known_http2_connection_closed_opens_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, seen) = distant(H2_ONLY);
+    let c = over(
+        HttpConfig {
+            pool_idle_timeout: Some(Duration::from_secs(20)),
+            ..bursting(&dir, 1)
+        },
+        &w,
+    );
+    slowest(burst(&c, 1).await);
+    for dialed in [2, 3] {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(w.live.load(Ordering::SeqCst), 0, "closed when idle");
+        slowest(burst(&c, BURST).await);
+        assert_eq!(w.dialed.load(Ordering::SeqCst), dialed);
+    }
+    drop(seen);
+
+    // By GOAWAY: the server says it after the first answer.
+    let (w, _) = negotiating(&[&[b"h2"], &[b"h2"]]);
+    let c = over(bursting(&dir, 1), &w);
+    send(&c, "https://localhost/1").await;
+    settle().await;
+    let all: Vec<_> = (0..BURST)
+        .map(|_| spawn_get(&c, "https://localhost/2"))
+        .collect();
+    for one in all {
+        one.await.unwrap().unwrap();
+    }
+    assert_eq!(w.dialed.load(Ordering::SeqCst), 2);
 }
 
 // --- J5, E13: HTTP_1_1_REQUIRED ----------------------------------------------
