@@ -74,12 +74,15 @@ jobs:
           - { name: sftp, targets: sftp }
           - { name: http, targets: http }
           # docs/phases/ftp-plan.md, exit criterion 7: the MLSD server and the
-          # LIST-only one, each without and with TLS.
-          - { name: ftp, targets: ftp ftp-list ftp-tls ftp-list-tls }
-          # At the delay, 10 runs after 2 warm-up runs, and smaller sizes so
-          # that they fit the time limit.
-          - { name: ftp-rtt20, targets: ftp ftp-tls, net: rtt20-1g, set: --rounds 1 --set repeat=10 --set warmup=2 --set size=64M --set small_count=200 --set info_count=200 --set ls_entries=1000 --set ranges=100 --set copy_count=8 --set delete_count=200 }
-          - { name: ftp-list-rtt20, targets: ftp-list ftp-list-tls, net: rtt20-1g, set: --rounds 1 --set repeat=10 --set warmup=2 --set size=64M --set small_count=200 --set info_count=200 --set ls_entries=1000 --set ranges=100 --set copy_count=8 --set delete_count=200 }
+          # LIST-only one, each without and with TLS. Up to nine clients, some
+          # with one connection: at the full sizes these ran into the limit.
+          - { name: ftp, targets: ftp ftp-list, set: --set size=64M --set small_count=200 --set info_count=200 --set ls_entries=1000 --set copy_count=8 --set delete_count=200 }
+          - { name: ftp-tls, targets: ftp-tls ftp-list-tls, set: --set size=64M --set small_count=200 --set info_count=200 --set ls_entries=1000 --set copy_count=8 --set delete_count=200 }
+          # At the delay, 10 runs after a warm-up run.
+          - { name: ftp-rtt20, targets: ftp, net: rtt20-1g, set: --rounds 1 --set repeat=10 --set warmup=1 --set size=64M --set small_count=100 --set info_count=100 --set ls_entries=1000 --set ranges=50 --set copy_count=8 --set delete_count=100 }
+          - { name: ftp-list-rtt20, targets: ftp-list, net: rtt20-1g, set: --rounds 1 --set repeat=10 --set warmup=1 --set size=64M --set small_count=100 --set info_count=100 --set ls_entries=1000 --set ranges=50 --set copy_count=8 --set delete_count=100 }
+          - { name: ftp-tls-rtt20, targets: ftp-tls, net: rtt20-1g, set: --rounds 1 --set repeat=10 --set warmup=1 --set size=64M --set small_count=100 --set info_count=100 --set ls_entries=1000 --set ranges=50 --set copy_count=8 --set delete_count=100 }
+          - { name: ftp-list-tls-rtt20, targets: ftp-list-tls, net: rtt20-1g, set: --rounds 1 --set repeat=10 --set warmup=1 --set size=64M --set small_count=100 --set info_count=100 --set ls_entries=1000 --set ranges=50 --set copy_count=8 --set delete_count=100 }
           # Other people's data: smaller, and not more often than needed.
           - { name: public, targets: s3-public gcs-public, set: --set size=128M --set small_count=200 }
           - { name: s3-rtt20, targets: s3, net: rtt20-1g }
