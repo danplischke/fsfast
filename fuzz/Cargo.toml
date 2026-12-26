@@ -362,3 +362,31 @@ path = "fuzz_targets/json.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ftp_reply"
+path = "fuzz_targets/ftp_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ftp_mlsx"
+path = "fuzz_targets/ftp_mlsx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ftp_list"
+path = "fuzz_targets/ftp_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ftp_passive"
+path = "fuzz_targets/ftp_passive.rs"
+test = false
+doc = false
+bench = false

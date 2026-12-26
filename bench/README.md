@@ -45,6 +45,12 @@ others per workload and marks the cells where it is slower.
 | `mount` | the Linux kernel's CIFS client for smb, through a thread pool. `FSFAST_BENCH_SMB_MOUNT` and `FSFAST_BENCH_SMB_ENC_MOUNT` name the mount points of the two shares; the page cache is dropped before every iteration (`FSFAST_BENCH_DROP_CACHES`, default: `sudo -n` with `drop_caches`) |
 | `s5cmd` | s5cmd, for s3 |
 | `awscrt` | the AWS CLI with Amazon's CRT client, for s3 (W1 and W2 only) |
+| `ftplib`, `pycurl`, `aioftp` | Python FTP clients, each with four connections (`ftp_competitors.py`); `aioftp` not over TLS, where it cannot resume the session |
+| `curl`, `lftp`, `aria2c` | command-line FTP clients; times include process start and login |
+
+The FTP targets are `ftp ftp-list ftp-tls ftp-list-tls` (the servers of
+`scripts/ftp-services/run.sh`; `eval "$(scripts/ftp-services/run.sh env)"`).
+`opendal` runs for them too.
 
 `competitors.py` holds `obstore`, `opendal` and `mount`. An implementation that is not
 installed is skipped with a message. `--rounds N` lets the implementations

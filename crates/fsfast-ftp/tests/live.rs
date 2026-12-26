@@ -1,6 +1,7 @@
 //! Real servers. Each is used when its variables are set:
 //!
-//! - `eval "$(scripts/ftp-services/run.sh env)"`: vsftpd and ProFTPD;
+//! - `eval "$(scripts/ftp-services/run.sh env)"`: vsftpd and ProFTPD, each
+//!   in the clear and over TLS with required session reuse;
 //! - `FSFAST_TEST_FTP_REAL_{HOST,PORT,USER,PASSWORD,DIR}`: any other server,
 //!   with a writable directory. A file is created there and deleted.
 
@@ -10,28 +11,54 @@
 mod common;
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use common::{PATIENT, pattern};
-use fsfast_core::{ByteRange, ErrorKind, FileSystem, ReadOptions};
+use fsfast_core::{ByteRange, ErrorKind, FileSystem, ReadOptions, WriteOptions};
 use fsfast_engine::reader::{FileReader, ReaderConfig};
-use fsfast_ftp::control::{Control, Login, Server};
+use fsfast_ftp::control::{Control, Data, Login, Server};
 use fsfast_ftp::proto::Encoding;
-use fsfast_ftp::{FtpConfig, FtpFileSystem};
+use fsfast_ftp::{FtpConfig, FtpFileSystem, Tls};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Target {
+    host: String,
     address: SocketAddr,
     login: Login,
     directory: String,
+    /// `tls=True`, and how.
+    tls: Option<Tls>,
+    /// ProFTPD over TLS: its mod_tls now and then ends the session
+    /// ("unexpected OpenSSL error, disconnecting" in its log) when the client
+    /// ends a download early. The filesystem then logs in again.
+    drops_on_abort: bool,
 }
 
+impl Target {
+    async fn connect(&self) -> fsfast_core::Result<Control> {
+        match &self.tls {
+            None => Control::connect(self.address, &self.login, PATIENT).await,
+            Some(tls) => {
+                let server = Server::default();
+                Control::connect_tls(self.address, &self.login, PATIENT, tls, &server).await
+            }
+        }
+    }
+}
+
+/// Each server in the clear, and again over TLS where its CA is named.
 async fn targets() -> Vec<Target> {
     let var = |name: &str| std::env::var(format!("FSFAST_TEST_FTP_{name}")).ok();
     let mut found = Vec::new();
-    for (prefix, port, directory) in [
-        ("", "PORT", Some("/home/fsfast".to_owned())),
-        ("", "MLSD_PORT", Some("/home/fsfast".to_owned())),
-        ("REAL_", "REAL_PORT", var("REAL_DIR")),
+    for (prefix, port, directory, ca) in [
+        ("", "PORT", Some("/home/fsfast".to_owned()), "TLS_CA"),
+        (
+            "",
+            "MLSD_PORT",
+            Some("/home/fsfast".to_owned()),
+            "MLSD_TLS_CA",
+        ),
+        ("REAL_", "REAL_PORT", var("REAL_DIR"), "REAL_TLS_CA"),
     ] {
         let get = |name: &str| var(&format!("{prefix}{name}"));
         let (Some(host), Some(port), Some(user), Some(password), Some(directory)) = (
@@ -46,16 +73,49 @@ async fn targets() -> Vec<Target> {
         let mut addresses = tokio::net::lookup_host(format!("{host}:{port}"))
             .await
             .unwrap();
-        found.push(Target {
-            address: addresses.next().unwrap(),
-            login: Login::new(user.as_bytes(), password.as_bytes(), b""),
-            directory,
-        });
+        let address = addresses.next().unwrap();
+        let login = Login::new(user.as_bytes(), password.as_bytes(), b"");
+        let tls = var(ca).map(|ca| Tls::new(&host, true, Some(ca.as_ref()), false).unwrap());
+        for tls in [None].into_iter().chain(tls.map(Some)) {
+            found.push(Target {
+                host: host.clone(),
+                address,
+                login: login.clone(),
+                directory: directory.clone(),
+                drops_on_abort: ca == "MLSD_TLS_CA" && tls.is_some(),
+                tls,
+            });
+        }
     }
     if found.is_empty() {
         eprintln!("skipped: no FSFAST_TEST_FTP_* server is configured");
     }
     found
+}
+
+/// [`Control::transfer`], but a server without a free port for the data
+/// connection is asked again, for up to 70 s: the test servers have 20 ports
+/// each, and one stays taken for a minute after the server closed first. The
+/// filesystem's operations are repeated by its own retries.
+async fn transfer(
+    control: &mut Control,
+    server: &Server,
+    verb: &str,
+    name: Option<&[u8]>,
+    offset: u64,
+) -> fsfast_core::Result<Data> {
+    let start = std::time::Instant::now();
+    loop {
+        match control.transfer(server, verb, name, offset).await {
+            Err(e)
+                if e.message().starts_with("EPSV was answered 425")
+                    && start.elapsed() < Duration::from_secs(70) =>
+            {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 fn unique() -> u128 {
@@ -70,24 +130,22 @@ fn unique() -> u128 {
 #[tokio::test]
 async fn transfers_and_early_ends() {
     for target in targets().await {
-        let mut control = Control::connect(target.address, &target.login, PATIENT)
-            .await
-            .unwrap();
+        let mut control = target.connect().await.unwrap();
         let server = Server::default();
         let name = format!("{}/fsfast-live-{}", target.directory, unique());
         let name = Some(name.as_bytes());
         let content = pattern(1, 4 << 20);
 
-        let mut data = control.transfer(&server, "STOR", name, 0).await.unwrap();
+        let mut data = transfer(&mut control, &server, "STOR", name, 0)
+            .await
+            .unwrap();
         data.write_all(&content).await.unwrap();
         data.shutdown().await.unwrap();
         control.finish("STOR", data).await.unwrap();
 
         // Collect first, so that the file is deleted whatever happens.
-        let result = read_back(&mut control, &server, name, &content).await;
-        let mut cleaner = Control::connect(target.address, &target.login, PATIENT)
-            .await
-            .unwrap();
+        let result = read_back(&target, &mut control, &server, name, &content).await;
+        let mut cleaner = target.connect().await.unwrap();
         let deleted = cleaner.command("DELE", name).await.unwrap();
         assert_eq!(deleted.class(), 2, "{deleted}");
         result.unwrap_or_else(|e| panic!("{}: {e}", target.address));
@@ -96,13 +154,14 @@ async fn transfers_and_early_ends() {
 }
 
 async fn read_back(
+    target: &Target,
     control: &mut Control,
     server: &Server,
     name: Option<&[u8]>,
     content: &[u8],
 ) -> fsfast_core::Result<()> {
     for offset in [0, content.len() - 1000] {
-        let transfer = control.transfer(server, "RETR", name, offset as u64);
+        let transfer = transfer(control, server, "RETR", name, offset as u64);
         let (mut data, mut got) = (transfer.await?, Vec::new());
         data.read_to_end(&mut got).await.unwrap();
         control.finish("RETR", data).await?;
@@ -110,11 +169,16 @@ async fn read_back(
     }
     for round in 0..5 {
         let offset = round * 100_000;
-        let transfer = control.transfer(server, "RETR", name, offset as u64);
+        let transfer = transfer(control, server, "RETR", name, offset as u64);
         let (mut data, mut head) = (transfer.await?, [0; 4096]);
         data.read_exact(&mut head).await.unwrap();
         assert!(head == content[offset..offset + 4096], "round {round}");
-        control.abort(data).await?;
+        match control.abort(data).await {
+            Err(e) if target.drops_on_abort && e.kind() == ErrorKind::ConnectionFailed => {
+                *control = target.connect().await?;
+            }
+            ended => ended?,
+        }
         assert!(control.is_reusable());
         let size = control.command("SIZE", name).await?;
         assert_eq!(size.to_string(), format!("213 {}", content.len()));
@@ -129,13 +193,13 @@ async fn read_back(
 #[tokio::test]
 async fn reading_files() {
     for target in targets().await {
-        let mut control = Control::connect(target.address, &target.login, PATIENT)
-            .await
-            .unwrap();
+        let mut control = target.connect().await.unwrap();
         let path = format!("{}/fsfast-live-{}", target.directory, unique());
         let (server, name) = (Server::default(), Some(path.as_bytes()));
         let content = pattern(3, 6 << 20);
-        let mut data = control.transfer(&server, "STOR", name, 0).await.unwrap();
+        let mut data = transfer(&mut control, &server, "STOR", name, 0)
+            .await
+            .unwrap();
         data.write_all(&content).await.unwrap();
         data.shutdown().await.unwrap();
         control.finish("STOR", data).await.unwrap();
@@ -147,9 +211,7 @@ async fn reading_files() {
             let (path, content) = (path.clone(), content.clone());
             results.push(tokio::spawn(read_all_ways(fs, path, content)).await);
         }
-        let mut cleaner = Control::connect(target.address, &target.login, PATIENT)
-            .await
-            .unwrap();
+        let mut cleaner = target.connect().await.unwrap();
         let deleted = cleaner.command("DELE", name).await.unwrap();
         assert_eq!(deleted.class(), 2, "{deleted}");
         for result in results {
@@ -201,13 +263,138 @@ async fn read_all_ways(fs: FtpFileSystem, path: String, content: Vec<u8>) {
 
 fn filesystem(target: &Target, connections: usize) -> FtpFileSystem {
     FtpFileSystem::new(FtpConfig {
-        host: target.address.ip().to_string(),
+        host: target.host.clone(),
         port: target.address.port(),
         login: target.login.clone(),
         timeout: PATIENT,
         encoding: Encoding::Utf8,
         connections,
+        tls: target.tls.clone(),
+        atomic_writes: false,
+        keepalive_interval: Duration::from_secs(30),
+        info_expiry_time: Duration::from_secs(1),
+        backoff: Duration::from_secs(60),
     })
+}
+
+// spec: none
+// The runs of the spike of step 1 (plan 6.9), with the client as it is: 20
+// uploads and then 20 downloads of 200 kB on one control connection, and then
+// four control connections at once, each resuming its own session. Both
+// servers refuse a data connection that does not. vsftpd under TLS 1.2 and
+// 1.3, ProFTPD under 1.2.
+#[tokio::test]
+async fn data_connections_resume_on_real_servers() {
+    let var = |name: &str| std::env::var(format!("FSFAST_TEST_FTP_{name}")).ok();
+    for (port, ca, versions) in [
+        ("PORT", "TLS_CA", &[false, true][..]),
+        ("MLSD_PORT", "MLSD_TLS_CA", &[false][..]),
+    ] {
+        let (Some(host), Some(port), Some(user), Some(password), Some(ca)) = (
+            var("HOST"),
+            var(port),
+            var("USER"),
+            var("PASSWORD"),
+            var(ca),
+        ) else {
+            eprintln!("skipped: no FSFAST_TEST_FTP_{ca}");
+            continue;
+        };
+        for &tls13 in versions {
+            for connections in [1, 4] {
+                let fs = FtpFileSystem::new(FtpConfig {
+                    host: host.clone(),
+                    port: port.parse().unwrap(),
+                    login: Login::new(user.as_bytes(), password.as_bytes(), b""),
+                    timeout: PATIENT,
+                    encoding: Encoding::Utf8,
+                    connections,
+                    tls: Some(Tls::new(&host, true, Some(ca.as_ref()), tls13).unwrap()),
+                    atomic_writes: false,
+                    keepalive_interval: Duration::from_secs(30),
+                    info_expiry_time: Duration::from_secs(1),
+                    backoff: Duration::from_secs(60),
+                });
+                let base = format!("/home/fsfast/fsfast-live-{}", unique());
+                let paths: Vec<_> = (0..20).map(|i| format!("{base}-{i}")).collect();
+                let what = format!("port {port}, tls13={tls13}, connections={connections}");
+                let how = WriteOptions::default();
+                for batch in paths.chunks(connections) {
+                    let writes = batch.iter().map(|path| {
+                        let data = bytes::Bytes::from(pattern(7, 200_000));
+                        fs.pipe_file(path, data, &how)
+                    });
+                    for stored in futures::future::join_all(writes).await {
+                        stored.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    }
+                }
+                for batch in paths.chunks(connections) {
+                    let reads = batch.iter().map(|path| fs.cat_file(path, ByteRange::Full));
+                    for data in futures::future::join_all(reads).await {
+                        let data = data.unwrap_or_else(|e| panic!("{what}: {e}"));
+                        assert!(data == pattern(7, 200_000), "{what}");
+                    }
+                }
+                for path in &paths {
+                    fs.rm_file(path).await.unwrap();
+                }
+                fs.close().await.unwrap();
+            }
+        }
+    }
+}
+
+// spec: none
+// Plan 5.3, a pinned known failure: ProFTPD gives a resumed data connection
+// no new TLS 1.3 ticket, rustls uses each ticket once, and the upload without
+// one is refused. Should this start to pass, TLS 1.3 works there.
+#[tokio::test]
+async fn tls_13_on_proftpd_runs_out_of_tickets() {
+    let var = |name: &str| std::env::var(format!("FSFAST_TEST_FTP_{name}")).ok();
+    let (Some(host), Some(port), Some(user), Some(password), Some(ca)) = (
+        var("HOST"),
+        var("MLSD_PORT"),
+        var("USER"),
+        var("PASSWORD"),
+        var("MLSD_TLS_CA"),
+    ) else {
+        eprintln!("skipped: no FSFAST_TEST_FTP_MLSD_TLS_CA");
+        return;
+    };
+    let fs = FtpFileSystem::new(FtpConfig {
+        login: Login::new(user.as_bytes(), password.as_bytes(), b""),
+        port: port.parse().unwrap(),
+        timeout: PATIENT,
+        encoding: Encoding::Utf8,
+        connections: 1,
+        tls: Some(Tls::new(&host, true, Some(ca.as_ref()), true).unwrap()),
+        atomic_writes: false,
+        keepalive_interval: Duration::from_secs(30),
+        info_expiry_time: Duration::from_secs(1),
+        backoff: Duration::from_secs(60),
+        host,
+    });
+    let path = format!("/home/fsfast/fsfast-live-{}", unique());
+    let mut refused = None;
+    let mut stored = 0;
+    for _ in 0..10 {
+        let data = bytes::Bytes::from(pattern(1, 200_000));
+        match fs.pipe_file(&path, data, &WriteOptions::default()).await {
+            Ok(()) => stored += 1,
+            Err(e) => {
+                refused = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    eprintln!("{stored} uploads stored, then: {refused:?}");
+    // It is not there if the first upload was the one refused.
+    let _ = fs.rm_file(&path).await;
+    let refused = refused.expect("every upload had a ticket");
+    assert!(
+        refused.contains("425 Unable to build data connection"),
+        "{refused}"
+    );
 }
 
 // spec: none
@@ -216,9 +403,7 @@ fn filesystem(target: &Target, connections: usize) -> FtpFileSystem {
 #[tokio::test]
 async fn byte_255_in_a_name() {
     for target in targets().await {
-        let mut control = Control::connect(target.address, &target.login, PATIENT)
-            .await
-            .unwrap();
+        let mut control = target.connect().await.unwrap();
         let mut name = format!("{}/fsfast-live-{}-", target.directory, unique()).into_bytes();
         name.extend_from_slice(b"\xffx");
         let made = control.command("MKD", Some(&name)).await.unwrap();
@@ -243,15 +428,13 @@ async fn directories_and_metadata() {
         let fs = filesystem(&target, 2);
         let root = format!("{}/fsfast-live-{}", target.directory, unique());
         fs.mkdir(&root, false).await.unwrap();
-        let mut control = Control::connect(target.address, &target.login, PATIENT)
-            .await
-            .unwrap();
+        let mut control = target.connect().await.unwrap();
         let files = ["f", " sp [1] ä", "d[1]/inner"];
         fs.mkdir(&format!("{root}/d[1]"), false).await.unwrap();
         for name in files {
             let path = format!("{root}/{name}");
             let server = Server::default();
-            let data = control.transfer(&server, "STOR", Some(path.as_bytes()), 0);
+            let data = transfer(&mut control, &server, "STOR", Some(path.as_bytes()), 0);
             let mut data = data.await.unwrap();
             data.write_all(b"abc").await.unwrap();
             data.shutdown().await.unwrap();

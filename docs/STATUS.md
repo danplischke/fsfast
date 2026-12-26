@@ -90,6 +90,23 @@ CLI (`crates/fsfast-cli`): `ls`/`info`/`find`/`cat`/`cp`/`rm`/`mkdir`/
 `protocols`/`bench`. `tests/cli.rs` and `tests/regressions.rs` cover the 14
 review findings. Status: **done**.
 
+### FTP (2026-12-25)
+
+`fsfast-ftp` and `fsfast.FTPFileSystem` were built after the runs of this page
+([phases/ftp-plan.md](phases/ftp-plan.md)). Conformance on a fake server,
+vsftpd and ProFTPD, plain and TLS; differential tests and fsspec's suites
+against both; fuzz targets and benchmark cells. **Open:**
+
+- the CI runs: nothing of FTP has run on GitHub's runners, and so neither on
+  macOS nor on Windows;
+- fuzzing: the four targets ran about a minute each. The plan's 4 CPU-hours
+  per target come from `fuzz.yml`; the 24 h of PLAN §6.8 remain open after
+  that;
+- benchmarks at 20 ms RTT (exit criterion 7, `bench-competitors.yml`). On
+  loopback fsfast is behind on `info` of servers with `MLST`, on listings and
+  on some reads ([BENCHMARKS.md](BENCHMARKS.md), "FTP");
+- conformance against a third server that is neither vsftpd nor ProFTPD.
+
 ## Definition of done (§6.8)
 
 | # | item | local | memory | http | s3 | smb | sftp | gcs | azure |

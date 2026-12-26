@@ -109,7 +109,7 @@ def test_stats_and_runtime_info(memory_fs):
     assert info["pid"] == os.getpid() and info["workers"] >= 1
     assert set(fsfast.available_protocols()) == {
         "file", "local", "memory", "http", "https", "s3", "s3a", "smb",
-        "sftp", "ssh", "gs", "gcs", "abfs", "az", "abfss",
+        "sftp", "ssh", "ftp", "gs", "gcs", "abfs", "az", "abfss",
     }
     assert set(fsfast.CLASSES) == set(fsfast.available_protocols())
 

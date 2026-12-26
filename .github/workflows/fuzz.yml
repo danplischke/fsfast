@@ -59,6 +59,8 @@ jobs:
             targets: ssh_private_key ssh_public_key ssh_wire ssh_kex ssh_kex_dh ssh_verify
           - group: ssh-protocol
             targets: ssh_transport ssh_transport_packets ssh_auth ssh_channel ssh_agent
+          - group: ftp
+            targets: ftp_reply ftp_mlsx ftp_list ftp_passive
     steps:
       - uses: actions/checkout@v4
       # The fuzz package is outside the main workspace and needs nightly

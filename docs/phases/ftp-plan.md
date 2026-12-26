@@ -79,7 +79,6 @@ Why FTP is slow today, which is what the design attacks:
 | `current_size() = Some` (reads follow a growing file, `ReadOptions::known` usable) | See 6.2, "size". |
 | Pre-armed data connections | Whether servers keep an unused passive listener; gain on the netem profile. |
 | SIZE-only `open_read` on `LIST`-only servers | Whether a handle whose `info()` has fewer keys than `fs.info()` is acceptable. |
-| A parent-listing cache for `LIST`-only servers | The "`info` of 1 000 files" workload against the reference, whose `dircache` makes repeated `info` free (6.5). |
 
 ### Out of scope (with the reason)
 
@@ -126,7 +125,7 @@ later fsspec does not silently lose its TLS settings.
 
 fsfast extensions: `connections` (pool ceiling, default 4),
 `atomic_writes` (default `false`), `keepalive_interval`, `tls_verify`,
-`tls_max_version` (`"1.2"` by default, `"1.3"`; 6.9), `tls_ca_file` (names aligned with `fsfast-http-transport`'s, **to verify**).
+`tls_max_version` (`"1.2"` by default, `"1.3"`; 6.9), `ca_bundle` (a PEM file; the HTTP transport's name, section 17, H12).
 
 **Class attributes**: `protocol = "ftp"`, `root_marker = "/"`,
 `cachable = False` (`ftp.py:45-47`): instances are not cached.
@@ -248,7 +247,7 @@ the differential test by name:
    error. The reference (2026.9.0) does not verify at all. Skipping
    verification is the explicit `tls_verify=False`. (Approved by the
    owner; note that every self-signed server that works with the
-   reference needs `tls_verify=False` or `tls_ca_file` with fsfast.)
+   reference needs `tls_verify=False` or `ca_bundle` with fsfast.)
 2. Data connections of a TLS session resume the control session. ftplib
    does not, so the reference fails where fsfast works.
 3. `tls` strings (implicit TLS) and `ssl_context` are rejected.
@@ -274,6 +273,22 @@ the differential test by name:
     those facts; the reference sends none and fails on the missing
     `type` key (`ftp.py:157`).
 14. TLS 1.2 is offered by default (6.9); Python's `ssl` offers 1.3.
+15. `ls` of a file on a `LIST`-only server (and on ProFTPD, whose `MLSD` of
+    a file is refused): the reference's `LIST` fallback joins the file's
+    path to itself (`…/a.txt/a.txt`, on ProFTPD the whole path twice);
+    fsfast gives the file's own path. *(Added in step 8.)*
+16. `cat_file` with a negative `start` reads the suffix; the reference sends
+    `REST` with a negative number (refused by ProFTPD, ignored by vsftpd).
+    *(Added in step 8.)*
+17. `cp_file` (and so `copy`) streams through the client; the reference has
+    none and raises `NotImplementedError`. *(Added in step 8.)*
+18. A file opened for writing exists from `open` on (`STOR` is under way);
+    the reference sends nothing before its first block is full.
+    *(Added in step 8.)*
+19. `info` of a symbolic link on ProFTPD: `MLST` tells of the link's target
+    (`file` with its size, or `directory`), the reference's `MLSD` of the
+    parent of the link (`OS.unix=symlink`, 0). `ls` and `find` agree with
+    the reference. *(Added in step 8; section 17, H17: owner decision.)*
 
 Not differences: ftplib already ignores the address in a `PASV` reply,
 the reference keeps names with spaces, and it sends `TYPE A` for `LIST`.
@@ -951,7 +966,8 @@ parked read streams. Pre-arming is deferred (section 2).
   (`ftplib.py:458`; `TYPE I` before transfers at `ftplib.py:435, 494`). `TYPE I` is restored right after, so every
   pooled connection is in `TYPE I` (4 commands per `LIST`). MLSD is
   exempt (RFC 3659 7).
-- **`info`**: `MLST path` where the server has it. On `LIST`-only servers
+- **`info`**: `MLST path` where the server has it (for a symbolic link see
+  section 3, item 19). On `LIST`-only servers
   `info` **lists the parent and picks the entry**, as the reference does:
   only that yields the reference's keys (`modify`, `unix.owner`,
   `unix.group`, `unix.mode`), and `LIST <file>` is unsafe for names with
@@ -1019,10 +1035,33 @@ parked read streams. Pre-arming is deferred (section 2).
   none in this phase: results are always current, and a loop of `info`
   calls costs one `MLST` each, or **a parent listing each on a
   `LIST`-only server**. That last case can lose to the reference in a
-  benchmark; it is measured in step 9 (workload "`info` of 1 000 files in
-  one directory", MLSD and `LIST` servers) and, if it loses, a short-lived
-  parent-listing cache for `LIST`-only servers is the first candidate
-  (deferred list, section 2).
+  benchmark; it was measured in step 9 and lost, hence the next item.
+- **Kept parent listings on `LIST`-only servers** (moved here from the
+  deferred list on 2026-12-26, by the owner, after step 9 measured `info`
+  there at 0.01x of the reference). `info` keeps the parent's listing it
+  has read and answers from it for `info_expiry_time` seconds, 1 by default:
+  the name and the rules of the object-store classes. 0 turns it off, and so
+  does `use_listings_cache=False` unless the option is given.
+  - The time counts from the start of the listing, so an answer is never
+    older than that. A size or a deletion by somebody else may go unnoticed
+    for that long.
+  - A name that is not in a kept listing is asked for again: a new file is
+    seen at once.
+  - Every command of this filesystem that changes something, and every piece
+    of a file it sends, ends the use of all kept listings, and of those that
+    were under way.
+  - Only `info` uses them. What decides over a write (`CreateNew`, `mv`, why
+    something was refused) and `ls` ask the server. Opening a file takes the
+    entry only together with an answer to `SIZE`.
+  - Calls that need the same listing at the same time wait for one.
+  - At most 10 000 entries are kept; in a larger directory `info` stops at
+    the page with the file, as without the cache.
+  - Servers with `MLST` are not affected: always current.
+  - Considered instead: the reference's `dircache` (never expires: a program
+    that polls for a change hangs) and `STAT path` (RFC 959, 4.1.3, a listing
+    on the control connection, but one per call and optional).
+  - Tests: `tests/known.rs`, each rule on the fake server; ledger rows
+    `ftp.info.list_server.1000_files.*`.
 - `FileInfo.mtime` from the `modify` fact (UTC); unset on `LIST`.
 
 ### 6.5a Passive mode
@@ -1418,6 +1457,11 @@ Each step ends with `scripts/gate.sh fsfast-ftp` green.
 | 2 status (2026-12-18) | **done**: `proto/`, `control.rs`, the fake server, live tests on vsftpd, ProFTPD and the LAN server; the early-close variant is `ABOR` and close (6.2). `OPTS MLST` names the facts sent by default as well as the missing ones, because the command replaces the selection (RFC 3659 7.9) and the `UNIX.*` facts would be lost otherwise. The data connect overlaps `REST`/`RETR`; when an `EPSV` port cannot be reached the control connection is lost and the retry uses `PASV`. Rows of step 2 that belong to options and `TYPE A` moved to step 3. |
 | 3 status (2026-12-18) | **done**: `FtpFileSystem` with `info`, `ls`, `ls_pages`, `find`, `mkdir`, `rmdir`, `rm_file`, `mv_file`; options; a first pool (limit, bounded wait, dead connections replaced; growth limits and keepalive stay in step 6). The same test matrix runs on the fake with every combination of `MLSD`/`LIST`, codes with and without reasons, and three ways to list a missing path, and the same live test on vsftpd, ProFTPD and the LAN server. Findings: 6.5, "Measured". |
 | 4 status (2026-12-19) | **done**: `src/read.rs` (streams with waiting reads, parking in the pool, `REST` fallbacks), `cat_file`, `open_read`. The same reads on 13 kinds of fake server, and on vsftpd, ProFTPD and the LAN server. What turned out different from 6.2 is listed there under "Changed by step 4". Not measured: the skip bound on a real or `netem` link (step 9). |
+| 5 status (2026-12-25) | **done**: `src/write.rs` (`STOR`, spooled `APPE`, `CreateNew`, abort, `atomic_writes`, lost 226, `cp_file`), `tests/write.rs` against the fake, five ledger rows. Not run against a live server: none is installed where this was built. Decisions: section 16, H1 to H7. |
+| 6 status (2026-12-25) | **done on the fake**: the pool shrinks and grows again, `NOOP`, timeouts for uploads, retries; `tests/pool.rs`; `tests/conformance.rs` with 1 and 4 connections. **Open**: the live runs (no vsftpd or ProFTPD at hand), and `special_names` on servers whose `LIST` hides dot names (section 16, H5). |
+| 7 status (2026-12-25) | **done**: `src/tls.rs`, `tls_verify`, `ca_bundle`, `tls_max_version`, `tests/tls.rs` (fake server with TLS), RFC 2228 and 4217 rows. Live on vsftpd (TLS 1.2 and 1.3) and ProFTPD (1.2): conformance with 1 and 4 connections, the spike's 20+20 transfers; ProFTPD under 1.3 is the pinned known failure. Also the live runs open from step 6: they pass, with `special_names` left out on vsftpd (H5). |
+| 8 status (2026-12-25) | **done**: `python/fsfast/_ftp.py`, the `ftp` feature and registry entry, `tests/fsspec_differential.rs`, `tests/python/test_{net,abstract,fsspec}_ftp.py` against vsftpd and ProFTPD. Differences found beyond section 3 are its items 15 to 19. The Python FTP tests need servers and are skipped without them (CI has none yet: step 9). |
+| 9 status (2026-12-25) | **done but for CI**: four fuzz targets (`ftp_reply`, `ftp_mlsx`, `ftp_list`, `ftp_passive`), `tests/resources.rs`, `tests/live_limits.rs`, FTP servers in `ci-services.sh`, benchmark cells and netem ports, documentation. **Open**: 4 CPU-hours per target (criterion 9), the netem run (criterion 7), the CI runs (criterion 8). Section 16, H22 to H26. |
 | 0 (**blocking**) | (a) Normalise the seven RFC texts and make RFC 959, 1123, 2228 sections findable (4.1), in a change of its own, with `RFC9110` and `MS-SMB2` shown unchanged. (b) Extract the rows of **all** sections listed in 4.2 into `spec-coverage/RFC*.tsv` (`planned` until their step). (c) Create `.venv` with fsspec (owner approval) and check section 3 against the installed release. (d) Test services. (e) Add the crate to the root `Cargo.toml`. **No protocol code before (a) and (b).** |
 | 1 | TLS session-reuse spike (throwaway code): rustls against vsftpd and ProFTPD, TLS 1.2 and 1.3, 20 uploads then 20 downloads on one control connection. Go/no-go per 6.9. |
 | 2 | Fake server; reply decoder and command encoder; control connection with reply accounting, login, FEAT; `EPSV`/`PASV`; the three early-close variants measured on the live servers and the default chosen. |
@@ -1670,3 +1714,36 @@ Rulings are the coordinator's unless marked "decided here".
 | G8 | `ABOR` "special action" | in-band `ABOR` stays; `deviation` (evidence: `ftplib.py:777-784`; vsftpd and ProFTPD in step 2). 11, 14 (27) |
 | G9 | The `PASV` reply's host is ignored | `deviation`, evidence servers behind NAT. 5.2 "`PASV`" |
 | G10 | RFC 959: 328 rows; 763 in all | changed: 4.2 |
+
+## 17. Findings from steps 5 to 8
+
+Decided here, conservatively; open to the owner's objection.
+
+| Id | Item | Disposition |
+|---|---|---|
+| H1 | 6.6 is silent about a write handle that is dropped | Only the name beside the file (`atomic_writes`) is deleted. A background `DELE` of the file's own name could hit what a later write put there. Without `atomic_writes` the server keeps what arrived |
+| H2 | 6.6 "abort: `DELE` the target" after a `close` that failed | The target is deleted only where the server is known not to have the file (refusal after the data, data that could not be sent). After a lost verdict it is left, and an `APPE` never deletes |
+| H3 | A 2yz before the end of the data was marked, and a server that closes with data unread | Both fail the write. After its `shutdown` an upload reads the data connection to the end (6.9 planned this for TLS; it is done in clear too), so a reset shows. A connection that answered early is not used again |
+| H4 | `CreateNew` | Two writers of one filesystem: the second gets `AlreadyExists` at once. On a `LIST`-only server `SIZE` is asked too, because a listing can leave the file out (one command more there; the ledger row is the `MLST` server's). With `atomic_writes` the look is repeated before `RNTO`. A file that another client creates between look and `STOR`/`RNTO` is still replaced |
+| H5 | `LIST` without flags leaves out dot names on vsftpd | `ls` does not show them, as with the reference, and so `rm(recursive=True)` of such a directory fails at `RMD`. The testkit's `special_names` fails there; the fake tier leaves it out on `LIST` personalities and pins the failure. Criterion 3 is **not met** for vsftpd as written. **Owner decision:** `LIST -a`, a difference from the reference |
+| H6 | vsftpd answers 553 where access is denied | Kept as `InvalidInput` (6.8's table), although the probe would say `PermissionDenied` |
+| H7 | `cp_file` of a file onto itself | Does nothing; storing would truncate the source |
+| H8 | 6.10 "a back-off period" and what a refusal is | 60 s. A refusal is a reply or a close after the TCP connection was made; a refused or timed out connect is not one |
+| H9 | 6.7 counts on TCP keepalive during a transfer | Only `SO_KEEPALIVE` with the system's times (2 h on Linux), which does not outlast a NAT timeout. Setting them needs `socket2` as a dependency of the crate; **open** |
+| H10 | 5.3 "the fake drops every control connection after N commands" | A connection is dropped at the first command after N that may be sent again (`EPSV`, `PASV`, `MLST`, `SIZE`, `CWD`, `NOOP`, `TYPE A`); one lost at any other costs that operation, rightly. N is at least what the longest operation takes on one connection (6) |
+| H11 | `close()` of the filesystem | Ends the parked downloads, sends `QUIT` and waits for the 221 (2 s at most) |
+| H12 | 3 planned `tls_ca_file` | `ca_bundle`, the name of the same option in `fsfast-http-transport` |
+| H13 | 6.9 "the certificate rules of the HTTP transport" | The transport now exports its verifier (`certificate_verifier`); the FTP crate uses that one and has no rules of its own |
+| H14 | 6.9 takes a data connection that ends without `close_notify` as ended | Kept. vsftpd and ProFTPD sent it on every download of the live tests; the 226 and the size checks still decide |
+| H15 | 6.9: a 425 after `PROT P` is retried "once" | It is retried by the ordinary read policy, so reads on ProFTPD under TLS 1.3 succeed on a later attempt while writes fail. The error names `tls_max_version` |
+| H16 | 9, outside dependencies | `rustls` and `tokio-rustls`, already in the tree, are new direct dependencies of the crate (`forgecheck.deps`) |
+| H17 | 6.5 "`MLST` facts equal the `MLSD` facts of the same entry" | Not for a symbolic link on ProFTPD (section 3, item 19; pinned in `tests/fsspec_differential.rs`). Matching the reference means listing the parent for every `info`: a data connection each. Kept as `MLST`; **owner decision** |
+| H18 | 6.5, `mkdir` with parents: `put` makes a tree's directories concurrently, and vsftpd's 550 does not say that a parent appeared meanwhile | After a refusal the chain of parents is made once more, top down. Costs commands only when `mkdir` with parents is going to fail anyway or lost such a race |
+| H19 | 6.5: `ls(detail=False)` | The Python class sorts the names, as the reference does |
+| H20 | `FileInfo.extra` is sorted | The keys of an `MLSD` entry's dict are not in the server's order (values are equal); a `LIST` entry's are in the reference's |
+| H21 | 6.2 "ending a transfer early": the connection stays usable | On ProFTPD 1.3.8b over TLS, mod_tls now and then ends the session instead ("unexpected OpenSSL error, disconnecting"). The connection is discarded and the next operation logs in again; no error reaches the caller. The live test allows it for that server alone |
+| H22 | Step 9: section 10 benchmarks and section 7 "default options" | No `sch_netem` or toxiproxy where this was built, so criterion 7 is run by `bench-competitors.yml`. On loopback `info` on a `LIST`-only server was about a tenth of ftplib's rate, as 6.5 expected; the owner then decided for the kept parent listings (6.5), and it is ahead of every competitor. The competitors get four connections like fsfast; what a client cannot do is an error in the report. The row tests run with default options (`evicts_parked_stream` and `cp_file.small.connections1` stay at one connection, as their rows say); with four, a call made right after a download may open a second connection while the first is being given back, so the `read_range` row is measured on a filesystem of its own |
+| H23 | 9 (test servers), 5.4 | The differential test failed 5 runs in 20: a `LIST` of a full directory was answered with no line and `226`. The cause was docker's port proxy, not a server or a client: it connects to the server late, so a data connection that the server had refused to use (fsspec asks vsftpd for `MLSD` first) reached the next transfer on the same passive port, which sent its data there. Measured with ftplib: 8 of 12 366 listings after a refused transfer came back empty, all 8 on a repeated port; none of 16 962 without the proxy. The servers now use the host's network, bound to 127.0.0.1; none of 46 687 since. The netem runs go through toxiproxy, which connects late as well: an empty listing there is this, and a workload that checks its result reports it as an error. So could any port-forwarding proxy in front of a real server, to any client |
+| H25 | 5.4, differential test | A second, rarer failure (2 runs in 24): ProFTPD answered `PASV` with `425 PASV: Address already in use`, with 20 passive ports and once in 60 runs with 200. fsspec does not try again, and its `isdir` takes the error for "no directory". The reference's script asks again on a 425 to `PASV` and on nothing else; fsfast's own retries cover it |
+| H26 | 5.3, `tests/live_limits.rs` | Its tests asked `info` many times to keep connections busy, which one kept listing now answers. They use `ls` |
+| H24 | 5.3, `tests/live.rs` | The connection limit, the anonymous login, the lost idle session and the 10 000 entries are in `tests/live_limits.rs`, a binary of its own, because they take the server's connections and end its sessions. The idle sessions are ended by killing the server's processes: vsftpd's own timeout is five minutes. With all 16 connections taken the error is `Io` with the 421 in its text (6.8) |

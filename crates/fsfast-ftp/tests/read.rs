@@ -242,12 +242,15 @@ async fn a_whole_file_that_breaks_off_is_read_again() {
 // followed by `RETR`; none for the start of the file.
 #[tokio::test]
 async fn a_range_is_rest_and_retr() {
-    let (fake, fs, content) = start(Behaviour::default(), 5000, 1).await;
+    let (fake, fs, content) = start(Behaviour::default(), 5000, 4).await;
     let data = fs.cat_file("/f", ByteRange::From(4003)).await.unwrap();
     check(&content, 4003, 997, &data);
     let commands = ["SIZE /f", "EPSV", "REST 4003", "RETR /f"];
     assert_eq!(fake.take_commands(), commands);
 
+    // A filesystem of its own: the row is for a pool whose one connection
+    // is free, and the last download's is still being given back.
+    let (fake, fs, content) = start(Behaviour::default(), 5000, 4).await;
     let options = ReadOptions::default();
     let all = ByteRange::Bounded {
         start: 0,
@@ -352,7 +355,7 @@ async fn why_a_file_cannot_be_read() {
 #[tokio::test]
 async fn the_size_of_an_open_file_is_exact() {
     let mlst = "250-x\r\n type=file;size=400;modify=20261218214908; /f\r\n250 End\r\n";
-    let (fake, fs, content) = start(Behaviour::default().reply("MLST", mlst), 5000, 1).await;
+    let (fake, fs, content) = start(Behaviour::default().reply("MLST", mlst), 5000, 4).await;
     let handle = open(&fs).await;
     assert_eq!((handle.size(), handle.info().size), (5000, 5000));
     let commands = fake.take_commands();
@@ -369,7 +372,7 @@ async fn the_size_of_an_open_file_is_exact() {
     for size in ["400", "0"] {
         let mlst = mlst.replace("400", size);
         let behaviour = Behaviour::default().reply("MLST", &mlst);
-        let (_, fs, content) = start(behaviour.reply("SIZE", "502 no\r\n"), 5000, 1).await;
+        let (_, fs, content) = start(behaviour.reply("SIZE", "502 no\r\n"), 5000, 4).await;
         let opened = fs.open_read("/f", &ReadOptions::default()).await;
         let error = opened.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::PreconditionFailed);
@@ -625,7 +628,7 @@ async fn a_parked_download_goes_on_or_gives_way() {
 // closed, and when it is dropped without that.
 #[tokio::test]
 async fn a_parked_download_ends() {
-    let (fake, fs, _) = start(Behaviour::default(), 4 * MIB, 1).await;
+    let (fake, fs, _) = start(Behaviour::default(), 4 * MIB, 4).await;
     for how in ["time", "close", "drop"] {
         let handle = open(&fs).await;
         fake.take_commands();

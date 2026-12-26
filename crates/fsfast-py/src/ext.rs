@@ -237,6 +237,26 @@ pub(crate) fn sftp(any: AnyFs, method: String, opts: Options) -> BoxFuture<'stat
 }
 
 // ---------------------------------------------------------------------------
+// FTP
+
+/// FTP methods: `connect()` (fsspec connects and logs in at construction).
+#[cfg(feature = "ftp")]
+pub(crate) fn ftp(any: AnyFs, method: String, opts: Options) -> BoxFuture<'static, Result<PyOut>> {
+    Box::pin(async move {
+        let fs = downcast::<fsfast_ftp::FtpFileSystem>(any)?;
+        let a = Args::new(&method, opts);
+        match method.as_str() {
+            "connect" => {
+                a.finish()?;
+                fs.connect().await?;
+                Ok(PyOut::None)
+            }
+            other => Err(unknown("ftp", other)),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
 // S3
 
 /// s3fs extras.

@@ -31,6 +31,7 @@ pub use fsfast_testkit::install_measuring_allocator as install_counting_allocato
 pub mod alloc;
 pub mod config;
 pub mod deflate;
+pub mod ftp;
 pub mod h1;
 pub mod h2_conn;
 pub mod h2_frames;
@@ -107,6 +108,10 @@ pub const TARGETS: &[Target] = &[
     ("text_codecs", text::text_codecs),
     ("http_date", text::http_date),
     ("json", json::json),
+    ("ftp_reply", ftp::ftp_reply),
+    ("ftp_mlsx", ftp::ftp_mlsx),
+    ("ftp_list", ftp::ftp_list),
+    ("ftp_passive", ftp::ftp_passive),
 ];
 
 /// The entry point of target `name`.
@@ -134,6 +139,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     out.extend(ssh_session::seeds());
     out.extend(text::seeds());
     out.extend(json::seeds());
+    out.extend(ftp::seeds());
     out
 }
 

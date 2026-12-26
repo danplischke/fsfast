@@ -18,7 +18,7 @@ regressions, so a crasher found once is checked on every pull request.
 | `fuzz/regressions/<target>/` | Minimised crashers. `F-fuzz-NNN-*` files are findings in `docs/dst/findings.md`. `oracle-*` files are past oracle false positives and must pass. |
 | `fuzz/regressions/known-failures.txt` | Open findings: `<target>/<file> <finding id>`. The replay test requires these inputs to still fail (so a fix is noticed) and every other input to pass. |
 | `fuzz/run.sh` | Build and run targets for a bounded time each (local and CI). |
-| `.github/workflows/fuzz.yml` | Nightly job: ten groups in parallel, a fixed time per target, corpus kept in the Actions cache, crashers uploaded as artifacts. |
+| `.github/workflows/fuzz.yml` | Nightly job: eleven groups in parallel, a fixed time per target, corpus kept in the Actions cache, crashers uploaded as artifacts. |
 
 ## Targets
 
@@ -73,6 +73,10 @@ regressions, so a crasher found once is checked on every pull request.
 | `no_proxy` | `fsfast_http_transport` (native proxy rules) | Line 1 = URL, line 2 = a proxy variable, rest = `NO_PROXY` | A usable proxy is bypassed exactly where a second implementation of the list says; no value makes a covered host use a proxy |
 | `http_date` | `fsfast_text::date` | Bytes 0-3 = current time, rest = date | Whatever parses lies in the years 1 to 9999, formats and parses again to the same second; an IMF-fixdate without a leap second formats to itself; the clock is asked for two-digit years only, and their date is at most 50 calendar years ahead of it and less than 50 behind |
 | `json` | `fsfast_text::json` | A document | Read or refused as by `serde_json`, with the same value (floats at most two units in the last place apart, because it does not round every one correctly); written as it writes it, plain and indented (the last digit of a float half-way between two shortest texts aside), and read back as the same value |
+| `ftp_reply` | `fsfast-ftp`: `ReplyDecoder` | Bytes 0-1 = piece sizes, rest = control connection byte stream | Same replies and same failure for every split; a reply written out reads back the same; codes 100-599; lines kept bounded |
+| `ftp_mlsx` | `MlsxEntry::parse`, `facts`, `parse_time` | One `MLSD` line | The name is everything after the first space; what `parse_time` accepts formats back to the same digits (**differential** against `fsfast_text::date`) |
+| `ftp_list` | `ListEntry::parse` | One `LIST` line | Fields hold no blanks; a link's name holds no arrow; an entry written again reads the same |
+| `ftp_passive` | `parse_epsv`, `parse_pasv` | Reply text | The port is not 0 and stands in the text in the notation of the command |
 
 Differential oracles against Python references (smbprotocol for SMB
 frames, paramiko and sshfs for ssh_config, fsspec's regexes run by
@@ -174,11 +178,11 @@ than aborting for anything under 256 MiB.
 
 * **Every pull request**: `cargo test --workspace` includes
   `fsfast-fuzz-targets`'s replay test (milliseconds per target).
-* **Nightly** (`.github/workflows/fuzz.yml`): ten groups (SMB; SFTP and
+* **Nightly** (`.github/workflows/fuzz.yml`): eleven groups (SMB; SFTP and
   SSH configuration; object stores and HTTP; the HTTP/1.1 parser; the
   HTTP/2 and HPACK codecs and the HTTP/2 connection; HTTP field values;
   configuration and CLI; DEFLATE; SSH keys and key exchange; the SSH
-  protocol state machines) run
+  protocol state machines; the FTP decoders) run
   in parallel, `fuzz/run.sh -t 180 -p 2` each, 15 to 20 minutes of fuzzing
   per group after the build. A new target goes into a group in the
   workflow's matrix, or the nightly job does not run it. The grown corpus

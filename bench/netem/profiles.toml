@@ -38,6 +38,12 @@ smb = [445, 30445]
 sftp = [2222, 32222]
 gcs = [4443, 34443]
 azure = [10000, 40000]
+# The two FTP servers of scripts/ftp-services/run.sh, their control ports and
+# the passive ports the data connections go to.
+ftp = [2122, 32122]
+ftp-passive = [21120, 31120, 20]
+ftp-list = [2121, 32121]
+ftp-list-passive = [21100, 31100, 20]
 # The optional web servers of `scripts/test-services.sh start web front bench`.
 # The private nginx bench/run.py starts without them is not shaped: it would
 # run inside the namespace, on the client's side of the path.

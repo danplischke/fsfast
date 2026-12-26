@@ -22,6 +22,7 @@ fsfast-gcs.workspace = true
 fsfast-http.workspace = true
 fsfast-http-transport.workspace = true
 fsfast-text.workspace = true
+fsfast-ftp.workspace = true
 fsfast-http-proto.workspace = true
 fsfast-cli = { path = "../../crates/fsfast-cli" }
 fsfast-deflate = { path = "../../crates/fsfast-deflate" }

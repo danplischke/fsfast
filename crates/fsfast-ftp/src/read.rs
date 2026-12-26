@@ -31,10 +31,9 @@ use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
 use fsfast_core::{Error, ErrorKind, FileInfo, IoHints, ReadHandle, Result};
 use parking_lot::Mutex;
-use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
-use crate::control::{Control, receive};
+use crate::control::{Control, Data, receive};
 use crate::error::{code, is_refusal};
 use crate::fs::FtpFileSystem;
 use crate::pool::{Lease, Pool};
@@ -153,7 +152,7 @@ impl Drop for Turn {
 #[derive(Debug)]
 pub(crate) struct Transfer {
     lease: Lease,
-    data: TcpStream,
+    data: Data,
     /// Offset in the file of the next byte.
     position: u64,
 }
@@ -197,17 +196,20 @@ impl Transfer {
 
     /// End the download and give the connection back, in the background. At
     /// the end of the file the server is done and needs no `ABOR`.
-    pub(crate) fn retire(mut self, at_end: bool) {
+    pub(crate) fn retire(self, at_end: bool) {
         let runtime = self.lease.pool.runtime.get().cloned();
         let Some(runtime) = runtime else { return };
-        runtime.spawn(async move {
-            // The file may have grown since it was opened.
-            if at_end && matches!(self.receive(&mut [0u8; 1].as_mut_slice()).await, Ok(0)) {
-                let _ = self.finish().await;
-            } else if self.lease.control.abort(self.data).await.is_ok() {
-                self.lease.give_back();
-            }
-        });
+        runtime.spawn(self.end(at_end));
+    }
+
+    /// [`Transfer::retire`], waited for.
+    pub(crate) async fn end(mut self, at_end: bool) {
+        // The file may have grown since it was opened.
+        if at_end && matches!(self.receive(&mut [0u8; 1].as_mut_slice()).await, Ok(0)) {
+            let _ = self.finish().await;
+        } else if self.lease.control.abort(self.data).await.is_ok() {
+            self.lease.give_back();
+        }
     }
 }
 
@@ -293,7 +295,7 @@ impl Shared {
         }
     }
 
-    async fn start_on(&self, control: &mut Control, id: u64) -> Result<(TcpStream, u64)> {
+    async fn start_on(&self, control: &mut Control, id: u64) -> Result<(Data, u64)> {
         let server = &self.fs.pool.server;
         if !server.restart_is_proven() && server.can_restart() {
             self.test_restart(control).await?;

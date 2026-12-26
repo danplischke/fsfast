@@ -1,5 +1,6 @@
 //! `storage_options` of [`FtpFileSystem`](crate::FtpFileSystem).
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use fsfast_core::{Error, OptionReader, Options, Result, Value};
@@ -7,6 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::control::Login;
 use crate::proto::Encoding;
+use crate::tls::Tls;
 
 /// The port of the control connection (RFC 959, 8), with and without TLS.
 pub const DEFAULT_PORT: u16 = 21;
@@ -15,7 +17,6 @@ pub const DEFAULT_PORT: u16 = 21;
 /// two of the reference that only the Python layer uses.
 const IGNORED: &[&str] = &[
     "skip_instance_cache",
-    "use_listings_cache",
     "listings_expiry_time",
     "max_paths",
     "asynchronous",
@@ -38,11 +39,28 @@ pub struct FtpConfig {
     /// `timeout` in seconds, 30 by default: the bound on each connect, each
     /// reply, each wait for data, and the wait for a free connection.
     pub timeout: Duration,
+    /// `tls=True`: explicit TLS, with `tls_verify` (on by default),
+    /// `ca_bundle` and `tls_max_version` (`"1.2"` by default, or `"1.3"`).
+    pub tls: Option<Tls>,
     /// `encoding`: `utf-8` (default) or `latin-1`.
     pub encoding: Encoding,
     /// fsfast: `connections`, the most control connections open at once, 4
     /// by default. Many servers limit them per client.
     pub connections: usize,
+    /// fsfast: `atomic_writes`, off by default: files are written under
+    /// another name in the same directory and renamed when complete.
+    pub atomic_writes: bool,
+    /// fsfast: `keepalive_interval` in seconds, 30 by default: idle
+    /// connections are sent a `NOOP` this often. 0 sends none.
+    pub keepalive_interval: Duration,
+    /// fsfast: `info_expiry_time` in seconds, 1 by default: on a server with
+    /// only `LIST`, how long `info` answers from the listing of a directory
+    /// that it has read. 0 asks every time, which is also the default with
+    /// `use_listings_cache=False`.
+    pub info_expiry_time: Duration,
+    /// How long the pool stays smaller after a server refused one connection
+    /// more, before it tries again; 60 s. No option of `storage_options`.
+    pub backoff: Duration,
 }
 
 impl FtpConfig {
@@ -83,15 +101,34 @@ impl FtpConfig {
                 "ftp: options 'timeout' and 'connections' must be greater than zero",
             ));
         }
-        match reader.value("tls") {
-            None | Some(Value::Null | Value::Bool(false)) => {}
-            Some(Value::Bool(true)) => return Err(Error::unsupported("ftp: tls=True (not yet)")),
+        let atomic_writes = reader.bool("atomic_writes")?.unwrap_or(false);
+        let keepalive_interval = reader
+            .duration_secs("keepalive_interval")?
+            .unwrap_or(Duration::from_secs(30));
+        let cached = reader.bool("use_listings_cache")?.unwrap_or(true);
+        let info_expiry_time = reader
+            .duration_secs("info_expiry_time")?
+            .unwrap_or(Duration::from_secs(cached.into()));
+        let secured = match reader.value("tls") {
+            None | Some(Value::Null | Value::Bool(false)) => false,
+            Some(Value::Bool(true)) => true,
             Some(_) => {
                 return Err(Error::unsupported(
                     "ftp: implicit TLS (a string as option 'tls')",
                 ));
             }
-        }
+        };
+        let verify = reader.bool("tls_verify")?.unwrap_or(true);
+        let ca_bundle = reader.string("ca_bundle")?.map(PathBuf::from);
+        let tls13 = match reader.string("tls_max_version")?.as_deref() {
+            None | Some("1.2") => false,
+            Some("1.3") => true,
+            Some(other) => {
+                return Err(Error::invalid_input(format!(
+                    "ftp: tls_max_version {other:?} (\"1.2\" and \"1.3\" are available)"
+                )));
+            }
+        };
         if !matches!(reader.value("ssl_context"), None | Some(Value::Null)) {
             return Err(Error::unsupported(
                 "ftp: option 'ssl_context', a Python object",
@@ -99,13 +136,21 @@ impl FtpConfig {
         }
         reader.accept_ignored(IGNORED);
         reader.finish()?;
+        let tls = secured
+            .then(|| Tls::new(&host, verify, ca_bundle.as_deref(), tls13))
+            .transpose()?;
         Ok(FtpConfig {
             host,
             port,
             login,
             timeout,
+            tls,
             encoding,
             connections,
+            atomic_writes,
+            keepalive_interval,
+            info_expiry_time,
+            backoff: Duration::from_secs(60),
         })
     }
 }
