@@ -119,6 +119,14 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+      # Before anything runs pip: pip asks `rustc --version` and kills it after
+      # half a second. With rust-toolchain.toml that call installs what is missing
+      # of the toolchain, and what is left of it breaks every later call.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          # All of rust-toolchain.toml: pip's `rustc --version` would install the rest.
+          components: rustfmt, clippy, llvm-tools-preview
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -133,10 +141,6 @@ jobs:
             echo "FSFAST_TEST_FSSPEC_PYTHON=$PWD/.venv/bin/python"
             echo "FSFAST_TEST_MOTO=1"
           } >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: llvm-tools-preview
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov@${{ env.CARGO_LLVM_COV_VERSION }}
