@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import http.client
+import re
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -96,8 +97,11 @@ class _Handler(BaseHTTPRequestHandler):
             # follow-up requests are recorded too.
             host, port = self.server.server_address[:2]
             here = f"{host}:{port}"
+            # Not in a longer number: the upstream's port may be the start
+            # of the proxy's own (4443 and 44431).
+            there = re.compile(re.escape(up.netloc) + r"(?!\d)")
             resp_headers = [
-                (k, v.replace(up.netloc, here)) for k, v in resp.getheaders() if k.lower() not in _HOP
+                (k, there.sub(here, v)) for k, v in resp.getheaders() if k.lower() not in _HOP
             ]
             declared = resp.getheader("Content-Length")
         finally:
