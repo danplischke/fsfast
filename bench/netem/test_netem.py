@@ -40,6 +40,10 @@ def test_profiles_file_has_the_required_grid() -> None:
         "http-tls",
         "gcs-tls",
         "azure-tls",
+        "ftp",
+        "ftp-list",
+        *(f"ftp-passive-{i}" for i in range(20)),
+        *(f"ftp-list-passive-{i}" for i in range(20)),
     }
     # Every listener differs from every upstream port: docker publishes
     # the upstream ports on 0.0.0.0, so the same port would collide.
@@ -47,6 +51,15 @@ def test_profiles_file_has_the_required_grid() -> None:
     assert len(set(listens)) == len(listens)
     assert not set(listens) & {s.upstream_port for s in c.services}
     assert c.validate_port not in listens
+
+
+def test_a_service_of_several_ports(tmp_path: Path) -> None:
+    """FTP's passive ports: ``[upstream, listener, count]``."""
+    f = tmp_path / "p.toml"
+    f.write_text("[services]\nx = [21100, 31100, 3]\n")
+    assert [
+        (s.name, s.upstream_port, s.listen_port) for s in netem.load_config(f).services
+    ] == [("x-0", 21100, 31100), ("x-1", 21101, 31101), ("x-2", 21102, 31102)]
 
 
 def test_load_config_rejects_bad_profiles(tmp_path: Path) -> None:

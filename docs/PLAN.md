@@ -1852,3 +1852,24 @@ than `serde_json` on what our backends read and send. Three gaps:
   floats 1.6 and 4.7 times). A shortest-digits algorithm of our own instead
   of the standard library's formatting would close the last. No backend
   reads or writes such arrays.
+
+## Status note (2026-12-26): where FTP is slower
+
+Measured on loopback in `docs/BENCHMARKS.md`, "FTP"; the run at 20 ms RTT
+that `docs/phases/ftp-plan.md` gates on is still open. What would close each
+gap (none of it built, the causes marked "likely" not profiled):
+
+- **`info` on an `MLSD` server, 0.4 of the reference, 0.6 of ftplib over
+  TLS.** One `MLST` per call against a cached listing or a `SIZE`. Only a
+  cache closes the first; there the answer is always current instead.
+- **`ls` and `find`, down to about half of OpenDAL.** Likely the conversion
+  of entries to Python dicts, and for OpenDAL a cheaper listing command; to
+  be profiled.
+- **Random reads in the clear, 0.6 to 0.8 of OpenDAL.** One of three runs on
+  ProFTPD took four times as long as the others; to be repeated with more
+  runs and profiled.
+- **A large download over TLS, 0.74 to 0.93 of pycurl or ftplib.** Likely the
+  cost of rustls's record handling on one stream against OpenSSL with large
+  reads; to be profiled.
+- **Large single files against `lftp pget` and `aria2c`** were expected to be
+  slower (no segmented transfer); on loopback they are not.

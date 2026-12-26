@@ -6,6 +6,18 @@ use fsfast_core::{FileInfo, FileType, Result};
 
 use crate::proto::{Encoding, ListEntry, MlsxEntry, parse_time};
 
+/// The order of the keys of an `info()` dict: that of the reference for a
+/// `LIST` entry. An `MLSD` entry's facts that are not named here follow.
+pub const INFO_KEYS: &[&str] = &[
+    "modify",
+    "unix.owner",
+    "unix.group",
+    "unix.mode",
+    "size",
+    "type",
+    "name",
+];
+
 /// What an entry of a listing is.
 #[derive(Debug)]
 pub(crate) enum Listed {

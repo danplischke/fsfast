@@ -152,6 +152,10 @@ replay_tests!(
     text_codecs,
     http_date,
     json,
+    ftp_reply,
+    ftp_mlsx,
+    ftp_list,
+    ftp_passive,
 );
 
 /// Every target has a corpus directory with at least one seed, and every

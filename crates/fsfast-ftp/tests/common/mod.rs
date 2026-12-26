@@ -13,9 +13,84 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use fsfast_ftp::control::{Control, Login};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::server::ServerSessionMemoryCache;
+use tokio_rustls::rustls::{self, HandshakeKind, ProtocolVersion, ServerConfig};
+
+pub mod certs;
+
+/// A connection of the server, with TLS or without.
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+/// How the server does explicit TLS (`AUTH TLS`, RFC 4217).
+#[derive(Clone)]
+pub struct Secured {
+    /// Certificate and key, PEM.
+    pub certificate: (&'static str, &'static str),
+    pub versions: &'static [&'static rustls::SupportedProtocolVersion],
+    /// Data connections of a TLS 1.3 session get no new ticket, so that a
+    /// client runs out of them, as with ProFTPD after a resumed handshake.
+    pub no_data_tickets: bool,
+    /// Sent in the clear in one piece with the 234.
+    pub after_234: &'static str,
+}
+
+impl Default for Secured {
+    fn default() -> Self {
+        Secured {
+            certificate: (certs::SERVER, certs::SERVER_KEY),
+            versions: rustls::ALL_VERSIONS,
+            no_data_tickets: false,
+            after_234: "",
+        }
+    }
+}
+
+impl Secured {
+    /// With its own store of sessions: a data connection resumes a session
+    /// of its own control connection or none.
+    fn config(&self) -> ServerConfig {
+        let (certificate, key) = self.certificate;
+        let chain = vec![
+            CertificateDer::from_pem_slice(certificate.as_bytes()).unwrap(),
+            CertificateDer::from_pem_slice(certs::CA.as_bytes()).unwrap(),
+        ];
+        let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(self.versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+        config.session_storage = ServerSessionMemoryCache::new(64);
+        config
+    }
+}
+
+/// The test CA in a file, which `ca_bundle` names.
+pub fn ca_file() -> String {
+    static FILE: LazyLock<String> = LazyLock::new(|| {
+        let path = std::env::temp_dir().join(format!("fsfast-ftp-ca-{}.pem", std::process::id()));
+        std::fs::write(&path, certs::CA).unwrap();
+        path.to_str().unwrap().to_owned()
+    });
+    FILE.clone()
+}
+
+/// A handshake the server saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handshake {
+    /// Of a data connection.
+    pub data: bool,
+    pub resumed: bool,
+    pub version: ProtocolVersion,
+}
 
 /// Time limit of clients in tests that expect an answer.
 pub const PATIENT: Duration = Duration::from_secs(20);
@@ -98,6 +173,44 @@ pub struct Behaviour {
     /// End the next downloads after so many bytes, with this final reply
     /// (empty for none), over all connections.
     pub cuts: Cuts,
+    /// What goes wrong with the next uploads, over all connections.
+    pub faults: Vec<Fault>,
+    /// The 150 of an upload.
+    pub store_preliminary: &'static str,
+    /// Greet with a 421 and close when so many sessions are open.
+    pub max_sessions: Option<usize>,
+    /// Close a session, without an answer, at the first command after so
+    /// many that is safe to repeat.
+    pub drop_after: Option<usize>,
+    /// Offer `AUTH TLS`; after it everything, data included once `PROT P`
+    /// was accepted, goes through TLS, and a data connection must resume the
+    /// control connection's session.
+    pub tls: Option<Secured>,
+    /// The data connection of an upload is never closed by the server.
+    pub keeps_data_open: bool,
+    /// Directories that another client makes just before an `MKD` of them
+    /// is answered, so that ours is refused.
+    pub raced: Vec<&'static str>,
+}
+
+/// What goes wrong with one upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// All is stored; this is the final reply instead of the 226.
+    Reply(&'static str),
+    /// All is stored and there is no final reply.
+    Silent,
+    /// All is stored and the control connection is closed.
+    Hangup,
+    /// So many bytes are stored, the data connection is closed with the rest
+    /// unread, and this is the final reply.
+    Truncate(usize, &'static str),
+    /// A 226 comes together with the 150, and another at the end.
+    Early,
+    /// Nothing is read for half a second, then all is well.
+    Slow,
+    /// Nothing is read and nothing is said.
+    Stall,
 }
 
 impl Default for Behaviour {
@@ -123,6 +236,13 @@ impl Default for Behaviour {
             latency: Duration::ZERO,
             ignores_restart: false,
             cuts: Vec::new(),
+            faults: Vec::new(),
+            store_preliminary: "150 send it\r\n",
+            max_sessions: None,
+            drop_after: None,
+            tls: None,
+            keeps_data_open: false,
+            raced: Vec::new(),
         }
     }
 }
@@ -155,6 +275,16 @@ impl Behaviour {
             .reply("MLSD", "500 what?\r\n")
     }
 
+    pub fn tls(mut self, tls: Secured) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    pub fn fault(mut self, fault: Fault) -> Self {
+        self.faults.push(fault);
+        self
+    }
+
     pub fn file(mut self, name: &'static str, data: Vec<u8>) -> Self {
         self.files.insert(name, data);
         self
@@ -177,6 +307,15 @@ struct Counters {
     data_bytes: AtomicU64,
     sessions: Gauge,
     downloads: Gauge,
+    /// 221 replies that the client's side took.
+    goodbyes: AtomicU64,
+    /// Sessions turned away for being one too many.
+    refusals: AtomicU64,
+    /// Control connections accepted.
+    connections: AtomicU64,
+    handshakes: Mutex<Vec<Handshake>>,
+    /// Command lines that arrived outside TLS, on a server that offers it.
+    clear: Mutex<Vec<String>>,
 }
 
 /// How many there are now, and how many there were at most.
@@ -195,6 +334,10 @@ impl Gauge {
         counts.0 += 1;
         counts.1 = counts.1.max(counts.0);
         Entered(self)
+    }
+
+    fn now(&self) -> usize {
+        self.0.lock().unwrap().0
     }
 
     fn most(&self) -> usize {
@@ -229,18 +372,24 @@ impl Fake {
             counters: Arc::default(),
         };
         let cuts = Arc::new(Mutex::new(behaviour.cuts.clone()));
+        let faults = Arc::new(Mutex::new(behaviour.faults.clone()));
         let (commands, counters) = (fake.commands.clone(), fake.counters.clone());
         let (tree, once) = (fake.tree.clone(), fake.once.clone());
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let (read, write) = stream.into_split();
+                // Or a 226 waits for the client to acknowledge its 150.
+                let _ = stream.set_nodelay(true);
+                counters.connections.fetch_add(1, Ordering::SeqCst);
                 let session = Session {
                     b: behaviour.clone(),
-                    read: BufReader::new(read),
-                    write,
+                    io: Some(BufReader::new(Box::new(stream) as Box<dyn Io>)),
+                    secured: None,
+                    protected: false,
                     commands: commands.clone(),
                     counters: counters.clone(),
                     cuts: cuts.clone(),
+                    faults: faults.clone(),
+                    answered: 0,
                     passive: None,
                     restart: 0,
                     tree: tree.clone(),
@@ -248,6 +397,7 @@ impl Fake {
                     ascii: true,
                     working: "/".to_owned(),
                     renaming: None,
+                    open: Vec::new(),
                 };
                 tokio::spawn(session.run());
             }
@@ -309,6 +459,33 @@ impl Fake {
         (counters.sessions.most(), counters.downloads.most())
     }
 
+    /// Control connections that are open.
+    pub fn sessions(&self) -> usize {
+        self.counters.sessions.now()
+    }
+
+    pub fn goodbyes(&self) -> u64 {
+        self.counters.goodbyes.load(Ordering::SeqCst)
+    }
+
+    /// Control connections accepted so far.
+    pub fn connections(&self) -> u64 {
+        self.counters.connections.load(Ordering::SeqCst)
+    }
+
+    pub fn handshakes(&self) -> Vec<Handshake> {
+        self.counters.handshakes.lock().unwrap().clone()
+    }
+
+    /// The command lines that arrived in the clear on a TLS server.
+    pub fn clear_commands(&self) -> Vec<String> {
+        self.counters.clear.lock().unwrap().clone()
+    }
+
+    pub fn refusals(&self) -> u64 {
+        self.counters.refusals.load(Ordering::SeqCst)
+    }
+
     pub fn set_file(&self, path: &str, data: Vec<u8>) {
         self.tree
             .lock()
@@ -338,11 +515,18 @@ pub fn pattern(seed: usize, len: usize) -> Vec<u8> {
 
 struct Session {
     b: Behaviour,
-    read: BufReader<OwnedReadHalf>,
-    write: OwnedWriteHalf,
+    /// The control connection; `None` while it is being upgraded.
+    io: Option<BufReader<Box<dyn Io>>>,
+    /// The configuration of this connection's TLS session, once there is one.
+    secured: Option<Arc<ServerConfig>>,
+    /// `PROT P` is in effect.
+    protected: bool,
     commands: Arc<Mutex<Vec<String>>>,
     counters: Arc<Counters>,
     cuts: Arc<Mutex<Cuts>>,
+    faults: Arc<Mutex<Vec<Fault>>>,
+    /// Commands since the login.
+    answered: usize,
     passive: Option<TcpListener>,
     restart: usize,
     tree: Arc<Mutex<Tree>>,
@@ -350,6 +534,8 @@ struct Session {
     ascii: bool,
     working: String,
     renaming: Option<String>,
+    /// Data connections that are not to be closed.
+    open: Vec<Box<dyn Io>>,
 }
 
 /// Why something is refused, as `strerror` says it.
@@ -384,11 +570,39 @@ fn facts(kind: &str, data: Option<&Vec<u8>>) -> String {
 impl Session {
     async fn run(mut self) {
         let counters = self.counters.clone();
+        if self
+            .b
+            .max_sessions
+            .is_some_and(|max| counters.sessions.now() >= max)
+        {
+            counters.refusals.fetch_add(1, Ordering::SeqCst);
+            let _ = self
+                .say(b"421 too many connections from your address\r\n")
+                .await;
+            return;
+        }
         let _entered = counters.sessions.enter();
         let greeting = self.b.greeting.clone();
         // An error means that the client is gone.
         let _ = self.say(&greeting).await;
         while let Some((verb, argument)) = self.command().await {
+            if verb == "QUIT" {
+                if self.say(b"221 bye\r\n").await.is_ok() {
+                    self.counters.goodbyes.fetch_add(1, Ordering::SeqCst);
+                }
+                return;
+            }
+            if !matches!(verb.as_str(), "USER" | "PASS" | "FEAT" | "OPTS") {
+                self.answered += 1;
+                // What a client may send again if it gets no answer.
+                let safe = matches!(
+                    verb.as_str(),
+                    "EPSV" | "PASV" | "MLST" | "SIZE" | "CWD" | "NOOP"
+                ) || (verb == "TYPE" && argument == "A");
+                if safe && self.b.drop_after.is_some_and(|n| self.answered > n) {
+                    return;
+                }
+            }
             if self.answer(&verb, &argument).await.is_err() {
                 return;
             }
@@ -403,25 +617,85 @@ impl Session {
 
     async fn command(&mut self) -> Option<(String, String)> {
         let mut line = Vec::new();
-        if self.read.read_until(b'\n', &mut line).await.ok()? == 0 {
+        let io = self.io.as_mut()?;
+        if io.read_until(b'\n', &mut line).await.ok()? == 0 {
             return None;
         }
         let line = String::from_utf8_lossy(&line);
         let line = line.strip_suffix("\r\n").expect("commands end with CRLF");
         self.commands.lock().unwrap().push(line.to_owned());
+        if self.b.tls.is_some() && self.secured.is_none() {
+            self.counters.clear.lock().unwrap().push(line.to_owned());
+        }
         let (verb, argument) = line.split_once(' ').unwrap_or((line, ""));
         Some((verb.to_owned(), argument.to_owned()))
     }
 
     async fn say(&mut self, raw: &[u8]) -> std::io::Result<()> {
+        let Some(io) = self.io.as_mut() else {
+            return Err(std::io::ErrorKind::NotConnected.into());
+        };
+        let io = io.get_mut();
         if !self.b.split {
-            return self.write.write_all(raw).await;
+            io.write_all(raw).await?;
+            return io.flush().await;
         }
         for byte in raw {
-            self.write.write_all(&[*byte]).await?;
+            io.write_all(&[*byte]).await?;
+            io.flush().await?;
             tokio::task::yield_now().await;
         }
         Ok(())
+    }
+
+    /// `AUTH TLS`: the 234, then the handshake as the TLS server.
+    async fn secure(&mut self) -> std::io::Result<()> {
+        let tls = self.b.tls.clone().expect("checked by the caller");
+        let reply = format!("234 go ahead\r\n{}", tls.after_234);
+        self.say(reply.as_bytes()).await?;
+        let config = Arc::new(tls.config());
+        let plain = self.io.take().expect("connected").into_inner();
+        let stream = TlsAcceptor::from(config.clone()).accept(plain).await?;
+        self.note(false, stream.get_ref().1);
+        self.secured = Some(config);
+        self.io = Some(BufReader::new(Box::new(stream) as Box<dyn Io>));
+        Ok(())
+    }
+
+    fn note(&self, data: bool, connection: &rustls::ServerConnection) {
+        self.counters.handshakes.lock().unwrap().push(Handshake {
+            data,
+            resumed: connection.handshake_kind() == Some(HandshakeKind::Resumed),
+            version: connection.protocol_version().expect("after the handshake"),
+        });
+    }
+
+    /// The data connection, with TLS if `PROT P` is in effect. `None` if it
+    /// was refused, and a reply said so.
+    async fn protect(&mut self, stream: TcpStream) -> std::io::Result<Option<Box<dyn Io>>> {
+        if !self.protected {
+            return Ok(Some(Box::new(stream)));
+        }
+        let mut config = (**self.secured.as_ref().expect("PROT after AUTH")).clone();
+        if self.b.tls.as_ref().is_some_and(|tls| tls.no_data_tickets) {
+            config.send_tls13_tickets = 0;
+        }
+        let accepted = TlsAcceptor::from(Arc::new(config)).accept(stream).await;
+        if let Ok(stream) = &accepted {
+            let connection = stream.get_ref().1;
+            self.note(true, connection);
+            if connection.handshake_kind() != Some(HandshakeKind::Resumed) {
+                self.say(b"425 Unable to build data connection\r\n").await?;
+                return Ok(None);
+            }
+        }
+        match accepted {
+            Ok(stream) => Ok(Some(Box::new(stream))),
+            Err(_) => {
+                self.say(b"522 TLS negotiation failed\r\n").await?;
+                Ok(None)
+            }
+        }
     }
 
     async fn answer(&mut self, verb: &str, argument: &str) -> std::io::Result<()> {
@@ -441,6 +715,28 @@ impl Session {
         };
         if let Some(raw) = once {
             return self.say(raw.as_bytes()).await;
+        }
+        if self.b.tls.is_some() {
+            let text = match verb {
+                "AUTH" => {
+                    assert_eq!(argument, "TLS");
+                    return self.secure().await;
+                }
+                "PBSZ" => {
+                    assert_eq!(argument, "0");
+                    Some("200 PBSZ=0\r\n")
+                }
+                "PROT" => {
+                    assert_eq!(argument, "P");
+                    self.protected = true;
+                    Some("200 private\r\n")
+                }
+                _ => None,
+            };
+            if let Some(text) = text {
+                assert!(self.secured.is_some(), "{verb} before AUTH");
+                return self.say(text.as_bytes()).await;
+            }
         }
         let text = match verb {
             "USER" => "331 password please\r\n".to_owned(),
@@ -484,6 +780,7 @@ impl Session {
                 }
             }
             "RETR" => return self.retrieve(argument).await,
+            "STOR" | "APPE" => return self.store(verb, argument).await,
             _ => "500 what?\r\n".to_owned(),
         };
         self.say(text.as_bytes()).await
@@ -526,6 +823,9 @@ impl Session {
                     return Err(DENIED);
                 }
                 tree.insert(path.to_owned(), None);
+                if self.b.raced.contains(&path) {
+                    return Err(EXISTS);
+                }
                 Ok(format!("257 \"{path}\" created\r\n"))
             }
             ("RMD", Some(Some(_))) => Err(NO_DIRECTORY),
@@ -631,13 +931,107 @@ impl Session {
             .data_connections
             .fetch_add(1, Ordering::SeqCst);
         self.say(b"150 here it comes\r\n").await?;
+        let Some(stream) = self.protect(stream).await? else {
+            return Ok(());
+        };
         send(stream, &out, &self.counters.data_bytes).await?;
         self.say(last.as_bytes()).await
+    }
+
+    async fn store(&mut self, verb: &str, path: &str) -> std::io::Result<()> {
+        assert_eq!(std::mem::take(&mut self.restart), 0, "REST before {verb}");
+        assert!(!self.ascii, "files are transferred in TYPE I");
+        let refused = {
+            let tree = self.tree.lock().unwrap();
+            match (tree.get(parent(path)), tree.get(path)) {
+                (None, _) => Some(MISSING),
+                (Some(Some(_)), _) => Some(NO_DIRECTORY),
+                (_, Some(None)) => Some(IS_DIRECTORY),
+                _ => (parent(path) == "/locked").then_some(DENIED),
+            }
+        };
+        if let Some(reason) = refused {
+            let reply = match self.b.unix {
+                true => format!("550 {path}: {reason}\r\n"),
+                false => "553 Could not create file.\r\n".to_owned(),
+            };
+            return self.say(reply.as_bytes()).await;
+        }
+        let fault = {
+            let mut faults = self.faults.lock().unwrap();
+            (!faults.is_empty()).then(|| faults.remove(0))
+        };
+        let Some(listener) = self.passive.take() else {
+            std::future::pending::<()>().await;
+            return Ok(());
+        };
+        let (stream, _) = listener.accept().await?;
+        self.counters
+            .data_connections
+            .fetch_add(1, Ordering::SeqCst);
+        {
+            let mut tree = self.tree.lock().unwrap();
+            let file = tree
+                .entry(path.to_owned())
+                .or_insert_with(|| Some(Vec::new()));
+            if verb == "STOR" {
+                *file = Some(Vec::new());
+            }
+        }
+        let preliminary = self.b.store_preliminary;
+        match fault {
+            Some(Fault::Early) => {
+                let both = format!("{preliminary}226 done already\r\n");
+                self.say(both.as_bytes()).await?;
+            }
+            _ => self.say(preliminary.as_bytes()).await?,
+        }
+        let Some(mut stream) = self.protect(stream).await? else {
+            return Ok(());
+        };
+        match fault {
+            Some(Fault::Stall) => std::future::pending().await,
+            Some(Fault::Slow) => tokio::time::sleep(Duration::from_millis(500)).await,
+            _ => {}
+        }
+        let mut wanted = match fault {
+            Some(Fault::Truncate(keep, _)) => keep,
+            _ => usize::MAX,
+        };
+        let mut piece = vec![0; 64 << 10];
+        while wanted > 0 {
+            let room = wanted.min(piece.len());
+            let Ok(n @ 1..) = stream.read(&mut piece[..room]).await else {
+                break;
+            };
+            wanted -= n;
+            // The file may have been deleted or renamed meanwhile.
+            if let Some(Some(file)) = self.tree.lock().unwrap().get_mut(path) {
+                file.extend_from_slice(&piece[..n]);
+            }
+        }
+        if let Some(Fault::Truncate(..)) = fault {
+            // Closing with unread data resets the connection.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(stream);
+        } else if self.b.keeps_data_open {
+            self.open.push(stream);
+        } else {
+            let _ = stream.shutdown().await;
+        }
+        match fault {
+            Some(Fault::Reply(last) | Fault::Truncate(_, last)) => self.say(last.as_bytes()).await,
+            Some(Fault::Silent) => Ok(()),
+            Some(Fault::Hangup) => Err(std::io::ErrorKind::ConnectionAborted.into()),
+            _ => self.say(b"226 done\r\n").await,
+        }
     }
 
     async fn listen(&mut self) -> u16 {
         let socket = TcpSocket::new_v4().unwrap();
         socket.set_send_buffer_size(SEND_BUFFER as u32).unwrap();
+        // Likewise for uploads: a client cannot get far ahead of the server.
+        socket.set_recv_buffer_size(SEND_BUFFER as u32).unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let listener = socket.listen(1).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -678,6 +1072,9 @@ impl Session {
         let before = self.b.before_preliminary.clone();
         self.say(&before).await?;
         self.say(self.b.preliminary.as_bytes()).await?;
+        let Some(stream) = self.protect(stream).await? else {
+            return Ok(());
+        };
         let mut rest = data.get(restart..).unwrap_or_default();
         if let Some((len, _)) = cut {
             rest = &rest[..len];
@@ -717,7 +1114,7 @@ impl Session {
 }
 
 /// Send in pieces of uneven size, as networks deliver them.
-async fn send(mut stream: TcpStream, mut data: &[u8], sent: &AtomicU64) -> std::io::Result<()> {
+async fn send(mut stream: Box<dyn Io>, mut data: &[u8], sent: &AtomicU64) -> std::io::Result<()> {
     for size in [1, 1461, 65536].into_iter().cycle() {
         if data.is_empty() {
             break;

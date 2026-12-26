@@ -12,7 +12,7 @@ use fsfast_core::{Detail, ErrorKind};
 use fsfast_ftp::control::{Control, Login, Server};
 use fsfast_ftp::proto::Listing;
 use tokio::io::AsyncReadExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
 /// Long enough for a loopback exchange, short enough to wait for.
 const IMPATIENT: Duration = Duration::from_millis(300);
@@ -447,7 +447,7 @@ async fn abort_early(early: Early) -> (fsfast_core::Result<()>, Control, Vec<Str
     fake.take_commands();
     let server = Server::default();
     let transfer = control.transfer(&server, "RETR", Some(b"big"), 0);
-    let mut data: TcpStream = transfer.await.unwrap();
+    let mut data = transfer.await.unwrap();
     let mut head = [0; 10];
     data.read_exact(&mut head).await.unwrap();
     assert_eq!(head[..], pattern(9, 10));

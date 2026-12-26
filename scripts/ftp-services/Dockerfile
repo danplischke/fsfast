@@ -4,7 +4,10 @@
 # packages conflict, so there is one image per server:
 #   docker build --build-arg SERVER=vsftpd  -t fsfast-ftp-vsftpd  .
 #   docker build --build-arg SERVER=proftpd -t fsfast-ftp-proftpd .
-FROM debian:stable-slim
+# Another Debian-like base (ubuntu:24.04) where Debian's package host cannot
+# be reached: FSFAST_FTP_BASE_IMAGE of run.sh.
+ARG BASE=debian:stable-slim
+FROM ${BASE}
 ARG SERVER
 ENV SERVER=${SERVER}
 RUN apt-get update \

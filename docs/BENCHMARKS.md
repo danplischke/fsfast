@@ -2210,3 +2210,70 @@ done
 overrides profile parameters, and `--full-size` turns off the paramiko size
 override. `bench/compare.py NEW.json --baseline OLD.json` reports
 regressions between two documents.
+
+## FTP
+
+**Loopback, shared machine**: what a client costs in CPU and commands, not
+what it does on a network. Not the gate of [the plan](phases/ftp-plan.md)
+(exit criterion 7), which is 20 ms RTT with 10 runs and is still to be run by
+`bench-competitors.yml`.
+
+- Machine: 4 cores of a Xeon at 2.10 GHz (a virtual machine), 16 GiB, Linux
+  6.18, Python 3.13.18; other work may have run on it.
+- Build: `maturin develop --release` of `d053d2f` on `wip/ftp`, the first with
+  the kept parent listings (`info_expiry_time`, default 1 s).
+- Servers: ProFTPD 1.3.8b (`ftp`, `MLSD`) and vsftpd 3.0.5 (`ftp-list`,
+  `LIST` only) in containers (`scripts/ftp-services/`) on the host's network;
+  `-tls` is explicit TLS 1.2 with session reuse required.
+- Input: profile `default` with `size=64M small_count=200 info_count=200
+  ls_entries=1000 ranges=20 copy_count=8 delete_count=200`; 1 warm-up and
+  **3** measured runs in one round, so a difference of some 10 % says nothing.
+  Each workload runs in a process of its own.
+- Clients: fsspec 2026.9.0, ftplib, pycurl 7.49.1 (libcurl 8.24.0), aioftp
+  0.28.3, opendal 0.48.0, each with 4 connections like fsfast; curl, lftp,
+  aria2c (times include process start and login).
+- Data: `bench/results/ftp-20261226-loopback.json` (tables:
+  `ftp-20261226-loopback.md`).
+
+fsfast against the fastest **Python-callable** competitor, medians:
+
+| workload | ftp | ftp-list | ftp-tls | ftp-list-tls |
+|---|---|---|---|---|
+| W1 `cat_file` | 1.39x pycurl | 1.23x pycurl | **0.80x** pycurl | **0.93x** ftplib |
+| W1 `open().read()` | 1.56x ftplib | 1.60x ftplib | 1.10x ftplib | 1.04x pycurl |
+| W1 `get_file` | **0.99x** ftplib | 1.13x ftplib | **0.74x** pycurl | **0.86x** pycurl |
+| W2 write | 1.61x ftplib | 1.29x reference | 1.19x pycurl | 1.03x ftplib |
+| W3 200 small reads | 1.41x pycurl | 1.09x pycurl | 2.03x pycurl | 1.36x pycurl |
+| W4 200 small writes | 1.26x pycurl | 1.24x pycurl | 1.87x pycurl | 1.19x pycurl |
+| W5 `info` | **0.36x** reference | 1.42x reference | **0.57x** ftplib | 4.45x ftplib |
+| W5 `ls` | **0.69x** opendal | **0.81x** pycurl | 1.02x pycurl | **0.81x** pycurl |
+| W5 `find` | **0.48x** opendal | **0.73x** pycurl | **0.99x** ftplib | **0.81x** pycurl |
+| W6 random reads | **0.63x** opendal | **0.80x** opendal | 16.48x ftplib | 1.04x opendal |
+| W7 copy | 1.05x ftplib | 1.21x ftplib | 1.52x ftplib | 3.39x ftplib |
+| W8 delete | 1.84x pycurl | 1.04x opendal | 1.96x pycurl | 1.29x opendal |
+
+Read with these:
+
+- **fsfast is slower** in the bold cells; what would close each is in
+  [PLAN.md](PLAN.md), "where FTP is slower". `curl`, `lftp` and `aria2c` are
+  behind fsfast in every cell that has them.
+- **`info` on a `LIST`-only server** was 0.01x (0.06x over TLS) before the
+  parent's listing was kept for a second. 200 calls in a separate
+  measurement, 10 runs of each in turn, medians: 460 ms with
+  `info_expiry_time=0`, 3.8 ms with the default, 5.8 ms with the reference.
+- W6 on `ftp`: fsfast's three runs are 12, 16 and 62 ms for the same 20 reads;
+  the cause of the slow one is not known.
+- Errors in the other clients, left as errors: the reference times out on
+  `open().read()` and ranged reads of ProFTPD (its `ABOR`), and does not work
+  over TLS against these servers; aioftp cannot resume the TLS session and is
+  not run over TLS; aioftp, curl and aria2c met `425` when the server's 20
+  passive ports were used up; OpenDAL and curl failed in several cells over
+  TLS on ProFTPD.
+- curl's `error` cells over TLS came from `--parallel`: its connections share
+  TLS sessions, which these servers refuse on data connections. Later runs
+  give curl one connection over TLS and stop any tool that hangs.
+- An earlier run (2026-12-25) went through docker's port proxy (plan
+  H23). It is not comparable and was replaced.
+- The competitors' adapters are in `bench/ftp_competitors.py`. pycurl's and
+  aioftp's ranged reads cost a new connection each; neither is the fastest
+  competitor in W6.

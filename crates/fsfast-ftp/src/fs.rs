@@ -16,6 +16,7 @@ use futures::stream::{self, BoxStream};
 use crate::control::receive;
 use crate::error::{code, is_refusal, reply_error, resolved, stated_kind};
 use crate::info::from_facts;
+use crate::known::Age;
 use crate::listing::{End, Lister, Step, is_missing_command, is_pattern};
 use crate::options::FtpConfig;
 use crate::pool::Pool;
@@ -25,16 +26,29 @@ use crate::read::Reader;
 /// An FTP server as a filesystem. Paths are absolute, `/` is the root the
 /// server shows.
 ///
-/// So far it lists, reads, creates directories, renames and deletes; writing
-/// files comes with the next step of the plan. Clones share the connections.
+/// Clones share the connections. An open write handle holds one of them until
+/// it is closed or aborted, so `n` files open for writing need `connections`
+/// of at least `n`.
+///
+/// # What writing cannot promise
+///
+/// FTP has no create-if-absent: `xb` looks first and then stores, and a file
+/// that another client creates in between is replaced (with `atomic_writes`
+/// the look is repeated just before the rename). Appended data is kept here
+/// until `close` and sent as one `APPE`; if that breaks off, part of it is in
+/// the file. When the server's verdict on a file is lost, `close` fails
+/// although the file may be complete. A write handle that is dropped without
+/// `close` or `abort` leaves what was sent under the name it wrote to, which
+/// is another than the file's with `atomic_writes`.
 ///
 /// FTP has no version of a file, so a file that is replaced while it is read
 /// can give bytes of both versions.
 #[derive(Debug, Clone)]
 pub struct FtpFileSystem {
     pub(crate) pool: Arc<Pool>,
-    encoding: Encoding,
+    pub(crate) encoding: Encoding,
     pub(crate) retry: RetryPolicy,
+    pub(crate) atomic_writes: bool,
 }
 
 impl FtpFileSystem {
@@ -44,10 +58,18 @@ impl FtpFileSystem {
         Ok(FtpFileSystem::new(FtpConfig::from_options(options)?))
     }
 
+    /// Open a connection and log in, or find one open. The reference connects
+    /// when it is constructed, so that a wrong password shows there.
+    pub async fn connect(&self) -> Result<()> {
+        self.pool.get().await?.give_back();
+        Ok(())
+    }
+
     /// A filesystem with typed options.
     pub fn new(config: FtpConfig) -> FtpFileSystem {
         FtpFileSystem {
             encoding: config.encoding,
+            atomic_writes: config.atomic_writes,
             pool: Pool::new(config),
             retry: RetryPolicy::default(),
         }
@@ -59,8 +81,9 @@ impl FtpFileSystem {
     /// A 4yz means that nothing was done, so the command is sent again. A
     /// lost reply is not followed by a second attempt: the first may have
     /// been carried out, and the second would then report a wrong error.
-    async fn change(&self, verb: &str, path: &str) -> Result<()> {
+    pub(crate) async fn change(&self, verb: &str, path: &str) -> Result<()> {
         let argument = self.encoding.encode(path)?;
+        let _changing = self.pool.known.changing();
         retry(&self.retry, || async {
             let mut lease = self.pool.get().await?;
             let sent = lease.control.command(verb, Some(&argument)).await;
@@ -75,26 +98,65 @@ impl FtpFileSystem {
         .map_err(|e| e.with_path(path))
     }
 
-    /// What is at `path`, if anything.
-    async fn find_out(&self, path: &str) -> Result<Option<FileInfo>> {
-        match self.info(path).await {
+    /// What is at `path` now, if anything.
+    pub(crate) async fn find_out(&self, path: &str) -> Result<Option<FileInfo>> {
+        match self.look_up(path, Age::now()).await {
             Ok(info) => Ok(Some(info)),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
 
+    /// [`FileSystem::info`] of a path in its normal form.
+    pub(crate) async fn look_up(&self, path: &str, age: Age) -> Result<FileInfo> {
+        if path == "/" {
+            return Ok(FileInfo::directory(path));
+        }
+        // Without a connection: this is what the kept listings are for.
+        if let Some(Some(info)) = self.pool.known.look(&paths::parent(path), path, age) {
+            return Ok(info);
+        }
+        retry(&self.retry, || self.info_once(path, age))
+            .await
+            .map_err(|e| e.with_path(path))
+    }
+
     /// `info` on a server that only has `LIST`: the entry in the listing of
     /// the parent, as in the reference. `LIST` of the path itself would not
     /// tell a file from a directory.
-    async fn info_from_parent(&self, path: &str) -> Result<FileInfo> {
+    ///
+    /// With `age` the listing is read to its end and kept, or a kept one is
+    /// used; without, it is read up to the entry.
+    async fn info_from_parent(&self, path: &str, age: Option<Age>) -> Result<FileInfo> {
         let parent = paths::parent(path);
+        let known = &self.pool.known;
+        let mut keeping = None;
+        if let Some(age) = age.filter(|_| known.is_on()) {
+            let turn = known.turn(&parent, self.pool.config.timeout).await;
+            match known.look(&parent, path, age) {
+                Some(Some(info)) => return Ok(info),
+                Some(None) => {
+                    drop(turn);
+                    return self.info_if_hidden(path, End::Nothing(None)).await;
+                }
+                None => keeping = Some(known.keep(turn)),
+            }
+        }
+        let mut found = None;
         let mut lister = match self.start(&parent).await? {
             Ok(lister) => Some(lister),
             Err(end) => return self.info_if_hidden(path, end).await,
         };
         while let Some(current) = lister.take() {
-            let (step, rest) = current.step().await?;
+            let (step, rest) = match (current.step().await, found.take()) {
+                (Ok(step), before) => {
+                    found = before;
+                    step
+                }
+                // The rest was only to be kept.
+                (Err(_), Some(info)) => return Ok(info),
+                (Err(e), None) => return Err(e),
+            };
             let (page, end) = match step {
                 Step::More(page) | Step::End(End::Directory(page)) => (page, None),
                 // `LIST` of a file names the file itself, which would then
@@ -105,10 +167,28 @@ impl FtpFileSystem {
                 {
                     return Err(Error::not_found(path));
                 }
-                Step::End(End::Single(info)) => (vec![info], None),
-                Step::End(end) => (Vec::new(), Some(end)),
+                // This may be the parent, a file, and is not kept.
+                Step::End(End::Single(info)) => {
+                    keeping = None;
+                    (vec![info], None)
+                }
+                Step::End(end) => {
+                    keeping = None;
+                    (Vec::new(), Some(end))
+                }
             };
-            if let Some(info) = page.into_iter().find(|info| info.name == path) {
+            if found.is_none() {
+                found = page.iter().find(|info| info.name == path).cloned();
+            }
+            keeping = keeping.and_then(|keeping| keeping.add(page));
+            if rest.is_none()
+                && let Some(keeping) = keeping.take()
+            {
+                keeping.done(parent.clone());
+            }
+            if keeping.is_none()
+                && let Some(info) = found.take()
+            {
                 // The rest of the listing is of no use; its connection ends
                 // with it unless it was the last page.
                 return Ok(info);
@@ -150,7 +230,7 @@ impl FtpFileSystem {
         }
     }
 
-    async fn info_once(&self, path: &str) -> Result<FileInfo> {
+    async fn info_once(&self, path: &str, age: Age) -> Result<FileInfo> {
         let mut lease = self.pool.get().await?;
         if *lease.control.listing() != Listing::List && !self.pool.server.mlsd_given_up() {
             let argument = self.encoding.encode(path)?;
@@ -170,7 +250,7 @@ impl FtpFileSystem {
                         if is_pattern(path)
                             && entry.as_ref().and_then(|e| last(e.name)) != last(&argument) =>
                     {
-                        self.info_from_parent(path).await
+                        self.info_from_parent(path, None).await
                     }
                     Some(entry) => Ok(from_facts(path.to_owned(), &entry)),
                     None => Err(Error::protocol(format!(
@@ -194,7 +274,7 @@ impl FtpFileSystem {
             self.pool.server.give_up_mlsd();
         }
         lease.give_back();
-        self.info_from_parent(path).await
+        self.info_from_parent(path, Some(age)).await
     }
 
     async fn start(&self, path: &str) -> Result<std::result::Result<Lister, End>> {
@@ -249,7 +329,7 @@ impl FtpFileSystem {
         let info = if path == "/" {
             FileInfo::directory(path)
         } else {
-            self.info_once(path).await?
+            self.info_once(path, Age::now()).await?
         };
         match error {
             _ if !info.is_dir() => Ok(vec![info]),
@@ -277,7 +357,20 @@ impl FtpFileSystem {
     }
 
     async fn open(&self, path: &str) -> Result<Reader> {
-        let mut info = self.info(path).await?;
+        // A kept entry will do where `SIZE` says that the file is there and
+        // how long it is now.
+        let kept = self
+            .pool
+            .known
+            .look(&paths::parent(path), path, Age::kept());
+        if let Some(Some(mut info)) = kept
+            && !info.is_dir()
+            && let Some(size) = self.exact_size(path).await?
+        {
+            info.size = size;
+            return self.reader(path, info);
+        }
+        let mut info = self.look_up(path, Age::now()).await?;
         if info.is_dir() {
             return Err(Error::is_a_directory(path));
         }
@@ -431,9 +524,10 @@ impl FtpFileSystem {
     /// `RNFR` and `RNTO`, which must follow each other on one connection.
     /// The outer error is about `from` or the connection; the inner one is
     /// the refusal of `to`.
-    async fn rename(&self, from: &str, to: &str) -> Result<Result<()>> {
+    pub(crate) async fn rename(&self, from: &str, to: &str) -> Result<Result<()>> {
         let source = self.encoding.encode(from)?;
         let target = self.encoding.encode(to)?;
+        let _changing = self.pool.known.changing();
         retry(&self.retry, || async {
             let mut lease = self.pool.get().await?;
             let reply = lease.control.command("RNFR", Some(&source)).await?;
@@ -460,12 +554,7 @@ impl FtpFileSystem {
     /// The refusal may have had another reason, so `dst` is set aside and not
     /// deleted before the rename has worked.
     async fn replace(&self, src: &str, dst: &str) -> Result<()> {
-        let tag = fsfast_core::entropy::u64_in(0..=u64::MAX);
-        let name = paths::basename(dst);
-        let aside = paths::join(
-            &paths::parent(dst),
-            &format!(".{name}.{tag:016x}.fsfast-tmp"),
-        );
+        let aside = scratch_name(dst);
         let moved = self.rename(dst, &aside).await.flatten();
         moved.map_err(|e| e.with_path(dst))?;
         if let Err(e) = self.rename(src, dst).await.flatten() {
@@ -486,6 +575,14 @@ impl FtpFileSystem {
     }
 }
 
+/// Another name in the directory of `path`, that no file has.
+pub(crate) fn scratch_name(path: &str) -> String {
+    let tag = fsfast_core::entropy::u64_in(0..=u64::MAX);
+    let name = paths::basename(path);
+    let scratch = format!(".{name}.{tag:016x}.fsfast-tmp");
+    paths::join(&paths::parent(path), &scratch)
+}
+
 /// The error for `reply`, which will not change by asking again if it states
 /// its reason: ProFTPD has a 450 with "No such file or directory".
 fn refusal(verb: &str, reply: &Reply) -> Error {
@@ -500,7 +597,7 @@ fn refusal(verb: &str, reply: &Reply) -> Error {
 /// slash. `.` and `..` have no defined meaning in FTP (RFC 3659, 6.2.1), and
 /// what a server makes of them would not agree with the parent computed
 /// here.
-fn normal(path: &str) -> Result<String> {
+pub(crate) fn normal(path: &str) -> Result<String> {
     let path = paths::normalize(&format!("/{path}"));
     if path.split('/').any(|part| matches!(part, "." | "..")) {
         return Err(
@@ -526,18 +623,18 @@ impl FileSystem for FtpFileSystem {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             hierarchical: true,
+            append: true,
             ..Capabilities::default()
         }
     }
 
     async fn info(&self, path: &str) -> Result<FileInfo> {
-        let path = normal(path)?;
-        if path == "/" {
-            return Ok(FileInfo::directory(path));
-        }
-        retry(&self.retry, || self.info_once(&path))
-            .await
-            .map_err(|e| e.with_path(path))
+        self.look_up(&normal(path)?, Age::kept()).await
+    }
+
+    /// All kept listings go, not only those `path` is in.
+    fn invalidate_cache(&self, _: Option<&str>) {
+        self.pool.known.forget();
     }
 
     async fn ls(&self, path: &str) -> Result<Vec<FileInfo>> {
@@ -604,8 +701,13 @@ impl FileSystem for FtpFileSystem {
         handle.read_ranges(ranges).await
     }
 
-    async fn open_write(&self, _: &str, _: &WriteOptions) -> Result<Box<dyn WriteHandle>> {
-        Err(Error::unsupported("writing files over FTP (not yet)"))
+    async fn open_write(&self, path: &str, opts: &WriteOptions) -> Result<Box<dyn WriteHandle>> {
+        let path = normal(path)?;
+        Ok(Box::new(self.writer(path, opts.mode).await?))
+    }
+
+    async fn cp_file(&self, src: &str, dst: &str) -> Result<()> {
+        self.copy(&normal(src)?, &normal(dst)?).await
     }
 
     async fn rm_file(&self, path: &str) -> Result<()> {
@@ -657,6 +759,32 @@ impl FileSystem for FtpFileSystem {
             }
             let above = paths::parent(&ancestor);
             missing.push(std::mem::replace(&mut ancestor, above));
+        }
+        // A parent may have appeared while we looked for it (`put` makes a
+        // tree's directories concurrently), and most servers refuse the
+        // `MKD` of one without saying that it is there. Go down once more.
+        if create_parents
+            && is_refusal(&error)
+            && !matches!(
+                stated_kind(&error),
+                Some(ErrorKind::AlreadyExists | ErrorKind::NotADirectory)
+            )
+        {
+            let mut chain: Vec<String> = Vec::new();
+            let mut ancestor = paths::parent(&path);
+            while ancestor != "/" {
+                let above = paths::parent(&ancestor);
+                chain.push(std::mem::replace(&mut ancestor, above));
+            }
+            if !chain.is_empty() {
+                for directory in chain.iter().rev() {
+                    let _ = self.change("MKD", directory).await;
+                }
+                match self.change("MKD", &path).await {
+                    Ok(_) => return Ok(()),
+                    Err(e) => error = e,
+                }
+            }
         }
         Err(self.why_not_made(&path, error).await)
     }
@@ -720,7 +848,7 @@ impl FileSystem for FtpFileSystem {
     }
 
     async fn close(&self) -> Result<()> {
-        self.pool.close_idle().await;
+        self.pool.close().await;
         Ok(())
     }
 }

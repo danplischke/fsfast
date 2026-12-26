@@ -60,7 +60,9 @@ direct fsfast-ftp normal async-trait@0.1.92 registry+https://github.com/rust-lan
 direct fsfast-ftp normal bytes@1.12.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-ftp normal futures@0.3.34 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-ftp normal parking_lot@0.12.5 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ftp normal rustls@0.23.46 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-ftp normal tokio@1.54.1 registry+https://github.com/rust-lang/crates.io-index
+direct fsfast-ftp normal tokio-rustls@0.26.6 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-ftp normal tracing@0.1.44 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-ftp normal zeroize@1.9.2 registry+https://github.com/rust-lang/crates.io-index
 direct fsfast-fuzz-targets normal arbitrary@1.5.0 registry+https://github.com/rust-lang/crates.io-index

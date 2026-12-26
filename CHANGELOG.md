@@ -4,6 +4,14 @@
 
 ### Added
 
+- **FTP and FTPS: `fsfast.FTPFileSystem`** (crate `fsfast-ftp`, protocol
+  `ftp`), a drop-in for fsspec's `FTPFileSystem` with explicit TLS. Options,
+  and what differs from the reference: `docs/dev/python-parity.md`. New
+  options of fsfast's own: `connections`, `atomic_writes`,
+  `info_expiry_time`, `keepalive_interval`, `tls_verify`, `tls_max_version`,
+  `ca_bundle`.
+  Unlike the reference, server certificates are verified.
+
 - **HTTP: options `http2_connections` (default 1) and `http2_ping` (default
   off)**, also new fields of the Rust `HttpConfig` (code that builds it
   without `..Default::default()` must name them). Only fsfast's own client

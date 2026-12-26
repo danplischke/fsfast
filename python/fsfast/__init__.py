@@ -24,7 +24,7 @@ its sync and async modes.
 
 Protocols: ``file``/``local``, ``memory``, ``http``/``https``
 (fsspec's HTTPFileSystem), ``s3``/``s3a`` (s3fs), ``smb`` and
-``sftp``/``ssh`` (fsspec's), ``gs``/``gcs`` (gcsfs) and
+``sftp``/``ssh`` and ``ftp`` (fsspec's), ``gs``/``gcs`` (gcsfs) and
 ``abfs``/``az``/``abfss`` (adlfs).
 """
 
@@ -44,6 +44,7 @@ from ._exit import wait_for_arrow
 from ._file import FsfastFile
 from ._local import LocalFileSystem
 from ._azure import AzureBlobFileSystem
+from ._ftp import FTPFileSystem
 from ._gcs import GCSFileSystem
 from ._http import HTTPFileSystem
 from ._memory import MemoryFileSystem
@@ -58,6 +59,7 @@ atexit.register(wait_for_arrow)
 
 __all__ = [
     "AzureBlobFileSystem",
+    "FTPFileSystem",
     "FsfastFile",
     "FsfastFileSystem",
     "GCSFileSystem",
@@ -89,6 +91,7 @@ CLASSES: dict[str, type[FsfastFileSystem]] = {
     "https": HTTPFileSystem,
     "s3": S3FileSystem,
     "s3a": S3FileSystem,
+    "ftp": FTPFileSystem,
     "smb": SMBFileSystem,
     "sftp": SFTPFileSystem,
     "ssh": SFTPFileSystem,

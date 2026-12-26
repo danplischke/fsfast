@@ -9,7 +9,7 @@ methods, file objects, batching, retries, parallel ranged reads and multipart
 uploads. The same engine also builds `fsf`, a command-line tool for copying
 files and running benchmarks.
 
-> **Status: alpha (0.1.0).** All eight backends work, and they pass fsspec's
+> **Status: alpha (0.1.0).** All eight launch backends work, and they pass fsspec's
 > abstract test suite and most of the references' own test suites. All of this
 > testing ran against local servers and emulators. Nothing has run against real
 > AWS, GCS, Azure or Windows SMB servers yet. Read
@@ -26,6 +26,7 @@ files and running benchmarks.
 | `s3`, `s3a` | `fsfast.S3FileSystem` | `s3fs.S3FileSystem` | fsfast-s3 |
 | `smb` | `fsfast.SMBFileSystem` | `fsspec.implementations.smb.SMBFileSystem` (smbprotocol) | fsfast-smb, fsfast-smb-proto |
 | `sftp`, `ssh` | `fsfast.SFTPFileSystem` | `fsspec.implementations.sftp.SFTPFileSystem` (paramiko) | fsfast-sftp |
+| `ftp` | `fsfast.FTPFileSystem` | `fsspec.implementations.ftp.FTPFileSystem` (ftplib) | fsfast-ftp |
 | `gs`, `gcs` | `fsfast.GCSFileSystem` | `gcsfs.GCSFileSystem` | fsfast-gcs |
 | `abfs`, `az`, `abfss` | `fsfast.AzureBlobFileSystem` | `adlfs.AzureBlobFileSystem` (Blob API) | fsfast-azure |
 
@@ -53,7 +54,7 @@ extension module is `fsfast._core`, and the Python package is in
 
 **Wheel features.** Each backend is a cargo feature of `crates/fsfast-py`, and
 all of them are on by default: `local`, `memory`, `http`, `s3`, `smb`, `sftp`,
-`gcs`, `azure`. A smaller wheel leaves some out. Keep `extension-module` in the
+`gcs`, `azure`, `ftp`. A smaller wheel leaves some out. Keep `extension-module` in the
 list:
 
 ```sh
@@ -301,8 +302,10 @@ every backend and every definition-of-done item, with the evidence. In short:
   seen at once. `info_expiry_time=0` or `use_listings_cache=False` turns it off.
   The references ask the server every time.
 - **Not implemented from the plan:**
-  - Tier-2 backends: reference/kerchunk, zip/tar, Hugging Face, FTP/FTPS,
-    WebDAV, HDFS.
+  - Tier-2 backends: reference/kerchunk, zip/tar, Hugging Face, WebDAV, HDFS.
+  - FTP: implicit TLS, active mode, proxies, a listings cache. FTP is newer
+    than the other backends and its benchmarks at network delay are still to
+    be run ([docs/dev/python-parity.md](docs/dev/python-parity.md#ftp)).
   - SMB enterprise and advanced milestones (SMB-3, SMB-4): Kerberos, DFS,
     durable/resilient handles, leases, reparse points/symlinks, alternate data
     streams, multichannel, compression, SMB over QUIC, POSIX extensions, share

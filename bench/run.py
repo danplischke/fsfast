@@ -67,6 +67,8 @@ from benchcfg import (
     PUBLIC_WORKLOADS,
     PY_IMPLS,
     TARGET_ENV,
+    ftp_variable,
+    FTP_TARGETS,
     TARGETS,
     TLS_TARGETS,
     Params,
@@ -76,10 +78,15 @@ from benchcfg import (
     pick_large,
     profile,
     real_options,
+    storage_options,
     real_root,
     smb_share,
     tls_env,
 )
+from ftp_competitors import FtplibFS
+
+#: Command-line FTP clients, each an implementation of its own.
+FTP_TOOLS = ["curl", "lftp", "aria2c"]
 
 IMPLS = [
     "fsfast",
@@ -92,6 +99,10 @@ IMPLS = [
     "native",
     "s5cmd",
     "awscrt",
+    "ftplib",
+    "pycurl",
+    "aioftp",
+    *FTP_TOOLS,
 ]
 #: Command-line tools for S3 and the program each one needs.
 S3_TOOLS = {"s5cmd": "s5cmd", "awscrt": "aws"}
@@ -109,6 +120,16 @@ NEEDS: dict[str, dict[str, str]] = {
     "smb": {"reference": "smbprotocol"},
     "smb-enc": {"reference": "smbprotocol"},
     "sftp": {"reference": "paramiko", "sshfs": "sshfs"},
+    **{
+        t: {
+            "reference": "fsspec",
+            "ftplib": "fsspec",  # the standard library: any package will do
+            "pycurl": "pycurl",
+            "aioftp": "aioftp",
+            "opendal": "opendal",
+        }
+        for t in FTP_TARGETS
+    },
 }
 for _t in TLS_TARGETS:
     NEEDS[_t] = NEEDS[base(_t)]
@@ -150,6 +171,16 @@ def missing_for(target: str, impl: str, pkgs: dict[str, str | None]) -> str | No
             return ""
         tool = S3_TOOLS[impl]
         return None if shutil.which(tool) else f"{tool} is not installed"
+    if impl in FTP_TOOLS:
+        if target not in FTP_TARGETS or (impl == "aria2c" and target.endswith("-tls")):
+            return ""  # aria2c has no FTP over TLS
+        return None if shutil.which(impl) else f"{impl} is not installed"
+    if impl == "aioftp" and target.endswith("-tls"):
+        # It cannot reuse the TLS session on data connections, which both
+        # servers require: every handshake waits out its 60 s.
+        return ""
+    if target in FTP_TARGETS and impl in ("fsf", "native"):
+        return ""  # fsf has no FTP; the tools are in FTP_TOOLS
     if impl == "fsf" and target in TLS_TARGETS:
         return "fsf takes neither http2=false nor the test CA"
     if impl in ("fsf", "native"):
@@ -278,7 +309,8 @@ def py_versions(python: str) -> dict[str, str | None]:
         "import importlib.metadata as m, json\n"
         "out = {}\n"
         "for p in ['fsfast', 'fsspec', 's3fs', 'gcsfs', 'adlfs', 'smbprotocol', 'paramiko', 'sshfs',\n"
-        "          'obstore', 'opendal', 'pandas', 'pyarrow', 'duckdb', 'dask', 'xarray', 'zarr', 'asyncssh', 'aiohttp', 'aiobotocore', 'botocore', 'azure-storage-blob', 'cryptography']:\n"
+        "          'obstore', 'opendal', 'pandas', 'pyarrow', 'duckdb', 'dask', 'xarray', 'zarr', 'asyncssh', 'aiohttp', 'aiobotocore', 'botocore', 'azure-storage-blob', 'cryptography',\n"
+        "          'pycurl', 'aioftp']:\n"
         "    try: out[p] = m.version(p)\n"
         "    except Exception: out[p] = None\n"
         "print(json.dumps(out))\n"
@@ -504,6 +536,8 @@ class Target:
             return f"/{smb_share(n)}/{u}", None
         if n == "sftp":
             return f"/tmp/{u}", None
+        if n in FTP_TARGETS:
+            return f"/home/{os.environ['FSFAST_TEST_FTP_USER']}/{u}", None
         if n == "http":
             assert self.nginx is not None
             return f"{self.nginx.base}/{u}", str(self.nginx.docroot / u)
@@ -641,6 +675,9 @@ def run_python(
     """The workloads in one fresh interpreter; every C cell in one of its
     own, and with ``isolate`` every workload, so that peak memory belongs to
     it."""
+    # fsspec's FTP connection is unusable after a timed-out read: a process
+    # per workload, or one failure takes the rest with it.
+    isolate = isolate or target.name in FTP_TARGETS
     alone = [w for w in workloads if isolate or w in CELLS]
     together = [w for w in workloads if w not in alone]
     doc: dict[str, Any] = {}
@@ -913,6 +950,7 @@ def timed(
     shell: bool = False,
     env: dict[str, str] | None = None,
     stdin: str | None = None,
+    timeout: float = 3600,
 ) -> float:
     t0 = time.perf_counter()
     p = subprocess.run(
@@ -922,7 +960,7 @@ def timed(
         text=True,
         env=env,
         input=stdin,
-        timeout=3600,
+        timeout=timeout,
         check=False,
     )
     t = time.perf_counter() - t0
@@ -1755,6 +1793,203 @@ class S3Tool(Native):
             )
 
 
+class FtpTool(Native):
+    """curl, lftp or aria2c, with the connections the Python clients get.
+
+    A figure includes the process start and the login, as a command-line
+    tool's does. ftplib sets a workload up and removes it, untimed. The tools
+    read their settings from standard input: the password in them is neither
+    in a file nor in the process list."""
+
+    def __init__(self, impl: str, target: Target, p: Params, scratch: Path) -> None:
+        super().__init__(target, p, scratch, None)
+        self.impl = impl
+        o = storage_options(target.name)
+        self.mlsd = not target.name.startswith("ftp-list")
+        ca = os.environ[ftp_variable(target.name, "TLS_CA")] if o.get("tls") else None
+        self.user, self.password = o["username"], o["password"]
+        self.url = f"ftp://{o['host']}:{o['port']}/"
+        self.address = f"{o['host']}:{o['port']}"
+        self.ca = ca
+        self.setup = FtplibFS({**o, "ca": ca}, self.mlsd)
+        # A tool that retries for ever must not hold up the whole run: at most
+        # a minute, 1 s per MiB and per small file.
+        self.limit = 60 + p.size / 2**20 + p.small_count
+        self.root = f"/home/{self.user}/{target.unique}-{impl}"
+
+    def curl(self, *lines: str) -> float:
+        head = [f'user = "{self.user}:{self.password}"', "silent", "show-error", "fail"]
+        head += ["ftp-method = nocwd"]
+        # A 425 when the server has no free passive port is transient.
+        head += ["retry = 5", "retry-all-errors", "retry-delay = 1"]
+        if self.ca:
+            head += ["ssl-reqd", f'cacert = "{self.ca}"', "tls-max = 1.2"]
+        script = "\n".join([*head, *lines]) + "\n"
+        return timed(["curl", "-K", "-"], stdin=script, timeout=self.limit)
+
+    def lftp(self, *commands: str) -> float:
+        settings = [
+            "set cmd:fail-exit true",
+            "set net:max-retries 2",
+            "set net:reconnect-interval-base 1",
+            "set xfer:clobber true",
+            f"set ftp:ssl-allow {'true' if self.ca else 'false'}",
+        ]
+        if self.ca:
+            settings += [
+                "set ftp:ssl-force true",
+                "set ftp:ssl-protect-data true",
+                "set ftp:ssl-protect-list true",
+                f"set ssl:ca-file {self.ca}",
+            ]
+        login = f"open -u {self.user},{self.password} {self.address}"
+        script = "\n".join([*settings, login, *commands]) + "\n"
+        return timed(["lftp", "-f", "/dev/stdin"], stdin=script, timeout=self.limit)
+
+    def aria2c(self, *args: str, entries: str) -> float:
+        """``entries`` as in aria2c's input file: addresses, and below each
+        its options, indented. The login is one of them."""
+        login = f"  ftp-user={self.user}\n  ftp-passwd={self.password}\n"
+        listed = "".join(
+            line + ("\n" if line[0].isspace() else f"\n{login}")
+            for line in entries.splitlines()
+        )
+        cmd = ["aria2c", "--no-conf=true", "-i", "-", "--quiet=true"]
+        cmd += ["--allow-overwrite=true", "--auto-file-renaming=false"]
+        cmd += ["--max-tries=5", "--retry-wait=1"]
+        return timed([*cmd, *args], stdin=listed, timeout=self.limit)
+
+    def run(self, workloads: list[str]) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "impl": self.impl,
+            "target": self.t.name,
+            "results": self.results,
+        }
+        t0 = time.monotonic()
+        try:
+            self.setup.makedirs(self.root)
+            self.run_workloads(workloads)
+        except Exception as e:  # noqa: BLE001
+            doc["error"] = f"{type(e).__name__}: {e}"
+            log(f"{self.impl}: ERROR {doc['error']}")
+        finally:
+            try:
+                self.setup.rm(self.root, recursive=True)
+            except Exception as e:  # noqa: BLE001
+                log(f"cleanup of {self.root} failed: {type(e).__name__}: {e}")
+        doc["wall_s"] = round(time.monotonic() - t0, 3)
+        return doc
+
+    def run_workloads(self, workloads: list[str]) -> None:
+        p, root, url = self.p, self.root.lstrip("/"), self.url
+        note = "4 connections; includes process start and login"
+        local = self.scratch / f"{self.impl}-files"
+        large = f"{self.root}/large.bin"
+
+        def measure(wid: str, name: str, body: Any, nbytes: int, ops: int, **kw: Any):
+            self.measure(wid, name, self.impl, body, nbytes, ops, note=note, **kw)
+
+        def fresh(_it: int = 0) -> None:
+            shutil.rmtree(local, ignore_errors=True)
+            local.mkdir()
+
+        def downloaded(t: float, size: int) -> float:
+            got = self.dst.stat().st_size
+            if got != size:
+                raise RuntimeError(f"read {got} of {size} bytes")
+            self.dst.unlink()
+            return t
+
+        if {"W1", "W2"} & set(workloads):
+            with open(self.src, "rb") as f:
+                self.setup.on_connection(lambda c: self.setup.stor(c, large, f))
+        if "W1" in workloads:
+            bodies = {
+                "curl": lambda: self.curl(f'url = "{url}/{root}/large.bin"', f'output = "{self.dst}"'),
+                "lftp": lambda: self.lftp(f"pget -n 4 {large} -o {self.dst}"),
+                "aria2c": lambda: self.aria2c(
+                    "-x4", "-s4", "-k1M", "-d", str(self.dst.parent),
+                    entries=f"{url}%2F{root}/large.bin\n  out={self.dst.name}",
+                ),
+            }
+            measure("W1", "seq-get", lambda _: downloaded(bodies[self.impl](), p.size), p.size, 1)
+        if "W2" in workloads and self.impl != "aria2c":
+            up = {
+                "curl": lambda: self.curl(f'upload-file = "{self.src}"', f'url = "{url}/{root}/up.bin"'),
+                "lftp": lambda: self.lftp(f"put {self.src} -o {self.root}/up.bin"),
+            }
+            measure("W2", "seq-write", lambda _: up[self.impl](), p.size, 1)
+
+        names = [f"f{i:06d}" for i in range(p.small_count)]
+        small = f"{self.root}/small"
+        if {"W3", "W4"} & set(workloads):
+            self.setup.makedirs(small)
+            self.setup.pipe({f"{small}/{n}": b"x" * p.small_size for n in names})
+        # Not over TLS: curl's connections share their TLS sessions, and a server
+        # that wants a data connection to resume its own control connection's
+        # session (vsftpd) then refuses transfers until curl gives up or hangs.
+        parallel = [] if self.ca else ["parallel", "parallel-max = 4"]
+        if "W3" in workloads:
+            def get_many(_it: int) -> float:
+                if self.impl == "curl":
+                    pairs = [f'url = "{url}/{root}/small/{n}"\noutput = "{local}/{n}"' for n in names]
+                    t = self.curl(*parallel, *pairs)
+                elif self.impl == "lftp":
+                    t = self.lftp(f"mirror --parallel=4 {small} {local}")
+                else:
+                    entries = "".join(f"{url}%2F{root}/small/{n}\n" for n in names)
+                    t = self.aria2c("-j4", "-x1", "-d", str(local), entries=entries)
+                got = sum(f.stat().st_size for f in local.iterdir())
+                if got != p.small_count * p.small_size:
+                    raise RuntimeError(f"read {got} bytes")
+                return t
+
+            measure("W3", "small-read", get_many, p.small_count * p.small_size, p.small_count, prepare=fresh)
+        if "W4" in workloads and self.impl != "aria2c":
+            fresh()
+            for n in names:
+                (local / n).write_bytes(b"x" * p.small_size)
+            put = f"{self.root}/put"
+
+            def put_many(_it: int) -> float:
+                if self.impl == "curl":
+                    pairs = [f'upload-file = "{local}/{n}"\nurl = "{url}/{root}/put/{n}"' for n in names]
+                    return self.curl(*parallel, *pairs)
+                return self.lftp(f"mirror -R --parallel=4 {local} {put}")
+
+            measure("W4", "small-write", put_many, p.small_count * p.small_size, p.small_count,
+                    prepare=lambda _: self.setup.makedirs(put),
+                    teardown=lambda _: self.setup.rm(put, recursive=True))
+
+        if "W5" in workloads and self.impl != "aria2c":
+            meta = f"{self.root}/meta"
+            self.setup.makedirs(meta)
+            self.setup.pipe({f"{meta}/f{i:06d}": b"x" * 100 for i in range(p.ls_entries)})
+            listing = self.scratch / "listing.txt"
+            command = ['request = "MLSD"'] if self.mlsd else []
+            ls = {
+                "curl": lambda: self.curl(*command, f'url = "{url}/{root}/meta/"', f'output = "{listing}"'),
+                "lftp": lambda: self.lftp(f"cls -l {meta}/ > {listing}"),
+            }
+            measure("W5", "metadata-ls", lambda _: ls[self.impl](), 0, 1, items=p.ls_entries)
+
+        if "W8" in workloads and self.impl != "aria2c":
+            gone = f"{self.root}/gone"
+            doomed = [f"d{i:06d}" for i in range(p.delete_count)]
+
+            def fill(_it: int) -> None:
+                self.setup.makedirs(gone)
+                self.setup.pipe({f"{gone}/{n}": b"x" for n in doomed})
+
+            def delete(_it: int) -> float:
+                if self.impl == "curl":
+                    quotes = [f'quote = "DELE {gone}/{n}"' for n in doomed]
+                    return self.curl(*quotes, f'url = "{url}/"', "head")
+                return self.lftp(f"rm {' '.join(f'{gone}/{n}' for n in doomed)}")
+
+            measure("W8", "delete", delete, 0, p.delete_count, prepare=fill)
+
+
 def with_crt(config: str, profile_name: str) -> str:
     """An AWS configuration with the CRT client switched on for a profile."""
     head = "[default]" if profile_name == "default" else f"[profile {profile_name}]"
@@ -1802,6 +2037,8 @@ def service_addr(name: str) -> tuple[str, int] | None:
         return u.hostname or "127.0.0.1", u.port or (443 if u.scheme == "https" else 80)
     if name in ("smb", "smb-enc") and e.get("FSFAST_TEST_SMB_HOST"):
         return e["FSFAST_TEST_SMB_HOST"], int(e.get("FSFAST_TEST_SMB_PORT") or 445)
+    if name in FTP_TARGETS and e.get("FSFAST_TEST_FTP_HOST"):
+        return e["FSFAST_TEST_FTP_HOST"], int(e[ftp_variable(name, "PORT")])
     if name == "sftp" and e.get("FSFAST_TEST_SFTP_HOST"):
         return e["FSFAST_TEST_SFTP_HOST"], int(e.get("FSFAST_TEST_SFTP_PORT") or 22)
     return None
@@ -1846,7 +2083,7 @@ def service_problem(name: str, timeout: float = 5.0) -> str | None:
 def sweep(fsf: str | None, target: Target, impls: list[str]) -> list[str]:
     """Remove scratch roots a crashed worker left behind (fsf rm -r)."""
     left = []
-    if not fsf or base(target.name) in ("memory", "http", *PUBLIC):
+    if not fsf or base(target.name) in ("memory", "http", *PUBLIC, *FTP_TARGETS):
         return left
     for impl in impls:
         if impl not in ("fsfast", "reference", "sshfs", "obstore", "opendal"):
@@ -1901,6 +2138,7 @@ def fmt_num(v: float) -> str:
 ROWS = [
     ("W1", "seq-read"),
     ("W1", "seq-read-open"),
+    ("W1", "seq-get"),
     ("W2", "seq-write"),
     ("W3", "small-read"),
     ("W4", "small-write"),
@@ -2246,6 +2484,7 @@ def parse_set(items: list[str]) -> dict[str, int]:
 #: that reach a shared test service over TCP. local, memory and URL targets
 #: are not shaped; the http ones need the server of ``start web bench``.
 NET_TARGETS = ["s3", "gcs", "azure", "smb", "smb-enc", "sftp", "http", *TLS_TARGETS]
+NET_TARGETS += FTP_TARGETS
 
 
 def default_targets(shaped: bool) -> list[str]:
@@ -2619,6 +2858,8 @@ def main(argv: list[str] | None = None) -> int:
                         failed |= bool(run.get("errors"))
                 elif impl in S3_TOOLS:
                     run = S3Tool(impl, target, p, scratch).run(wanted)
+                elif impl in FTP_TOOLS:
+                    run = FtpTool(impl, target, p, scratch).run(wanted)
                 else:
                     run = Native(target, p, scratch, fsf).run(wanted)
                 if (

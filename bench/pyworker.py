@@ -47,6 +47,7 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from benchcfg import (
     CLIENT_CELLS,
+    FTP_TARGETS,
     HTTP_CLIENT_ENV,
     PUBLIC,
     PUBLIC_SMALL,
@@ -57,6 +58,7 @@ from benchcfg import (
     Params,
     base,
     fsfast_options,
+    ftp_variable,
     http_client,
     mount_var,
     one_connection,
@@ -68,7 +70,7 @@ from benchcfg import (
 )
 
 #: Targets with real directories (parents must exist before writing).
-HIERARCHICAL = {"local", "memory", "smb", "smb-enc", "sftp"}
+HIERARCHICAL = {"local", "memory", "smb", "smb-enc", "sftp", *FTP_TARGETS}
 #: Targets whose root is a bucket/container.
 BUCKETS = {"s3", "gcs", "azure"}
 
@@ -101,6 +103,13 @@ def make_competitor(target: str, impl: str, root: str, like: Any = None) -> Any:
     imports and objects would be found in the peak memory of this one."""
     from competitors import MountFS, ObstoreFS, OpendalFS
 
+    if target in FTP_TARGETS:
+        import ftp_competitors
+
+        opts = storage_options(target)
+        if opts.pop("tls", False):
+            opts["ca"] = os.environ[ftp_variable(target, "TLS_CA")]
+        return ftp_competitors.make(impl, opts, not target.startswith("ftp-list"))
     if impl == "mount":
         drop = os.environ.get(
             "FSFAST_BENCH_DROP_CACHES",
@@ -155,6 +164,7 @@ def make_fs(target: str, impl: str, extra: dict[str, Any] | None = None) -> Any:
             "smb": fsfast.SMBFileSystem,
             "smb-enc": fsfast.SMBFileSystem,
             "sftp": fsfast.SFTPFileSystem,
+            **{t: fsfast.FTPFileSystem for t in FTP_TARGETS},
         }[target]
         if target in ("s3", "gcs", "azure"):
             # What is measured are requests, not remembered answers.
@@ -198,6 +208,10 @@ def make_fs(target: str, impl: str, extra: dict[str, Any] | None = None) -> Any:
         from fsspec.implementations.smb import SMBFileSystem
 
         return SMBFileSystem(skip_instance_cache=True, **opts)
+    if target in FTP_TARGETS:
+        from fsspec.implementations.ftp import FTPFileSystem
+
+        return FTPFileSystem(skip_instance_cache=True, **opts)
     if target == "sftp":
         from fsspec.implementations.sftp import SFTPFileSystem
 
@@ -341,7 +355,8 @@ class Worker:
         )
 
     def new_fs(self, extra: dict[str, Any] | None = None) -> Any:
-        if self.impl in ("obstore", "opendal", "mount"):
+        competitors = ("obstore", "opendal", "mount", "ftplib", "pycurl", "aioftp")
+        if self.impl in competitors:
             return make_competitor(self.full_target, self.impl, self.root, self.fs)
         return make_fs(self.full_target, self.impl, extra)
 
@@ -541,6 +556,24 @@ class Worker:
         )
         if method := getattr(self.fs, "large_read_method", None):
             self.results[-1]["method"] = method
+
+        if self.target in FTP_TARGETS:
+            local = str(self.tmpdir / "w1-get.bin")
+
+            def get(_: Any) -> int:
+                self.fs.get_file(p, local)
+                return os.path.getsize(local)
+
+            self.measure(
+                "W1",
+                "seq-get",
+                get,
+                nbytes=size,
+                ops=1,
+                verify=check,
+                params={"size": size},
+            )
+            Path(local).unlink(missing_ok=True)
 
         def via_open(_: Any) -> int:
             total = 0
@@ -1229,7 +1262,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--impl",
         required=True,
-        choices=["fsfast", "reference", "sshfs", "obstore", "opendal", "mount"],
+        choices=[
+            "fsfast", "reference", "sshfs", "obstore", "opendal", "mount",
+            "ftplib", "pycurl", "aioftp",
+        ],
     )
     ap.add_argument("--root", required=True, help="scratch root (created and removed)")
     ap.add_argument("--disk-root", help="http: server directory that serves --root")
