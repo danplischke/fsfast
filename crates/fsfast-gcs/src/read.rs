@@ -30,6 +30,7 @@ use fsfast_core::{
     Result, read_range_via_handle,
 };
 use fsfast_engine::budget::MemoryBudget;
+use fsfast_engine::download::LocalDownload;
 use fsfast_engine::parallel::{read_parallel, read_parallel_into};
 use fsfast_engine::ranged::{
     Assembly, RangeSource, first_window, read_at_into_retrying, read_into_split,
@@ -877,90 +878,83 @@ impl GCSFileSystem {
         if let Some(dir) = local.parent().filter(|d| !d.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(dir).await?;
         }
-        let res = async {
-            let total = match (first.body.ranged, first.body.total) {
-                (true, Some(t)) => t,
-                _ => first.body.data.len() as u64,
+        let total = match (first.body.ranged, first.body.total) {
+            (true, Some(t)) => t,
+            _ => first.body.data.len() as u64,
+        };
+        let expected_crc = first
+            .crc32c
+            .filter(|_| first.hashable && self.inner.opts.verify_crc32c);
+        let first_data = first.body.data.clone();
+        let mut crc = crc32c::checksum(&first_data);
+        let path = local.to_owned();
+        let download = blocking(move || {
+            let download = LocalDownload::create(&path)?;
+            // The parts arrive in any order.
+            download.file().set_len(total)?;
+            write_all_at(download.file(), 0, &first_data)?;
+            Ok(download)
+        })
+        .await?;
+        let done = first.body.data.len() as u64;
+        if done < total {
+            let (generation, pin) = match (&sp.generation, &first.generation) {
+                (Some(g), _) => (Some(g.clone()), PinKind::Requested),
+                (None, Some(g)) => (Some(g.clone()), PinKind::Observed),
+                (None, None) => (None, PinKind::None),
             };
-            let expected_crc = first
-                .crc32c
-                .filter(|_| first.hashable && self.inner.opts.verify_crc32c);
-            let file = Arc::new(tokio::fs::File::create(local).await?.into_std().await);
-            let first_data = first.body.data.clone();
-            let mut crc = crc32c::checksum(&first_data);
-            {
-                let f = file.clone();
-                blocking(move || {
-                    f.set_len(total)?;
-                    write_all_at(&f, 0, &first_data)
+            let reader = RangeReader {
+                fs: self.clone(),
+                bucket: sp.bucket.clone(),
+                key: sp.key.clone(),
+                path: name.clone(),
+                info: FileInfo::file(name.clone(), total),
+                generation,
+                pin,
+                hints: HintsView::new(self.inner.hints.clone(), HintOverrides::default()),
+            };
+            let reader = &reader;
+            let budget = &self.inner.budget;
+            // Parts are fetched concurrently and written at their
+            // offsets as they arrive (positional writes on a blocking
+            // thread); each part's CRC32C is computed there too and the
+            // results are combined in order afterwards.
+            let futs: Vec<_> = fsfast_core::split_range(done..total, part)
+                .into_iter()
+                .map(|r| {
+                    let f = download.file().clone();
+                    async move {
+                        let _guard = budget.acquire((r.end - r.start) as usize).await;
+                        let data = reader.read_at(r.start, (r.end - r.start) as usize).await?;
+                        let n = data.len();
+                        let part_crc = tokio::task::spawn_blocking(move || {
+                            write_all_at(&f, r.start, &data).map(|()| crc32c::checksum(&data))
+                        })
+                        .await
+                        .map_err(|e| {
+                            Error::new(ErrorKind::Other, format!("file task failed: {e}"))
+                        })??;
+                        Ok::<_, Error>((r.start, part_crc, n))
+                    }
                 })
-                .await?;
+                .collect();
+            let mut parts: Vec<(u64, u32, usize)> = stream::iter(futs)
+                .buffer_unordered(hints.max_concurrency.max(1))
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            parts.sort_unstable_by_key(|p| p.0);
+            for (_, c, n) in parts {
+                crc = crc32c::combine(crc, c, n as u64);
             }
-            let done = first.body.data.len() as u64;
-            if done < total {
-                let (generation, pin) = match (&sp.generation, &first.generation) {
-                    (Some(g), _) => (Some(g.clone()), PinKind::Requested),
-                    (None, Some(g)) => (Some(g.clone()), PinKind::Observed),
-                    (None, None) => (None, PinKind::None),
-                };
-                let reader = RangeReader {
-                    fs: self.clone(),
-                    bucket: sp.bucket.clone(),
-                    key: sp.key.clone(),
-                    path: name.clone(),
-                    info: FileInfo::file(name.clone(), total),
-                    generation,
-                    pin,
-                    hints: HintsView::new(self.inner.hints.clone(), HintOverrides::default()),
-                };
-                let reader = &reader;
-                let budget = &self.inner.budget;
-                // Parts are fetched concurrently and written at their
-                // offsets as they arrive (positional writes on a blocking
-                // thread); each part's CRC32C is computed there too and the
-                // results are combined in order afterwards.
-                let futs: Vec<_> = fsfast_core::split_range(done..total, part)
-                    .into_iter()
-                    .map(|r| {
-                        let f = file.clone();
-                        async move {
-                            let _guard = budget.acquire((r.end - r.start) as usize).await;
-                            let data = reader.read_at(r.start, (r.end - r.start) as usize).await?;
-                            let n = data.len();
-                            let part_crc = tokio::task::spawn_blocking(move || {
-                                write_all_at(&f, r.start, &data).map(|()| crc32c::checksum(&data))
-                            })
-                            .await
-                            .map_err(|e| {
-                                Error::new(ErrorKind::Other, format!("file task failed: {e}"))
-                            })??;
-                            Ok::<_, Error>((r.start, part_crc, n))
-                        }
-                    })
-                    .collect();
-                let mut parts: Vec<(u64, u32, usize)> = stream::iter(futs)
-                    .buffer_unordered(hints.max_concurrency.max(1))
-                    .collect::<Vec<_>>()
-                    .await
-                    .into_iter()
-                    .collect::<Result<Vec<_>>>()?;
-                parts.sort_unstable_by_key(|p| p.0);
-                for (_, c, n) in parts {
-                    crc = crc32c::combine(crc, c, n as u64);
-                }
-            }
-            if let Some(want) = expected_crc
-                && want != crc
-            {
-                return Err(checksum_error(&name, want, crc));
-            }
-            Ok::<_, Error>(())
         }
-        .await;
-        if res.is_err() {
-            let _ = tokio::fs::remove_file(local).await;
+        if let Some(want) = expected_crc
+            && want != crc
+        {
+            return Err(checksum_error(&name, want, crc));
         }
-        res
+        blocking(move || download.commit()).await
     }
 }
 
@@ -1009,9 +1003,10 @@ fn verify_crc(expected: Option<u32>, data: &[u8], path: &str) -> Result<()> {
 }
 
 /// Run blocking file I/O on tokio's blocking pool.
-async fn blocking<F>(f: F) -> Result<()>
+async fn blocking<T, F>(f: F) -> Result<T>
 where
-    F: FnOnce() -> std::io::Result<()> + Send + 'static,
+    T: Send + 'static,
+    F: FnOnce() -> std::io::Result<T> + Send + 'static,
 {
     tokio::task::spawn_blocking(f)
         .await
