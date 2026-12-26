@@ -2269,6 +2269,9 @@ Read with these:
   not run over TLS; aioftp, curl and aria2c met `425` when the server's 20
   passive ports were used up; OpenDAL and curl failed in several cells over
   TLS on ProFTPD.
+- curl's `error` cells over TLS came from `--parallel`: its connections share
+  TLS sessions, which these servers refuse on data connections. Later runs
+  give curl one connection over TLS and stop any tool that hangs.
 - An earlier run (2026-12-25) went through docker's port proxy (plan
   H23). It is not comparable and was replaced.
 - The competitors' adapters are in `bench/ftp_competitors.py`. pycurl's and

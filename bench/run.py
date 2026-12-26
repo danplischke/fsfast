@@ -950,6 +950,7 @@ def timed(
     shell: bool = False,
     env: dict[str, str] | None = None,
     stdin: str | None = None,
+    timeout: float = 3600,
 ) -> float:
     t0 = time.perf_counter()
     p = subprocess.run(
@@ -959,7 +960,7 @@ def timed(
         text=True,
         env=env,
         input=stdin,
-        timeout=3600,
+        timeout=timeout,
         check=False,
     )
     t = time.perf_counter() - t0
@@ -1811,6 +1812,9 @@ class FtpTool(Native):
         self.address = f"{o['host']}:{o['port']}"
         self.ca = ca
         self.setup = FtplibFS({**o, "ca": ca}, self.mlsd)
+        # A tool that retries for ever must not hold up the whole run: at most
+        # a minute, 1 s per MiB and per small file.
+        self.limit = 60 + p.size / 2**20 + p.small_count
         self.root = f"/home/{self.user}/{target.unique}-{impl}"
 
     def curl(self, *lines: str) -> float:
@@ -1820,7 +1824,8 @@ class FtpTool(Native):
         head += ["retry = 5", "retry-all-errors", "retry-delay = 1"]
         if self.ca:
             head += ["ssl-reqd", f'cacert = "{self.ca}"', "tls-max = 1.2"]
-        return timed(["curl", "-K", "-"], stdin="\n".join([*head, *lines]) + "\n")
+        script = "\n".join([*head, *lines]) + "\n"
+        return timed(["curl", "-K", "-"], stdin=script, timeout=self.limit)
 
     def lftp(self, *commands: str) -> float:
         settings = [
@@ -1839,7 +1844,7 @@ class FtpTool(Native):
             ]
         login = f"open -u {self.user},{self.password} {self.address}"
         script = "\n".join([*settings, login, *commands]) + "\n"
-        return timed(["lftp", "-f", "/dev/stdin"], stdin=script)
+        return timed(["lftp", "-f", "/dev/stdin"], stdin=script, timeout=self.limit)
 
     def aria2c(self, *args: str, entries: str) -> float:
         """``entries`` as in aria2c's input file: addresses, and below each
@@ -1852,7 +1857,7 @@ class FtpTool(Native):
         cmd = ["aria2c", "--no-conf=true", "-i", "-", "--quiet=true"]
         cmd += ["--allow-overwrite=true", "--auto-file-renaming=false"]
         cmd += ["--max-tries=5", "--retry-wait=1"]
-        return timed([*cmd, *args], stdin=listed)
+        return timed([*cmd, *args], stdin=listed, timeout=self.limit)
 
     def run(self, workloads: list[str]) -> dict[str, Any]:
         doc: dict[str, Any] = {
@@ -1920,7 +1925,10 @@ class FtpTool(Native):
         if {"W3", "W4"} & set(workloads):
             self.setup.makedirs(small)
             self.setup.pipe({f"{small}/{n}": b"x" * p.small_size for n in names})
-        parallel = ["parallel", "parallel-max = 4"]
+        # Not over TLS: curl's connections share their TLS sessions, and a server
+        # that wants a data connection to resume its own control connection's
+        # session (vsftpd) then refuses transfers until curl gives up or hangs.
+        parallel = [] if self.ca else ["parallel", "parallel-max = 4"]
         if "W3" in workloads:
             def get_many(_it: int) -> float:
                 if self.impl == "curl":
