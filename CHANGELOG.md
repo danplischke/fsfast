@@ -4,6 +4,16 @@
 
 ### Added
 
+- **Disk caches: `fsfast.SimpleCacheFileSystem` (`simplecache`),
+  `fsfast.WholeFileCacheFileSystem` (`filecache`) and
+  `fsfast.CachingFileSystem` (`blockcache`)**, subclasses of fsspec's with one
+  record per entry instead of a shared index. Partial files are not served,
+  changes made through the cache drop entries, and processes can share a
+  directory. New options: `durable` (default on), `max_size`,
+  `cache_namespace`, `trust_existing`. Files of an existing fsspec cache
+  directory are fetched again. `install()` and `FSFAST_OVERRIDE` do not
+  register them yet. See [docs/CACHING.md](docs/CACHING.md).
+
 - **FTP and FTPS: `fsfast.FTPFileSystem`** (crate `fsfast-ftp`, protocol
   `ftp`), a drop-in for fsspec's `FTPFileSystem` with explicit TLS. Options,
   and what differs from the reference: `docs/dev/python-parity.md`. New

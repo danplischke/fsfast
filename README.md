@@ -130,6 +130,10 @@ with fsspec.open("memory://c/x.csv.gz", "wt", compression="infer") as f:
     f.write("a,b\n1,2\n")
 ```
 
+fsfast also has its own `simplecache`, `filecache` and `blockcache` classes,
+used by name and not registered by `install()`: see
+[docs/CACHING.md](docs/CACHING.md).
+
 Two more module functions: `fsfast.stats(fs)` reports request counters and
 latency quantiles (wire requests for network backends), and `fsfast.runtime_info()`
 describes the Rust runtime.
@@ -318,9 +322,10 @@ every backend and every definition-of-done item, with the evidence. In short:
     credentials, version listings.
   - SFTP: ProxyJump/ProxyCommand, SSH certificates, PuTTY keys, update modes
     (`r+b`).
-  - Native Rust caches (`simplecache`/`filecache`/`blockcache` run as fsspec's
-    Python layers on top of fsfast), native compression codecs, and
-    `open_async`.
+  - Native Rust caches, native compression codecs, and `open_async`.
+    `simplecache::`/`filecache::`/`blockcache::` in URLs are fsspec's Python
+    layers on top of fsfast; fsfast's own cache classes are used by name
+    ([docs/CACHING.md](docs/CACHING.md)).
   - Spec traceability matrices, fuzzing, interop matrices, chaos and soak
     tests (PLAN §6.8 items 4 and §7).
 - **Known open issues:**

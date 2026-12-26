@@ -1867,6 +1867,155 @@ this task.
 * W6 is not run for sshfs (see item 7).
 * The paramiko size override.
 
+## Disk caches
+
+fsfast's `simplecache`, `filecache` and `blockcache`
+([CACHING.md](CACHING.md)) against fsspec's, measured 2026-12-26.
+
+**Machine and method.** 4 cores (Xeon, 2.1 GHz), 15 GB, Linux 6.18. The cost
+of a flush differs a lot between disks, and this one is fast. CPython 3.13.18,
+release build of the extension. fsspec 2026.9.0 (PyPI), fsspec `master` as
+fetched that day, diskcache 5.6.4, s3fs 2026.9.0, pyarrow 27.0.0. The sides alternate; figures are medians of 5 to 9 runs, ranges in
+brackets. Targets are in-process filesystems or local files, so these are the
+caches' own costs. The one service test is against RustFS on loopback.
+**Nothing here is a claim about a network or a cloud service.** No
+`bench/netem` profile was run.
+
+```sh
+python bench/cache_baseline.py --impl both --runs 5 --files 100 5000
+python bench/cache_bench.py warm large small partial files batch durable \
+    --master-python /path/to/venv-with-fsspec-master/bin/python
+python bench/cache_bench.py parquet     # needs the S3 test service
+```
+
+### Warm hit, open and read 4 KiB (microseconds per read, wall time; 7 runs)
+
+| | 1 thread | 8 threads | 8 processes |
+|---|---|---|---|
+| plain `open()` | 4.3 (4.2-6.0) | 79 (64-156) | 2.2 (2.0-3.3) |
+| diskcache (`get`) | 5.8 (5.0-8.0) | 234 (161-244) | 3.6 (3.4-4.6) |
+| `simplecache` fsfast | 45.6 (42.8-67.4) | 413 (352-471) | 22.3 (18.2-25.0) |
+| `simplecache` fsspec | 34.8 (32.9-53.3) | 377 (340-389) | 15.6 (13.6-16.5) |
+| `simplecache` master | 32.9 (32.3-35.1) | 368 (353-382) | 17.2 (14.4-20.5) |
+| `filecache` fsfast | 48.1 (43.9-77.9) | 435 (410-461) | 20.6 (19.3-24.9) |
+| `filecache` fsspec | 45.7 (42.8-51.4) | 424 (417-436) | 17.1 (14.4-22.2) |
+| `filecache` master | 28.4 (26.6-36.2) | 304 (298-319) | 11.4 (10.6-17.6) |
+| `blockcache` fsfast | 55.8 (51.8-79.9) | 509 (484-574) | 19.2 (17.6-30.7) |
+| `blockcache` fsspec | 28.7 (26.7-40.6) | 303 (297-347) | 10.9 (10.3-17.2) |
+| `blockcache` master | 28.8 (26.6-39.0) | 308 (302-344) | 11.0 (9.9-15.8) |
+
+**fsfast is slower on warm hits**: than fsspec everywhere (about equal for
+`filecache`), up to 2x for a complete `blockcache` entry, and about 8x slower
+than diskcache, which returns bytes from a key-value store and gives no file or
+path. fsspec looks an entry up in an index in memory; we read its record from
+disk on each open, so that other processes' changes are seen.
+
+### 256 MiB file, seconds (9 runs)
+
+| | miss `simplecache` | miss `filecache` | hit |
+|---|---|---|---|
+| fsfast | 0.351 (0.33-0.39) | 0.352 (0.32-0.70) | 0.111 / 0.115 |
+| fsfast, `durable=False` | 0.210 (0.20-0.23) | 0.213 (0.21-0.23) | 0.116 / 0.119 |
+| fsspec | 0.207 (0.20-0.22) | 0.205 (0.19-0.24) | 0.111 / 0.112 |
+| master | 0.202 (0.19-0.23) | 0.205 (0.20-0.26) | 0.113 / 0.114 |
+| diskcache | 0.243 (0.23-0.29) | | 0.111 |
+| plain copy and read | 0.206 (0.19-0.24) | | 0.108 |
+
+`durable` costs about 0.14 s per 256 MiB here. Hits are equal.
+
+### 1,000 new 1 KiB files, one at a time, ms per file (5 runs)
+
+| | 10 ms per request | no latency |
+|---|---|---|
+| `simplecache` fsfast | 24.6 (24.3-24.7) | 1.26 (1.21-1.42) |
+| `simplecache` fsfast, `durable=False` | 22.9 (22.6-22.9) | 0.21 (0.20-0.22) |
+| `simplecache` fsspec | 22.6 (22.4-22.7) | 0.065 (0.063-0.067) |
+| `simplecache` master | 22.6 (22.6-22.9) | 0.097 (0.093-0.10) |
+| diskcache (one request, no metadata) | 11.3 (11.3-11.5) | 0.096 (0.092-0.10) |
+| `filecache` fsfast | 24.6 (23.9-24.7) | 1.41 (1.21-1.69) |
+| `filecache` fsspec | 39.3 (39.1-39.8) | 4.46 (4.07-4.64) |
+| `filecache` master | 39.5 (39.2-40.5) | 4.22 (3.99-4.52) |
+| `blockcache` fsfast | 24.8 (24.1-25.3) | 1.45 (1.37-1.51) |
+| `blockcache` fsspec | 47.4 (44.7-49.4) | 12.3 (10.8-13.0) |
+| `blockcache` master | 46.2 (45.5-48.2) | 11.7 (10.8-13.4) |
+
+The `durable=False` figures are from a second session (the same command with
+`durable`), in which the default ones were 24.6 and 1.2 to 1.6.
+
+### 5,000 new 1 KiB files, no latency, ms per file (5 runs)
+
+| | one at a time | one `cat` of all |
+|---|---|---|
+| `simplecache` fsfast | 1.45 (1.19-1.72) | 0.84 (0.82-0.86) |
+| `simplecache` fsspec | 0.076 (0.073-0.089) | 0.042 (0.041-0.053) |
+| `simplecache` master | 0.105 (0.10-0.14) | 0.066 (0.066-0.069) |
+| diskcache | 0.129 (0.124-0.130) | |
+| `filecache` fsfast | 1.17 (0.89-1.58) | 1.12 (0.92-1.20) |
+| `filecache` fsspec | 21.5 (20.6-23.9) | 0.051 (0.049-0.059) |
+| `filecache` master | 22.3 (20.8-24.2) | 0.075 (0.071-0.079) |
+| `blockcache` fsfast | 1.17 (1.05-1.37) | 1.53 (1.25-1.93) |
+| `blockcache` fsspec | 58.4 (53.2-58.6) | 53.2 (51.8-56.2) |
+| `blockcache` master | 58.2 (55.1-66.5) | 55.5 (54.2-61.2) |
+
+fsfast's cost per file does not grow with the number of files. **It is 15x to
+22x slower than fsspec where fsspec writes its index rarely or never**
+(`simplecache`, and a batch `cat` through `filecache`), mostly the flush per
+file: `durable=False` takes `simplecache` and `filecache` batches to 0.18, still
+3x to 4x fsspec's.
+
+### `blockcache` open of a partial entry, 100,000 entries, 32 MiB blocks (5 runs)
+
+| | new instance and open | next open |
+|---|---|---|
+| fsfast | 1.02 ms (0.76-1.17) | 0.21 ms |
+| fsspec | 3,674 ms (3,607-4,737) | 4,296 ms |
+| master | 3,793 ms (3,650-4,924) | 3,509 ms |
+
+### Parquet through `blockcache`, RustFS on loopback, seconds (5 runs)
+
+256 MB, 8 columns, 8 row groups, 2 columns read by pyarrow, 32 MiB blocks.
+"over" names the filesystem under the cache.
+
+| | cold, 1 row group | warm, 1 row group | then all 8 groups | warm, all 8 |
+|---|---|---|---|---|
+| fsfast over fsfast S3 | 0.104 | 0.005 | 0.488 | 0.035 |
+| fsfast over s3fs | 0.144 | 0.007 | 0.666 | 0.036 |
+| fsfast over s3fs, `durable=False` | 0.122 | 0.006 | 0.555 | 0.035 |
+| fsspec over s3fs | 0.111 | 0.010 | 0.511 | 0.036 |
+| master over s3fs | 0.118 | 0.010 | 0.503 | 0.036 |
+| no cache, fsfast S3 | 0.039 | 0.030 | 0.207 | 0.203 |
+| no cache, s3fs | 0.108 | 0.100 | 0.624 | 0.513 |
+
+Over the same filesystem **fsfast's cache is slower to fill**: 30% with the
+default, about 10% with `durable=False`. On loopback a cold read through any of
+these caches costs more than reading without one, since it fetches whole
+32 MiB blocks.
+
+### The plan's exit figures
+
+| figure ([plan](phases/cache-plan.md), section 10) | result |
+|---|---|
+| `filecache` cold at 5,000 files at most 1.5x of 100, and a fifth of fsspec's | met: 1.28 against 1.62 ms, fsspec 22.6 (`cache_baseline.py`) |
+| warm hit at most 1.5x fsspec, 1 and 8 threads | met for `simplecache` (1.30, 1.14) and `filecache` (0.98, 1.01); **not met for a complete `blockcache` entry** (2.04, 1.62) |
+| `cat` of 100 new paths, 10 ms: at most 0.3 of fsspec | met: 0.12 |
+| 1,000 new files, 10 ms, default options: at most 1.1x | met: 1.09 `simplecache`, 0.62 `filecache`, 0.52 `blockcache`. `simplecache` has little margin, and a disk with a slower flush can miss it |
+| partial open, 100,000 entries: under 2 ms | met: 1.0 ms |
+| 256 MiB miss, `durable=False`: at most 1.1x | met: 1.01 and 1.04 |
+
+### Competitors that were not run
+
+- **OpenDAL** (Python package 0.48.0) has no cache layer.
+- **mountpoint-s3**, **rclone mount** and **JuiceFS** are mounted file systems
+  (FUSE), not a cache for a Python filesystem object; none was installed or run.
+  From their documentation: mountpoint-s3 has a disk cache that it rechecks by
+  `ETag` after a metadata lifetime, one directory per process; rclone's full
+  VFS cache uses sparse files, and two instances must not share it; JuiceFS
+  keeps files in its own block format.
+- **DuckDB**'s built-in external file cache is in memory and serves DuckDB's
+  own reads; a community extension (`cache_httpfs`) caches on disk. Not run.
+
+So these results support no "fastest" claim.
+
 ## Network emulation profiles (`bench/netem`)
 
 Every number above was measured on loopback. `bench/netem/` adds network

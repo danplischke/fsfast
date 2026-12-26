@@ -66,3 +66,20 @@ ftp.pipe_file.create_new.commands	3	commands	pipe_file with CreateNew on a serve
 ftp.append.small.commands	2	commands	an append, sent at close: EPSV APPE (fsfast-ftp tests/write.rs)
 ftp.cp_file.small.connections1.commands	4	commands	cp_file with connections=1: EPSV RETR EPSV STOR (fsfast-ftp tests/write.rs)
 gcs.put_file.two_whole_chunks.requests	3	requests	put_file of a file of exactly two upload chunks: the session start and one request per chunk (fsfast-gcs tests/mock.rs)
+cache.whole.hit.requests	0	requests	a cached whole file read again, check_files off; test_cache_whole.py test_t16_requests and test_t16_requests_on_the_wire
+cache.whole.miss.requests	2	requests	first read of a whole file: metadata, then data; test_cache_whole.py test_t16_requests and test_t16_requests_on_the_wire (HEAD, GET on fsfast http)
+cache.whole.check_files_hit.requests	1	requests	a cached whole file read again with check_files: metadata; test_cache_whole.py test_t16_requests and test_t16_requests_on_the_wire
+cache.whole.cat_100.metadata_round_trips	1	round trips	cat of 100 new paths on an async target; test_cache_whole.py test_t16_a_batch_asks_for_metadata_together
+cache.whole.miss.records_read_with_10000_entries	1	records	entry records opened by one miss, its own, with 1 and with 10000 entries present; test_cache_whole.py test_t17_a_miss_costs_the_same_with_many_entries
+cache.whole.miss.files_written_with_10000_entries	2	files	files renamed into the cache by one miss, data and record, with 1 and with 10000 entries present; test_cache_whole.py test_t17_a_miss_costs_the_same_with_many_entries
+cache.whole.miss.fsyncs	1	fsyncs	flushes of one miss with durable on, none with it off; test_cache_whole.py test_t17_a_miss_costs_the_same_with_many_entries
+cache.simple.write.requests	1	requests	a file written through simplecache: the upload; test_cache_write.py test_write_requests
+cache.simple.read_after_write.requests	0	requests	the file simplecache has just written, read; test_cache_write.py test_write_requests
+cache.whole.read_after_write.requests	2	requests	the file filecache has just written, read: metadata, then data; test_cache_write.py test_write_requests
+cache.whole.append.requests	3	requests	an append to a file through a whole-file cache: metadata, data, upload; test_cache_write.py test_write_requests
+cache.block.hit.requests	0	requests	blocks already cached, read by a new open; test_cache_blocks.py test_t16_requests_on_the_wire (fsfast http) and test_t16_requests_unpinned
+cache.block.miss.requests	2	requests	first read of a block of a new entry, and of a later miss: metadata, then data; test_cache_blocks.py test_t16_requests_on_the_wire
+cache.block.miss_unpinned.requests	3	requests	a miss on a target whose open file is not pinned: metadata, data, metadata again; test_cache_blocks.py test_t16_requests_unpinned
+cache.block.random_4k.bytes_fetched	65536	bytes	one 4 KiB read at a random offset with 64 KiB blocks: one block; test_cache_blocks.py test_t16_bytes_of_a_random_read
+cache.block.close_after_fill.fsyncs	1	fsyncs	open, one miss, close, with durable on; test_cache_blocks.py test_t2_blocks_are_flushed_before_the_record
+cache.whole.miss.files_written_with_max_size	3	files	files written by one miss with max_size, within the bound: data, record and usage; test_cache_evict.py test_files_written_by_a_miss_with_max_size

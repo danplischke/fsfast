@@ -22,6 +22,11 @@ Installing any of them also registers :class:`ReferenceFileSystem` for
 ``reference``, so fsspec's reference filesystem accepts fsfast targets in both
 its sync and async modes.
 
+The caches of :class:`SimpleCacheFileSystem` (``simplecache``),
+:class:`WholeFileCacheFileSystem` (``filecache``) and
+:class:`CachingFileSystem` (``blockcache``) are used by name; :func:`install`
+does not register them (docs/CACHING.md).
+
 Protocols: ``file``/``local``, ``memory``, ``http``/``https``
 (fsspec's HTTPFileSystem), ``s3``/``s3a`` (s3fs), ``smb`` and
 ``sftp``/``ssh`` and ``ftp`` (fsspec's), ``gs``/``gcs`` (gcsfs) and
@@ -39,6 +44,11 @@ import fsspec
 
 from . import _core
 from ._base import FsfastFileSystem
+from ._cached import (
+    CachingFileSystem,
+    SimpleCacheFileSystem,
+    WholeFileCacheFileSystem,
+)
 from ._core import PreconditionFailed, available_protocols, runtime_info
 from ._exit import wait_for_arrow
 from ._file import FsfastFile
@@ -59,6 +69,7 @@ atexit.register(wait_for_arrow)
 
 __all__ = [
     "AzureBlobFileSystem",
+    "CachingFileSystem",
     "FTPFileSystem",
     "FsfastFile",
     "FsfastFileSystem",
@@ -68,7 +79,9 @@ __all__ = [
     "MemoryFileSystem",
     "S3FileSystem",
     "SFTPFileSystem",
+    "SimpleCacheFileSystem",
     "SMBFileSystem",
+    "WholeFileCacheFileSystem",
     "PreconditionFailed",
     "ReferenceFileSystem",
     "__version__",

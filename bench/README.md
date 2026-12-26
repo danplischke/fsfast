@@ -17,8 +17,10 @@ Markdown summary. Method, environment, results and caveats are in
 | `test_sweep.py` | tests of the statistics, planner, analysis (one per review finding) and a memory/local smoke sweep (`.venv/bin/python -m pytest bench/test_sweep.py -q`) |
 | `oldnew.py` | an old against a new build or HTTP client, taking turns, with a verdict per cell ("Old against new" below) |
 | `test_http_cells.py` | tests of the client cells, the TLS targets and `oldnew.py` (`.venv/bin/python -m pytest bench/test_http_cells.py`) |
+| `cache_baseline.py` | the three go/no-go figures of the cache plan (cold `filecache` per file, warm hit, `cat` over 100 new paths) for fsspec or fsfast's cache classes, on in-process targets |
 | `compare.py` | compare a document with a baseline document or with the trailing median of a history directory; exit 1 on a regression beyond the threshold (default 5%) |
 | `stacks.py` | real programs on top of the filesystems: pandas, a pyarrow dataset, DuckDB, dask, xarray with zarr; against the reference, the program's own S3 reader and the local disk, with requests, bytes and peak memory (`requirements-programs.txt`); `--record` writes down what they read (`record_reads.py`) |
+| `cache_bench.py` | the disk caches against fsspec's, diskcache and plain `open()` (docs/BENCHMARKS.md, "Disk caches") |
 | `netem/` | network emulation profiles (20/80 ms RTT, 100 Mbit/s and 1 Gbit/s caps) on a private network namespace: `netem.py` applies/removes them, `validate.py` measures them, `run.py --net-profile NAME` benchmarks under one (root; see docs/BENCHMARKS.md, "Network emulation profiles") |
 | `results/` | documents kept with the repository (the ones docs/BENCHMARKS.md quotes); `results/raw/` (git-ignored) is the default output |
 
