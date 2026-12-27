@@ -106,7 +106,7 @@ async fn login_follows_auth_and_protection() {
 }
 
 // spec: RFC2228:3:29, RFC4217:7:2, RFC4217:9:1, RFC4217:9:6, RFC4217:9:8
-// spec: RFC4217:10.2:3, RFC4217:10.2:4, RFC4217:12.7:1, RFC4217:14:2
+// spec: RFC4217:10.2:3, RFC4217:10.2:4, RFC4217:14:2
 // RFC 4217, 9 and 10.2: listings and files go through TLS data connections,
 // which resume the control connection's session.
 #[tokio::test]
@@ -461,4 +461,75 @@ async fn options_of_tls() {
         kind(&[("ca_bundle", Value::from("/no/such/file"))]),
         Some(ErrorKind::InvalidInput)
     );
+}
+
+// spec: RFC4217:10.2:5
+// RFC 4217, 10.2, has the handshake "once the data connection is made"; to
+// wait for the 150 first costs a round trip on every transfer. The server
+// here does not send its 150 before the hello is there.
+#[tokio::test]
+async fn the_handshake_of_a_data_connection_does_not_wait_for_the_150() {
+    let behaviour = Behaviour {
+        hello_first: true,
+        ..tree()
+    };
+    let fake = Fake::start(behaviour).await;
+    let fs = filesystem(&fake, &[one()]);
+    write(&fs, "/a/n", pattern(3, 4096)).await.unwrap();
+    assert_eq!(read(&fs, "/a/n").await.unwrap(), pattern(3, 4096));
+    assert_eq!(fs.ls("/a").await.unwrap().len(), 3);
+    // A refused command ends the handshake with it.
+    let error = read(&fs, "/a/none").await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound, "{error}");
+    assert_eq!(read(&fs, "/a/n").await.unwrap(), pattern(3, 4096));
+}
+
+// spec: none
+// A TLS 1.3 ticket is good once. A command that is refused must not use one
+// up, or the next data connection has none (seen on vsftpd).
+#[tokio::test]
+async fn refused_commands_cost_no_ticket_under_tls13() {
+    let tls = Secured {
+        no_data_tickets: true,
+        ..Secured::default()
+    };
+    let fake = Fake::start(tree().tls(tls)).await;
+    let fs = filesystem(&fake, &[one(), tls13()]);
+    for _ in 0..4 {
+        let error = read(&fs, "/a/none").await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error}");
+    }
+    read(&fs, "/a/f").await.unwrap();
+}
+
+// spec: none
+// Servers close a data connection without `close_notify`, and so may anybody
+// on the way. With no size in the 150 to compare with, `SIZE` is asked then,
+// and only then. A file that was cut is read again.
+#[tokio::test]
+async fn an_end_that_tls_does_not_vouch_for_is_checked() {
+    let local = std::env::temp_dir().join(format!("fsfast-ftp-notice-{}", std::process::id()));
+    for (no_close_notify, cut, sizes) in [(false, false, 0), (true, false, 1), (true, true, 3)] {
+        for whole in [true, false] {
+            let behaviour = Behaviour {
+                no_close_notify,
+                preliminary: "150 here it comes\r\n",
+                cuts: cut.then_some((5000, "226 done\r\n")).into_iter().collect(),
+                ..tree()
+            };
+            let fake = Fake::start(behaviour).await;
+            let fs = filesystem(&fake, &[one()]);
+            let content = pattern(2, 3 << 20);
+            if whole {
+                assert!(read(&fs, "/a/big").await.unwrap() == content);
+            } else {
+                fs.get_file("/a/big", &local).await.unwrap();
+                assert!(std::fs::read(&local).unwrap() == content);
+            }
+            let commands = fake.take_commands();
+            let asked = commands.iter().filter(|c| c.starts_with("SIZE")).count();
+            assert!(asked <= sizes && (asked > 0) == (sizes > 0), "{commands:?}");
+        }
+    }
+    std::fs::remove_file(&local).unwrap();
 }

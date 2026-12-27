@@ -734,8 +734,12 @@ one stream, whoever issues them.
 - `read_at_into` reads (or decrypts) straight into `dst`;
   `fills_caller_buffers()` is `true`.
 - **Whole-file paths.** `cat_file(Full)` is overridden: one `RETR` to EOF,
-  no size needed. `get_file` keeps the core implementation, whose
-  concurrent chunk reads chain onto one stream.
+  no size needed. `get_file` is overridden too (2026-12-26): one `RETR`
+  to EOF written beside the local file, which is replaced at the end
+  (`fsfast_engine::download`), no `MLST` or `SIZE`; a transfer that
+  breaks off goes on with `SIZE`, `REST`. A large read waits for a
+  download at work up to 8 MiB behind it, and a parked download gathers
+  the parts of one block for 1 ms before it skips.
 
 **Ending a transfer early (reply accounting).** No marker command and no
 timing rule. The control connection counts what the server owes:
@@ -902,19 +906,27 @@ above, this holds.
   whole file that breaks off is read again from the start (it has no size
   to check a continuation against); reads of an open file go on from the
   last byte.
-- **The `(N bytes)` of the 150 is not used** (14, 15): it adds nothing to
-  a 226, and a file that grows would fail.
+- **The `(N bytes)` of the 150** (changed 2026-12-26, since `get_file`
+  no longer asks for a size): fewer bytes than N after a 226 are looked
+  into with `SIZE`; unless that equals the count, the file is read again.
+  So is a whole download over TLS whose data ended without `close_notify`,
+  where the 150 gave no size. The other downloads ask nothing.
+  More than N is accepted (a file that grew).
 
 ### 6.3 Round trips per operation (warm pool, plain FTP, defaults)
 
 One command per round trip; the data connect overlaps the next command.
-TLS adds one resumed handshake per data connection.
+TLS adds one resumed handshake per data connection; under 1.2 its hello
+goes out with the command (2026-12-26), under 1.3 after the 150, so that a
+refused command uses up no ticket. `TYPE` is sent only when the next
+command needs another one (2026-12-26), so the `TYPE` in the table below
+is paid where listings and files alternate, not by every listing.
 
 | Operation | Commands | Round trips to first byte / to done |
 |---|---|---|
 | `info` on an MLST server | `MLST` | 1 |
 | `open_read` on an MLST server | `MLST`, `SIZE` | 2 |
-| `info` on a `LIST`-only server | `TYPE A`, `EPSV`, `LIST <parent>`, `TYPE I` | 4 and a data connection |
+| `info` on a `LIST`-only server | [`TYPE A`], `EPSV`, `LIST <parent>` | 2 (3) and a data connection |
 | `open_read` on a `LIST`-only server | the same and `SIZE` | 5 and a data connection |
 | `cat_file` whole | `EPSV`, `RETR` | 2 |
 | `open().read()` of any size | `MLST`, `SIZE`, `EPSV`, `RETR` | 4 |
@@ -922,7 +934,9 @@ TLS adds one resumed handshake per data connection.
 | `read_at`, adjacent to a stream | none | 0 |
 | `read_at`, random | `EPSV`, `REST`, `RETR` | 3 (the previous stream's `ABOR` is sent in the background) |
 | `ls` (MLSD) | `EPSV`, `MLSD` | 2 |
-| `ls` (`LIST`) | `TYPE A`, `EPSV`, `LIST`, `TYPE I` (+1 probe when empty) | 4 |
+| `ls` (`LIST`) | [`TYPE A`], `EPSV`, `LIST` (+1 probe when empty) | 2 (3) |
+| `get_file` | `EPSV`, `RETR` | 2 |
+| `find` | one listing per directory; `info` of the root only when its listing does not prove it is a directory | |
 | `pipe_file` small | `EPSV`, `STOR` | 2 + the 226 |
 | same, `atomic_writes` | + `RNFR`, `RNTO` | 4 + 226 |
 | append | `EPSV`, `APPE` (in `close()`) | 2 + 226 |
@@ -963,9 +977,9 @@ parked read streams. Pre-arming is deferred (section 2).
 - `LIST <dir>` with no flags, in **`TYPE A`**: RFC 959 says the listing
   goes over the data connection in type ASCII or EBCDIC (`rfc959.txt`
   line 1819) and ftplib sends `TYPE A` before every listing
-  (`ftplib.py:458`; `TYPE I` before transfers at `ftplib.py:435, 494`). `TYPE I` is restored right after, so every
-  pooled connection is in `TYPE I` (4 commands per `LIST`). MLSD is
-  exempt (RFC 3659 7).
+  (`ftplib.py:458`; `TYPE I` before transfers at `ftplib.py:435, 494`). `TYPE I` is restored before the next
+  command that needs it (`RETR`, `STOR`, `APPE`, `SIZE`), not after each
+  listing (changed 2026-12-26). MLSD is exempt (RFC 3659 7).
 - **`info`**: `MLST path` where the server has it (for a symbolic link see
   section 3, item 19). On `LIST`-only servers
   `info` **lists the parent and picks the entry**, as the reference does:
@@ -1278,7 +1292,7 @@ or `PermissionDenied`; `RMD` → `NotFound`, `NotADirectory`,
   holds the connections ("all 1 connections of the FTP pool for host:21
   are held by open write handles"). So N open writers need N connections,
   and the docs say it.
-- All paths are absolute and every pooled connection is in `TYPE I`.
+- All paths are absolute; a pooled connection remembers its `TYPE`.
 
 ## 7. Resource-ledger rows
 
@@ -1750,3 +1764,4 @@ Decided here, conservatively; open to the owner's objection.
 | H28 | 6.7, `src/control.rs` | On Windows one `send` takes a buffer of any size, so a write of 32 MiB to a server that reads nothing returned at once and without an error. Uploads hand over at most 1 MiB at a time |
 | H29 | `tests/common/certs.rs` | Apple's verifier refuses server certificates issued from July 2019 on that are valid for more than 825 days. The test certificates start in 2000 |
 | H24 | 5.3, `tests/live.rs` | The connection limit, the anonymous login, the lost idle session and the 10 000 entries are in `tests/live_limits.rs`, a binary of its own, because they take the server's connections and end its sessions. The idle sessions are ended by killing the server's processes: vsftpd's own timeout is five minutes. With all 16 connections taken the error is `Io` with the 421 in its text (6.8) |
+| H30 | 13, criterion 7 (2026-12-26) | **Not met.** The CI run missed 0.95x in 20 of 48 cells. After the changes of 6.2, 6.3, 6.5 and 6.9, measured with an emulated delay (not netem): `ls`, `find` and small writes are level or ahead; `cat_file` and `get_file` too (0.98 to 1.04, with two changes in the Python binding); still short are `open().read()` on `LIST`-only servers, and `info` on `MLSD` servers (H17). ProFTPD's small writes over TLS could not be reproduced. `docs/BENCHMARKS.md`, "FTP at 20 ms RTT"; the phase goes back to the owner |

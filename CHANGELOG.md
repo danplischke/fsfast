@@ -34,6 +34,15 @@
   works. `native` fails with "not built yet", and any other value is an
   error when a client is created.
 
+### Changed
+
+- **FTP and FTPS take fewer round trips.** `get_file` and `cat_file` are one
+  `RETR` (no size asked first), `TYPE` is sent only when it changes, under TLS 1.2 the hello
+  of a data connection no longer waits for the 150, `find` lists no directory
+  twice, and a large read a little ahead of a download waits for it instead
+  of starting a second one. `find` of a symbolic link to a directory on a
+  server with only `LIST` now lists the directory, as fsspec does.
+
 ### Fixed
 
 - **HTTP: no mixture of two versions in `cat_file` from servers that hide the

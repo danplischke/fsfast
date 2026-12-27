@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use std::time::{Duration, UNIX_EPOCH};
 
 use common::{Behaviour, Fake, Missing, pattern};
-use fsfast_core::{Error, ErrorKind, FileInfo, FileSystem, FileType, FindOptions, Options, Value};
+use fsfast_core::{
+    ByteRange, Error, ErrorKind, FileInfo, FileSystem, FileType, FindOptions, Options, Value,
+};
 use fsfast_ftp::{DEFAULT_PORT, FtpConfig, FtpFileSystem};
 use futures::StreamExt;
 
@@ -132,7 +134,7 @@ async fn info_on_a_server_with_only_list() {
     assert_eq!(extra("unix.owner"), Value::from("ann"));
     assert_eq!(extra("unix.group"), Value::from("users"));
     let commands = fake.take_commands();
-    assert_eq!(commands, ["TYPE A", "EPSV", "LIST /a", "TYPE I"]);
+    assert_eq!(commands, ["EPSV", "LIST /a"]);
     fsfast_testkit::ledger::gate("ftp.info.list_server.commands", commands.len() as u64);
     fsfast_testkit::ledger::gate(
         "ftp.info.list_server.data_connections",
@@ -181,7 +183,7 @@ async fn ls_is_one_transfer() {
 // spec: RFC959:3.4:3, RFC959:5.3.1:27, RFC959:5.4:20, RFC1123:4.1.2.7:2
 // spec: RFC1123:4.1.2.13:2, RFC1123:4.1.2.13:9
 // RFC 959, 4.1.3: `LIST` is in type ASCII, and the type stays as it was last
-// set, so it is set back for the files that follow.
+// set. It is set back when a file or a size needs it, not after every listing.
 #[tokio::test]
 async fn ls_with_list_is_in_type_a() {
     let (fake, fs) = start(tree().list_only()).await;
@@ -189,10 +191,53 @@ async fn ls_with_list_is_in_type_a() {
     let expected = ["/a/ sp [1] ä", "/a/empty", "/a/f", "/a/sub"];
     assert_eq!(names(&entries), expected);
     let commands = fake.take_commands();
-    assert_eq!(commands, ["TYPE A", "EPSV", "LIST /a", "TYPE I"]);
+    assert_eq!(commands, ["EPSV", "LIST /a"]);
     fsfast_testkit::ledger::gate("ftp.ls.list.commands", commands.len() as u64);
-    for entry in entries {
-        assert_eq!(fs.info(&entry.name).await.unwrap(), entry);
+    for entry in &entries {
+        assert_eq!(&fs.info(&entry.name).await.unwrap(), entry);
+    }
+    fake.take_commands();
+    fs.ls("/a").await.unwrap();
+    assert_eq!(fake.take_commands(), ["EPSV", "LIST /a"]);
+    fs.cat_file("/a/f", ByteRange::Full).await.unwrap();
+    assert_eq!(fake.take_commands(), ["TYPE I", "EPSV", "RETR /a/f"]);
+    fs.ls("/a").await.unwrap();
+    assert_eq!(fake.take_commands(), ["TYPE A", "EPSV", "LIST /a"]);
+}
+
+// spec: none
+// `find` lists a directory that has something in it without asking about it
+// first; the answer is that of the general way, which `withdirs` takes.
+#[tokio::test]
+async fn find_lists_each_directory_once() {
+    for (behaviour, verb) in [(tree(), "MLSD"), (tree().list_only(), "LIST")] {
+        let (fake, fs) = start(behaviour).await;
+        let options = FindOptions {
+            maxdepth: None,
+            withdirs: false,
+        };
+        let found = fs.find("/a", &options).await.unwrap();
+        assert_eq!(names(&found), ["/a/ sp [1] ä", "/a/f", "/a/sub/g"]);
+        let commands = fake.take_commands();
+        // Three directories; `LIST` says nothing about an empty one, whose
+        // parent is then listed to see that it is a directory.
+        let listings = commands.iter().filter(|c| c.starts_with(verb)).count();
+        let empty_one = usize::from(verb == "LIST");
+        assert_eq!(listings, 3 + empty_one, "{commands:?}");
+        assert!(!commands.contains(&"LIST /".to_owned()), "{commands:?}");
+        assert!(!commands.contains(&"MLST /a".to_owned()), "{commands:?}");
+
+        let top = FindOptions {
+            maxdepth: Some(1),
+            withdirs: false,
+        };
+        let found = fs.find("/a", &top).await.unwrap();
+        assert_eq!(names(&found), ["/a/ sp [1] ä", "/a/f"]);
+        // A file, an empty directory and what is not there.
+        let one = fs.find("/a/f", &options).await.unwrap();
+        assert_eq!(names(&one), ["/a/f"]);
+        assert!(fs.find("/a/empty", &options).await.unwrap().is_empty());
+        assert!(fs.find("/a/none", &options).await.unwrap().is_empty());
     }
 }
 

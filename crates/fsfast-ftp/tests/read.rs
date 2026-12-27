@@ -555,6 +555,54 @@ async fn gaps_are_skipped_up_to_a_limit() {
 }
 
 // spec: none
+// A large read some way ahead of a download at work waits for it: what lies
+// between is about to be asked for, as by a reader that reads ahead.
+#[tokio::test]
+async fn a_large_read_ahead_waits_for_the_download() {
+    let behaviour = Behaviour {
+        latency: LATENCY,
+        ..Behaviour::default()
+    };
+    let (fake, fs, content) = start(behaviour, 24 * MIB, 4).await;
+    let handle = open(&fs).await;
+    fake.take_commands();
+    let read = |at: usize| {
+        let handle = handle.clone();
+        tokio::spawn(async move { handle.read_at(at as u64, MIB).await.unwrap() })
+    };
+    let near = read(0);
+    tokio::time::sleep(LATENCY / 4).await;
+    let ahead = read(7 * MIB);
+    tokio::time::sleep(LATENCY / 4).await;
+    let between = [1, 2, 3, 4, 5, 6].map(|i| (i, read(i * MIB)));
+    for (i, part) in between.into_iter().chain([(0, near), (7, ahead)]) {
+        check(&content, i * MIB, MIB, &part.await.unwrap());
+    }
+    let commands = fake.take_commands();
+    assert_eq!(count(&commands, "RETR"), 1, "{commands:?}");
+}
+
+// spec: none
+// The parts of a block come in any order, also to a download that is parked:
+// the later part does not make it skip the earlier one.
+#[tokio::test]
+async fn a_parked_download_waits_for_the_earlier_parts() {
+    let (fake, fs, content) = start(Behaviour::default(), 8 * MIB, 4).await;
+    let handle = open(&fs).await;
+    check(&content, 0, MIB, &handle.read_at(0, MIB).await.unwrap());
+    fake.take_commands();
+    let read = |at: usize| {
+        let handle = handle.clone();
+        tokio::spawn(async move { handle.read_at(at as u64, MIB).await.unwrap() })
+    };
+    let (later, earlier) = (read(2 * MIB), read(MIB));
+    check(&content, 2 * MIB, MIB, &later.await.unwrap());
+    check(&content, MIB, MIB, &earlier.await.unwrap());
+    let commands = fake.take_commands();
+    assert!(commands.is_empty(), "{commands:?}");
+}
+
+// spec: none
 // The reads that wait are not lost with the one that started the download,
 // nor with the one that has its turn.
 #[tokio::test]
@@ -907,4 +955,117 @@ async fn reads_in_a_muddle() {
             fake.most()
         );
     }
+}
+
+// spec: none
+// `get_file` is one `RETR` to the end of the file, without `MLST` or `SIZE`.
+// A file that is not there, or a directory, leaves no local file.
+#[tokio::test]
+async fn get_file_is_one_transfer() {
+    let (fake, fs, content) = start(Behaviour::default(), 3 * MIB + 11, 4).await;
+    let local = scratch("one");
+    fs.get_file("/f", &local).await.unwrap();
+    assert!(std::fs::read(&local).unwrap() == content);
+    let commands = fake.take_commands();
+    assert_eq!(commands, ["EPSV", "RETR /f"]);
+    gate("ftp.get_file.commands", commands.len() as u64);
+    std::fs::remove_file(&local).unwrap();
+    for (path, kind) in [
+        ("/none", ErrorKind::NotFound),
+        ("/d", ErrorKind::IsADirectory),
+    ] {
+        let error = fs.get_file(path, &local).await.unwrap_err();
+        assert_eq!(error.kind(), kind, "{error}");
+        assert!(!local.exists(), "{path}");
+    }
+}
+
+// spec: RFC959:3.3:8, RFC959:4.2.2:25
+// A download that breaks off goes on from the last byte received, with
+// `REST`; one that never gets through leaves no local file.
+#[tokio::test]
+async fn get_file_that_breaks_off_goes_on_from_there() {
+    for (last, kept) in [
+        ("426 broken\r\n", MIB + 500),
+        ("", MIB + 500),
+        ("451 disk\r\n", 0),
+    ] {
+        let behaviour = Behaviour {
+            cuts: vec![(kept, last)],
+            ..Behaviour::default()
+        };
+        let (fake, fs, content) = start_impatient(behaviour, 4 * MIB, 2, 0.5).await;
+        let local = scratch("resume");
+        fs.get_file("/f", &local).await.unwrap();
+        assert!(std::fs::read(&local).unwrap() == content, "{last:?}");
+        let commands = fake.take_commands();
+        let resumed = commands.contains(&format!("REST {kept}"));
+        assert_eq!(resumed, kept > 0, "{commands:?}");
+        std::fs::remove_file(&local).unwrap();
+    }
+    let behaviour = Behaviour::default().reply("RETR", "425 no\r\n");
+    let (_, fs, _) = start(behaviour, 5000, 1).await;
+    let local = scratch("never");
+    let error = fs.get_file("/f", &local).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionFailed, "{error}");
+    assert!(!local.exists());
+}
+
+// spec: none
+// The size in `(N bytes)` of a 150 (vsftpd, ProFTPD) is not proof, but fewer
+// bytes than that are looked into: `SIZE` says whether the file changed or
+// the data was cut and the server did not notice.
+#[tokio::test]
+async fn fewer_bytes_than_the_150_spoke_of_are_not_believed() {
+    let behaviour = Behaviour {
+        preliminary: "150 Opening data connection for /f (5000 bytes).\r\n",
+        cuts: vec![(3000, "226 done\r\n"), (3000, "226 done\r\n")],
+        ..Behaviour::default()
+    };
+    let (fake, fs, content) = start(behaviour, 5000, 1).await;
+    let data = fs.cat_file("/f", ByteRange::Full).await.unwrap();
+    check(&content, 0, 5000, &data);
+    assert_eq!(count(&fake.take_commands(), "SIZE"), 2);
+    fake.arm(Vec::new());
+
+    // A file that really has fewer is taken as it is.
+    let behaviour = Behaviour {
+        preliminary: "150 Opening data connection for /f (9000 bytes)\r\n",
+        ..Behaviour::default()
+    };
+    let (fake, fs, content) = start(behaviour, 5000, 1).await;
+    let local = scratch("shrunk");
+    fs.get_file("/f", &local).await.unwrap();
+    assert!(std::fs::read(&local).unwrap() == content);
+    assert_eq!(count(&fake.take_commands(), "SIZE"), 1);
+    std::fs::remove_file(&local).unwrap();
+}
+
+// spec: none
+// A download that fails leaves the local file that was there as it was.
+#[tokio::test]
+async fn a_failed_get_file_keeps_the_old_local_file() {
+    for behaviour in [
+        Behaviour::default().reply("RETR", "425 no\r\n"),
+        Behaviour {
+            cuts: vec![(3000, "553 no\r\n")],
+            ..Behaviour::default()
+        },
+    ] {
+        let (_, fs, _) = start(behaviour, 5000, 1).await;
+        let dir = scratch("kept");
+        std::fs::create_dir(&dir).unwrap();
+        let local = dir.join("f");
+        std::fs::write(&local, b"old").unwrap();
+        fs.get_file("/f", &local).await.unwrap_err();
+        assert_eq!(std::fs::read(&local).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A path for a downloaded file.
+fn scratch(name: &str) -> std::path::PathBuf {
+    let tag = format!("fsfast-ftp-test-{}-{name}", std::process::id());
+    std::env::temp_dir().join(tag)
 }

@@ -2426,3 +2426,101 @@ Read with these:
 - The competitors' adapters are in `bench/ftp_competitors.py`. pycurl's and
   aioftp's ranged reads cost a new connection each; neither is the fastest
   competitor in W6.
+
+## FTP at 20 ms RTT (2026-12-26)
+
+Exit criterion 7 of [the plan](phases/ftp-plan.md): fsfast at least 0.95x the
+best Python-callable competitor at 20 ms RTT and 1 Gbit/s.
+
+### The CI runs, before the changes below
+
+`bench-competitors.yml`, netem 20 ms, medians of 10, seconds, fsfast / best
+rival. 20 of 48 cells were below 0.95x:
+
+| workload | ftp | ftp-list | ftp-tls | ftp-list-tls |
+|---|---|---|---|---|
+| W1 `cat_file` | 0.838 / 0.778 | 1.005 / 0.780 | 0.882 / 0.825 | 1.164 / 0.847 |
+| W1 `get_file` | 0.842 / 0.782 | 1.012 / 0.784 | 0.880 / 0.824 | 1.170 / 0.850 |
+| W1 `open().read()` | 0.814 / 0.782 | 0.896 / 0.784 | 0.859 / 0.833 | 0.998 / 0.849 |
+| W4 small writes | level | level | 2.587 / 2.068 | 2.547 / 2.064 |
+| W5 `info` | 2.074 / 0.111 | ahead | level | ahead |
+| W5 `ls` | level | 0.150 / 0.109 | 0.177 / 0.157 | 0.209 / 0.148 |
+| W5 `find` | 0.167 / 0.149 | 0.252 / 0.110 | 0.195 / 0.162 | 0.371 / 0.148 |
+
+### Before and after, delay emulated
+
+**Not netem.** The machine has no `sch_netem`, so a userspace link in a
+network namespace added 10 ms each way and limited it to 1 Gbit/s; the
+servers are the two containers of `scripts/ftp-services/`. It reproduces
+roughly the CI ratios of the old build for W1 and W5, and the W4 gap on vsftpd, but
+**not the W4 gap on ProFTPD over TLS**. Release builds, 4 cores, old and new
+in turn, 2 warm-ups, 10 measured runs (two processes of 5), medians with
+range, seconds. The ratio is rival over fsfast, below 0.95x in bold; the rivals measured
+here are ftplib and pycurl (pycurl alone over TLS), the two that led in CI. "With binding" is what
+is in the tree: the new crate, and Python's `cat_file` and `get_file` asking
+nothing before the transfer. Two later changes were not measured again:
+`get_file` writes beside its target and renames, and a download over TLS that
+ends without `close_notify` and without a size in the 150 asks for the size.
+
+| target, workload | old | new | with binding | best rival |
+|---|---|---|---|---|
+| ftp `cat_file` | 0.868 (0.864-0.882) **0.94x** | 0.867 (0.862-0.891) **0.94x** | 0.829 (0.822-0.835) 0.98x | 0.816 (0.814-0.835) ftplib |
+| ftp-list `cat_file` | 1.082 (1.075-1.262) **0.74x** | 1.040 (1.033-1.213) **0.77x** | 0.809 (0.800-0.831) 0.98x | 0.797 (0.792-0.829) ftplib |
+| ftp-tls `cat_file` | 0.913 (0.906-1.207) **0.95x** | 0.886 (0.885-0.907) 0.98x | 0.854 (0.847-0.874) 1.01x | 0.866 (0.856-0.900) pycurl |
+| ftp-list-tls `cat_file` | 1.227 (1.217-1.538) **0.70x** | 1.120 (1.105-1.158) **0.77x** | 0.855 (0.844-0.873) 1.01x | 0.860 (0.856-0.883) pycurl |
+| ftp `get_file` | 0.874 (0.863-0.894) **0.94x** | 0.849 (0.837-0.872) 0.97x | 0.824 (0.821-0.849) 1.00x | 0.820 (0.815-0.825) ftplib |
+| ftp-list `get_file` | 1.084 (1.075-1.112) **0.74x** | 0.937 (0.932-0.958) **0.85x** | 0.811 (0.791-0.822) 0.99x | 0.800 (0.789-0.817) ftplib |
+| ftp-tls `get_file` | 0.909 (0.906-0.932) **0.95x** | 0.861 (0.857-0.900) 1.00x | 0.836 (0.834-0.856) 1.03x | 0.859 (0.855-0.883) pycurl |
+| ftp-list-tls `get_file` | 1.235 (1.216-1.296) **0.71x** | 0.992 (0.989-1.035) **0.88x** | 0.837 (0.835-0.857) 1.04x | 0.871 (0.858-0.883) pycurl |
+| ftp `open().read()` | 0.850 (0.835-1.012) 0.98x | 0.841 (0.832-0.865) 0.99x | 0.837 (0.831-0.843) 1.00x | 0.833 (0.829-0.839) ftplib |
+| ftp-list `open().read()` | 0.946 (0.941-1.432) **0.86x** | 0.946 (0.941-0.964) **0.86x** | 0.948 (0.942-1.112) **0.86x** | 0.814 (0.802-0.847) ftplib |
+| ftp-tls `open().read()` | 0.881 (0.878-1.167) 0.99x | 0.875 (0.858-0.905) 1.00x | 0.860 (0.856-1.149) 1.02x | 0.876 (0.868-0.898) pycurl |
+| ftp-list-tls `open().read()` | 1.246 (1.032-1.496) **0.70x** | 0.998 (0.990-1.017) **0.88x** | 0.994 (0.991-1.013) **0.88x** | 0.877 (0.869-0.913) pycurl |
+
+| target, workload | old | new | best rival |
+|---|---|---|---|
+| ftp W4 small writes | 2.216 (2.164-2.267) 0.98x | 2.206 (2.171-2.276) 0.99x | 2.180 (2.162-2.194) pycurl |
+| ftp-list W4 small writes | 2.172 (2.153-2.184) 1.00x | 2.171 (2.164-2.184) 1.00x | 2.179 (2.175-2.185) pycurl |
+| ftp-tls W4 small writes | 2.766 (2.736-2.845) 1.00x | 2.241 (2.205-2.303) 1.24x | 2.769 (2.748-2.951) pycurl |
+| ftp-list-tls W4 small writes | 2.751 (2.730-2.769) **0.88x** | 2.198 (2.190-2.212) 1.10x | 2.420 (2.384-2.451) pycurl |
+| ftp `info` | 2.225 (2.213-2.257) 1.00x | 2.235 (2.227-2.257) 0.99x | 2.218 (2.208-2.233) ftplib |
+| ftp-list `info` | 0.132 (0.131-0.134) 16.56x | 0.089 (0.089-0.090) 24.57x | 2.190 (2.176-2.200) ftplib |
+| ftp-tls `info` | 2.245 (2.235-2.257) 1.00x | 2.246 (2.231-2.251) 1.00x | 2.239 (2.227-2.250) pycurl |
+| ftp-list-tls `info` | 0.177 (0.176-0.180) 25.13x | 0.112 (0.112-0.114) 39.60x | 4.447 (4.432-4.467) pycurl |
+| ftp `ls` | 0.185 (0.182-0.189) 1.03x | 0.188 (0.185-0.192) 1.01x | 0.190 (0.183-0.193) pycurl |
+| ftp-list `ls` | 0.165 (0.164-0.170) **0.73x** | 0.121 (0.121-0.123) 0.99x | 0.120 (0.119-0.120) pycurl |
+| ftp-tls `ls` | 0.233 (0.228-0.236) **0.89x** | 0.208 (0.204-0.211) 1.00x | 0.209 (0.203-0.216) pycurl |
+| ftp-list-tls `ls` | 0.231 (0.228-0.232) **0.71x** | 0.165 (0.163-0.167) 1.00x | 0.164 (0.162-0.168) pycurl |
+| ftp `find` | 0.207 (0.204-0.225) **0.92x** | 0.187 (0.182-0.193) 1.02x | 0.191 (0.186-0.198) pycurl |
+| ftp-list `find` | 0.296 (0.294-0.298) **0.41x** | 0.121 (0.120-0.123) 1.00x | 0.121 (0.120-0.122) pycurl |
+| ftp-tls `find` | 0.252 (0.248-0.259) **0.84x** | 0.205 (0.203-0.211) 1.03x | 0.212 (0.208-0.217) pycurl |
+| ftp-list-tls `find` | 0.406 (0.403-0.408) **0.40x** | 0.165 (0.164-0.166) 0.99x | 0.164 (0.162-0.167) pycurl |
+
+The other workloads, old against new only (10 measured runs), to see that nothing got slower:
+
+| target, workload | old | new |
+|---|---|---|
+| ftp W2 write | 0.783 (0.782-0.805) | 0.784 (0.782-0.807) |
+| ftp-list W2 write | 0.784 (0.783-0.808) | 0.783 (0.782-0.786) |
+| ftp-tls W2 write | 0.804 (0.803-0.854) | 0.781 (0.781-0.802) |
+| ftp-list-tls W2 write | 0.804 (0.803-0.868) | 0.783 (0.781-0.865) |
+| ftp W3 small reads | 2.195 (2.161-2.257) | 2.214 (2.170-2.262) |
+| ftp-list W3 small reads | 2.177 (2.150-2.187) | 2.171 (2.156-2.179) |
+| ftp-tls W3 small reads | 3.279 (3.255-3.380) | 2.744 (2.704-2.916) |
+| ftp-list-tls W3 small reads | 3.250 (3.226-3.264) | 2.724 (2.705-2.748) |
+| ftp W6 random reads | 0.983 (0.879-1.360) | 0.977 (0.906-1.026) |
+| ftp-list W6 random reads | 1.072 (1.011-1.125) | 1.077 (1.026-1.831) |
+| ftp-tls W6 random reads | 1.768 (1.599-2.249) | 1.866 (1.047-2.542) |
+| ftp-list-tls W6 random reads | 1.217 (1.174-1.270) | 1.153 (1.079-1.269) |
+| ftp W7 copy | 1.386 (1.339-1.410) | 1.384 (1.344-1.420) |
+| ftp-list W7 copy | 1.465 (1.421-1.504) | 1.381 (1.323-1.468) |
+| ftp-tls W7 copy | 1.524 (1.483-1.528) | 1.440 (1.428-1.591) |
+| ftp-list-tls W7 copy | 1.684 (1.667-1.848) | 1.483 (1.431-1.536) |
+| ftp W8 delete | 0.541 (0.536-0.545) | 0.542 (0.540-0.546) |
+| ftp-list W8 delete | 0.548 (0.545-0.551) | 0.548 (0.543-0.553) |
+| ftp-tls W8 delete | 0.540 (0.537-0.542) | 0.543 (0.540-0.546) |
+| ftp-list-tls W8 delete | 0.554 (0.548-0.577) | 0.555 (0.547-0.591) |
+
+**Where fsfast is still slower**, and what would close it, is in
+[PLAN.md](PLAN.md), "where FTP is slower".
+

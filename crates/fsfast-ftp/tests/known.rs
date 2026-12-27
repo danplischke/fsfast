@@ -14,7 +14,7 @@ use common::{Behaviour, Fake, pattern};
 use fsfast_core::{ByteRange, ErrorKind, FileSystem, ReadOptions, Value, WriteMode, WriteOptions};
 use fsfast_ftp::{FtpConfig, FtpFileSystem};
 
-const LISTED: [&str; 4] = ["TYPE A", "EPSV", "LIST /a", "TYPE I"];
+const LISTED: [&str; 3] = ["TYPE A", "EPSV", "LIST /a"];
 
 /// Long enough that no test sees the end of it.
 const LONG: Value = Value::Int(3600);
@@ -118,9 +118,9 @@ fn the_option_and_its_default() {
 #[tokio::test]
 async fn zero_asks_every_time() {
     let (fake, fs) = start(tree(), &[("info_expiry_time", Value::Int(0))]).await;
-    for len in [3, 4] {
+    for (len, commands) in [(3, &LISTED[..]), (4, &LISTED[1..])] {
         assert_eq!(size(&fs, "/a/f").await, len);
-        assert_eq!(fake.take_commands(), LISTED);
+        assert_eq!(fake.take_commands(), commands);
         fake.set_file("/a/f", pattern(1, 4));
     }
 }
@@ -300,7 +300,7 @@ async fn opening_uses_a_kept_listing_with_size() {
         fs.open_read(path, &ReadOptions::default()).await.unwrap();
     }
     let mut commands = LISTED.to_vec();
-    commands.extend(["SIZE /a/f", "SIZE /a/g", "SIZE /a/f"]);
+    commands.extend(["TYPE I", "SIZE /a/f", "SIZE /a/g", "SIZE /a/f"]);
     assert_eq!(fake.take_commands(), commands);
 }
 

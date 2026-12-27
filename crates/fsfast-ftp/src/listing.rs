@@ -86,9 +86,6 @@ impl Lister {
             let control = &mut lease.control;
             control.set_image(false).await?;
             started = start(control, &pool.server, "LIST", directory, &argument).await;
-            if started.is_err() && control.is_in_step() {
-                control.set_image(true).await?;
-            }
         }
         match started {
             Ok(data) => Ok(Ok(Lister {
@@ -136,9 +133,6 @@ impl Lister {
         let control = &mut self.lease.control;
         let verb = if self.mlsd { "MLSD" } else { "LIST" };
         let finished = control.finish(verb, self.data).await;
-        if !self.mlsd && control.is_in_step() {
-            control.set_image(true).await?;
-        }
         self.lease.give_back();
         let end = match finished {
             // Only the final reply says that the listing is complete.

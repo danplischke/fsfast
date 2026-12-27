@@ -116,7 +116,7 @@ impl Server {
     }
 }
 
-/// A logged-in control connection in `TYPE I`.
+/// A logged-in control connection.
 #[derive(Debug)]
 pub struct Control {
     stream: Wire,
@@ -127,8 +127,11 @@ pub struct Control {
     decoder: ReplyDecoder,
     /// Every reply owed has been read (see the module documentation).
     in_step: bool,
-    /// `TYPE I` is in effect; only false around a `LIST`.
-    image: bool,
+    /// The transfer type: `Some(true)` for `TYPE I`, `Some(false)` for
+    /// `TYPE A`, `None` while a `TYPE` is unanswered or was refused. A
+    /// `LIST` leaves `TYPE A` in effect until something needs `TYPE I`, so
+    /// that listing after listing asks for the type once.
+    image: Option<bool>,
     /// Bound on every connect and every reply.
     timeout: Duration,
     features: Features,
@@ -200,7 +203,7 @@ impl Control {
             buf: BytesMut::with_capacity(4096),
             decoder: ReplyDecoder::default(),
             in_step: false,
-            image: false,
+            image: None,
             timeout: limit,
             features: Features::default(),
             listing: Listing::List,
@@ -296,19 +299,23 @@ impl Control {
             && lines.any(|l| l.to_ascii_lowercase().windows(5).any(|w| w == b"type=")))
     }
 
-    /// `TYPE I` for files, `TYPE A` for `LIST` (RFC 959, 4.1.3).
+    /// Make sure of `TYPE I` (for files and their sizes) or `TYPE A` (for
+    /// `LIST`), RFC 959, 4.1.3. Nothing is sent if it is in effect.
     pub(crate) async fn set_image(&mut self, image: bool) -> Result<()> {
+        if self.image == Some(image) {
+            return Ok(());
+        }
         let (what, argument) = if image {
             ("TYPE I", b"I")
         } else {
             ("TYPE A", b"A")
         };
-        self.image = false;
+        self.image = None;
         let reply = self.command("TYPE", Some(argument)).await?;
         if reply.class() != 2 {
             return Err(needed(what, &reply));
         }
-        self.image = image;
+        self.image = Some(image);
         Ok(())
     }
 
@@ -342,15 +349,9 @@ impl Control {
     }
 
     /// True when the server owes nothing and has sent nothing unasked, so
-    /// that the next reply will belong to the next command, and transfers
-    /// are in `TYPE I`.
+    /// that the next reply will belong to the next command.
     pub fn is_reusable(&self) -> bool {
-        self.in_step && self.image && self.buf.is_empty()
-    }
-
-    /// Every reply owed has been read, whatever the type in effect.
-    pub(crate) fn is_in_step(&self) -> bool {
-        self.in_step
+        self.in_step && self.buf.is_empty()
     }
 
     /// [`Control::is_reusable`], and the server has not closed the
@@ -391,6 +392,9 @@ impl Control {
         argument: Option<&[u8]>,
         offset: u64,
     ) -> Result<Data> {
+        if moves_a_file(verb) {
+            self.set_image(true).await?;
+        }
         let to = self.passive(server).await?;
         self.transfer_to(to, server, verb, argument, offset).await
     }
@@ -405,25 +409,37 @@ impl Control {
         argument: Option<&[u8]>,
         offset: u64,
     ) -> Result<Data> {
+        if moves_a_file(verb) {
+            self.set_image(true).await?;
+        }
         let limit = self.timeout;
+        let tls = self.tls.clone();
+        // The TLS handshake of a data connection starts as soon as the
+        // connection is made (RFC 4217, 10.2), not after the 150: that is a
+        // round trip on every transfer. Not under TLS 1.3, where a ticket is
+        // good once and a refused command would waste it.
+        let eager = tls.clone().filter(|_| self.stream.resumes_again());
         let data = async {
-            open(address, limit).await.inspect_err(|_| {
+            let data = open(address, limit).await.inspect_err(|_| {
                 if extended && address.is_ipv4() {
                     server.use_pasv.store(true, Ordering::Relaxed);
                 }
+            })?;
+            Ok(match eager {
+                Some(tls) => Ok(secure_data(&tls, data, limit).await),
+                None => Err(data),
             })
         };
         let started = self.start(server, verb, argument, offset);
-        let (data, ()) = tokio::try_join!(data, started)?;
-        let Some(tls) = self.tls.clone() else {
-            return Ok(Data(Wire::Clear(data)));
+        let (data, announced) = tokio::try_join!(data, started)?;
+        let secured = match (data, tls) {
+            (Ok(secured), _) => secured,
+            (Err(data), Some(tls)) => secure_data(&tls, data, limit).await,
+            (Err(data), None) => Ok(Wire::Clear(data)),
         };
-        // The handshake of a data connection starts once the server has
-        // said it will use it.
-        let failed = match timeout(limit, tls.handshake(data)).await {
-            Ok(Ok(data)) => return Ok(Data(Wire::Tls(Box::new(data)))),
-            Ok(Err(e)) => handshake_error("TLS handshake of the data connection", e),
-            Err(_) => Error::timeout("the TLS handshake of the data connection timed out"),
+        let failed = match secured {
+            Ok(data) => return Ok(Data(data, announced)),
+            Err(e) => e,
         };
         // The server's reply says why, if it has one: 522, for one, or 425.
         match self.read_reply().await {
@@ -441,7 +457,7 @@ impl Control {
         verb: &str,
         argument: Option<&[u8]>,
         offset: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<u64>> {
         if offset > 0 {
             let restart = self
                 .command("REST", Some(offset.to_string().as_bytes()))
@@ -459,6 +475,11 @@ impl Control {
         }
         self.send(verb, argument).await?;
         let started = self.read_preliminary(verb).await;
+        let started = started.map(|reply| {
+            (verb == "RETR" && offset == 0)
+                .then(|| announced_size(reply.text()))
+                .flatten()
+        });
         if started.is_err() && offset > 0 {
             // The server may keep the restart point and apply it to the next
             // transfer (RFC 3659, 5.3).
@@ -527,6 +548,8 @@ impl Control {
         if server.no_size.load(Ordering::Relaxed) {
             return Ok(None);
         }
+        // The size is that of the type in effect (RFC 3659, 4).
+        self.set_image(true).await?;
         let reply = self.command("SIZE", Some(path)).await?;
         match reply.class() {
             2 => match String::from_utf8_lossy(reply.text()).trim().parse() {
@@ -671,7 +694,7 @@ impl Control {
 
     /// Read what a transfer command is answered with: a 1yz, or an error in
     /// its place.
-    async fn read_preliminary(&mut self, verb: &str) -> Result<()> {
+    async fn read_preliminary(&mut self, verb: &str) -> Result<Reply> {
         let mut reply = self.read_reply().await?;
         if reply.class() == 2 {
             // Some servers send a 200 before the 150. ftplib skips it too.
@@ -680,7 +703,7 @@ impl Control {
         // After a 1yz the final reply is still owed.
         self.in_step = matches!(reply.class(), 4 | 5);
         match reply.class() {
-            1 => Ok(()),
+            1 => Ok(reply),
             _ => Err(self.transfer_error(verb, &reply)),
         }
     }
@@ -714,9 +737,52 @@ impl Control {
 /// How long a server that does not close its end is still given.
 const NOT_CLOSING: Duration = Duration::from_secs(1);
 
+/// The client's handshake on a data connection.
+async fn secure_data(tls: &TlsSession, stream: TcpStream, limit: Duration) -> Result<Wire> {
+    match timeout(limit, tls.handshake(stream)).await {
+        Ok(Ok(stream)) => Ok(Wire::Tls(Box::new(stream))),
+        Ok(Err(e)) => Err(handshake_error("TLS handshake of the data connection", e)),
+        Err(_) => Err(Error::timeout(
+            "the TLS handshake of the data connection timed out",
+        )),
+    }
+}
+
 /// A data connection with its transfer command accepted.
 #[derive(Debug)]
-pub struct Data(Wire);
+pub struct Data(Wire, Option<u64>);
+
+impl Data {
+    /// The size the 150 of a whole download spoke of, if it did.
+    pub(crate) fn announced(&self) -> Option<u64> {
+        self.1
+    }
+
+    /// At the end of the data: whether it came without TLS's `close_notify`,
+    /// so that anybody on the way may have made it.
+    pub(crate) fn ended_without_notice(&mut self) -> bool {
+        self.0.ended_without_notice()
+    }
+}
+
+/// Whether `verb` transfers a file, which takes `TYPE I`.
+fn moves_a_file(verb: &str) -> bool {
+    matches!(verb, "RETR" | "STOR" | "APPE")
+}
+
+/// `N` of a reply text that ends in `(N bytes)`, with or without a full stop.
+/// No specification asks for it; vsftpd, ProFTPD and others write it in the
+/// 150 of a download.
+fn announced_size(text: &[u8]) -> Option<u64> {
+    let text = text.trim_ascii_end();
+    let text = text.strip_suffix(b".").unwrap_or(text);
+    let text = text.strip_suffix(b" bytes)")?;
+    let digits = text.rsplit(|&b| b == b'(').next()?;
+    if digits.len() == text.len() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
 
 impl tokio::io::AsyncRead for Data {
     fn poll_read(

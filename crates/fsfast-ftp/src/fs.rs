@@ -1,25 +1,29 @@
 //! [`FtpFileSystem`].
 
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
+use fsfast_core::fs::find_bfs;
 use fsfast_core::{
-    ByteRange, Capabilities, Error, ErrorKind, FileInfo, FileSystem, ListPage, Options, ReadHandle,
-    ReadOptions, Result, WriteHandle, WriteOptions, path as paths,
+    ByteRange, Capabilities, Error, ErrorKind, FileInfo, FileSystem, FindOptions, ListPage,
+    Options, ReadHandle, ReadOptions, Result, WriteHandle, WriteOptions, path as paths,
 };
+use fsfast_engine::download::LocalDownload;
 use fsfast_engine::retry::{RetryPolicy, retry};
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
+use tokio::io::AsyncWriteExt;
 
-use crate::control::receive;
+use crate::control::{Data, receive};
 use crate::error::{code, is_refusal, reply_error, resolved, stated_kind};
 use crate::info::from_facts;
 use crate::known::Age;
 use crate::listing::{End, Lister, Step, is_missing_command, is_pattern};
 use crate::options::FtpConfig;
-use crate::pool::Pool;
+use crate::pool::{Lease, Pool};
 use crate::proto::{Encoding, Listing, MlsxEntry, Reply};
 use crate::read::Reader;
 
@@ -442,30 +446,111 @@ impl FtpFileSystem {
     }
 
     async fn read_whole(&self, path: &str) -> Result<Bytes> {
-        let argument = self.encoding.encode(path)?;
-        let mut lease = self.pool.get().await?;
-        let control = &mut lease.control;
-        let started = control
-            .transfer(&self.pool.server, "RETR", Some(&argument), 0)
-            .await;
-        let mut data = match started {
-            Ok(data) => data,
-            Err(e) => {
-                lease.give_back();
-                return Err(e);
-            }
-        };
+        let mut download = self.download(path).await?;
         let mut content = BytesMut::with_capacity(64 << 10);
-        while receive("a file", &mut data, &mut content, control.timeout()).await? > 0 {
+        while download.receive(&mut content).await? > 0 {
             if content.len() == content.capacity() {
                 // Double it: growing by a little each time copies a lot.
                 content.reserve(content.len());
             }
         }
-        // Only this reply says that the end was not a broken connection.
-        let complete = control.finish("RETR", data).await;
-        lease.give_back();
-        complete.map(|_| content.freeze())
+        let complete = download.end(self, path, content.len() as u64).await;
+        complete.map(|()| content.freeze())
+    }
+
+    /// Start one `RETR` of the whole of `path`. Its end is the server's to
+    /// mark, so the size is not asked for.
+    async fn download(&self, path: &str) -> Result<Download> {
+        let argument = self.encoding.encode(path)?;
+        let mut lease = self.pool.get().await?;
+        let started = lease
+            .control
+            .transfer(&self.pool.server, "RETR", Some(&argument), 0)
+            .await;
+        match started {
+            Ok(data) => Ok(Download { lease, data }),
+            Err(e) => {
+                lease.give_back();
+                Err(e)
+            }
+        }
+    }
+
+    /// [`FileSystem::get_file`] into `local`, which is created once the
+    /// server has begun to send, over `download`. A download that breaks off
+    /// goes on from where it got to, through a [`Reader`].
+    async fn save(&self, path: &str, local: &Path) -> Result<()> {
+        let mut failures = 0;
+        let mut created = None;
+        let (mut file, got, error) = loop {
+            let started = retry(&self.retry, || self.download(path)).await;
+            let mut download = match started {
+                Ok(download) => download,
+                Err(e) => return Err(self.why_not_a_file(path, e).await),
+            };
+            let mut file = match created.take() {
+                Some(file) => file,
+                None => LocalFile::create(local).await?,
+            };
+            let mut got = 0;
+            let mut piece = BytesMut::with_capacity(PIECE);
+            let ended = loop {
+                match download.receive(&mut piece).await {
+                    Ok(0) => {
+                        file.write_all(&piece).await?;
+                        got += piece.len() as u64;
+                        break download.end(self, path, got).await;
+                    }
+                    Ok(_) if piece.len() == piece.capacity() => {
+                        file.write_all(&piece).await?;
+                        got += piece.len() as u64;
+                        piece.clear();
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        file.write_all(&piece).await?;
+                        got += piece.len() as u64;
+                        break Err(e);
+                    }
+                }
+            };
+            let Err(error) = ended else {
+                return file.commit().await;
+            };
+            failures += 1;
+            if !error.is_retryable() || failures >= self.retry.max_attempts {
+                return Err(error);
+            }
+            if got > 0 {
+                break (file, got, error);
+            }
+            // Nothing was written yet.
+            created = Some(file);
+            tokio::time::sleep(self.retry.delay_for(failures - 1)).await;
+        };
+        // What is here is kept, and the rest is read by range.
+        tracing::debug!(path, %error, got, "going on with a download");
+        let Some(size) = self.exact_size(path).await? else {
+            return Err(error);
+        };
+        if size < got {
+            return Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                format!("the file has {size} bytes now, fewer than were received"),
+            ));
+        }
+        let reader = self.reader(path, FileInfo::file(path, size))?;
+        let mut at = got;
+        while at < size {
+            let part = reader.read_at(at, PIECE).await?;
+            if part.is_empty() {
+                break;
+            }
+            at += part.len() as u64;
+            file.write_all(&part).await?;
+        }
+        reader.close().await?;
+        file.commit().await
     }
 
     /// Why a command for a file (`RETR`, `DELE`) on `path` was refused with
@@ -572,6 +657,94 @@ impl FtpFileSystem {
             tracing::warn!(path = aside, error = %e, "could not delete the replaced file");
         }
         Ok(())
+    }
+}
+
+/// The size of the pieces a download is written to disk in.
+const PIECE: usize = 1 << 20;
+
+/// A `RETR` from the first byte to the end of the data.
+struct Download {
+    lease: Lease,
+    data: Data,
+}
+
+impl Download {
+    async fn receive(&mut self, into: &mut BytesMut) -> Result<usize> {
+        let limit = self.lease.control.timeout();
+        receive("a file", &mut self.data, into, limit).await
+    }
+
+    /// After the end of the data, of which there were `got` bytes.
+    async fn end(mut self, fs: &FtpFileSystem, path: &str, got: u64) -> Result<()> {
+        let announced = self.data.announced();
+        let unclean = self.data.ended_without_notice();
+        // Only this reply says that the end was not a broken connection.
+        let complete = self.lease.control.finish("RETR", self.data).await;
+        self.lease.give_back();
+        complete?;
+        // Fewer bytes than the server spoke of, or an end that TLS does not
+        // vouch for and no size to compare with: the data may have been cut
+        // without the server noticing, or the file changed. Its size says.
+        let doubt = announced.map_or(unclean, |announced| got < announced);
+        if !doubt {
+            return Ok(());
+        }
+        match (fs.exact_size(path).await?, announced) {
+            (Some(size), _) if size == got => Ok(()),
+            // This server says nothing about sizes.
+            (None, None) => Ok(()),
+            (size, announced) => {
+                let size = size.or(announced).unwrap_or_default();
+                let what = format!("{got} bytes of a file of {size} arrived");
+                Err(Error::connection(what).with_retryable(true))
+            }
+        }
+    }
+}
+
+/// The local file of a download: the old one, if there is one, stays until
+/// [`LocalFile::commit`].
+struct LocalFile {
+    file: tokio::fs::File,
+    download: LocalDownload,
+}
+
+impl LocalFile {
+    async fn create(local: &Path) -> Result<LocalFile> {
+        let local = local.to_owned();
+        let (file, download) = blocking(move || {
+            let download = LocalDownload::create(&local)?;
+            Ok((download.file().try_clone()?, download))
+        })
+        .await?;
+        let file = tokio::fs::File::from_std(file);
+        Ok(LocalFile { file, download })
+    }
+
+    async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        Ok(self.file.write_all(bytes).await?)
+    }
+
+    async fn commit(mut self) -> Result<()> {
+        self.file.flush().await?;
+        // Windows renames no file that is open here.
+        drop(self.file.into_std().await);
+        let download = self.download;
+        blocking(move || download.commit()).await
+    }
+}
+
+/// Run a call that blocks where it holds up nothing else.
+async fn blocking<T: Send + 'static>(
+    call: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T> {
+    match tokio::task::spawn_blocking(call).await {
+        Ok(done) => Ok(done?),
+        Err(e) => Err(Error::new(
+            ErrorKind::Io,
+            format!("a blocking task failed: {e}"),
+        )),
     }
 }
 
@@ -699,6 +872,72 @@ impl FileSystem for FtpFileSystem {
     async fn cat_ranges(&self, path: &str, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         let handle = self.open_for_reads(&normal(path)?).await?;
         handle.read_ranges(ranges).await
+    }
+
+    /// One `RETR` to the end of the file, without asking for its size. The
+    /// local file appears when it is complete.
+    async fn get_file(&self, remote: &str, local: &Path) -> Result<()> {
+        let path = normal(remote)?;
+        let saved = self.save(&path, local).await;
+        saved.map_err(|e| e.with_path(path))
+    }
+
+    /// A directory that has something in it is listed without being asked
+    /// about first: the listing says what `info` would have. Everything else,
+    /// and `withdirs`, which needs the root's `info`, goes the general way.
+    async fn find(&self, path: &str, opts: &FindOptions) -> Result<Vec<FileInfo>> {
+        let root = normal(path)?;
+        if opts.withdirs {
+            return find_bfs(self, path, opts).await;
+        }
+        let entries = match self.ls(&root).await {
+            Ok(entries)
+                if !entries.is_empty()
+                    && entries
+                        .iter()
+                        .all(|e| paths::parent(&e.name) == root && e.name != root) =>
+            {
+                entries
+            }
+            _ => return find_bfs(self, path, opts).await,
+        };
+        let mut found = Vec::new();
+        let mut listings = vec![entries];
+        let mut depth = 1;
+        while !listings.is_empty() {
+            let mut directories = Vec::new();
+            for entry in listings.drain(..).flatten() {
+                match entry.is_dir() {
+                    true => directories.push(entry.name),
+                    false => found.push(entry),
+                }
+            }
+            if opts.maxdepth.is_some_and(|most| depth >= most) {
+                break;
+            }
+            depth += 1;
+            let listed: Vec<_> = stream::iter(directories)
+                .map(|directory| async move {
+                    let entries = self.ls(&directory).await;
+                    entries.map(|mut entries| {
+                        entries.retain(|e| e.name != directory);
+                        entries
+                    })
+                })
+                .buffer_unordered(self.io_hints().max_concurrency.max(1))
+                .collect()
+                .await;
+            for entries in listed {
+                match entries {
+                    Ok(entries) => listings.push(entries),
+                    // Gone since its parent was listed.
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(found)
     }
 
     async fn open_write(&self, path: &str, opts: &WriteOptions) -> Result<Box<dyn WriteHandle>> {
