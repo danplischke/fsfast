@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::Body;
@@ -85,6 +85,8 @@ pub struct Shared {
     pub uploads: Mutex<HashMap<String, (Method, Bytes)>>,
     /// Version of `/data/etag/...` and `/data/weak/...` content.
     pub version: AtomicU64,
+    /// The version changes after the next response of `/data/etag...`.
+    pub replace_after_next: AtomicBool,
     pub counter: AtomicUsize,
     pub port: AtomicU64,
     /// The directory served under `/files`.
@@ -428,20 +430,31 @@ async fn serve(st: Arc<Shared>, req: Request) -> Response {
             [(header::LOCATION, format!("/data/plain/{name}"))],
         )
             .into_response(),
-        ["data", kind @ ("etag" | "weak"), _] => {
-            let v = st.version.load(Ordering::SeqCst);
-            let data = versioned(v);
-            let etag = if *kind == "etag" {
-                format!("\"v{v}\"")
-            } else {
-                format!("W/\"v{v}\"")
+        [
+            "data",
+            kind @ ("etag" | "weak" | "etag-capped" | "etag-unknowntotal"),
+            _,
+        ] => {
+            let v = match method == Method::GET
+                && st.replace_after_next.swap(false, Ordering::SeqCst)
+            {
+                true => st.version.fetch_add(1, Ordering::SeqCst),
+                false => st.version.load(Ordering::SeqCst),
             };
+            let data = versioned(v);
+            let etag = if *kind == "weak" {
+                format!("W/\"v{v}\"")
+            } else {
+                format!("\"v{v}\"")
+            };
+            let cap = (*kind == "etag-capped").then_some(100_000);
+            let hide_total = *kind == "etag-unknowntotal";
             if let Some(m) = h.get(header::IF_MATCH)
                 && m.to_str().unwrap() != etag
             {
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
-            ranged(&method, &h, &data, &[(header::ETAG, etag)], None, false)
+            ranged(&method, &h, &data, &[(header::ETAG, etag)], cap, hide_total)
         }
         ["data", "flaky", _] => {
             if st.counter.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {

@@ -81,6 +81,13 @@ pub(crate) fn trim_lead(data: Bytes, wire: u64, start: u64) -> Option<Bytes> {
     (data.len() > skip).then(|| data.slice(skip..))
 }
 
+/// The `If-Match` value for `etag`, if it is a strong validator.
+pub(crate) fn pin_to(etag: &str) -> Option<HeaderValue> {
+    crate::info::is_strong_etag(etag)
+        .then(|| HeaderValue::try_from(etag).ok())
+        .flatten()
+}
+
 /// An open HTTP(S) file.
 pub struct HttpReadHandle {
     client: HttpClient,
@@ -121,9 +128,7 @@ impl HttpReadHandle {
         ranged: bool,
         hints: HintsView,
     ) -> Self {
-        let pin_value = etag
-            .filter(|e| pin && crate::info::is_strong_etag(e))
-            .and_then(|e| HeaderValue::try_from(e).ok());
+        let pin_value = etag.filter(|_| pin).and_then(pin_to);
         HttpReadHandle {
             client,
             url,

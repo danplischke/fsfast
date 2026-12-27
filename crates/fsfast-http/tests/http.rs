@@ -752,6 +752,51 @@ async fn read_range_is_one_get_and_its_info_opens_without_a_head() {
     }
 }
 
+// spec: none
+// RFC 9110, 13.1.1 has `If-Match` for this: the parts of one read come from
+// one version, also where the server hides the size or sends less than was
+// asked for. A file replaced in between is an error, not a mixture.
+#[tokio::test]
+async fn every_later_part_of_a_read_is_pinned() {
+    let s = start().await;
+    let fs = small_blocks();
+    let ranges = [
+        ByteRange::Full,
+        ByteRange::From(1000),
+        ByteRange::Bounded {
+            start: 1000,
+            end: 600_000,
+        },
+        ByteRange::Suffix(300_000),
+    ];
+    for kind in ["etag-capped", "etag-unknowntotal"] {
+        let url = s.url(&format!("/data/{kind}/b"));
+        for range in ranges {
+            let version = s.state.version.load(Ordering::SeqCst);
+            s.state.clear_log();
+            let whole = fs.cat_file(&url, range).await.unwrap();
+            let want = pattern(100 + version, BLOB_LEN);
+            let slice = match range {
+                ByteRange::Full => &want[..],
+                ByteRange::From(start) => &want[start as usize..],
+                ByteRange::Bounded { start, end } => &want[start as usize..end as usize],
+                ByteRange::Suffix(n) => &want[want.len() - n as usize..],
+            };
+            assert!(whole == slice, "{kind} {range:?}");
+            let log = gets(&s, &format!("/data/{kind}"));
+            let etag = format!("\"v{version}\"");
+            for later in &log[1..] {
+                assert_eq!(later.headers["if-match"], *etag, "{kind} {range:?}");
+            }
+            if log.len() > 1 {
+                s.state.replace_after_next.store(true, Ordering::SeqCst);
+                let error = fs.cat_file(&url, range).await.unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::PreconditionFailed, "{error}");
+            }
+        }
+    }
+}
+
 // spec: RFC9110:13.1.1:1, RFC9110:13.1.1:2
 // RFC 9110, 13.1.1 "If-Match": strong comparison only, so weak ETags are
 // never sent; a failed condition is answered with 412.

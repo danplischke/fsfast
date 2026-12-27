@@ -36,6 +36,10 @@
 
 ### Fixed
 
+- **HTTP: no mixture of two versions in `cat_file` from servers that hide the
+  size or send less than was asked for.** The later requests of such a read
+  carry `If-Match` as all others do, where the server gives a strong `ETag`:
+  a file replaced in between is an error.
 - **S3 and GCS: a download that is cut short no longer looks complete.**
   `get_file` and `get` gave the local file its full size at once, so a killed
   or cancelled process left a file of the right size with zeros in it, and a
