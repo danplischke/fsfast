@@ -87,6 +87,32 @@ TABLE: dict[str, dict[str, tuple[str, str]]] = {
         "::test_raise_exception_when_file_has_changed_during_reading*": ("xfail", "raises fsfast.PreconditionFailed (OSError), not s3fs.utils.FileExpired"),
         "::test_change_defaults_only_subsequent": ("xfail", "asserts s3fs's 50 MiB class default_block_size; fsfast's is 32 MiB since A0c (docs/autotune/a0c.md); the rest of the test (existing instances keep their size, new ones take the new class value) is tests/python/test_a0c_s3_block_size.py::test_class_attribute_change_only_affects_later_instances"),
     },
+    "reference": {
+        "test_reference.py::test_simple": (
+            "xfail",
+            "the test server answers a Range request with 200 and a partial body; fsfast's HTTP client takes a 200 as the whole file (RFC 9110) and slices it, so the reference reads short (passes with FSFAST_SHIM_TARGETS=reference)",
+        ),
+        "test_reference.py::test_simple_ver1": (
+            "xfail",
+            "as test_simple: a 200 answer to a Range request",
+        ),
+        "test_reference.py::test_async_cat_file_ranges": (
+            "skip",
+            "reads a public S3 object over the internet through HTTPFileSystem.set_session, which fsfast's class (no aiohttp session) does not have",
+        ),
+        "test_reference.py::test_fss_has_defaults": (
+            "xfail",
+            "expects fsspec's local filesystem as the None entry of a fs= mapping without one (fsfast requires the entry), and, over fsfast targets, a wrapper around a target that needs none",
+        ),
+        "test_reference.py::test_no_default_jinja_execution": (
+            "xfail",
+            "a set with 'gen' needs simple_templates=False and is refused otherwise (fsspec drops the gen entries)",
+        ),
+        "test_reference.py::test_spec1_gen_variants": (
+            "xfail",
+            "older releases' test reads a set with 'gen' without simple_templates=False, which fsfast refuses",
+        ),
+    },
     "fsspec": {
         # --- environment
         "mv.py::test_move_raises_error_with_tmpdir_permission*": ("skip-root", "makes a directory read-only, which root ignores (fails for fsspec too when run as root)"),

@@ -15,6 +15,9 @@
   register them, so existing `simplecache::`, `filecache::` and `blockcache::`
   URLs use them. See [docs/CACHING.md](docs/CACHING.md).
 
+- **`fsfast.LazyReferenceMapper`**: writes Parquet reference sets with the
+  rules `fsfast.ReferenceFileSystem` reads them with, also as kerchunk's
+  `out=`. `create` deletes what is at its location, as fsspec's does.
 - **FTP and FTPS: `fsfast.FTPFileSystem`** (crate `fsfast-ftp`, protocol
   `ftp`), a drop-in for fsspec's `FTPFileSystem` with explicit TLS. Options,
   and what differs from the reference: `docs/dev/python-parity.md`. New
@@ -36,12 +39,48 @@
 
 ### Changed
 
+- **fsspec 2024.12.0 is the oldest release that fsfast installs with**
+  (before: 2024.6.0, with which it did not import). CI tests it.
 - **FTP and FTPS take fewer round trips.** `get_file` and `cat_file` are one
   `RETR` (no size asked first), `TYPE` is sent only when it changes, under TLS 1.2 the hello
   of a data connection no longer waits for the 150, `find` lists no directory
   twice, and a large read a little ahead of a download waits for it instead
   of starting a second one. `find` of a symbolic link to a directory on a
   server with only `LIST` now lists the directory, as fsspec does.
+- **Reference filesystem (`fsfast.ReferenceFileSystem`, what `install()`
+  registers for `reference`):**
+  - `cat` takes time linear in the number of keys.
+  - `cat_ranges` asks each target once for all its ranges (on S3, neighbouring
+    ranges are then one `GET`).
+  - A target that gives fewer bytes than a reference states is now a
+    `ReferenceNotReachable` instead of short data.
+  - `start` and `end` select from the reference as slicing does, and never
+    reach the target's other bytes (on fsspec before its own fix, and where
+    they cross, they did).
+  - A negative offset or size, or a sum past 2^63 - 1, is a `ValueError`.
+  - A template is `{{name}}`; anything else in double braces is an error.
+    A set with `gen` needs `simple_templates=False`, and jinja2 then runs in
+    its sandbox. A template expands to at most 64 KiB; `gen` makes at most
+    20 million references.
+  - `info`, `size` and `du` give the decoded length of a `base64:` value.
+  - With a `fs=` mapping, a reference without a protocol needs the `None`
+    entry (before: fsspec's local filesystem was assumed).
+  - Parquet sets named by their location:
+    - A partition that cannot be read or decoded is a `ReferenceNotReachable`
+      (before: often missing chunks, which read as fill values). Only a
+      partition file that does not exist means missing chunks.
+    - `flush` no longer writes over a partition that it could not read, or
+      merges into a cached copy of it (before: rows could be lost). A row
+      given a new URL no longer keeps its old inline data, offset or size.
+    - A missing row, and a key outside its array's grid or with the wrong
+      number of indices, is missing: `FileNotFoundError` on reads, `KeyError`
+      when written or deleted. A grid lists at most 100 million keys.
+    - `ls`, `find`, `items` and `values` cope with missing chunks and groups.
+      `ls` gives the length of inline data.
+    - pyarrow is used if it is installed, else fastparquet (before: the other
+      way round). Either is enough, reads sets written with the other, and
+      writing no longer needs kerchunk. Reading with pyarrow needs no pandas.
+    - Async reads load partitions off the event loop, once for all who wait.
 
 ### Fixed
 

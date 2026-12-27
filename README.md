@@ -133,6 +133,52 @@ with fsspec.open("memory://c/x.csv.gz", "wt", compression="infer") as f:
 `install()` also registers fsfast's own `simplecache`, `filecache` and
 `blockcache` classes: see [docs/CACHING.md](docs/CACHING.md).
 
+It registers `fsfast.ReferenceFileSystem` for `reference` too (kerchunk and
+VirtualiZarr reference sets). It is fsspec's class with these differences:
+
+- It takes fsfast targets whatever their `asynchronous` flag.
+- `cat_ranges` hands each target all its ranges in one call.
+- A target that gives fewer bytes than a reference states is a
+  `ReferenceNotReachable`. (A file opened on a reference raises it too; an
+  error of the target itself comes through an open file as it is.)
+- `start` and `end` select from the reference as slicing does, on every
+  fsspec release.
+- A negative offset or size, or a sum past 2^63 - 1, is a `ValueError`.
+- A template is `{{name}}`; anything else in double braces is an error. `gen`
+  needs `simple_templates=False`, which renders with jinja2's sandbox. A
+  template expands to at most 64 KiB, and `gen` makes at most 20 million
+  references.
+- `info` (and so `size` and `du`) gives the decoded length of a `base64:`
+  value; `ls` and `find` give the encoded one, as fsspec does.
+- With a `fs=` mapping, a reference without a protocol needs its `None` entry.
+
+A Parquet set opened by its location (`fo="set.parq"`) also differs:
+
+- It needs pyarrow or fastparquet (pyarrow is used if it is installed), and
+  pandas to write, or to read with fastparquet. Writing needs no kerchunk.
+- A partition that cannot be read or decoded is a `ReferenceNotReachable`, on
+  reads and in `flush`, which then leaves the file as it is. Only a partition
+  file that does not exist means missing chunks. (A store that answers
+  "permission denied" for a missing file, as S3 does without the right to list
+  the bucket, therefore gives an error.)
+- A missing row, and a key outside its array's grid, is a missing chunk. A
+  grid lists at most 100 million keys.
+- Async calls load partitions off the event loop, each once however many wait.
+
+To write such a set, make the mapper with `fsfast.LazyReferenceMapper.create`,
+also for kerchunk's `out=`; it has the same rules. **`create` deletes everything
+at the location you give it**, as fsspec's does. A mapper made with fsspec's own
+`LazyReferenceMapper` (kerchunk's `refs_to_dataframe` makes one) keeps
+fsspec's behaviour while it is used; the set it writes is read as above.
+
+```python
+out = fsfast.LazyReferenceMapper.create("combined.parq")
+MultiZarrToZarr(sets, concat_dims=["time"], remote_protocol="s3", out=out).translate()
+```
+
+A reference file chooses the URLs that are read, with the credentials of
+`remote_options`. For a set from others, pass `fs=` or `remote_protocol`.
+
 Two more module functions: `fsfast.stats(fs)` reports request counters and
 latency quantiles (wire requests for network backends), and `fsfast.runtime_info()`
 describes the Rust runtime.

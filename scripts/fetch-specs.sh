@@ -188,3 +188,25 @@ doc SSH-AGENT https://www.ietf.org/archive/id/draft-ietf-sshm-ssh-agent-05.txt -
 # The ML-KEM and ECDH hybrid key exchange (mlkem768x25519-sha256), an
 # Internet-Draft pinned to a revision; fsfast-ssh, kex/hybrid_mlkem.rs.
 doc SSH-MLKEM https://www.ietf.org/archive/id/draft-ietf-sshm-mlkem-hybrid-kex-10.txt --paginated
+
+# The kerchunk "References specification" (python/fsfast/_reference.py), pinned
+# to a commit, with the project's licence (MIT), which asks that its notice
+# travels with copies, appended. The text is reStructuredText with underlined
+# headings: the three below the title are numbered, as above.
+kerchunk=https://raw.githubusercontent.com/fsspec/kerchunk/37e8f9016509d0d2b93fb3fff5549312641311e5
+if [ ! -s specs/text/KERCHUNK.txt ]; then
+  curl -fsSL --max-time 120 -o specs/text/KERCHUNK.txt "$kerchunk/docs/source/spec.rst"
+  licence=$(curl -fsSL --max-time 120 "$kerchunk/LICENSE")
+  python3 -c '
+import sys
+lines = open(sys.argv[1], encoding="utf-8").read().rstrip("\n").split("\n")
+n = 0
+for i, line in enumerate(lines[:-1]):
+    if line.strip() and lines[i + 1] and not lines[i + 1].strip("-"):
+        n += 1
+        lines[i] = f"{n}. {line}"
+lines += ["", "4. Licence of this text", "-" * 23, "", sys.argv[2], ""]
+open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines))
+' specs/text/KERCHUNK.txt "$licence"
+  echo "specs/text/KERCHUNK.txt: $(wc -l < specs/text/KERCHUNK.txt) lines"
+fi

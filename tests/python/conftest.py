@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import sys
 
+import fsspec
 import fsspec.asyn
 import pytest
 
@@ -40,6 +41,57 @@ def _guarded_sync(loop, func, *args, timeout=None, **kwargs):
 
 
 fsspec.asyn.sync = _guarded_sync
+
+
+# ---------------------------------------------------------------------------
+# The oldest fsspec that pyproject.toml allows. These tests compare fsfast with
+# the installed fsspec; fsfast does what the newest release does on every one.
+# Listed here, not skipped in the tests, so that one place says what differs.
+# ``strict``: a test that starts to pass fails the run.
+
+_OLDEST = "2024.12.0"
+_HTTP_PATHS = "its HTTPFileSystem.unstrip_protocol prefixes 'abstract://'"
+_HTTP_WRITES = "its HTTPFileSystem cannot write (NotImplementedError)"
+_DIFFERS_ON_OLDEST = {
+    **{
+        f"test_net_http.py::test_paths[{url}]": _HTTP_PATHS
+        for url in (
+            "http://host/a/b",
+            "https://host/a/b/",
+            "http://host",
+            "http://host/x?y=1#z",
+            "http://host/",
+        )
+    },
+    "test_net_http.py::test_reads": _HTTP_WRITES,
+    "test_net_http.py::test_writes": _HTTP_WRITES,
+    "test_parity.py::test_local_mutations_identical[rm-18]": (
+        "its local rm accepts a link to a directory"
+    ),
+    "test_parity.py::test_memory_mutations_identical[rm-15]": (
+        "its memory rm of a missing path does not raise"
+    ),
+    "test_parity.py::TestMemoryParityStateful::runTest": (
+        "its memory rm of a missing path does not raise"
+    ),
+}
+
+
+def pytest_collection_modifyitems(items):
+    if fsspec.__version__ != _OLDEST:
+        return
+    for item in items:
+        key = f"{item.path.name}::{item.nodeid.partition('::')[2]}"
+        reason = _DIFFERS_ON_OLDEST.get(key)
+        if reason:
+            # The state machine fails in more than one way, so it is not run.
+            item.add_marker(
+                pytest.mark.xfail(
+                    reason=f"fsspec {_OLDEST}: {reason}",
+                    strict=True,
+                    run="Stateful" not in key,
+                )
+            )
 
 
 @pytest.fixture(autouse=True)

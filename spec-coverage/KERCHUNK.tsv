@@ -1,0 +1,33 @@
+# id	quote	status	note
+KERCHUNK:1:1	``key0`` includes data as-is (stored as text)	tested	python/fsfast/_reference.py, inherited from fsspec: a string value is the data of its key. Test: tests/python/test_reference_class.py, test_the_value_forms_of_version_0.
+KERCHUNK:1:2	refers to a data file URL, the offset within the file (in bytes), and the length of the data item (in bytes).	tested	A three-element value is that byte range of the URL. A negative offset or length, or a sum past 2^63 - 1, is a ValueError. Test: test_the_value_forms_of_version_0.
+KERCHUNK:1:3	Data can also be written as a JSON object instead of a string, in which case the value is interpreted as a JSON file.	tested	Test: test_the_value_forms_of_version_0.
+KERCHUNK:2:1	"version": (required, must be equal to) 1,	tested	Any other version is a ValueError. Test: test_any_other_version_is_refused.
+KERCHUNK:2:2	"templates": (optional, zero or more arbitrary keys)	tested	Test: test_plain_names_are_replaced.
+KERCHUNK:2:3	"gen": (optional, zero or more items)	deviation	fsfast's rule: gen is rendered only with simple_templates=False; a set with gen and the default is a ValueError that names the option, and more than 20 million items are refused. Tests: test_gen_needs_jinja, test_gen_is_counted_before_it_is_made.
+KERCHUNK:2:4	"key": (required) jinja-str,	tested	With simple_templates=False. Test: test_the_example_of_the_specification.
+KERCHUNK:2:5	"url": (required) jinja-str,	tested	With simple_templates=False. Test: test_the_example_of_the_specification.
+KERCHUNK:2:6	"offset": (optional, required with "length") jinja-str,	tested	One without the other is a ValueError. Test: test_gen_offset_and_length_go_together.
+KERCHUNK:2:7	"length": (optional, required with "offset") jinja-str,	tested	Test: test_gen_offset_and_length_go_together.
+KERCHUNK:2:8	"dimensions": (required, one or more arbitrary keys)	tested	Test: test_gen_dimensions.
+KERCHUNK:2:9	{"start": (optional) int, "stop": (required) int, "step": (optional) int}	tested	Test: test_gen_dimensions.
+KERCHUNK:2:10	OR [int, ...]	tested	Test: test_gen_dimensions.
+KERCHUNK:2:11	"refs": (optional, zero or more arbitrary keys)	tested	Test: test_the_example_of_the_specification.
+KERCHUNK:2:12	"key_name": (required) str OR [url(jinja-str)] OR [url(jinja-str), offset(int), length(int)]	tested	Test: test_the_example_of_the_specification.
+KERCHUNK:2:13	``jinja-str`` is a string which will be rendered by jinja2 or its non-python equivalent	deviation	fsfast's rule: by default a template is {{name}} and anything else in double braces is an error; simple_templates=False renders with jinja2's sandbox, output at most 64 KiB. Tests: test_other_forms_in_double_braces_are_refused, test_the_example_of_the_specification.
+KERCHUNK:2:14	for the values associated with a template_name, the variables are to be passed in reference URL strings that use this template	deviation	fsfast's rule: a template value that takes variables needs simple_templates=False; by default it is an error. Tests: test_a_template_value_cannot_hold_braces, test_the_example_of_the_specification.
+KERCHUNK:2:15	for the values within a "gen" object, variables come from the "dimensions" and "templates"	tested	Test: test_the_example_of_the_specification.
+KERCHUNK:2:16	a string starting "base64:", which will be decoded to binary	tested	info gives the decoded length. Test: test_info_of_a_base64_value_is_the_decoded_length.
+KERCHUNK:2:17	any other string, interpreted as ascii data	tested	Test: test_the_value_forms_of_version_0.
+KERCHUNK:2:18	the str version of ref values indicates data, the one-element array a whole url, and the three-element version	tested	Test: test_the_value_forms_of_version_0.
+KERCHUNK:2:19	is more than one variable, a cartesian product is formed.	tested	Test: test_gen_dimensions.
+KERCHUNK:3:1	"record_size", an integer set during ``.create()``.	tested	Anything but a positive integer is a ValueError. Test: tests/python/test_reference_parquet.py, test_record_size.
+KERCHUNK:3:2	normal C indexing is used to find the Nth reference	tested	A key outside its array's grid, or with the wrong number of indices, is missing. Tests: test_the_sets_of_each_writer, test_keys_outside_the_grid.
+KERCHUNK:3:3	Each file is (for now) padded to record_size	tested	Written sets are padded. On reading, a file may have fewer rows only beyond the grid; fewer rows of the grid, or more than record_size, is an error. Tests: test_writing_a_new_partition_and_into_old_ones, test_a_damaged_partition.
+KERCHUNK:3:4	path: optional str/categorical, remote location URL	tested	Null in any of pandas' forms means no path. Test: test_the_sets_of_each_writer.
+KERCHUNK:3:5	offset: int, start location of block	tested	Checked as in JSON sets. Tests: test_the_sets_of_each_writer, test_an_offset_and_size_that_are_no_range.
+KERCHUNK:3:6	size: int, number of bytes in block	tested	As KERCHUNK:3:5.
+KERCHUNK:3:7	raw: optional bytes, binary data	tested	Test: test_the_sets_of_each_writer.
+KERCHUNK:3:8	If ``raw`` is populated, this is the data of the key.	tested	Test: test_the_sets_of_each_writer.
+KERCHUNK:3:9	populated but size is 0, it is the whole file indicated	tested	Test: test_the_sets_of_each_writer.
+KERCHUNK:3:10	If both ``raw`` and ``path`` are NULL, the key does not exist.	tested	A missing key (FileNotFoundError), under pandas 2 and 3. A partition file that does not exist holds no keys; one that cannot be read is an error. Tests: test_the_sets_of_each_writer, test_a_partition_that_does_not_exist, test_a_read_that_fails.

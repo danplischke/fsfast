@@ -1405,9 +1405,24 @@ and its maintainers accept upstream work, we contribute upstream instead.
   (window and buffer handling).
 
 ### 6.7 Tier 2 notes
-- **Reference FS:** loads references lazily from Parquet (Rust `parquet`),
-  groups chunk reads by target URL, coalesces them and hands them to the
-  Rust backend in one call. No Python runs per chunk.
+- **Reference FS (done, 2026-12-27):** a Python subclass of fsspec's class.
+  It groups chunk reads by target URL and hands them to the Rust backend in
+  one call, and loads Parquet partitions lazily with pyarrow or fastparquet.
+  The Parquet reader in Rust that this section used to promise was decided
+  against: the first partition takes 5 ms, half of fsspec's time, and a
+  reader of our own would be a large dependency or a format to maintain.
+  Behind others (`docs/BENCHMARKS.md`, "Reference sets"):
+  - `cat_ranges` of 10,000 adjacent references on S3 takes four times as long
+    as obstore's `get_ranges`: the work per reference is in Python, and a
+    `HeadObject` goes before a path's ranges. Closing it needs that work in
+    Rust and no `HeadObject`.
+  - zarr asks for one chunk per call, so small chunks pay the Python of the
+    class, the event loop and the binding each time: VirtualiZarr over obstore
+    is 1.1 to 1.4 times as fast on 4 KiB chunks. Closing it needs a zarr store
+    of our own that skips fsspec; not planned.
+  - 1 MiB chunks on S3 at 20 ms: s3fs is about 1.1 times as fast. The gap is
+    the same with fsspec's class over our `S3FileSystem`, so it is in the
+    backend, not here. The cause is not known; to be looked into.
 - **Zip/Tar:** zip uses the end-of-central-directory search, Zip64, and
   stored/deflate/zstd entries. Tar builds an index in one pass and can
   cache it next to the archive.

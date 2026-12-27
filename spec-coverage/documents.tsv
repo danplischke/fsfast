@@ -60,3 +60,4 @@ RFC1423	specs/text/RFC1423.txt	https://www.rfc-editor.org/rfc/rfc1423.txt (norma
 OPENSSH-CHACHA	specs/text/OPENSSH-CHACHA.txt	https://raw.githubusercontent.com/openssh/openssh-portable/V_10_0_P2/PROTOCOL.chacha20poly1305 (headings numbered 1 to 6 by scripts/fetch-specs.sh, as the file itself numbers none)
 RFC3629	specs/text/RFC3629.txt	https://www.rfc-editor.org/rfc/rfc3629.txt (normalised by scripts/normalise-rfc.py: page headers and footers removed)
 RFC3339	specs/text/RFC3339.txt	https://www.rfc-editor.org/rfc/rfc3339.txt (normalised by scripts/normalise-rfc.py: page headers and footers removed; for the times we write)
+KERCHUNK	specs/text/KERCHUNK.txt	https://raw.githubusercontent.com/fsspec/kerchunk/37e8f9016509d0d2b93fb3fff5549312641311e5/docs/source/spec.rst (headings numbered and the MIT licence appended by scripts/fetch-specs.sh)

@@ -8,7 +8,7 @@ description = "Rust implementations of fsspec filesystems: drop-in replacements,
 readme = "README.md"
 license = { text = "Apache-2.0 OR MIT" }
 requires-python = ">=3.10"
-dependencies = ["fsspec>=2024.6.0"]
+dependencies = ["fsspec>=2024.12.0"]
 dynamic = ["version"]
 keywords = ["fsspec", "filesystem", "s3", "gcs", "azure", "smb", "sftp", "http", "rust"]
 classifiers = [
