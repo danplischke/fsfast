@@ -60,6 +60,21 @@
   - `info`, `size` and `du` give the decoded length of a `base64:` value.
   - With a `fs=` mapping, a reference without a protocol needs the `None`
     entry (before: fsspec's local filesystem was assumed).
+  - Parquet sets named by their location:
+    - A partition that cannot be read or decoded is a `ReferenceNotReachable`
+      (before: often missing chunks, which read as fill values). Only a
+      partition file that does not exist means missing chunks.
+    - `flush` no longer writes over a partition that it could not read, or
+      merges into a cached copy of it (before: rows could be lost). A row
+      given a new URL no longer keeps its old inline data, offset or size.
+    - A missing row, and a key outside its array's grid or with the wrong
+      number of indices, is missing: `FileNotFoundError` on reads, `KeyError`
+      when written or deleted. A grid lists at most 100 million keys.
+    - `ls`, `find`, `items` and `values` cope with missing chunks and groups.
+      `ls` gives the length of inline data.
+    - pyarrow is enough to read and write them, and fastparquet reads sets
+      written with pyarrow that have repeated paths and missing chunks.
+    - Async reads load partitions off the event loop, once for all who wait.
 
 ### Fixed
 

@@ -15,7 +15,10 @@ The class is fsspec's, with these differences:
   release of fsspec, and never reach the target's other bytes;
 * ``info`` gives the decoded length of a ``base64:`` value;
 * with a ``fs=`` mapping, a reference without a protocol needs its ``None``
-  entry.
+  entry;
+* a Parquet set named by its location is read with the rules of
+  :mod:`fsfast._reference_parquet`, and async calls load its partitions off
+  the event loop. A mapper that the caller made keeps its own behaviour.
 
 fsspec refuses an async target whose ``asynchronous`` flag differs from the
 reference filesystem's own, and wraps a synchronous one. fsfast's classes are
@@ -45,11 +48,12 @@ from fsspec.asyn import AsyncFileSystem, get_loop
 from fsspec.core import split_protocol
 from fsspec.implementations import reference as _fsspec
 from fsspec.implementations.asyn_wrapper import AsyncFileSystemWrapper
+from fsspec.implementations.reference import LazyReferenceMapper, ReferenceNotReachable
 from fsspec.implementations.reference import ReferenceFileSystem as _Reference
-from fsspec.implementations.reference import ReferenceNotReachable
 from fsspec.utils import merge_offset_ranges
 
 from ._base import FsfastFileSystem
+from ._reference_parquet import BadPartition, ParquetMapper, remembering
 
 __all__ = ["ReferenceFileSystem"]
 
@@ -280,6 +284,21 @@ if _ReferenceFile is not None:
             return data
 
 
+class _Quiet:
+    """A Parquet set for fsspec's grouping of paths by protocol, which only
+    asks ``get``: a partition that cannot be read is the key's own error,
+    raised where the key is looked up."""
+
+    def __init__(self, references: Any) -> None:
+        self._references = references
+
+    def get(self, key: str) -> Any:
+        try:
+            return self._references.get(key)
+        except BadPartition:
+            return None
+
+
 class ReferenceFileSystem(_Reference):
     """``fsspec.implementations.reference.ReferenceFileSystem``, usable with
     fsfast targets whatever their ``asynchronous`` flag, and refusing short
@@ -307,6 +326,8 @@ class ReferenceFileSystem(_Reference):
         *args: Any,
         **kwargs: Any,
     ) -> None:
+        # A location, not a mapping: a Parquet mapper made for it is ours.
+        self._from_location = isinstance(fo, str)
         super().__init__(
             fo,
             target,
@@ -322,6 +343,22 @@ class ReferenceFileSystem(_Reference):
         if isinstance(fs, dict) and None not in fs:
             # The base class put fsspec's local filesystem there.
             self.fss.pop(None, None)
+        self._from_location = False
+
+    @property
+    def references(self) -> Any:
+        return self._references
+
+    @references.setter
+    def references(self, value: Any) -> None:
+        # fsspec's construction makes the mapper of a Parquet set itself.
+        if self._from_location and type(value) is LazyReferenceMapper:
+            value = ParquetMapper(value.root, value.fs, cache_size=value.cache_size)
+        self._references = value
+
+    def _parquet(self) -> ParquetMapper | None:
+        references = self.references
+        return references if isinstance(references, ParquetMapper) else None
 
     @property
     def fss(self) -> dict[Any, Any]:
@@ -472,7 +509,13 @@ class ReferenceFileSystem(_Reference):
     async def _cat_file(
         self, path: str, start: Any = None, end: Any = None, **kwargs: Any
     ) -> bytes:
-        url, first, last, need = self._locate(path, start, end)
+        parquet = self._parquet()
+        if parquet is None:
+            url, first, last, need = self._locate(path, start, end)
+        else:
+            memo = await parquet.preload([self._strip_protocol(path)])
+            with remembering(memo):
+                url, first, last, need = self._locate(path, start, end)
         if isinstance(url, bytes):
             return url[start:end]
         protocol, _ = split_protocol(url)
@@ -506,8 +549,14 @@ class ReferenceFileSystem(_Reference):
             raise NotImplementedError
         if isinstance(path, list) and (recursive or any("*" in p for p in path)):
             raise NotImplementedError
+        if self._parquet() is None:
+            return self._cat_keys(path, on_error, self.references)
+        with remembering():
+            return self._cat_keys(path, on_error, _Quiet(self.references))
+
+    def _cat_keys(self, path: Any, on_error: str, grouping: Any) -> Any:
         out: dict[str, Any] = {}
-        for protocol, paths in _fsspec._protocol_groups(path, self.references).items():
+        for protocol, paths in _fsspec._protocol_groups(path, grouping).items():
             inline = []
             ranged = []  # (key, url, start, end)
             for p in paths:
@@ -515,7 +564,7 @@ class ReferenceFileSystem(_Reference):
                     url, start, end = self._cat_common(p)
                     if not isinstance(url, (bytes, str)):
                         continue  # nan or None from a Parquet set
-                except (FileNotFoundError, _BadReference) as err:
+                except (FileNotFoundError, _BadReference, BadPartition) as err:
                     if on_error == "raise":
                         raise
                     if on_error != "omit":
@@ -531,7 +580,9 @@ class ReferenceFileSystem(_Reference):
 
         for key, value in out.copy().items():
             # Valid references whose fetch failed.
-            if not isinstance(value, Exception) or isinstance(value, _BadReference):
+            if not isinstance(value, Exception) or isinstance(
+                value, (_BadReference, BadPartition)
+            ):
                 continue
             if key in self.references or isinstance(value, _ShortData):
                 reference = self.references[self._strip_protocol(key)]
@@ -604,6 +655,34 @@ class ReferenceFileSystem(_Reference):
             return _ShortData(url, len(data), end - start)
         return data
 
+    def _sort_by_target(
+        self,
+        paths: list[str],
+        starts: Any,
+        ends: Any,
+        results: list[Any],
+        targets: dict[int, tuple[Any, list[tuple]]],
+    ) -> None:
+        """For ``_cat_ranges``: what is at hand or wrong goes into ``results``,
+        what a target has to give into ``targets``."""
+        for index, (path, start, end) in enumerate(zip(paths, starts, ends)):
+            try:
+                url, first, last, need = self._locate(path, start, end)
+                if isinstance(url, bytes):
+                    results[index] = url[start:end]
+                    continue
+                protocol, _ = split_protocol(url)
+                try:
+                    fs = self.fss[protocol]
+                except Exception as e:
+                    raise ReferenceNotReachable(path, url) from e
+            except Exception as e:  # noqa: BLE001, that range's result
+                results[index] = e
+                continue
+            targets.setdefault(id(fs), (fs, []))[1].append(
+                (index, url, first, last, need)
+            )
+
     async def _cat_ranges(
         self,
         paths: list[str],
@@ -631,25 +710,14 @@ class ReferenceFileSystem(_Reference):
         ):
             return await super()._cat_ranges(paths, starts, ends, **options)  # raises
 
+        parquet = self._parquet()
+        memo = None
+        if parquet is not None:
+            memo = await parquet.preload([self._strip_protocol(p) for p in paths])
         results: list[Any] = [None] * len(paths)
         targets: dict[int, tuple[Any, list[tuple]]] = {}
-        for index, (path, start, end) in enumerate(zip(paths, starts, ends)):
-            try:
-                url, first, last, need = self._locate(path, start, end)
-                if isinstance(url, bytes):
-                    results[index] = url[start:end]
-                    continue
-                protocol, _ = split_protocol(url)
-                try:
-                    fs = self.fss[protocol]
-                except Exception as e:
-                    raise ReferenceNotReachable(path, url) from e
-            except Exception as e:  # noqa: BLE001, that range's result
-                results[index] = e
-                continue
-            targets.setdefault(id(fs), (fs, []))[1].append(
-                (index, url, first, last, need)
-            )
+        with remembering(memo):
+            self._sort_by_target(paths, starts, ends, results, targets)
         if not all(_one_call(fs) for fs, _ in targets.values()):
             return await super()._cat_ranges(paths, starts, ends, **options)
 
@@ -706,6 +774,24 @@ class ReferenceFileSystem(_Reference):
         return super()._open(
             path, mode, block_size=block_size, cache_options=cache_options, **kwargs
         )
+
+    # Listing and ``info`` of a Parquet set read partitions too.
+
+    async def _info(self, path: str, **kwargs: Any) -> dict[str, Any]:
+        parquet = self._parquet()
+        if parquet is None:
+            return await super()._info(path, **kwargs)
+        key = self._strip_protocol(path)
+        with remembering(await parquet.preload([key])):
+            if self.references.get(key) is not None:
+                return await super()._info(key, **kwargs)
+        # A directory, or nothing: listing it reads all its partitions.
+        return await asyncio.to_thread(self.info, path, **kwargs)
+
+    async def _ls(self, path: str, detail: bool = True, **kwargs: Any) -> Any:
+        if self._parquet() is None:
+            return self.ls(path, detail, **kwargs)
+        return await asyncio.to_thread(self.ls, path, detail, **kwargs)
 
     def info(self, path: str, **kwargs: Any) -> dict[str, Any]:
         out = super().info(path, **kwargs)

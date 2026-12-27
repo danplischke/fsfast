@@ -152,6 +152,23 @@ VirtualiZarr reference sets). It is fsspec's class with these differences:
   value; `ls` and `find` give the encoded one, as fsspec does.
 - With a `fs=` mapping, a reference without a protocol needs its `None` entry.
 
+A Parquet set opened by its location (`fo="set.parq"`) also differs:
+
+- It needs pandas and fastparquet or pyarrow (fastparquet is used if it is
+  installed). Writing needs kerchunk too.
+- A partition that cannot be read or decoded is a `ReferenceNotReachable`, on
+  reads and in `flush`, which then leaves the file as it is. Only a partition
+  file that does not exist means missing chunks. (A store that answers
+  "permission denied" for a missing file, as S3 does without the right to list
+  the bucket, therefore gives an error.)
+- A missing row, and a key outside its array's grid, is a missing chunk. A
+  grid lists at most 100 million keys.
+- Async calls load partitions off the event loop, each once however many wait.
+
+A mapper that you make yourself, with `LazyReferenceMapper(...)` or
+`LazyReferenceMapper.create` (also as kerchunk's `out=`), is fsspec's class and
+has none of this.
+
 A reference file chooses the URLs that are read, with the credentials of
 `remote_options`. For a set from others, pass `fs=` or `remote_protocol`.
 

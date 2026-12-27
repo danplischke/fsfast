@@ -91,3 +91,4 @@ reference.cat.1000_spaced.requests	1000	requests	the same with 100 000 bytes bet
 reference.cat_ranges.1000_adjacent.requests	2	requests	wire requests of cat_ranges of 1000 adjacent 1 KiB references over fsfast's S3: one HeadObject and one GetObject (tests/python/test_reference_requests.py)
 reference.cat_ranges.sftp.requests	2	requests	the same over fsfast's SFTP, as its stats() counts them; one cat_file per reference makes 1000 (tests/python/test_reference_requests.py)
 reference.zarr.load_100_compressed_chunks.requests	100	requests	reads of the target while zarr 3 loads an array of 100 zlib chunks (tests/python/test_reference_requests.py)
+reference.parquet.lookup_10k_same_partition.requests	1	requests	reads of the reference store for 10 000 lookups in one partition of a Parquet set, one by one, in one cat_ranges or all at once (tests/python/test_reference_requests.py)

@@ -2062,6 +2062,31 @@ Reads of single small keys take up to 8% longer than before (the length and
 range checks); the ranges of the two builds overlap. A comparison with VirtualiZarr
 and icechunk through zarr was not made.
 
+**Parquet sets** (`bench/reference_bench.py parquet --runs 9`; sets written
+with fastparquet, 100,000 references per partition, read with fastparquet
+2026.11.0 and pandas 3.1.2; local disk, the range of the medians of four
+invocations, load about 1). The
+sets are opened with `fs=`, imports done before. "Async" is the first
+`_cat_file`, which loads the partition in a thread.
+
+| 20 variables of 150,000 references | fsfast | fsspec | fsspec's class over fsfast |
+|---|---|---|---|
+| Open | 0.68 to 0.91 ms | 2.7 to 3.9 ms | 0.64 to 0.81 ms |
+| First `ls('')` | 0.19 to 0.27 ms | 0.22 to 0.27 ms | 0.19 to 0.27 ms |
+| First partition | 8.5 to 11.8 ms | 12.1 to 18.9 ms | 13.8 to 19.4 ms |
+| First partition, async | 11.2 to 15.4 ms | not run | 14.9 to 17.9 ms |
+| A lookup after it, per key | 4.8 to 7.1 us | 4.3 to 6.3 us | 4.4 to 6.4 us |
+
+One variable of 100,000 references gave the same figures within their spread.
+Opening without `fs=` or `remote_protocol`, which reads a partition to find
+the protocol: 13 ms, fsspec 18 to 21 ms. Lookups are about 10% slower than
+fsspec's (the grid check and the reading of a row).
+
+VirtualiZarr 2.9.0 (`KerchunkParquetParser`) reads and converts every
+partition when it opens a set, so it has no first partition to compare: the
+whole of one variable of 100,000 references took 1.4 s, of 20 variables of
+150,000 about 74 s (5 runs each). Its reads after that were not compared.
+
 ## Network emulation profiles (`bench/netem`)
 
 Every number above was measured on loopback. `bench/netem/` adds network

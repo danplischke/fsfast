@@ -10,6 +10,8 @@ The zarr row needs zarr 3.
 
 from __future__ import annotations
 
+import asyncio
+import importlib.util
 import json
 import os
 import uuid
@@ -18,6 +20,7 @@ import zlib
 import fsspec
 import ledger
 import pytest
+from fsspec.implementations.local import LocalFileSystem
 
 import fsfast
 
@@ -156,3 +159,51 @@ def test_zarr_loading_compressed_chunks():
     values = zarr.open_group(store, mode="r", zarr_format=2)["a"][:]
     assert bytes(values) == b"".join(raw)
     ledger.gate("reference.zarr.load_100_compressed_chunks.requests", fs.requests)
+
+
+# spec: none
+# The resource ledger: a partition is read once for all the lookups in it.
+def test_lookups_in_one_parquet_partition(tmp_path):
+    pytest.importorskip("pandas")
+    if not any(map(importlib.util.find_spec, ("fastparquet", "pyarrow"))):
+        pytest.skip("fastparquet or pyarrow")
+    import pandas as pd
+
+    count = 10_000
+    zarray = {"shape": [count], "chunks": [1]}
+    metadata = {"metadata": {"a/.zarray": zarray}, "record_size": count}
+    (tmp_path / ".zmetadata").write_text(json.dumps(metadata))
+    (tmp_path / "a").mkdir()
+    pd.DataFrame(
+        {"path": ["counting://d"] * count, "offset": range(count), "size": [1] * count}
+    ).to_parquet(tmp_path / "a" / "refs.0.parq")
+
+    class Store(LocalFileSystem):
+        cachable = False
+        reads = 0
+
+        def cat_file(self, path, start=None, end=None, **kwargs):
+            self.reads += 1
+            return super().cat_file(path, start, end, **kwargs)
+
+    keys = [f"a/{i}" for i in range(count)]
+
+    def lookups(read):
+        ref = fsfast.ReferenceFileSystem(
+            str(tmp_path) + "/", fs=_Counting(), skip_instance_cache=True
+        )
+        ref.references["a/.zarray"]  # the set is open
+        store = ref.references.fs = Store()
+        read(ref)
+        return store.reads
+
+    async def together(ref):
+        await asyncio.gather(*map(ref._cat_file, keys))
+
+    for read in (
+        lambda ref: [ref.cat_file(key) for key in keys],
+        lambda ref: ref.cat_ranges(keys, None, None),
+        lambda ref: asyncio.run(together(ref)),
+    ):
+        requests = lookups(read)
+        ledger.gate("reference.parquet.lookup_10k_same_partition.requests", requests)

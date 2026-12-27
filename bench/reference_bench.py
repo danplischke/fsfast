@@ -4,6 +4,7 @@
     python bench/reference_bench.py cat                     # linear time
     python bench/reference_bench.py local --base OLD.py     # against an older class
     python bench/reference_bench.py cat_ranges              # needs the S3 test service
+    python bench/reference_bench.py parquet --runs 9        # pandas, fastparquet
 
 Sides: ``fsfast`` (this tree's class over fsfast's filesystem), ``fsspec``
 (fsspec's class over fsspec's own filesystem), ``fsspec-over-fsfast``
@@ -20,6 +21,7 @@ import argparse
 import asyncio
 import http.client
 import importlib.util
+import json
 import os
 import platform
 import statistics
@@ -258,9 +260,135 @@ def cat_ranges_cell(args, root: str) -> None:
         server.shutdown()
 
 
+def parquet_set(root: str, variables: int, count: int) -> str:
+    """A Parquet set of ``variables`` arrays of ``count`` references each, in
+    partitions of 100 000."""
+    import pandas as pd
+
+    path, record = os.path.join(root, f"set-{variables}-{count}.parq"), 100_000
+    metadata = {}
+    for v in range(variables):
+        metadata[f"var{v}/.zarray"] = {
+            "shape": [count],
+            "chunks": [1],
+            "dtype": "|u1",
+            "compressor": None,
+            "filters": None,
+            "fill_value": 0,
+            "order": "C",
+            "zarr_format": 2,
+        }
+        metadata[f"var{v}/.zattrs"] = {"_ARRAY_DIMENSIONS": [f"x{v}"]}
+        os.makedirs(os.path.join(path, f"var{v}"))
+        for r in range(-(-count // record)):
+            pd.DataFrame(
+                {
+                    "path": pd.Categorical([f"file:///data/{v}.nc"] * record),
+                    "offset": range(r * record, (r + 1) * record),
+                    "size": [4096] * record,
+                    "raw": [None] * record,
+                }
+            ).to_parquet(
+                os.path.join(path, f"var{v}", f"refs.{r}.parq"),
+                engine="fastparquet",
+                compression="zstd",
+                index=False,
+            )
+    with open(os.path.join(path, ".zmetadata"), "w") as f:
+        json.dump({"metadata": metadata, "record_size": record}, f)
+    return path
+
+
+def virtualizarr_open(path: str) -> float:
+    """VirtualiZarr's reader of the format, which reads every partition when it
+    opens a set."""
+    from obspec_utils.registry import ObjectStoreRegistry
+    from obstore.store import LocalStore
+    from virtualizarr.parsers import KerchunkParquetParser
+
+    registry = ObjectStoreRegistry({"file://": LocalStore()})
+    return timed(lambda: KerchunkParquetParser()(f"file://{path}", registry))
+
+
+def parquet_case(args, path: str, variables: int, count: int) -> None:
+    sides = {
+        "fsfast": (fsfast.ReferenceFileSystem, fsfast.LocalFileSystem),
+        "fsspec": (FsspecReference, FsspecLocal),
+        "fsspec-over-fsfast": (FsspecReference, fsfast.LocalFileSystem),
+    }
+
+    def opened(side, **kwargs):
+        cls, fs = sides[side]
+        return cls(
+            path,
+            fs=fs(asynchronous=kwargs.get("asynchronous", False)),
+            target_protocol="file",
+            skip_instance_cache=True,
+            **kwargs,
+        )
+
+    for side in sides:
+        opened(side).cat_ranges(["var0/0"], None, None)  # warm up
+    times = {
+        what: {side: [] for side in sides}
+        for what in ("open", "first ls", "first partition", "first, async")
+    }
+    for run in range(args.runs):
+        names = list(sides)
+        for side in names[run % len(names) :] + names[: run % len(names)]:
+            made = []
+            times["open"][side].append(
+                timed(lambda side=side, made=made: made.append(opened(side)))
+            )
+            ref = made[0]
+            times["first ls"][side].append(timed(lambda ref=ref: ref.ls("")))
+            times["first partition"][side].append(
+                timed(lambda ref=ref: ref._cat_common("var0/1"))
+            )
+            if side == "fsspec":
+                continue  # its sync filesystem would add a thread hop
+            other = opened(side, asynchronous=True)
+            other.ls("")
+
+            async def read(other=other):
+                start = time.perf_counter()
+                try:
+                    await other._cat_file("var0/1")
+                except Exception:  # noqa: BLE001, S110, the target is not there
+                    pass
+                return time.perf_counter() - start
+
+            times["first, async"][side].append(asyncio.run(read()))
+    # Only for the small set: the other takes it over a minute a run.
+    if variables == 1 and importlib.util.find_spec("virtualizarr"):
+        times["open, every partition"] = {
+            "virtualizarr": [virtualizarr_open(path) for _ in range(args.runs)]
+        }
+    label = f"{variables} x {count}"
+    for what, results in times.items():
+        report(f"{label} {what}", {k: v for k, v in results.items() if v})
+
+    keys = [f"var0/{i}" for i in range(10_000)]
+    warm = {side: opened(side) for side in sides}
+    for ref in warm.values():
+        ref._cat_common(keys[0])
+    calls = {
+        side: (lambda ref=ref: [ref._cat_common(k) for k in keys])
+        for side, ref in warm.items()
+    }
+    report(f"{label} 10000 lookups", alternate(calls, args.runs), per=len(keys))
+
+
+def parquet_cell(args, root: str) -> None:
+    """Opening a set and its first lookup, which loads one partition. Imports
+    are done before."""
+    for variables, count in ((1, 100_000), (20, 150_000)):
+        parquet_case(args, parquet_set(root, variables, count), variables, count)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("cell", choices=["cat", "local", "cat_ranges"])
+    parser.add_argument("cell", choices=["cat", "local", "cat_ranges", "parquet"])
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--base", help="a _reference.py to compare with (local)")
     args = parser.parse_args()
@@ -269,9 +397,13 @@ def main() -> None:
         f"fsspec {fsspec.__version__}, {args.runs} runs, median (min to max)"
     )
     with tempfile.TemporaryDirectory() as root:
-        {"cat": cat_cell, "local": local_cell, "cat_ranges": cat_ranges_cell}[
-            args.cell
-        ](args, root)
+        cells = {
+            "cat": cat_cell,
+            "local": local_cell,
+            "cat_ranges": cat_ranges_cell,
+            "parquet": parquet_cell,
+        }
+        cells[args.cell](args, root)
 
 
 if __name__ == "__main__":
