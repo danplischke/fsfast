@@ -1898,19 +1898,17 @@ gap (none of it built, the causes marked "likely" not profiled):
 
 ### At 20 ms RTT (2026-12-26)
 
-Figures in `docs/BENCHMARKS.md`, "FTP at 20 ms RTT"; measured with an
-emulated delay, so the CI netem run has to confirm them.
+Figures in `docs/BENCHMARKS.md`, "FTP at 20 ms RTT"; the CI
+netem run confirms those measured with an emulated delay.
 
 - **`open().read()` on `LIST`-only servers, 0.86 to 0.88.** Before the first
   byte: [`TYPE A`], `EPSV`, `LIST`, `TYPE I`, `SIZE`, `EPSV`, `RETR`, against
   `PASV`, `RETR`. The listing is what says the file is there; the `SIZE` is
   plan decision D2. Sending `RETR` at open, before the size is known, would
   close most of it and changes what `open` promises; not tried.
-- **Small writes over TLS on ProFTPD (0.81 in CI).** The hello of a data
-  connection now goes out with `STOR` under TLS 1.2, which saves one round
-  trip per file; the emulated link did not show the CI's gap before the
-  change, so only a CI run can say whether it is closed. Under TLS 1.3 the
-  round trip stays.
+- **Small writes over TLS: closed** (0.81 before, 0.98 and 1.01 in CI now):
+  the hello of a data connection goes out with `STOR` under TLS 1.2. Under
+  TLS 1.3 the round trip stays.
 - **`info` on an `MLSD` server: 0.05 of fsspec's client**, which answers 100
   calls about one directory from one listing; ftplib, pycurl and the others
   are level with fsfast at one round trip per call over 4 connections.
