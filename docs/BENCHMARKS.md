@@ -2024,8 +2024,8 @@ So these results support no "fastest" claim.
 **Machine and method.** 4 cores, 15 GB, Linux, CPython 3.13.18, fsspec
 2026.9.0, s3fs 2026.9.0, obstore 0.12.1, release build of the extension;
 load average up to 4 during the local runs. The sides alternate; figures are
-medians (min to max). S3 is RustFS on loopback, so these are client and
-request costs, not a network's: no run under `bench/netem` or against a real
+medians (min to max). Except where a delay is named, S3 is RustFS on loopback,
+so these are client and request costs, not a network's. No run against a real
 service was made.
 
 **`cat` of keys 16 KiB apart, one local file, `max_gap=0`** (per key, 5 runs).
@@ -2059,28 +2059,59 @@ Python and asks for the object's size first (`docs/PLAN.md`, 6.7).
 | `cat_ranges` | 65 / 522 / 6,213 ms | 58 / 136 / 1,378 ms |
 
 Reads of single small keys take up to 8% longer than before (the length and
-range checks); the ranges of the two builds overlap. A comparison with VirtualiZarr
-and icechunk through zarr was not made.
+range checks); the ranges of the two builds overlap.
 
-**Parquet sets** (`bench/reference_bench.py parquet --runs 9`; sets written
-with fastparquet, 100,000 references per partition, read with fastparquet
-2026.11.0 and pandas 3.1.2; local disk, the range of the medians of four
-invocations, load about 1). The
-sets are opened with `fs=`, imports done before. "Async" is the first
-`_cat_file`, which loads the partition in a thread.
+**A whole array through zarr** (`bench/reference_bench.py zarr`, 2026-12-27;
+zarr 3.5.0, VirtualiZarr 2.9.0 over obstore, icechunk with virtual chunks;
+medians of 5 runs, of 9 for local 4k at 10; milliseconds; zarr's
+`async.concurrency` in the first column). Chunks before compression: 4 KiB
+uncompressed (4,000 local, 500 on S3), 64 KiB with zlib (1,000 and 500), 1 MiB
+with zlib (100). The S3 runs are RustFS over a link in a network namespace
+that a program delays to 20 ms RTT at 1 Gbit/s; it is an emulation, not
+`bench/netem`. "Memory" is zarr over its `MemoryStore`: what zarr itself
+costs. Bold: the fastest, memory aside.
 
-| 20 variables of 150,000 references | fsfast | fsspec | fsspec's class over fsfast |
-|---|---|---|---|
-| Open | 0.68 to 0.91 ms | 2.7 to 3.9 ms | 0.64 to 0.81 ms |
-| First `ls('')` | 0.19 to 0.27 ms | 0.22 to 0.27 ms | 0.19 to 0.27 ms |
-| First partition | 8.5 to 11.8 ms | 12.1 to 18.9 ms | 13.8 to 19.4 ms |
-| First partition, async | 11.2 to 15.4 ms | not run | 14.9 to 17.9 ms |
-| A lookup after it, per key | 4.8 to 7.1 us | 4.3 to 6.3 us | 4.4 to 6.4 us |
+| Where, chunk, concurrency | fsfast | fsspec's class over fsfast | fsspec | VirtualiZarr | icechunk | memory | fsfast / fsspec's class over fsfast |
+|---|---|---|---|---|---|---|---|
+| local, 4k, 10 | 1,186 | 1,171 | 2,476 | **860** | 1,093 | 902 | 1.01 |
+| local, 4k, 128 | 792 | 863 | 2,110 | **683** | 875 | 689 | 0.92 |
+| local, 64k, 10 | **448** | 466 | 826 | 746 | 751 | 410 | 0.96 |
+| local, 64k, 128 | **358** | 369 | 611 | 508 | 519 | 292 | 0.97 |
+| local, 1m, 10 | **125** | 130 | 154 | 158 | 154 | 114 | 0.97 |
+| local, 1m, 128 | **125** | 129 | 156 | 184 | 175 | 112 | 0.97 |
+| S3, 20 ms, 4k, 10 | 1,194 | 1,189 | 1,245 | **1,170** | 1,288 | 113 | 1.00 |
+| S3, 20 ms, 4k, 128 | 201 | 218 | 1,259 | **180** | 774 | 78 | 0.92 |
+| S3, 20 ms, 64k, 10 | 1,602 | 1,582 | 1,638 | 1,637 | **1,480** | 193 | 1.01 |
+| S3, 20 ms, 64k, 128 | **332** | 344 | 1,555 | 382 | 939 | 170 | 0.96 |
+| S3, 20 ms, 1m, 10 | 479 | 471 | **434** | 482 | 527 | 121 | 1.02 |
+| S3, 20 ms, 1m, 128 | 494 | 458 | **430** | 611 | 748 | 122 | 1.08 |
 
-One variable of 100,000 references gave the same figures within their spread.
-Opening without `fs=` or `remote_protocol`, which reads a partition to find
-the protocol: 13 ms, fsspec 18 to 21 ms. Lookups are about 10% slower than
-fsspec's (the grid check and the reading of a row).
+Our class is within 10% of fsspec's over the same targets everywhere, the exit
+criterion of its plan. The first run of local 4k at 10 gave 1.09 with 5 runs.
+
+**Where another is ahead by more than 5%:** VirtualiZarr on 4 KiB chunks (1.38
+times as fast on local files at 10, 1.16 at 128, 1.12 on S3 at 128); icechunk
+on local 4 KiB chunks at 10 (1.08) and on S3 with 64 KiB at 10 (1.08); fsspec
+with s3fs on S3 with 1 MiB chunks (1.10 and 1.15, with overlapping spreads at
+128). `docs/PLAN.md` 6.7 says what would close it.
+
+**Parquet sets** (`bench/reference_bench.py parquet --runs 7`, 2026-12-27; 20
+variables of 150,000 references, 100,000 per partition, written with
+fastparquet; pyarrow 27.0.0, fastparquet 2026.11.0, pandas 3.1.2; local disk).
+The sets are opened with `fs=`, imports done before. "Async" is the first
+`_cat_file`, which loads the partition in a thread. fsfast reads with pyarrow
+if it is installed; fsspec's class needs fastparquet.
+
+| | fsfast (pyarrow) | fsfast (fastparquet) | fsspec | fsspec's class over fsfast |
+|---|---|---|---|---|
+| Open, ms | 0.42 (0.38 to 0.61) | 0.43 (0.40 to 0.54) | 4.74 (2.64 to 9.61) | 0.43 (0.37 to 0.47) |
+| First `ls('')`, ms | 0.15 (0.13 to 0.26) | 0.14 (0.13 to 0.26) | 0.15 (0.13 to 0.21) | 0.14 (0.13 to 0.15) |
+| First partition, ms | 4.90 (4.32 to 6.41) | 7.03 (6.49 to 8.84) | 8.96 (7.72 to 9.73) | 9.93 (8.96 to 10.59) |
+| First partition, async, ms | 5.60 (4.71 to 7.96) | 7.32 (6.90 to 10.95) | not run | 11.08 (10.27 to 12.37) |
+| A lookup after it, us | 4.05 (3.96 to 6.72) | 4.05 (3.99 to 4.24) | 3.62 (3.53 to 3.81) | 3.62 (3.50 to 3.72) |
+
+One variable of 100,000 references gave similar figures. Lookups are about 12%
+slower than fsspec's (the grid check and the reading of a row).
 
 VirtualiZarr 2.9.0 (`KerchunkParquetParser`) reads and converts every
 partition when it opens a set, so it has no first partition to compare: the

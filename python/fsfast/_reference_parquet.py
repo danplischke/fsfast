@@ -6,18 +6,25 @@
   was read or does not exist.
 * A row with neither ``raw`` nor ``path`` is a missing key, whatever pandas
   puts there. So is a key outside its array's grid.
-* ``fastparquet`` if it is installed, else ``pyarrow``.
+* ``pyarrow`` if it is installed, else ``fastparquet``; ``engine=`` chooses.
+  A set written with either reads the same with either.
+* Partitions are written to the mapper's own filesystem, and writing needs no
+  kerchunk.
 * A partition is loaded once however many callers wait for it, and async
   callers wait without blocking their event loop (:meth:`ParquetMapper.preload`).
 
 Neither pandas nor a Parquet library is imported before a partition is read.
+With pyarrow, reading does not import pandas.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
+import json
 import math
+import operator
 import os
 import threading
 from collections import OrderedDict
@@ -28,6 +35,7 @@ from contextvars import ContextVar
 from importlib.util import find_spec
 from typing import Any
 
+from fsspec.core import url_to_fs
 from fsspec.implementations import reference as _fsspec
 from fsspec.implementations.cached import CachingFileSystem
 from fsspec.implementations.reference import (
@@ -38,7 +46,7 @@ from fsspec.implementations.reference import (
 #: Most chunks an array of a Parquet set may have for its keys to be listed.
 MAX_GRID_SIZE = 100_000_000
 
-_ENGINES = ("fastparquet", "pyarrow")
+_ENGINES = ("pyarrow", "fastparquet")
 
 # Loads that async callers started. The threads are this module's own: a load
 # never waits for a thread that a caller waiting for it occupies.
@@ -100,6 +108,99 @@ def _is_whole_parquet_file(data: bytes) -> bool:
         and data[:4] == data[-4:] == b"PAR1"
         and int.from_bytes(data[-8:-4], "little") <= len(data) - 12
     )
+
+
+def _raw_bytes(value: Any) -> bytes:
+    """Inline data as a partition holds it: bytes, decoded if ``base64:``."""
+    if hasattr(value, "to_bytes"):
+        value = value.to_bytes()
+    elif not isinstance(value, bytes):
+        value = value.encode()
+    return base64.b64decode(value[7:]) if value.startswith(b"base64:") else value
+
+
+class _Kept(io.BytesIO):
+    """A buffer that fastparquet can close without losing what it wrote."""
+
+    def close(self) -> None:
+        pass
+
+
+def _encode(frame: Any, engine: str) -> bytes:
+    """``frame`` as the bytes of a partition file, with the column types that
+    either engine reads."""
+    buffer = _Kept()
+    if engine == "pyarrow":
+        import pyarrow as pa
+
+        # Named, or a column without a value is written with no type at all.
+        schema = pa.schema(
+            [("path", pa.string()), ("offset", pa.int64()), ("size", pa.int64())]
+            + [("raw", pa.binary())]
+        )
+        frame.to_parquet(
+            buffer,
+            engine=engine,
+            schema=schema,
+            compression="zstd",
+            index=False,
+            write_statistics=False,
+        )
+    elif engine == "fastparquet":
+        import fastparquet
+
+        fastparquet.write(
+            "partition",
+            frame,
+            open_with=lambda *_: buffer,
+            compression="zstd",
+            write_index=False,
+            stats=False,
+            object_encoding={"raw": "bytes", "path": "utf8"},
+            has_nulls=["path", "raw"],
+        )
+    else:
+        raise NotImplementedError(f"{engine} not supported")
+    return buffer.getvalue()
+
+
+def _columns(data: bytes, engine: str) -> tuple[dict, int]:
+    """A partition file as ``{column: numpy array}``, and its number of rows."""
+    if engine == "pyarrow":
+        return _columns_pyarrow(data)
+    import pandas as pd
+
+    # fastparquet fails on a categorical column with nulls that pyarrow wrote,
+    # unless it reads it as a plain one.
+    plain = {"categories": []} if engine == "fastparquet" else {}
+    frame = pd.read_parquet(io.BytesIO(data), engine=engine, **plain)
+    return {c: frame[c].to_numpy(copy=True) for c in frame.columns}, len(frame)
+
+
+def _columns_pyarrow(data: bytes) -> tuple[dict, int]:
+    # Without pandas, which takes several times as long to make its strings
+    # into Python's. ``path`` is read as its dictionary, so that a URL that
+    # many rows name is one object. In this thread: a forked child has none of
+    # its parent's, and a partition is four columns.
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    file = pq.ParquetFile(pa.BufferReader(data), read_dictionary=["path"])
+    table = file.read(use_threads=False)
+    columns = {}
+    for name in table.column_names:
+        column = table.column(name)
+        if pa.types.is_dictionary(column.type):
+            array = column.unify_dictionaries().combine_chunks()
+            known = array.dictionary.to_numpy(zero_copy_only=False)
+            there = array.indices.is_valid().to_numpy(zero_copy_only=False)
+            values = np.full(len(array), None, dtype=object)
+            values[there] = known[array.indices.drop_null().to_numpy()]
+        else:
+            values = np.array(column.to_numpy(zero_copy_only=False))
+        columns[name] = values
+    return columns, table.num_rows
 
 
 def _present(refs: dict, column: str, row: int) -> Any:
@@ -252,7 +353,7 @@ class ParquetMapper(LazyReferenceMapper):
             engine = next((name for name in _ENGINES if find_spec(name)), None)
             if engine is None:
                 raise ImportError(
-                    "a Parquet reference set needs fastparquet or pyarrow"
+                    "a Parquet reference set needs pyarrow or fastparquet"
                 )
         super().__init__(
             root,
@@ -264,6 +365,35 @@ class ParquetMapper(LazyReferenceMapper):
         )
         # Older releases leave the protocol off and then write to local files.
         self.out_root = self.fs.unstrip_protocol(out_root or self.root)
+
+    @classmethod
+    def create(
+        cls,
+        root: str,
+        storage_options: dict | None = None,
+        fs: Any = None,
+        record_size: int = 10000,
+        **kwargs: Any,
+    ) -> ParquetMapper:
+        """An empty Parquet set at ``root``, as fsspec's ``create``, returning
+        this class. It can be kerchunk's ``out=``.
+
+        **Everything that is at** ``root`` **is deleted first**, the directory
+        and all under it. ``kwargs`` go to the constructor.
+        """
+        record_size = operator.index(record_size)
+        if record_size <= 0:
+            raise ValueError(f"record_size {record_size} is not a positive integer")
+        if fs is None:
+            fs, root = url_to_fs(root, **(storage_options or {}))
+        # Made first: what it refuses is refused before anything is deleted.
+        mapper = cls(root, fs, **kwargs)
+        if fs.exists(root):
+            fs.rm(root, recursive=True)
+        fs.makedirs(root, exist_ok=True)
+        met = {"metadata": {}, "record_size": record_size}
+        fs.pipe_file(f"{root}/.zmetadata", json.dumps(met).encode())
+        return mapper
 
     # -- loading -------------------------------------------------------------
 
@@ -282,7 +412,6 @@ class ParquetMapper(LazyReferenceMapper):
 
     def _read(self, field: str, record: int, fs: Any) -> dict | None:
         """The columns of a partition as ``fs`` has it, None for no file."""
-        pd = self.pd
         path = self.url.format(field=field, record=record)
         name = f"{field}/refs.{record}.parq"
         try:
@@ -298,25 +427,17 @@ class ParquetMapper(LazyReferenceMapper):
             # fastparquet does not look, and can crash on what is no footer.
             if not _is_whole_parquet_file(data):
                 raise ValueError("not a whole Parquet file")
-            # fastparquet fails on a categorical column with nulls that
-            # pyarrow wrote, unless it reads it as a plain one.
-            plain = {"categories": []} if self.engine == "fastparquet" else {}
-            frame = pd.read_parquet(io.BytesIO(data), engine=self.engine, **plain)
-            refs = {}
-            for column in frame.columns:
-                values = frame[column].to_numpy(copy=True)
-                if column in ("path", "raw") and values.dtype != object:
-                    values = values.astype(object)  # an all-null column
-                refs[column] = values
+            refs, rows = _columns(data, self.engine)
+            for column in ("path", "raw"):
+                if column in refs and refs[column].dtype != object:
+                    refs[column] = refs[column].astype(object)  # an all-null column
             if "raw" not in refs and not {"path", "offset", "size"} <= refs.keys():
                 raise ValueError(f"columns {list(refs)} hold no references")
             # Files are padded to record_size; rows of the grid must be there.
             total = math.prod(self._get_chunk_sizes(field))
             need = min(self.record_size, total - record * self.record_size)
-            if not need <= len(frame) <= self.record_size:
-                raise ValueError(
-                    f"{len(frame)} rows where record_size is {self.record_size}"
-                )
+            if not need <= rows <= self.record_size:
+                raise ValueError(f"{rows} rows where record_size is {self.record_size}")
         except Exception as error:
             raise BadPartition(name, path, error) from error
         return refs
@@ -513,30 +634,63 @@ class ParquetMapper(LazyReferenceMapper):
         base_url: str | None = None,
         storage_options: dict | None = None,
     ) -> None:
+        """Write the pending changes of a partition, on the mapper's own
+        filesystem (``storage_options`` makes another one)."""
+        import numpy as np
+
+        pd = self.pd
         partition = self._items[field, record]
-        memo: dict = {}
+        old = None
         if len(partition) < self.record_size:
             # Read what is there now, not what was cached; a cache of the
             # filesystem may be behind too.
             fs = self.fs.fs if isinstance(self.fs, CachingFileSystem) else self.fs
             old = self._read(field, record, fs)
-            if old is None:
-                memo[self.open_refs, field, record] = FileNotFoundError(field)
+        # As fsspec writes them: record_size rows.
+        columns = {
+            "path": np.full(self.record_size, None, dtype=object),
+            "offset": np.zeros(self.record_size, dtype="int64"),
+            "size": np.zeros(self.record_size, dtype="int64"),
+            "raw": np.full(self.record_size, None, dtype=object),
+        }
+        for name, values in (old or {}).items():
+            if name in columns:
+                columns[name][: len(values)] = values
+        paths, offsets = columns["path"], columns["offset"]
+        sizes, raws = columns["size"], columns["raw"]
+        for row, value in partition.items():
+            if isinstance(value, list):
+                # The row's old data would win over its new URL, and a
+                # whole-file URL would keep the old range.
+                raws[row] = None
+                paths[row] = value[0]
+                offsets[row], sizes[row] = value[1:] if len(value) > 1 else (0, 0)
+            elif value is None:
+                paths[row] = raws[row] = None
+                offsets[row] = sizes[row] = 0
             else:
-                # fsspec keeps a cell it has no new value for: a row's old data
-                # would win over its new URL, and a whole-file URL would keep
-                # the old range.
-                for row, value in partition.items():
-                    if isinstance(value, list):
-                        if "raw" in old:
-                            old["raw"][row] = None
-                        if len(value) == 1:
-                            for column in ("offset", "size"):
-                                if column in old:
-                                    old[column][row] = 0
-                memo[self.open_refs, field, record] = old
+                raws[row] = _raw_bytes(value)
+        frame = pd.DataFrame(columns, copy=False)
+        # Not with pyarrow: fsspec's reader with fastparquet gets NaN for every
+        # row of a categorical column that pyarrow wrote. Repeated URLs are
+        # still stored once, by the file's dictionary encoding.
+        if self.engine == "fastparquet" and (
+            frame.path.count() / (frame.path.nunique() or 1) > self.cat_thresh
+        ):
+            frame["path"] = frame["path"].astype("category")
+        data = _encode(frame, self.engine)
+
+        directory = f"{base_url or self.out_root}/{field}"
+        fs = self.fs
+        name = f"{directory}/refs.{record}.parq"
+        if storage_options:
+            fs, name = url_to_fs(name, **storage_options)
+            directory = name.rpartition("/")[0]
+        fs.mkdirs(directory, exist_ok=True)
         try:
-            with remembering(memo):
-                super().write(field, record, base_url, storage_options)
+            fs.pipe_file(name, data)
         finally:
             self.open_refs.discard(field, record)
+
+        partition.clear()
+        self._items.pop((field, record))

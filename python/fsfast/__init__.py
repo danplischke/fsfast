@@ -58,6 +58,7 @@ from ._gcs import GCSFileSystem
 from ._http import HTTPFileSystem
 from ._memory import MemoryFileSystem
 from ._reference import ReferenceFileSystem
+from ._reference_parquet import ParquetMapper as LazyReferenceMapper
 from ._s3 import S3FileSystem
 from ._sftp import SFTPFileSystem
 from ._smb import SMBFileSystem
@@ -74,6 +75,7 @@ __all__ = [
     "FsfastFileSystem",
     "GCSFileSystem",
     "HTTPFileSystem",
+    "LazyReferenceMapper",
     "LocalFileSystem",
     "MemoryFileSystem",
     "S3FileSystem",

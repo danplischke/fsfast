@@ -15,6 +15,9 @@
   register them, so existing `simplecache::`, `filecache::` and `blockcache::`
   URLs use them. See [docs/CACHING.md](docs/CACHING.md).
 
+- **`fsfast.LazyReferenceMapper`**: writes Parquet reference sets with the
+  rules `fsfast.ReferenceFileSystem` reads them with, also as kerchunk's
+  `out=`. `create` deletes what is at its location, as fsspec's does.
 - **FTP and FTPS: `fsfast.FTPFileSystem`** (crate `fsfast-ftp`, protocol
   `ftp`), a drop-in for fsspec's `FTPFileSystem` with explicit TLS. Options,
   and what differs from the reference: `docs/dev/python-parity.md`. New
@@ -36,6 +39,8 @@
 
 ### Changed
 
+- **fsspec 2024.12.0 is the oldest release that fsfast installs with**
+  (before: 2024.6.0, with which it did not import). CI tests it.
 - **FTP and FTPS take fewer round trips.** `get_file` and `cat_file` are one
   `RETR` (no size asked first), `TYPE` is sent only when it changes, under TLS 1.2 the hello
   of a data connection no longer waits for the 150, `find` lists no directory
@@ -72,8 +77,9 @@
       when written or deleted. A grid lists at most 100 million keys.
     - `ls`, `find`, `items` and `values` cope with missing chunks and groups.
       `ls` gives the length of inline data.
-    - pyarrow is enough to read and write them, and fastparquet reads sets
-      written with pyarrow that have repeated paths and missing chunks.
+    - pyarrow is used if it is installed, else fastparquet (before: the other
+      way round). Either is enough, reads sets written with the other, and
+      writing no longer needs kerchunk. Reading with pyarrow needs no pandas.
     - Async reads load partitions off the event loop, once for all who wait.
 
 ### Fixed

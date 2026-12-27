@@ -18,7 +18,10 @@ The class is fsspec's, with these differences:
   entry;
 * a Parquet set named by its location is read with the rules of
   :mod:`fsfast._reference_parquet`, and async calls load its partitions off
-  the event loop. A mapper that the caller made keeps its own behaviour.
+  the event loop. A mapper that the caller made is used as it is: one of
+  fsspec's ``LazyReferenceMapper`` keeps fsspec's behaviour (it may hold
+  changes that are not written yet, and code tells the two apart by identity),
+  :class:`fsfast.LazyReferenceMapper` has ours.
 
 fsspec refuses an async target whose ``asynchronous`` flag differs from the
 reference filesystem's own, and wraps a synchronous one. fsfast's classes are

@@ -154,8 +154,8 @@ VirtualiZarr reference sets). It is fsspec's class with these differences:
 
 A Parquet set opened by its location (`fo="set.parq"`) also differs:
 
-- It needs pandas and fastparquet or pyarrow (fastparquet is used if it is
-  installed). Writing needs kerchunk too.
+- It needs pyarrow or fastparquet (pyarrow is used if it is installed), and
+  pandas to write, or to read with fastparquet. Writing needs no kerchunk.
 - A partition that cannot be read or decoded is a `ReferenceNotReachable`, on
   reads and in `flush`, which then leaves the file as it is. Only a partition
   file that does not exist means missing chunks. (A store that answers
@@ -165,9 +165,16 @@ A Parquet set opened by its location (`fo="set.parq"`) also differs:
   grid lists at most 100 million keys.
 - Async calls load partitions off the event loop, each once however many wait.
 
-A mapper that you make yourself, with `LazyReferenceMapper(...)` or
-`LazyReferenceMapper.create` (also as kerchunk's `out=`), is fsspec's class and
-has none of this.
+To write such a set, make the mapper with `fsfast.LazyReferenceMapper.create`,
+also for kerchunk's `out=`; it has the same rules. **`create` deletes everything
+at the location you give it**, as fsspec's does. A mapper made with fsspec's own
+`LazyReferenceMapper` (kerchunk's `refs_to_dataframe` makes one) keeps
+fsspec's behaviour while it is used; the set it writes is read as above.
+
+```python
+out = fsfast.LazyReferenceMapper.create("combined.parq")
+MultiZarrToZarr(sets, concat_dims=["time"], remote_protocol="s3", out=out).translate()
+```
 
 A reference file chooses the URLs that are read, with the credentials of
 `remote_options`. For a set from others, pass `fs=` or `remote_protocol`.

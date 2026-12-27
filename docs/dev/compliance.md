@@ -139,12 +139,18 @@ counts as passed.
 | | | s3fs | 377 | 0 | 0 | 1 | 4 |
 | fsspec `implementations/tests` (local, memory, http, http_sync) + `tests/abstract/mv.py` | local, memory, http | fsfast | 533 | 0 | 0 | 41 | 20 |
 | | | fsspec | 575 | 2 | 0 | 17 | 0 |
+| fsspec `test_reference.py` (2026-12-27) | local, memory, http | fsfast | 33 | 0 | 0 | 1 | 4 |
+| | | fsspec | 37 | 1 | 0 | 0 | 0 |
 | fsspec `test_smb.py` + `test_sftp.py` | Samba `data`, OpenSSH | fsfast | 23 | 0 | 0 | 9 | 0 |
 | | | fsspec | 30 | 2 | 0 | 0 | 0 |
 | gcsfs `test_core.py`, `derived`, `test_mapping`, `test_dircache`, `test_caching`, `test_core_versioned`, `test_manyopens`, `test_checkers` | fake-gcs-server | fsfast | 272 | 0 | 0 | 118 | 3 |
 | | | gcsfs | 350 | 11 | 7 | 25 | 0 |
 | adlfs `adlfs/tests` | Azurite | fsfast | 131 | 0 | 0 | 55 | 6 |
 | | | adlfs | 190 | 0 | 0 | 2 | 0 |
+
+fsspec's failure in `test_reference.py` is `test_append_parquet` with pandas 3;
+it passes with pandas 2. On fsspec 2024.12.0 fsfast has 28 passed, 1 skipped
+and 4 xfailed.
 
 ### Abstract suite per backend
 

@@ -4,7 +4,7 @@ Loaded with ``-p fsfast_shim`` (``tests/compliance/upstream`` on
 ``PYTHONPATH``) by ``tests/compliance/run.sh``. Environment:
 
 ``FSFAST_SHIM``
-    which suite: ``s3fs``, ``fsspec``, ``gcsfs`` or ``adlfs``.
+    which suite: ``s3fs``, ``fsspec``, ``reference``, ``gcsfs`` or ``adlfs``.
 ``FSFAST_UPSTREAM_DIR``
     where ``upstream/fetch.sh`` put the sources.
 ``FSFAST_SHIM_IMPL``
@@ -87,6 +87,11 @@ def _patch_fsspec_memory_fixtures() -> None:
 
     conftest = importlib.import_module("fsspec.conftest")
     conftest.m = m
+
+
+def _patch_fsspec_memory_class_fixtures() -> None:
+    """The same for the class fixture of fsspec's memory tests."""
+    import fsspec
 
     @pytest.fixture(scope="class")
     def fs(cls):
@@ -211,6 +216,31 @@ def _setup() -> None:
                     pass
             fsfast.install(["file", "local", "memory", "http", "https", "sftp", "ssh", "smb"])
             _patch_fsspec_memory_fixtures()
+            _patch_fsspec_memory_class_fixtures()
+    elif SUITE == "reference":
+        root = os.path.join(UPSTREAM, f"fsspec-git-{_version('fsspec')}", "fsspec")
+        _extend("fsspec", root)
+        _extend("fsspec.tests", os.path.join(root, "tests"))
+        _extend("fsspec.implementations", os.path.join(root, "implementations"))
+        if IMPL == "fsfast":
+            # The class and the mapper, over fsfast's targets; with
+            # FSFAST_SHIM_TARGETS=reference over fsspec's own.
+            _swap("fsspec.implementations.reference", "ReferenceFileSystem",
+                  fsfast.ReferenceFileSystem)
+            _swap("fsspec.implementations.reference", "LazyReferenceMapper",
+                  fsfast.LazyReferenceMapper)
+            protocols = ["reference"]
+            if os.environ.get("FSFAST_SHIM_TARGETS") != "reference":
+                swaps = {
+                    "fsspec.implementations.local": ("LocalFileSystem", fsfast.LocalFileSystem),
+                    "fsspec.implementations.memory": ("MemoryFileSystem", fsfast.MemoryFileSystem),
+                    "fsspec.implementations.http": ("HTTPFileSystem", fsfast.HTTPFileSystem),
+                }
+                for module, (name, cls) in swaps.items():
+                    _swap(module, name, cls)
+                protocols += ["file", "local", "memory", "http", "https"]
+                _patch_fsspec_memory_fixtures()
+            fsfast.install(protocols)
     elif SUITE == "gcsfs":
         # gcsfs probes for zonal/HNS buckets, which hangs against
         # fake-gcs-server.
@@ -228,7 +258,7 @@ def _setup() -> None:
                 _swap(mod, "AzureBlobFileSystem", fsfast.AzureBlobFileSystem)
             fsfast.install(["abfs", "az", "abfss"])
     elif SUITE:
-        raise pytest.UsageError(f"FSFAST_SHIM={SUITE!r}: expected s3fs, fsspec, gcsfs or adlfs")
+        raise pytest.UsageError(f"FSFAST_SHIM={SUITE!r}: expected s3fs, fsspec, reference, gcsfs or adlfs")
     del fsspec
 
 

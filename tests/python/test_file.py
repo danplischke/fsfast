@@ -397,7 +397,34 @@ def test_memory_read_write_modes_match_fsspec(memory_fs):
         ref.store.clear()
         ref.pseudo_dirs.clear()
         ref.pseudo_dirs.append("")
-    assert _rw_scenario(memory_fs, "/rw") == expected
+    got = _rw_scenario(memory_fs, "/rw")
+    if _memory_has_append_modes():
+        assert got == expected
+        return
+    # Older releases (2024.12.0) refuse "a+b", "w+b" and "x+b" and do not
+    # create a file opened to append. fsfast does what later releases do on
+    # every release: the steps that need none of this still compare.
+    assert got[:2] == expected[:2]
+    assert got[2] == ("ok", (12, b"HEllo world!++"))
+    assert ("ok", (b"new", b"new", b"new")) not in expected
+    assert ("ok", b"a") in got and ("ok", b"x") in got
+
+
+def _memory_has_append_modes() -> bool:
+    """Whether the installed fsspec's memory filesystem takes "w+b" (and, from
+    the same release on, creates the file that an append opens)."""
+    import fsspec
+
+    version = tuple(int(n) for n in fsspec.__version__.split(".")[:2])
+    fs = fsspec.implementations.memory.MemoryFileSystem()
+    try:
+        with fs.open("/modes-probe", "w+b"):
+            pass
+    except ValueError:
+        assert version < (2026, 9), version
+        return False
+    fs.rm_file("/modes-probe")
+    return True
 
 
 def test_negative_read_lengths_match_the_reference_files(tmp, memory_fs):
@@ -442,21 +469,34 @@ def test_tell_in_append_mode_matches_the_reference(tmp, memory_fs):
     from fsspec.implementations.local import LocalFileSystem as RefLocal
     from fsspec.implementations.memory import MemoryFileSystem as RefMemory
 
-    def tells(fs, path):
+    def tells(fs, path, creates=True):
         fs.pipe_file(path, b"0123")
         with fs.open(path, "ab") as f:
             out = [f.tell()]
             f.write(b"xy")
             out.append(f.tell())
-        with fs.open(f"{path}-new", "ab") as f:  # created by the append
-            f.write(b"z")
-            out.append(f.tell())
+        if creates:
+            with fs.open(f"{path}-new", "ab") as f:  # created by the append
+                f.write(b"z")
+                out.append(f.tell())
         return out, fs.cat_file(path)
 
+    creates = _memory_has_append_modes()
     try:
-        assert tells(memory_fs, "/ab") == tells(RefMemory(), "/ab-ref")
+        ref_tells = tells(RefMemory(), "/ab-ref", creates)
     finally:
-        RefMemory().rm(["/ab-ref", "/ab-ref-new"])
+        RefMemory().rm([p for p in ("/ab-ref", "/ab-ref-new") if RefMemory().exists(p)])
+    if creates:
+        assert tells(memory_fs, "/ab") == ref_tells
+    else:
+        # The older release raises for the file it would have to create;
+        # fsfast creates it, as later releases and both local filesystems do.
+        with pytest.raises(FileNotFoundError):
+            RefMemory().open("/ab-ref-absent", "ab")
+        assert tells(memory_fs, "/ab", creates=False) == ref_tells
+        with memory_fs.open("/ab-new", "ab") as f:
+            f.write(b"z")
+            assert f.tell() == 1
     assert tells(fsfast.LocalFileSystem(), f"{tmp}/ab") == tells(RefLocal(), f"{tmp}/ab-ref")
 
 

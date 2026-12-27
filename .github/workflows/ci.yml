@@ -402,6 +402,26 @@ jobs:
         # The source tree's python/ directory is not on sys.path, so the
         # installed wheel is what gets imported and tested.
         run: python -m pytest tests/python -q -ra -p no:cacheprovider
+      # The same wheel with the oldest fsspec that pyproject.toml allows, on
+      # the oldest Python: the Python tests that need no services, those of
+      # reference sets included (kerchunk, zarr, xarray, pandas, pyarrow and
+      # fastparquet).
+      - name: Python 3.10 for the oldest fsspec
+        if: matrix.name == 'linux-x86_64'
+        id: oldest
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          update-environment: false
+      - name: pytest with the oldest fsspec
+        if: matrix.name == 'linux-x86_64'
+        run: |
+          "${{ steps.oldest.outputs.python-path }}" -m venv "$RUNNER_TEMP/oldest"
+          py="$RUNNER_TEMP/oldest/bin/python"
+          "$py" -m pip install --upgrade pip
+          "$py" -m pip install -r .github/requirements-test-oldest.txt
+          "$py" -m pip install --no-index --no-deps --find-links dist fsfast
+          "$py" -m pytest tests/python -q -ra -p no:cacheprovider
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.name }}

@@ -1,0 +1,21 @@
+# Python packages for the "oldest fsspec" steps of the CI wheel job: the oldest fsspec that
+# pyproject.toml allows, on the oldest Python (3.10), and what
+# tests/python/test_reference*.py reads and writes sets with. The newest
+# versions are in requirements-test.txt.
+fsspec==2024.12.0
+# fsspec's HTTP filesystem, the reference of the HTTP parity tests.
+aiohttp==3.14.5
+requests==2.34.2
+pytest==9.2.0
+pytest-asyncio==1.5.0
+pytest-timeout==2.4.0
+hypothesis==6.168.5
+numpy==2.2.6
+pandas==2.3.3
+pyarrow==25.0.1
+fastparquet==2026.9.0
+# The last releases that support Python 3.10.
+zarr==2.18.3
+xarray==2025.6.1
+kerchunk==0.2.7
+jinja2==3.1.6

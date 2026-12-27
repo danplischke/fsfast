@@ -4,14 +4,17 @@
     python bench/reference_bench.py cat                     # linear time
     python bench/reference_bench.py local --base OLD.py     # against an older class
     python bench/reference_bench.py cat_ranges              # needs the S3 test service
-    python bench/reference_bench.py parquet --runs 9        # pandas, fastparquet
+    python bench/reference_bench.py parquet --runs 9        # pandas, both engines
+    python bench/reference_bench.py zarr [--where s3]       # a whole array
 
 Sides: ``fsfast`` (this tree's class over fsfast's filesystem), ``fsspec``
 (fsspec's class over fsspec's own filesystem), ``fsspec-over-fsfast``
 (fsspec's class over fsfast's filesystem), ``base`` (the class of the module
 given with ``--base``, over fsfast's filesystem) and, for ``cat_ranges``,
 ``obstore`` (``get_ranges``, the reader under VirtualiZarr). The sides take
-turns, and who goes first changes with every run. S3 requests are counted by a
+turns, and who goes first changes with every run. For ``zarr`` the sides also
+are ``virtualizarr`` (its ``ManifestStore`` over obstore), ``icechunk``
+(virtual chunks) and ``zarr-memory`` (zarr over its ``MemoryStore``). S3 requests are counted by a
 forwarding proxy between the client and the service.
 """
 
@@ -38,6 +41,7 @@ from fsspec.implementations.local import LocalFileSystem as FsspecLocal
 from fsspec.implementations.reference import ReferenceFileSystem as FsspecReference
 
 import fsfast
+from fsfast import _reference_parquet
 
 
 def base_class(path: str):
@@ -311,21 +315,29 @@ def virtualizarr_open(path: str) -> float:
 
 
 def parquet_case(args, path: str, variables: int, count: int) -> None:
+    # "fsfast" reads with pyarrow, its choice; the second side with fastparquet.
     sides = {
         "fsfast": (fsfast.ReferenceFileSystem, fsfast.LocalFileSystem),
+        "fsfast-fastparquet": (fsfast.ReferenceFileSystem, fsfast.LocalFileSystem),
         "fsspec": (FsspecReference, FsspecLocal),
         "fsspec-over-fsfast": (FsspecReference, fsfast.LocalFileSystem),
     }
 
     def opened(side, **kwargs):
         cls, fs = sides[side]
-        return cls(
-            path,
-            fs=fs(asynchronous=kwargs.get("asynchronous", False)),
-            target_protocol="file",
-            skip_instance_cache=True,
-            **kwargs,
-        )
+        engines = _reference_parquet._ENGINES
+        if side == "fsfast-fastparquet":
+            _reference_parquet._ENGINES = ("fastparquet",)
+        try:
+            return cls(
+                path,
+                fs=fs(asynchronous=kwargs.get("asynchronous", False)),
+                target_protocol="file",
+                skip_instance_cache=True,
+                **kwargs,
+            )
+        finally:
+            _reference_parquet._ENGINES = engines
 
     for side in sides:
         opened(side).cat_ranges(["var0/0"], None, None)  # warm up
@@ -386,11 +398,269 @@ def parquet_cell(args, root: str) -> None:
         parquet_case(args, parquet_set(root, variables, count), variables, count)
 
 
+# ---------------------------------------------------------------------------
+# A whole array through zarr, as xarray reads it.
+
+#: label -> (bytes of a chunk before compression, compressed, chunks locally,
+#: chunks on S3)
+ZARR_SETS = {
+    "4k": (4096, False, 4000, 500),
+    "64k": (64 * 1024, True, 1000, 500),
+    "1m": (1024 * 1024, True, 100, 100),
+}
+
+
+def zarr_data(size: int, compressed: bool, count: int):
+    """The values, and the bytes of each chunk as they are stored."""
+    import numcodecs
+    import numpy as np
+
+    values = np.random.default_rng(0).integers(0, 1000, count * size // 4, "<i4")
+    chunks = []
+    for part in values.reshape(count, -1):
+        raw = part.tobytes()
+        if compressed:
+            raw = numcodecs.Zlib(1).encode(numcodecs.Shuffle(4).encode(raw))
+        chunks.append(bytes(raw))
+    return values, chunks
+
+
+def zarray(values, count: int, compressed: bool) -> dict:
+    return {
+        "shape": [len(values)],
+        "chunks": [len(values) // count],
+        "dtype": "<i4",
+        "compressor": {"id": "zlib", "level": 1} if compressed else None,
+        "filters": [{"id": "shuffle", "elementsize": 4}] if compressed else None,
+        "fill_value": 0,
+        "order": "C",
+        "zarr_format": 2,
+    }
+
+
+async def zarr_sides(args, label: str, root: str, bucket: str | None) -> tuple:
+    """``(side -> an open zarr array, the values)`` for one set."""
+    import icechunk
+    import numpy as np
+    import obstore
+    import zarr
+    from obspec_utils.registry import ObjectStoreRegistry
+    from virtualizarr.parsers import KerchunkJSONParser
+    from zarr.api import asynchronous as za
+    from zarr.core.buffer import default_buffer_prototype
+
+    size, compressed, local_count, s3_count = ZARR_SETS[label]
+    count = local_count if bucket is None else s3_count
+    values, chunks = zarr_data(size, compressed, count)
+    offsets = np.concatenate([[0], np.cumsum([len(c) for c in chunks])]).tolist()
+    lengths = [len(c) for c in chunks]
+    meta = zarray(values, count, compressed)
+    attrs = {"_ARRAY_DIMENSIONS": ["x"]}
+
+    if bucket is None:
+        path = os.path.join(root, f"{label}.bin")
+        with open(path, "wb") as f:
+            f.write(b"".join(chunks))
+        url, prefix = f"file://{path}", f"file://{root}/"
+        obstores = {"file://": obstore.store.LocalStore()}
+        fsspec_fs = FsspecLocal
+        fsfast_fs, options = fsfast.LocalFileSystem, {}
+    else:
+        endpoint = os.environ["FSFAST_TEST_S3_ENDPOINT"]
+        key = os.environ["FSFAST_TEST_S3_KEY"]
+        secret = os.environ["FSFAST_TEST_S3_SECRET"]
+        options = {"endpoint_url": endpoint, "key": key, "secret": secret}
+        url, prefix = f"s3://{bucket}/{label}", f"s3://{bucket}/"
+        fsfast.S3FileSystem(**options).pipe_file(url, b"".join(chunks))
+        obstores = {
+            f"s3://{bucket}": obstore.store.S3Store(
+                bucket,
+                endpoint=endpoint,
+                access_key_id=key,
+                secret_access_key=secret,
+                region="us-east-1",
+                client_options={"allow_http": True},
+            )
+        }
+        import s3fs
+
+        fsspec_fs, fsfast_fs = s3fs.S3FileSystem, fsfast.S3FileSystem
+
+    refs = {
+        ".zgroup": json.dumps({"zarr_format": 2}),
+        "v/.zarray": json.dumps(meta),
+        "v/.zattrs": json.dumps(attrs),
+    }
+    for i in range(count):
+        refs[f"v/{i}"] = [url, offsets[i], lengths[i]]
+
+    def reference(cls, fs):
+        store = zarr.storage.FsspecStore(
+            cls(
+                dict(refs),
+                fs=fs,
+                asynchronous=True,
+                skip_instance_cache=True,
+            ),
+            read_only=True,
+            path="",
+        )
+        return za.open_array(store=store, path="v", mode="r", zarr_format=2)
+
+    def fsfast_target():
+        return fsfast_fs(asynchronous=True, skip_instance_cache=True, **options)
+
+    # The reference filesystem wraps a synchronous target itself.
+    plain = (
+        fsspec_fs()
+        if bucket is None
+        else fsspec_fs(asynchronous=True, skip_instance_cache=True, **options)
+    )
+    sides = {
+        "fsspec": await reference(FsspecReference, plain),
+        "fsspec-over-fsfast": await reference(FsspecReference, fsfast_target()),
+        "fsfast": await reference(fsfast.ReferenceFileSystem, fsfast_target()),
+    }
+
+    # VirtualiZarr's ManifestStore, which reads through obstore.
+    index = os.path.join(root, f"{label}.json")
+    with open(index, "w") as f:
+        json.dump({"version": 1, "refs": refs}, f)
+    obstores.setdefault("file://", obstore.store.LocalStore())
+    manifests = KerchunkJSONParser()(f"file://{index}", ObjectStoreRegistry(obstores))
+    sides["virtualizarr"] = await za.open_array(store=manifests, path="v", mode="r")
+
+    # icechunk, with virtual chunks.
+    config = icechunk.RepositoryConfig.default()
+    if bucket is None:
+        container = icechunk.local_filesystem_store(root)
+        access = icechunk.Credentials.LocalFileSystemAccess()
+    else:
+        container = icechunk.s3_store(
+            region="us-east-1",
+            endpoint_url=options["endpoint_url"],
+            allow_http=True,
+            s3_compatible=True,
+            force_path_style=True,
+        )
+        access = icechunk.s3_static_credentials(
+            access_key_id=options["key"], secret_access_key=options["secret"]
+        )
+    config.set_virtual_chunk_container(
+        icechunk.VirtualChunkContainer(prefix, container)
+    )
+    repo = icechunk.Repository.create(
+        icechunk.in_memory_storage(),
+        config,
+        authorize_virtual_chunk_access=icechunk.containers_credentials(
+            {prefix: access}
+        ),
+    )
+    session = repo.writable_session("main")
+    if compressed:
+        from zarr.codecs.numcodecs import Shuffle, Zlib
+
+        codecs = {"compressors": [Shuffle(elementsize=4), Zlib(level=1)]}
+    else:
+        codecs = {"compressors": None}
+    await za.create_array(
+        session.store,
+        name="v",
+        shape=(len(values),),
+        chunks=(len(values) // count,),
+        dtype="<i4",
+        fill_value=0,
+        **codecs,
+    )
+    session.store.set_virtual_refs(
+        "v",
+        [
+            icechunk.VirtualChunkSpec(
+                index=[i], location=url, offset=offsets[i], length=lengths[i]
+            )
+            for i in range(count)
+        ],
+    )
+    session.commit("refs")
+    sides["icechunk"] = await za.open_array(
+        store=repo.readonly_session("main").store, path="v", mode="r"
+    )
+
+    # zarr over its own memory store: what zarr itself costs.
+    memory = zarr.storage.MemoryStore()
+    buffers = default_buffer_prototype().buffer
+    await memory.set("v/.zarray", buffers.from_bytes(json.dumps(meta).encode()))
+    for i, chunk in enumerate(chunks):
+        await memory.set(f"v/{i}", buffers.from_bytes(chunk))
+    sides["zarr-memory"] = await za.open_array(
+        store=memory, path="v", mode="r", zarr_format=2
+    )
+    return sides, values
+
+
+async def zarr_case(args, label: str, root: str, bucket: str | None) -> None:
+    import gc
+
+    import numpy as np
+    import zarr
+
+    sides, values = await zarr_sides(args, label, root, bucket)
+    for side, array in sides.items():
+        got = await array.getitem(slice(None))  # checks the data, and warms up
+        np.testing.assert_array_equal(got, values, err_msg=side)
+    where = "local" if bucket is None else "s3"
+    for concurrency in args.concurrency:
+        times: dict[str, list[float]] = {side: [] for side in sides}
+        with zarr.config.set({"async.concurrency": concurrency}):
+            for run in range(args.runs):
+                names = list(sides)
+                turn = run % len(names)
+                for side in names[turn:] + names[:turn]:
+                    gc.collect()
+                    start = time.perf_counter()
+                    await sides[side].getitem(slice(None))
+                    times[side].append(time.perf_counter() - start)
+        report(f"{where} {label} c={concurrency}", times)
+        middle = {side: statistics.median(v) for side, v in times.items()}
+        print(
+            f"{where} {label} c={concurrency}: fsfast / fsspec-over-fsfast = "
+            f"{middle['fsfast'] / middle['fsspec-over-fsfast']:.2f}",
+            flush=True,
+        )
+
+
+def zarr_cell(args, root: str) -> None:
+    """Needs zarr, numcodecs, virtualizarr, obstore and icechunk; for
+    ``--where s3`` the S3 test service and s3fs."""
+    bucket = None
+    if args.where == "s3":
+        bucket = f"fsfast-bench-{uuid.uuid4().hex[:12]}"
+        direct = fsfast.S3FileSystem(
+            endpoint_url=os.environ["FSFAST_TEST_S3_ENDPOINT"],
+            key=os.environ["FSFAST_TEST_S3_KEY"],
+            secret=os.environ["FSFAST_TEST_S3_SECRET"],
+        )
+        direct.mkdir(bucket)
+    try:
+        for label in args.sets:
+            asyncio.run(zarr_case(args, label, root, bucket))
+    finally:
+        if bucket:
+            direct.rm(bucket, recursive=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("cell", choices=["cat", "local", "cat_ranges", "parquet"])
+    parser.add_argument(
+        "cell", choices=["cat", "local", "cat_ranges", "parquet", "zarr"]
+    )
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--base", help="a _reference.py to compare with (local)")
+    parser.add_argument("--where", choices=["local", "s3"], default="local")
+    parser.add_argument("--sets", nargs="+", default=list(ZARR_SETS), help="zarr")
+    parser.add_argument(
+        "--concurrency", nargs="+", type=int, default=[10, 128], help="zarr"
+    )
     args = parser.parse_args()
     print(
         f"# {platform.machine()}, {os.cpu_count()} CPUs, Python {platform.python_version()}, "
@@ -402,6 +672,7 @@ def main() -> None:
             "local": local_cell,
             "cat_ranges": cat_ranges_cell,
             "parquet": parquet_cell,
+            "zarr": zarr_cell,
         }
         cells[args.cell](args, root)
 

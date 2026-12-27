@@ -9,6 +9,8 @@
 #              backends when the test services are configured)
 #   s3fs       s3fs's own tests (moto server, started by the tests)
 #   fsspec     fsspec's implementation tests for local, memory, http
+#   reference  fsspec's tests of its reference filesystem, against
+#              fsfast's class and mapper over fsfast's targets
 #   fsspec-net fsspec's smb and sftp tests, on the shared Samba/OpenSSH
 #              services (paths rewritten to a fresh directory)
 #   gcsfs      gcsfs's tests on fake-gcs-server
@@ -45,7 +47,7 @@ for a in "$@"; do
     *) SUITES+=("$a") ;;
   esac
 done
-[[ ${#SUITES[@]} -eq 0 ]] && SUITES=(abstract s3fs fsspec fsspec-net gcsfs adlfs)
+[[ ${#SUITES[@]} -eq 0 ]] && SUITES=(abstract s3fs fsspec reference fsspec-net gcsfs adlfs)
 
 if [[ -z "${FSFAST_TEST_S3_ENDPOINT:-}" && -x "$ROOT/scripts/test-services.sh" ]]; then
   eval "$("$ROOT/scripts/test-services.sh" env)"
@@ -144,6 +146,9 @@ for suite in "${SUITES[@]}"; do
         upstream fsspec "$impl" "fsspec$sfx" "$UP/fsspec-git-$V_FSSPEC" \
           $I/test_local.py $I/local $I/test_memory.py $I/memory $I/test_http.py $I/test_http_sync.py \
           fsspec/tests/abstract/mv.py ;;
+      reference)
+        upstream reference "$impl" "reference$sfx" "$UP/fsspec-git-$V_FSSPEC" \
+          fsspec/implementations/tests/test_reference.py ;;
       fsspec-net)
         if [[ -z "${FSFAST_TEST_SMB_HOST:-}" || -z "${FSFAST_TEST_SFTP_HOST:-}" ]]; then
           echo "== fsspec-net skipped: SMB/SFTP services not configured"; continue

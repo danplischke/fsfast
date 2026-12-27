@@ -12,6 +12,7 @@ import base64
 import importlib.util
 import json
 import os
+import pickle
 import shutil
 import subprocess
 import sys
@@ -41,6 +42,7 @@ EXPECTED = {
     name: {k: base64.b64decode(v) for k, v in keys.items()}
     for name, keys in json.loads((SETS / "expected.json").read_text()).items()
 }
+MODES = [False, True]
 GRIDS = {"a": (22,), "g/b": (2, 4), "c": (4,)}
 NEEDS_KERCHUNK = pytest.mark.skipif(
     not importlib.util.find_spec("kerchunk"), reason="writing needs kerchunk"
@@ -258,7 +260,7 @@ def test_each_engine_alone(engine):
 # fsfast's rule: without an engine the error names both.
 def test_no_engine(monkeypatch):
     monkeypatch.setattr(_reference_parquet, "_ENGINES", ())
-    with pytest.raises(ImportError, match="fastparquet or pyarrow"):
+    with pytest.raises(ImportError, match="pyarrow or fastparquet"):
         open_set(SETS / "kerchunk")
 
 
@@ -711,6 +713,10 @@ async def ticks(stop: asyncio.Event) -> int:
 # fsfast's rule: a slow reference store does not stop the event loop, and each
 # partition is loaded once.
 def test_concurrent_reads_load_each_partition_once(parq):
+    for name in ENGINES:  # a first import is not part of what is timed
+        importlib.import_module(name)
+    if "pyarrow" in ENGINES:
+        importlib.import_module("pyarrow.parquet")
     ref, store = with_store(parq, asynchronous=True)
     store.delay = 0.3
     keys = [k for k in EXPECTED["fsspec-fastparquet"] if k.startswith("a/")]
@@ -828,6 +834,27 @@ def test_a_small_cache(parq):
     assert len(store.reads) <= 6
 
 
+@pytest.mark.parametrize("asynchronous", MODES)
+# spec: none
+# fsspec's behaviour: a reference filesystem of a set named by its location
+# pickles, also once partitions are loaded. (A mapper itself does not pickle,
+# neither fsspec's nor ours.)
+def test_pickling_a_parquet_set(parq, asynchronous):
+    ref = open_set(parq, asynchronous=asynchronous)
+    want = EXPECTED["fsspec-fastparquet"]["a/0"]
+
+    def read(one):
+        if asynchronous:
+            return asyncio.run(one._cat_file("a/0"))
+        return one.cat_file("a/0")
+
+    assert read(ref) == want
+    again = pickle.loads(pickle.dumps(ref))
+    assert type(again) is fsfast.ReferenceFileSystem
+    assert type(again.references) is fsfast.LazyReferenceMapper
+    assert read(again) == want
+
+
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="no fork")
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 # spec: none
@@ -864,3 +891,208 @@ def test_a_forked_child(parq):
     parent.join(10)
     assert os.waitstatus_to_exitcode(status) == 0
     assert result == [want]
+
+
+# ---------------------------------------------------------------------------
+# the engine, and our mapper on its own
+
+BOTH = pytest.mark.skipif(len(ENGINES) < 2, reason="needs fastparquet and pyarrow")
+
+
+# spec: none
+# fsfast's rule: pyarrow if it is installed, else fastparquet.
+def test_pyarrow_is_preferred():
+    if "pyarrow" not in ENGINES:
+        pytest.skip("pyarrow")
+    ref = open_set(SETS / "kerchunk")
+    assert ref.references.engine == "pyarrow"
+
+
+@pytest.mark.parametrize("engine_", ENGINES)
+# spec: none
+# fsfast's rule: an explicit ``engine=`` wins.
+def test_an_explicit_engine(engine_):
+    mapper = fsfast.LazyReferenceMapper(str(SETS / "kerchunk"), engine=engine_)
+    ref = fsfast.ReferenceFileSystem(mapper, fs=Fixtures(), skip_instance_cache=True)
+    assert ref.references is mapper
+    assert mapper.engine == engine_
+    check_reads(ref, EXPECTED["kerchunk"])
+
+
+ZARRAY = {
+    "shape": [8],
+    "chunks": [1],
+    "dtype": "|u1",
+    "compressor": None,
+    "filters": None,
+    "fill_value": 0,
+    "order": "C",
+    "zarr_format": 2,
+}
+URL = "s3://fixtures/new"
+# One partition of each kind: no row is null in "path", none in "raw", all of
+# both mixed, and one URL often enough to be written as a categorical.
+SHAPES = {
+    "raws": {i: bytes([i]) * 2 for i in range(4)},
+    "urls": {i: [URL, i, 2] for i in range(4)},
+    "mixed": {0: b"ab", 1: [URL], 2: [URL, 1, 3]},
+    "categories": {i: [URL, i, 1] for i in range(3)},
+}
+
+
+def write_set(root, engine_, rows, **kwargs):
+    mapper = fsfast.LazyReferenceMapper.create(
+        str(root), record_size=4, engine=engine_, **kwargs
+    )
+    for field in SHAPES:
+        mapper[f"{field}/.zarray"] = json.dumps(ZARRAY).encode()
+        for i, value in rows.get(field, {}).items():
+            mapper[f"{field}/{i}"] = value
+    mapper.flush()
+    return mapper
+
+
+def check_rows(mapper, rows):
+    # fsspec's mapper reads a missing row of pandas 3 as a URL of NaN.
+    import pandas as pd
+
+    ours = isinstance(mapper, fsfast.LazyReferenceMapper)
+    missing = ours or pd.__version__ < "3"
+    for field in SHAPES:
+        want = rows.get(field, {})
+        for i in range(8):
+            key = f"{field}/{i}"
+            if want.get(i) is None:
+                if missing:
+                    got = mapper.get(key)
+                    # NaN as a URL: fsspec's way with some null cells.
+                    nan = not ours and isinstance(got, list) and got[0] != got[0]
+                    assert got is None or nan, (key, got)
+            else:
+                assert mapper[key] == want[i], key
+
+
+@BOTH
+@pytest.mark.parametrize("threshold", [10, 1], ids=["plain", "categorical"])
+@pytest.mark.parametrize("writer", ENGINES)
+@pytest.mark.parametrize("reader", ENGINES)
+# spec: none
+# fsfast's rule: a set written with either engine reads the same with either,
+# also by fsspec's mapper, after it was written and after it was changed.
+def test_the_engines_read_what_each_other_writes(tmp_path, writer, reader, threshold):
+    root = tmp_path / "set"
+    write_set(root, writer, SHAPES, categorical_threshold=threshold)
+    for cls in (fsfast.LazyReferenceMapper, LazyReferenceMapper):
+        check_rows(cls(str(root), engine=reader), SHAPES)
+    # Changed by the reading engine: rows added, replaced and removed.
+    mapper = fsfast.LazyReferenceMapper(
+        str(root), engine=reader, categorical_threshold=threshold
+    )
+    changed = {field: dict(rows) for field, rows in SHAPES.items()}
+    changed["raws"][1] = [URL, 2, 2]
+    changed["urls"][1] = b"new"
+    changed["mixed"][3] = [URL, 5, 1]
+    changed["categories"][0] = None
+    mapper["raws/1"] = changed["raws"][1]
+    mapper["urls/1"] = changed["urls"][1]
+    mapper["mixed/3"] = changed["mixed"][3]
+    del mapper["categories/0"]
+    mapper.flush()
+    for cls in (fsfast.LazyReferenceMapper, LazyReferenceMapper):
+        for again in ENGINES:
+            check_rows(cls(str(root), engine=again), changed)
+
+
+# spec: none
+# fsfast's rule: ``create`` gives our mapper.
+def test_create_gives_our_mapper(tmp_path):
+    mapper = write_set(tmp_path / "set", None, SHAPES)
+    assert type(mapper) is _reference_parquet.ParquetMapper
+    assert fsfast.LazyReferenceMapper is _reference_parquet.ParquetMapper
+    check_rows(mapper, SHAPES)
+    ref = fsfast.ReferenceFileSystem(
+        str(tmp_path / "set"), fs=Fixtures(), skip_instance_cache=True
+    )
+    assert ref.cat_file("urls/1") == contents(URL)[1:3]
+
+
+# spec: none
+# As fsspec's: ``create`` deletes what is at its root.
+def test_create_deletes_what_is_at_its_root(tmp_path):
+    (tmp_path / "set" / "old").mkdir(parents=True)
+    (tmp_path / "set" / "old" / "file").write_bytes(b"x")
+    fsfast.LazyReferenceMapper.create(str(tmp_path / "set"))
+    assert [p.name for p in (tmp_path / "set").iterdir()] == [".zmetadata"]
+
+
+@pytest.mark.parametrize(
+    "kwargs, error",
+    [
+        ({"record_size": 0}, ValueError),
+        ({"record_size": -5}, ValueError),
+        ({"record_size": 2.5}, TypeError),
+        ({"engine": None, "no_engine": True}, ImportError),
+    ],
+)
+# spec: none
+# fsfast's rule: nothing is deleted when no set can be made.
+def test_create_refuses_before_it_deletes(tmp_path, monkeypatch, kwargs, error):
+    if kwargs.pop("no_engine", False):
+        monkeypatch.setattr(_reference_parquet, "_ENGINES", ())
+    (tmp_path / "file").write_bytes(b"x")
+    with pytest.raises(error):
+        fsfast.LazyReferenceMapper.create(str(tmp_path), **kwargs)
+    assert (tmp_path / "file").read_bytes() == b"x"
+
+
+@pytest.mark.parametrize("asynchronous", MODES)
+# spec: none
+# fsfast's rule: partitions are written to the filesystem of the mapper, also
+# when fsspec's registry has another one for its protocol.
+def test_a_set_is_written_to_its_own_filesystem(asynchronous):
+    fs = fsfast.MemoryFileSystem(
+        global_store=False, skip_instance_cache=True, asynchronous=asynchronous
+    )
+    mapper = write_set("/sets/own", ENGINES[0], SHAPES, fs=fs)
+    assert "/sets/own/urls/refs.0.parq" in fs.find("/sets")
+    assert not fsspec.filesystem("memory").exists("/sets/own")
+    check_rows(mapper, SHAPES)
+    check_rows(fsfast.LazyReferenceMapper("/sets/own", fs), SHAPES)
+
+
+# spec: none
+# fsfast's rule: ``flush`` to another location, on the same filesystem.
+def test_flush_to_another_location(tmp_path):
+    mapper = fsfast.LazyReferenceMapper.create(str(tmp_path / "a"), record_size=4)
+    mapper["urls/.zarray"] = json.dumps(ZARRAY).encode()
+    mapper["urls/0"] = [URL, 0, 2]
+    (tmp_path / "b").mkdir()
+    mapper.flush(base_url=str(tmp_path / "b"))
+    assert fsfast.LazyReferenceMapper(str(tmp_path / "b"))["urls/0"] == [URL, 0, 2]
+
+
+# spec: none
+# fsspec's parameters: with ``storage_options`` the partitions go to another
+# filesystem, and so does the directory (fsspec makes that one on its own).
+def test_flush_to_another_filesystem(tmp_path, monkeypatch):
+    mapper = fsfast.LazyReferenceMapper.create(str(tmp_path / "a"), record_size=4)
+    mapper[".zgroup"] = b'{"zarr_format": 2}'
+    mapper["v/.zarray"] = json.dumps(
+        {"shape": [2], "chunks": [1], "dtype": "<i4", "zarr_format": 2}
+    ).encode()
+    mapper["v/0"] = ["memory://x", 1, 4]
+    mapper["v/1"] = ["memory://y"]
+
+    def no_directory_here(path, **kwargs):
+        raise AssertionError(f"made {path} on the mapper's own filesystem")
+
+    for name in ("mkdirs", "makedirs"):
+        monkeypatch.setattr(mapper.fs, name, no_directory_here)
+    memory = fsspec.filesystem("memory")
+    root = "/flush-elsewhere"
+    try:
+        mapper.write("v", 0, f"memory:/{root}", {"skip_instance_cache": True})
+        assert memory.find(root) == [f"{root}/v/refs.0.parq"]
+    finally:
+        if memory.exists(root):
+            memory.rm(root, recursive=True)
