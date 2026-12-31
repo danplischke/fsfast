@@ -1,8 +1,8 @@
 //! Metadata and listings with gcsfs semantics: `info`, `ls`, `find`.
 //!
-//! * `info(bucket/key)` sends the object `GET` and a one-entry delimited
-//!   listing of `key/` concurrently (gcsfs `_info`), so files and
-//!   directories both cost one round trip. A file wins over a directory of
+//! * `info(bucket/key)` sends the object `GET`, and only when there is no
+//!   object a one-entry delimited listing of `key/` (gcsfs `_info`): one
+//!   request for a file, two for a directory. A file wins over a directory of
 //!   the same name; a directory marker (`key/`, empty) counts as a
 //!   directory. An object `GET` refused with 403 falls back to a listing
 //!   (gcsfs: for users with `storage.objects.list` only).
@@ -200,31 +200,23 @@ impl GCSFileSystem {
             return Err(Error::not_found(p));
         }
         let name = sp.full();
-        let obj = self.get_object(&sp.bucket, &sp.key, sp.generation.as_deref());
-        let dir = self.dir_probe(&sp.bucket, &sp.key, &name);
-        tokio::pin!(obj, dir);
-        // The object GET decides first (an object shadows a directory of
-        // the same name); the listing result is kept if it arrives earlier.
-        let mut dir_res: Option<Result<DirProbe>> = None;
-        let obj_res = loop {
-            tokio::select! {
-                r = &mut obj => break r,
-                r = &mut dir, if dir_res.is_none() => dir_res = Some(r),
-            }
-        };
-        let not_found = match obj_res {
+        // The object first, and the listing only when there is no object of
+        // that name (gcsfs `_info`). A listing sent beside every object
+        // request answered a directory one round trip sooner, but cost every
+        // question about a file a second request, and a listing is the
+        // dearer kind of request on GCS (class A against class B).
+        let not_found = match self
+            .get_object(&sp.bucket, &sp.key, sp.generation.as_deref())
+            .await
+        {
             Ok(i) if !is_directory_marker(&i) => return Ok(i),
             Ok(_) => Error::not_found(name.clone()),
             Err(e) if e.kind() == ErrorKind::NotFound => e,
             Err(e) => return Err(e),
         };
-        let probe = match dir_res {
-            Some(r) => r,
-            None => dir.await,
-        }?;
-        match probe {
+        match self.dir_probe(&sp.bucket, &sp.key, &name).await? {
             DirProbe::Exact(i) => Ok(i),
-            DirProbe::Dir => Ok(pseudo_dir(&sp.bucket, name.clone())),
+            DirProbe::Dir => Ok(pseudo_dir(&sp.bucket, name)),
             DirProbe::Empty => Err(not_found),
         }
     }

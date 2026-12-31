@@ -16,9 +16,9 @@
 //! * Requests go through the shared [`fsfast_http_transport::HttpClient`]
 //!   (HTTP/2 to GCS, pooled connections, retries with backoff for the
 //!   statuses gcsfs retries, adaptive per-host concurrency, statistics).
-//! * `info` sends the object GET and a one-entry listing concurrently (one
-//!   round trip for files and directories); listings ask for 1000 entries
-//!   per page.
+//! * `info` sends the object GET, and a one-entry listing only when there
+//!   is no object (one request for a file, two for a directory); listings
+//!   ask for 1000 entries per page.
 //! * Reads are ranged GETs pinned to the object generation; large reads
 //!   are split into concurrent parts within the global memory budget;
 //!   `cat_file`, `cat_ranges` and `get_file` need no metadata request, and

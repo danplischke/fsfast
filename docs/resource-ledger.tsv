@@ -6,6 +6,8 @@
 # key	value	unit	what is measured (and by which test)
 s3.read_range.small.requests	1	requests	read_range of 990 bytes: one GetObject, no HeadObject (fsfast-s3 tests/requests.rs)
 s3.open_read.known.requests	0	requests	open_read with ReadOptions::known from a read_range (fsfast-s3 tests/requests.rs)
+gcs.info.file.requests	1	requests	info of an object: the object resource, no listing (fsfast-gcs tests/mock.rs)
+gcs.info.directory.requests	2	requests	info of a directory without a marker: the object (404), then one listing entry (fsfast-gcs tests/mock.rs)
 gcs.read_range.small.requests	1	requests	read_range of 990 bytes: one media GET, no object resource (fsfast-gcs tests/mock.rs)
 gcs.open_read.known.requests	0	requests	open_read with ReadOptions::known from a read_range (fsfast-gcs tests/mock.rs)
 gcs.read_range.5mib_in_1mib_parts.requests	6	requests	read_range of a whole 5 MiB + 7 byte object with request_size 1 MiB (fsfast-gcs tests/mock.rs)
